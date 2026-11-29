@@ -14,11 +14,38 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: "0"
 
 jobs:
+  # 服务器端小工具 otter-helper(Linux 静态二进制),编进 macOS 和 Windows 的 App 里(决策 0016)
+  helper:
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-21
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: helper
+          shared-key: helper
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: pip3 install cargo-zigbuild ziglang
+      - run: scripts/build-helper.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper
+          path: target/helper/
+
   macos:
+    needs: [helper]
     timeout-minutes: 40
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: helper
+          path: target/helper
       # 版本号以 tag 为准(v0.2.0 → 0.2.0),安装包文件名和应用内的版本比较都用它
       - name: Stamp version from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -41,10 +68,15 @@ jobs:
           path: target/Otter-*.dmg
 
   windows:
+    needs: [helper]
     timeout-minutes: 40
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: helper
+          path: target/helper
       # 版本号以 tag 为准(v0.2.0 → 0.2.0),安装包文件名和应用内的版本比较都用它
       - name: Stamp version from tag
         if: startsWith(github.ref, 'refs/tags/v')

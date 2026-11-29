@@ -893,6 +893,8 @@ pub struct BackupFile {
     pub pre: bool,
     /// 定时备份产生的(文件名里带任务编号)
     pub auto: bool,
+    /// 上传到备份存储的状态;没传过(或没选存储)是 None
+    pub up: Option<crate::backupstore::UpState>,
 }
 
 /// 备份列表脚本的解析结果(已按库过滤)
@@ -971,16 +973,18 @@ impl DbKind {
     }
 
     /// 立即备份一个库:脚本检查磁盘、启动后台导出就返回(输出 `started`)
-    pub fn backup_script(self, ctr: &str, db: &str) -> Result<String, String> {
+    pub fn backup_script(self, ctr: &str, db: &str, store: Option<&crate::backupstore::Remote>) -> Result<String, String> {
         let ext = self.backup_ext().ok_or("Redis 不支持备份")?;
         if !valid_container(ctr) || !valid_ident(db) {
             return Err("容器名或库名里有不支持的字符,请到终端里处理".into());
         }
+        let upfn = store.map(crate::backupstore::upload_fn).unwrap_or_default();
         Ok(format!(
-            r#"{}a=$(df -Pk "$D" | awk 'NR==2{{print $4}}'); [ "${{a:-0}}" -ge 102400 ] || {{ echo "服务器磁盘剩余空间不足 100MB,无法备份" >&2; exit 1; }}; {}F="{db}_$(date +%Y%m%d-%H%M%S).{ext}"; ( sh -c 'echo $PPID' >"$D/.pid-$F"; trap '' HUP; cd "$D" || exit 1; dump_to "$F"; rm -f "$D/.pid-$F" ) </dev/null >/dev/null 2>&1 & echo started
+            r#"{}a=$(df -Pk "$D" | awk 'NR==2{{print $4}}'); [ "${{a:-0}}" -ge 102400 ] || {{ echo "服务器磁盘剩余空间不足 100MB,无法备份" >&2; exit 1; }}; {}{upfn}F="{db}_$(date +%Y%m%d-%H%M%S).{ext}"; ( sh -c 'echo $PPID' >"$D/.pid-$F"; trap '' HUP; cd "$D" || exit 1; dump_to "$F" {up}; rm -f "$D/.pid-$F" ) </dev/null >/dev/null 2>&1 & echo started
 "#,
             Self::backup_prelude(ctr),
-            self.dump_fn(ctr, db)
+            self.dump_fn(ctr, db),
+            up = if store.is_some() { "&& up_to \"$F\"" } else { "" }
         ))
     }
 
@@ -1033,6 +1037,8 @@ pub struct SchedTask {
     pub id: String,
     pub dbs: Vec<String>,
     pub keep: u32,
+    /// 备份完成后上传到的备份存储编号
+    pub store: Option<i64>,
     /// 脚本路径(删除时一并清理)
     pub script: String,
 }
@@ -1048,8 +1054,9 @@ pub fn sched_script_name(ctr: &str, id: &str) -> String {
 }
 
 /// cron 行里的命令部分:`<脚本路径> # otter:db-backup ctr=<容器> id=<编号> dbs=a,b keep=7`
-pub fn sched_cmd(bin: &str, ctr: &str, id: &str, dbs: &[String], keep: u32) -> String {
-    format!("{bin}/{} {SCHED_MARK} ctr={ctr} id={id} dbs={} keep={keep}", sched_script_name(ctr, id), dbs.join(","))
+pub fn sched_cmd(bin: &str, ctr: &str, id: &str, dbs: &[String], keep: u32, store: Option<i64>) -> String {
+    let st = store.map(|s| format!(" store={s}")).unwrap_or_default();
+    format!("{bin}/{} {SCHED_MARK} ctr={ctr} id={id} dbs={} keep={keep}{st}", sched_script_name(ctr, id), dbs.join(","))
 }
 
 pub fn parse_sched(cmd: &str) -> Option<SchedTask> {
@@ -1057,7 +1064,7 @@ pub fn parse_sched(cmd: &str) -> Option<SchedTask> {
     let script = path.trim().to_string();
     let file = script.rsplit('/').next()?.strip_prefix("backup-")?.strip_suffix(".sh")?;
     let (mut ctr, mut id) = (file.to_string(), String::new());
-    let (mut dbs, mut keep) = (Vec::new(), 7);
+    let (mut dbs, mut keep, mut store) = (Vec::new(), 7, None);
     for tok in rest.split_whitespace() {
         if let Some(v) = tok.strip_prefix("ctr=") {
             ctr = v.to_string();
@@ -1067,18 +1074,30 @@ pub fn parse_sched(cmd: &str) -> Option<SchedTask> {
             dbs = v.split(',').filter(|d| valid_ident(d)).map(str::to_string).collect();
         } else if let Some(v) = tok.strip_prefix("keep=") {
             keep = v.parse().unwrap_or(7);
+        } else if let Some(v) = tok.strip_prefix("store=") {
+            store = v.parse().ok();
         }
     }
     if !valid_container(&ctr) || (!id.is_empty() && !valid_task_id(&id)) {
         return None;
     }
-    Some(SchedTask { ctr, id, dbs, keep, script })
+    Some(SchedTask { ctr, id, dbs, keep, store, script })
 }
 
 impl DbKind {
+    /// 对象存储里「数据库类型」这一级目录名
+    pub fn remote_dir(self) -> &'static str {
+        match self {
+            DbKind::Postgres => "postgres",
+            DbKind::Mysql => "mysql",
+            DbKind::Mariadb => "mariadb",
+            DbKind::Redis => "redis",
+        }
+    }
+
     /// 定时备份脚本的内容:依次备份 `dbs`,成功后只留最新的 `keep` 份;日志写在备份目录的 `.schedule.log`。
     /// 脚本里的 `@@SU@@` 由安装脚本替换成登录用户名(root 身份运行时用来把备份文件交还给登录用户)
-    pub fn sched_script(self, ctr: &str, id: &str, dbs: &[String], keep: u32) -> Result<String, String> {
+    pub fn sched_script(self, ctr: &str, id: &str, dbs: &[String], keep: u32, store: Option<&crate::backupstore::Remote>) -> Result<String, String> {
         let ext = self.backup_ext().ok_or("Redis 不支持备份")?;
         if !valid_container(ctr) || !valid_task_id(id) || dbs.is_empty() || !dbs.iter().all(|d| valid_ident(d)) {
             return Err("容器名或库名里有不支持的字符,请到终端里处理".into());
@@ -1093,14 +1112,26 @@ impl DbKind {
             "else echo \"当前用户没有 docker 权限\" >&2; exit 1; fi\n"
         ));
         s.push_str(&Self::backup_prelude(ctr));
+        if let Some(r) = store {
+            s.push_str(&crate::backupstore::upload_fn(r));
+            s.push('\n');
+        }
         s.push_str("LOGF=\"$D/.schedule.log\"; rc=0; log() { printf '%s %s\\n' \"$(date '+%F %T')\" \"$1\" >>\"$LOGF\"; }\n");
         s.push_str("a=$(df -Pk \"$D\" | awk 'NR==2{print $4}'); [ \"${a:-0}\" -ge 102400 ] || { log \"磁盘剩余空间不足 100MB,本次未备份\"; exit 1; }\ncd \"$D\" || exit 1\n");
         let stamp = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]";
         // 文件名带任务编号:保留份数只数/删自己的,手动备份(没有编号)不受影响
         for db in dbs {
             s.push_str(&self.dump_fn(ctr, db));
+            // 上传 + 清理远端:每个库一个目录,只清文件名带本任务编号的
+            let up = match store {
+                Some(r) => {
+                    let prune = format!("{} >/dev/null 2>&1 || log \"{db} 清理存储里的旧备份失败\"", crate::backupstore::prune_cmd(r, db, &format!("-{id}."), keep));
+                    format!("if up_to \"$F\"; then log \"{db} 已上传到备份存储\"; {prune}; else rc=1; log \"{db} 上传失败:$(head -n1 \"$D/.upload-$F\" | cut -c6-)\"; fi; ")
+                }
+                None => String::new(),
+            };
             s.push_str(&format!(
-                "\nF=\"{db}_$(date +%Y%m%d-%H%M%S)-{id}.{ext}\"; if dump_to \"$F\"; then log \"{db} 备份完成 $F\"; ls -1t {db}_{stamp}-{id}.{ext} 2>/dev/null | tail -n +{n} | while read -r x; do rm -f \"$x\"; done; else rc=1; log \"{db} 备份失败:$(tail -n1 \"$F.fail\" 2>/dev/null | tr '\\t' ' ')\"; fi\n",
+                "\nF=\"{db}_$(date +%Y%m%d-%H%M%S)-{id}.{ext}\"; if dump_to \"$F\"; then log \"{db} 备份完成 $F\"; {up}ls -1t {db}_{stamp}-{id}.{ext} 2>/dev/null | tail -n +{n} | while read -r x; do rm -f \"$x\"; done; else rc=1; log \"{db} 备份失败:$(tail -n1 \"$F.fail\" 2>/dev/null | tr '\\t' ' ')\"; fi\n",
                 n = keep + 1
             ));
         }
@@ -1140,7 +1171,7 @@ pub fn backup_list_script(ctr: &str) -> Result<String, String> {
         return Err("容器名里有不支持的字符".into());
     }
     Ok(format!(
-        r#"LG="$HOME/otter-backups/{ctr}"; D="{bk}/{ctr}"; [ -d "$D" ] || D="$LG"; printf 'H\t%s\n' "$D"; if [ "$D" != "$LG" ] && [ -d "$LG" ]; then n=$(ls -1p "$LG" 2>/dev/null | grep -v '/$' | grep -vE '\.(part|err|rc|fail)$' | wc -l); [ "$n" -gt 0 ] && printf 'L\t%s\t%s\n' "$n" "$(du -sk "$LG" | cut -f1)"; fi; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
+        r#"LG="$HOME/otter-backups/{ctr}"; D="{bk}/{ctr}"; [ -d "$D" ] || D="$LG"; printf 'H\t%s\n' "$D"; if [ "$D" != "$LG" ] && [ -d "$LG" ]; then n=$(ls -1p "$LG" 2>/dev/null | grep -v '/$' | grep -vE '\.(part|err|rc|fail)$' | wc -l); [ "$n" -gt 0 ] && printf 'L\t%s\t%s\n' "$n" "$(du -sk "$LG" | cut -f1)"; fi; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
 "#,
         bk = format!("{}/backups", crate::srvdata::DB)
     ))
@@ -1179,7 +1210,7 @@ pub fn backup_delete_script(ctr: &str, file: &str) -> Result<String, String> {
     if !valid_container(ctr) || !valid_backup_file(file) || file.ends_with(".part") {
         return Err("文件名里有不支持的字符".into());
     }
-    Ok(format!("D=\"{bk}/{ctr}\"; [ -d \"$D\" ] || D=\"$HOME/otter-backups/{ctr}\"; rm -f \"$D/\"{}\n", sq(file), bk = format!("{}/backups", crate::srvdata::DB)))
+    Ok(format!("D=\"{bk}/{ctr}\"; [ -d \"$D\" ] || D=\"$HOME/otter-backups/{ctr}\"; rm -f \"$D/\"{} \"$D/.upload-\"{}\n", sq(file), sq(file), bk = format!("{}/backups", crate::srvdata::DB)))
 }
 
 /// 服务器上的备份文件绝对路径
@@ -1191,6 +1222,7 @@ pub fn backup_remote_path(dir: &str, file: &str) -> Option<String> {
 pub fn parse_backups(out: &str, db: &str) -> Backups {
     let mut b = Backups::default();
     let mine = |name: &str| name.strip_prefix(db).is_some_and(|r| r.starts_with('_'));
+    let mut ups: Vec<(String, crate::backupstore::UpState)> = Vec::new();
     // 文件名 = <库名>_<时间戳>[-pre].<扩展名>;库名里可以有下划线,所以从右边切
     let owner = |name: &str| -> Option<(String, bool, bool)> {
         let stem = name.split('.').next()?;
@@ -1204,14 +1236,22 @@ pub fn parse_backups(out: &str, db: &str) -> Backups {
             ["L", n, kb] => b.legacy = Some((n.parse().unwrap_or(0), kb.parse().unwrap_or(0))),
             ["F", name, size, mtime] if mine(name) => {
                 if let Some((d, pre, auto)) = owner(name).filter(|(d, _, _)| d == db) {
-                    b.files.push(BackupFile { name: name.to_string(), db: d, size: size.parse().unwrap_or(0), mtime: mtime.parse().unwrap_or(0), pre, auto });
+                    b.files.push(BackupFile { name: name.to_string(), db: d, size: size.parse().unwrap_or(0), mtime: mtime.parse().unwrap_or(0), pre, auto, up: None });
                 }
             }
             ["P", name, size] if mine(name) && owner(name).is_some_and(|(d, _, _)| d == db) => b.running.push((name.to_string(), size.parse().unwrap_or(0))),
             ["E", name, msg] if mine(name) && owner(name).is_some_and(|(d, _, _)| d == db) => b.failed.push((name.to_string(), msg.to_string())),
             ["R", d, state] if *d == db => b.restore = Some(state.to_string()),
+            ["U", name, state] if mine(name) => {
+                if let Some(u) = crate::backupstore::parse_upload(state) {
+                    ups.push((name.to_string(), u));
+                }
+            }
             _ => {}
         }
+    }
+    for f in &mut b.files {
+        f.up = ups.iter().find(|(n, _)| *n == f.name).map(|(_, u)| u.clone());
     }
     b.files.sort_by(|a, c| c.mtime.cmp(&a.mtime).then(c.name.cmp(&a.name)));
     b
@@ -1509,7 +1549,7 @@ mod tests {
     fn backup_scripts_are_valid_and_safe() {
         for k in [DbKind::Postgres, DbKind::Mysql, DbKind::Mariadb] {
             let ext = k.backup_ext().unwrap();
-            let b = k.backup_script("my-db.1", "shop").unwrap();
+            let b = k.backup_script("my-db.1", "shop", None).unwrap();
             let r = k.restore_script("my-db.1", "shop", &format!("shop_20260101-101010.{ext}"), true).unwrap();
             let r0 = k.restore_script("my-db.1", "shop", &format!("shop_20260101-101010.{ext}"), false).unwrap();
             assert!(!r0.contains("-pre.") && !r0.contains("df -Pk") && r0.contains(".restore-shop"));
@@ -1529,9 +1569,9 @@ mod tests {
                 std::fs::write(format!("{dir}/cancel.sh"), backup_cancel_script("my-db.1", "shop_X.dump.part").unwrap()).unwrap();
             }
         }
-        assert!(DbKind::Redis.backup_script("c", "x").is_err());
-        assert!(DbKind::Postgres.backup_script("c;rm", "x").is_err());
-        assert!(DbKind::Postgres.backup_script("c", "x y").is_err());
+        assert!(DbKind::Redis.backup_script("c", "x", None).is_err());
+        assert!(DbKind::Postgres.backup_script("c;rm", "x", None).is_err());
+        assert!(DbKind::Postgres.backup_script("c", "x y", None).is_err());
         // 恢复只接受属于这个库、扩展名对得上的文件
         assert!(DbKind::Postgres.restore_script("c", "shop", "other_20260101-101010.dump", false).is_err());
         assert!(DbKind::Postgres.restore_script("c", "shop", "shop_2026.sql.gz", false).is_err());
@@ -1570,7 +1610,7 @@ mod tests {
     #[test]
     fn sched_tasks() {
         let dbs = vec!["shop".to_string(), "blog_2".to_string()];
-        let cmd = sched_cmd("/opt/otter/databases/bin", "pg-main", "ab12cd", &dbs, 7);
+        let cmd = sched_cmd("/opt/otter/databases/bin", "pg-main", "ab12cd", &dbs, 7, None);
         let t = parse_sched(&cmd).unwrap();
         assert_eq!((t.ctr.as_str(), t.id.as_str(), t.dbs.clone(), t.keep), ("pg-main", "ab12cd", dbs.clone(), 7));
         assert_eq!(t.script, "/opt/otter/databases/bin/backup-pg-main-ab12cd.sh");
@@ -1580,10 +1620,10 @@ mod tests {
         assert!(parse_sched("/usr/local/bin/backup.sh").is_none());
         assert!(parse_sched("/x/other.sh # otter:db-backup dbs=a keep=1").is_none());
         assert!(parse_sched("/x/backup-a.sh # otter:db-backup ctr=a id=x/ keep=1").is_none());
-        assert!(DbKind::Redis.sched_script("r", "ab12cd", &dbs, 7).is_err());
-        assert!(DbKind::Postgres.sched_script("pg", "ab12cd", &[], 7).is_err());
-        assert!(DbKind::Postgres.sched_script("pg", "ab12cd", &["a b".into()], 7).is_err());
-        assert!(DbKind::Postgres.sched_script("pg", "ab12cd", &dbs, 0).is_err());
+        assert!(DbKind::Redis.sched_script("r", "ab12cd", &dbs, 7, None).is_err());
+        assert!(DbKind::Postgres.sched_script("pg", "ab12cd", &[], 7, None).is_err());
+        assert!(DbKind::Postgres.sched_script("pg", "ab12cd", &["a b".into()], 7, None).is_err());
+        assert!(DbKind::Postgres.sched_script("pg", "ab12cd", &dbs, 0, None).is_err());
         assert_eq!(sched_crond_file("my.db", "ab12cd"), "/etc/cron.d/otter-db-backup-my-db-ab12cd");
     }
 
@@ -1591,10 +1631,10 @@ mod tests {
     fn sched_scripts_are_valid_sh() {
         let dbs = vec!["shop".to_string(), "blog_2".to_string()];
         for k in [DbKind::Postgres, DbKind::Mysql] {
-            let body = k.sched_script("db-1", "ab12cd", &dbs, 7).unwrap();
+            let body = k.sched_script("db-1", "ab12cd", &dbs, 7, None).unwrap();
             assert!(body.contains("tail -n +8"));
             let tmp = std::env::temp_dir().join(format!("otter-sched-{k:?}.sh"));
-            let root = sched_install_root("db-1", "ab12cd", &body, "0 3 * * *", &sched_cmd("@@BIN@@", "db-1", "ab12cd", &dbs, 7)).unwrap();
+            let root = sched_install_root("db-1", "ab12cd", &body, "0 3 * * *", &sched_cmd("@@BIN@@", "db-1", "ab12cd", &dbs, 7, None)).unwrap();
             for (name, text) in [("body", body.clone()), ("root", root)] {
                 std::fs::write(&tmp, text).unwrap();
                 let o = std::process::Command::new("sh").arg("-n").arg(&tmp).output().unwrap();

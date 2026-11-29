@@ -2,10 +2,7 @@
 //! 只被 cron 或 SSH 调用,跑完即退出;不常驻、不监听、不联网找事做。
 //! 退出码:0 成功,2 参数错,3 连不上存储或认证失败,4 操作失败,5 存储配置缺失或不全。
 
-mod config;
-mod s3;
-mod sign;
-
+use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
@@ -16,6 +13,7 @@ const USAGE: &str = "用法:
   otter-helper check    --store ID
   otter-helper upload   --store ID <本地文件> <远端键>
   otter-helper download --store ID <远端键> <本地文件>
+  otter-helper buckets  --store ID
   otter-helper list     --store ID [前缀]
   otter-helper prune    --store ID --prefix 前缀 --keep N [--contains 文本]";
 
@@ -38,12 +36,6 @@ type R = Result<(), (i32, String)>;
 
 fn usage(msg: impl Into<String>) -> (i32, String) {
     (2, msg.into())
-}
-
-impl From<s3::Err> for (i32, String) {
-    fn from(e: s3::Err) -> Self {
-        (e.code, e.msg)
-    }
 }
 
 /// 拆出 `--名 值` 选项,返回(选项, 位置参数)
@@ -106,6 +98,20 @@ fn run(args: &[String]) -> R {
             println!("OK {n} {file}");
             Ok(())
         }
+        "buckets" => {
+            let (o, p) = split_args(rest, &["store"])?;
+            if !p.is_empty() {
+                return Err(usage("buckets 不需要位置参数"));
+            }
+            let id = opt(&o, "store").ok_or_else(|| usage("缺少 --store"))?;
+            let c = s3::Client::new(config::load_service(id).map_err(|e| (5, e))?);
+            let v = c.list_buckets()?;
+            for b in &v {
+                println!("BUCKET {b}");
+            }
+            println!("OK {}", v.len());
+            Ok(())
+        }
         "list" => {
             let (o, p) = split_args(rest, &["store"])?;
             if p.len() > 1 {
@@ -144,15 +150,7 @@ fn run(args: &[String]) -> R {
 
 /// 测连通和权限:列出、写一个小对象、读大小、删除
 fn check(c: &s3::Client) -> R {
-    c.list("")?;
-    let key = format!(".otter-check-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let body = b"otter-helper check";
-    c.put_small(&key, body)?;
-    let got = c.head(&key)?;
-    c.delete(&key)?;
-    if got != Some(body.len() as u64) {
-        return Err((4, "写入后读回的大小不对".into()));
-    }
+    c.check()?;
     println!("OK list=ok put=ok head=ok delete=ok");
     Ok(())
 }

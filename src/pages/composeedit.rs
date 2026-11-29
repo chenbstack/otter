@@ -78,6 +78,12 @@ pub(crate) struct CompUi {
     root: bool,
     /// 读文件时已经用过管理员权限重试
     retried: bool,
+    /// 文件在服务器上找不到时已经试过「容器内路径 → 宿主机路径」的换算
+    map_tried: bool,
+    /// 正在做路径换算(收到的结果是宿主机路径,不是文件内容)
+    mapping: bool,
+    /// 路径是换算来的:这是 compose 标签里记录的原路径(在管理器容器里),这时只读
+    mapped: Option<String>,
     editor: Option<Entity<EditorState>>,
     /// 重新部署时强制拉取最新镜像
     pull: bool,
@@ -92,10 +98,20 @@ pub(crate) struct CompUi {
 /// 文件列表|工作目录|env 文件列表(旧版 compose 没有最后一项)
 const LABEL_FMT: &str = r#"{{index .Config.Labels "com.docker.compose.project.config_files"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.environment_file"}}"#;
 
-/// 读文件内容:第一行标出当前用户能不能写它(`@@W` 能 / `@@R` 不能),后面是内容
-fn read_script(path: &str) -> String {
+/// 读文件内容:第一行标出当前用户能不能写它(`@@W` 能 / `@@R` 不能),后面是内容;
+/// 找不到(`@@M`)或读不了(`@@D`)时只有这一行,不能当成空文件
+pub(crate) fn read_script(path: &str) -> String {
     let q = sysops::quote(path);
-    format!("f={q}; if [ -w \"$f\" ]; then echo '@@W'; else echo '@@R'; fi; cat -- \"$f\"")
+    format!(
+        "f={q}; if [ -w \"$f\" ]; then w=W; else w=R; fi; if [ -f \"$f\" ] && [ -r \"$f\" ]; then echo \"@@$w\"; cat -- \"$f\"; elif [ -e \"$f\" ]; then echo '@@D'; else echo '@@M'; fi"
+    )
+}
+
+/// 堆栈由容器里的管理器(Dockge、Arcane 等)创建时,compose 标签里记的是容器内的路径。
+/// 在所有运行中容器的挂载里找最长的、是这个路径前缀的目标目录,换算成宿主机路径;换算不了不输出
+pub(crate) fn map_script(path: &str) -> String {
+    const S: &str = r#"p=@P@; D=docker; $D ps -q >/dev/null 2>&1 || D='sudo -n docker'; for c in $($D ps -q 2>/dev/null); do $D inspect -f '{{range .Mounts}}{{.Destination}}|{{.Source}}{{"\n"}}{{end}}' "$c" 2>/dev/null; done | awk -F'|' -v p="$p" 'NF>=2 && $1!="" && (p==$1 || index(p,$1"/")==1) { if (length($1)>l) { l=length($1); s=$2 } } END { if (l) print s substr(p,l+1) }'"#;
+    S.replace("@P@", &sysops::quote(path))
 }
 
 /// 读 env 文件:第一行 `@@W`/`@@R` 同上(文件不存在时看目录能不能写),`@@N` 表示文件不存在,后面是内容
@@ -148,6 +164,9 @@ impl Home {
         c.envs.clear();
         c.root = false;
         c.retried = false;
+        c.map_tried = false;
+        c.mapping = false;
+        c.mapped = None;
         c.pull = false;
         c.applying = false;
         c.orig.clear();
@@ -315,22 +334,71 @@ impl Home {
         }
         let file = self.comp_docker().and_then(|d| d.sys_take(Kind::ComposeFile));
         if let Some(res) = file {
+            if self.dock.comp.mapping {
+                self.comp_mapped(res);
+                return;
+            }
             match res {
-                Ok(t) => {
+                Ok(t) if !matches!(t.lines().next().map(str::trim), Some("@@M" | "@@D")) => {
                     let (head, body) = t.split_once('\n').unwrap_or((t.as_str(), ""));
                     let (path, dir, root) = (self.dock.comp.path.clone(), self.dock.comp.dir.clone(), head.trim() == "@@R" || self.dock.comp.retried);
                     self.comp_ready(path, dir, body.to_string(), root, window, cx);
                 }
-                Err(e) if !self.dock.comp.retried && e.to_lowercase().contains("permission") => {
-                    // 当前用户读不了:用管理员权限再读一次
+                // 找不到或读不了:先用管理员权限再读一次(目录可能当前用户进不去)
+                _ if !self.dock.comp.retried => {
                     self.dock.comp.retried = true;
                     let script = read_script(&self.dock.comp.path);
                     if let Some(d) = self.comp_docker() {
                         d.sys_load(Kind::ComposeFile, &script, true);
                     }
                 }
-                Err(e) => self.dock.comp.phase = Phase::Err(e),
+                // 还是不行:路径可能是管理器容器里的路径,试着换算成宿主机路径
+                _ if !self.dock.comp.map_tried => {
+                    self.dock.comp.map_tried = true;
+                    self.dock.comp.mapping = true;
+                    let script = map_script(&self.dock.comp.path);
+                    if let Some(d) = self.comp_docker() {
+                        d.sys_load(Kind::ComposeFile, &script, false);
+                    }
+                }
+                _ => self.comp_not_found(),
             }
+        }
+    }
+
+    fn comp_not_found(&mut self) {
+        let path = self.dock.comp.path.clone();
+        self.dock.comp.phase = Phase::Err(format!("读不到 compose 文件:{path}\n它可能是管理这个堆栈的容器(Dockge、Arcane 等)里的路径,服务器上没有这个文件,也没有找到对应的挂载目录。"));
+    }
+
+    /// 路径换算的结果:换算出了不同的宿主机路径就改读它,并进入只读模式
+    fn comp_mapped(&mut self, res: Result<String, String>) {
+        let c = &mut self.dock.comp;
+        c.mapping = false;
+        let host = res.ok().map(|t| t.trim().to_string()).filter(|h| h.starts_with('/') && *h != c.path);
+        let Some(host) = host else {
+            self.comp_not_found();
+            return;
+        };
+        let orig = std::mem::replace(&mut c.path, host.clone());
+        // 工作目录按同样的偏移换算,算不出来就取文件所在目录
+        let old_dir = std::mem::take(&mut c.dir);
+        let new_dir = orig
+            .strip_prefix(old_dir.as_str())
+            .and_then(|suffix| host.strip_suffix(suffix))
+            .map(String::from)
+            .unwrap_or_else(|| host.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default());
+        for e in c.envs.iter_mut() {
+            if let Some(rest) = e.strip_prefix(old_dir.as_str()).filter(|_| !old_dir.is_empty()) {
+                *e = format!("{new_dir}{rest}");
+            }
+        }
+        c.dir = new_dir;
+        c.mapped = Some(orig);
+        c.retried = false;
+        let script = read_script(&host);
+        if let Some(d) = self.comp_docker() {
+            d.sys_load(Kind::ComposeFile, &script, false);
         }
     }
 
@@ -353,7 +421,20 @@ impl Home {
         self.tab_dirty(self.dock.comp.tab, cx)
     }
 
+    /// 路径是换算来的(文件属于管理器容器):只读,避免应用时相对路径指向别处
+    fn comp_readonly_notice(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dock.comp.mapped.is_none() {
+            return false;
+        }
+        self.dock.notice = Some(("这个堆栈由容器里的管理器管理,这里只读;请在管理器里修改".into(), std::time::Instant::now()));
+        cx.notify();
+        true
+    }
+
     fn tab_save(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.comp_readonly_notice(cx) {
+            return;
+        }
         let mut text = self.tab_text(tab, cx);
         if tab == Tab::Compose && text.trim().is_empty() {
             self.dock.notice = Some(("compose 文件不能是空的".into(), std::time::Instant::now()));
@@ -382,6 +463,9 @@ impl Home {
 
     fn comp_redeploy(&mut self, cx: &mut Context<Self>) {
         let Some(stack) = self.dock.comp.open.clone() else { return };
+        if self.comp_readonly_notice(cx) {
+            return;
+        }
         // 有没保存的修改先保存;确认弹窗要等用户点,写文件早就完成了
         for tab in [Tab::Compose, Tab::Env] {
             if self.tab_dirty(tab, cx) {
@@ -441,7 +525,10 @@ impl Home {
             .child(div().flex_1())
             .child(super::syspages::tip(super::dockerpages::icon_btn(("comp-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.comp_close(cx))), "关闭"));
         let hint = if ready && tab == Tab::Compose {
-            managed_hint(&c.path, c.others.len())
+            match (&c.mapped, managed_hint(&c.path, c.others.len())) {
+                (Some(orig), h) => Some(format!("这个堆栈由容器里的管理器管理,标签里记的路径是 {orig}(在那个容器里),这里显示的是它在服务器上对应的文件,只读。请在管理器里修改{}", h.map(|h| format!("\n{h}")).unwrap_or_default())),
+                (None, h) => h,
+            }
         } else if ready && c.env_missing {
             Some("这个 env 文件还不存在,保存时会创建".to_string())
         } else {

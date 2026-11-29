@@ -53,6 +53,8 @@ serde_json = "1"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+# 服务器端小工具的库部分:App 用它在本机测试存储、列桶、浏览文件(决策 0016)
+otter-helper = { path = "helper" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

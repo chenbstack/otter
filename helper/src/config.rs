@@ -24,12 +24,21 @@ pub fn secrets_dir() -> PathBuf {
 }
 
 pub fn load(id: &str) -> Result<Store, String> {
+    load_with(id, true)
+}
+
+/// 列桶用:配置里可以没有 BUCKET
+pub fn load_service(id: &str) -> Result<Store, String> {
+    load_with(id, false)
+}
+
+fn load_with(id: &str, need_bucket: bool) -> Result<Store, String> {
     if !valid_id(id) {
         return Err(format!("存储编号不合法: {id}"));
     }
     let path = secrets_dir().join(format!("storage-{id}.env"));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读不了 {}: {e}", path.display()))?;
-    parse(&text)
+    parse_with(&text, need_bucket)
 }
 
 fn unquote(v: &str) -> &str {
@@ -43,6 +52,10 @@ fn unquote(v: &str) -> &str {
 }
 
 pub fn parse(text: &str) -> Result<Store, String> {
+    parse_with(text, true)
+}
+
+fn parse_with(text: &str, need_bucket: bool) -> Result<Store, String> {
     let mut m = std::collections::HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -69,7 +82,7 @@ pub fn parse(text: &str) -> Result<Store, String> {
     Ok(Store {
         endpoint,
         region,
-        bucket: need("BUCKET")?,
+        bucket: if need_bucket { need("BUCKET")? } else { get("BUCKET") },
         prefix: get("PREFIX").trim_matches('/').to_string(),
         access_key: need("ACCESS_KEY")?,
         secret_key: need("SECRET_KEY")?,

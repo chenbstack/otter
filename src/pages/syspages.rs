@@ -65,6 +65,8 @@ pub(crate) struct SysUi {
     filter: SvcFilter,
     /// 计划任务的新增/编辑表单:None 是没打开,Some(None) 是新增,Some(Some(行号)) 是编辑 crontab 里的那一行
     pub(super) cron_form: Option<Option<usize>>,
+    /// 保存定时备份前,正在把备份存储配到服务器上:(进度, 要装的任务, 要迁移的旧 crontab 文本)
+    pub(super) cron_ens: Option<(crate::backupstore_ui::Ensure, Job, Option<String>)>,
     /// 存储页的挂载表单
     pub(super) mt: super::mountform::MountUi,
     /// 计划、命令两个输入框
@@ -129,7 +131,7 @@ fn reload_every(k: Kind) -> Option<Duration> {
     }
 }
 
-pub(super) fn chip(id: (&'static str, usize), label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+pub(crate) fn chip(id: (&'static str, usize), label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(30.0))

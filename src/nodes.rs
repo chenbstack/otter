@@ -43,18 +43,20 @@ impl Render for NodeGhost {
 pub(crate) enum NodesView {
     Hosts,
     Keychain,
+    BackupStores,
     KnownHosts,
     Logs,
     Settings,
 }
 
 impl NodesView {
-    pub(crate) const ALL: [NodesView; 5] = [NodesView::Hosts, NodesView::Keychain, NodesView::KnownHosts, NodesView::Logs, NodesView::Settings];
+    pub(crate) const ALL: [NodesView; 6] = [NodesView::Hosts, NodesView::Keychain, NodesView::BackupStores, NodesView::KnownHosts, NodesView::Logs, NodesView::Settings];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             NodesView::Hosts => "主机",
             NodesView::Keychain => "钥匙串",
+            NodesView::BackupStores => "备份存储",
             NodesView::KnownHosts => "信任",
             NodesView::Logs => "日志",
             NodesView::Settings => "设置",
@@ -65,6 +67,7 @@ impl NodesView {
         match self {
             NodesView::Hosts => IconName::Server,
             NodesView::Keychain => IconName::KeyRound,
+            NodesView::BackupStores => IconName::CloudBackup,
             NodesView::KnownHosts => IconName::ShieldCheck,
             NodesView::Logs => IconName::ScrollText,
             NodesView::Settings => IconName::Settings,

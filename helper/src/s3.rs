@@ -24,6 +24,12 @@ impl Err {
     }
 }
 
+impl From<Err> for (i32, String) {
+    fn from(e: Err) -> Self {
+        (e.code, e.msg)
+    }
+}
+
 pub struct Object {
     /// 相对存储前缀的键
     pub key: String,
@@ -72,7 +78,10 @@ impl Client {
     /// (协议://主机, host 头, 签名用路径)
     fn target(&self, key: &str) -> (String, String, String) {
         let (scheme, host) = self.st.endpoint.split_once("://").unwrap_or(("https", &self.st.endpoint));
-        if self.st.path_style {
+        if self.st.bucket.is_empty() {
+            // 服务级请求(列桶):直接请求 endpoint 本身
+            (format!("{scheme}://{host}"), host.to_string(), "/".to_string())
+        } else if self.st.path_style {
             (format!("{scheme}://{host}"), host.to_string(), format!("/{}/{key}", self.st.bucket))
         } else {
             let h = format!("{}.{host}", self.st.bucket);
@@ -274,6 +283,57 @@ impl Client {
     }
 
     /// 列出相对前缀 `prefix` 下的所有对象(自动翻页)
+    /// 列出账号下的桶(服务级 GET /)
+    pub fn list_buckets(&self) -> Result<Vec<String>, Err> {
+        let r = self.call("GET", "", &[], &[], &[])?;
+        let mut r = self.ensure(r, "列出存储桶")?;
+        let text = r.body.read_to_string().map_err(|e| Err::net(format!("读响应失败: {e}")))?;
+        Ok(parse_buckets(&text))
+    }
+
+    /// 测连通和权限:列出、写一个小对象、读大小、删除
+    pub fn check(&self) -> Result<(), Err> {
+        self.list_dir("", 1)?;
+        let key = format!(".otter-check-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let body = b"otter-helper check";
+        self.put_small(&key, body)?;
+        let got = self.head(&key)?;
+        self.delete(&key)?;
+        if got != Some(body.len() as u64) {
+            return Err(Err::op("写入后读回的大小不对"));
+        }
+        Ok(())
+    }
+
+    /// 浏览用:列出相对前缀 `prefix`(空或以 `/` 结尾)下的一层:(子目录名带结尾 `/`,对象),最多翻 `max_pages` 页
+    pub fn list_dir(&self, prefix: &str, max_pages: usize) -> Result<(Vec<String>, Vec<Object>), Err> {
+        let base = if self.st.prefix.is_empty() { String::new() } else { format!("{}/", self.st.prefix) };
+        let full_prefix = format!("{base}{}", prefix.trim_start_matches('/'));
+        let (mut dirs, mut objs) = (Vec::new(), Vec::new());
+        let mut token = String::new();
+        for _ in 0..max_pages.max(1) {
+            let mut q = vec![("delimiter".to_string(), "/".to_string()), ("list-type".to_string(), "2".to_string()), ("prefix".to_string(), full_prefix.clone())];
+            if !token.is_empty() {
+                q.push(("continuation-token".to_string(), token.clone()));
+            }
+            let r = self.call("GET", "", &q, &[], &[])?;
+            let mut r = self.ensure(r, "列出对象")?;
+            let text = r.body.read_to_string().map_err(|e| Err::net(format!("读响应失败: {e}")))?;
+            dirs.extend(parse_prefixes(&text).into_iter().map(|p| self.strip_prefix(&p).to_string()));
+            objs.extend(parse_list(&text).into_iter().map(|mut o| {
+                o.key = self.strip_prefix(&o.key).to_string();
+                o
+            }));
+            token = if tag(&text, "IsTruncated").as_deref() == Some("true") { tag(&text, "NextContinuationToken").unwrap_or_default() } else { String::new() };
+            if token.is_empty() {
+                break;
+            }
+        }
+        // 目录占位对象(键以 / 结尾)不当文件显示
+        objs.retain(|o| !o.key.ends_with('/') && o.key != prefix);
+        Ok((dirs, objs))
+    }
+
     pub fn list(&self, prefix: &str) -> Result<Vec<Object>, Err> {
         let base = if self.st.prefix.is_empty() { String::new() } else { format!("{}/", self.st.prefix) };
         let full_prefix = format!("{base}{}", prefix.trim_start_matches('/'));
@@ -326,6 +386,33 @@ pub fn tag(xml: &str, name: &str) -> Option<String> {
     let i = xml.find(&open)? + open.len();
     let j = xml[i..].find(&format!("</{name}>"))? + i;
     Some(unescape(&xml[i..j]))
+}
+
+/// `<CommonPrefixes><Prefix>…</Prefix></CommonPrefixes>` 里的前缀
+pub fn parse_prefixes(xml: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<CommonPrefixes>") {
+        let Some(j) = rest[i..].find("</CommonPrefixes>") else { break };
+        if let Some(p) = tag(&rest[i..i + j], "Prefix") {
+            v.push(p);
+        }
+        rest = &rest[i + j..];
+    }
+    v
+}
+
+pub fn parse_buckets(xml: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<Bucket>") {
+        let Some(j) = rest[i..].find("</Bucket>") else { break };
+        if let Some(n) = tag(&rest[i..i + j], "Name") {
+            v.push(n);
+        }
+        rest = &rest[i + j..];
+    }
+    v
 }
 
 pub fn parse_list(xml: &str) -> Vec<Object> {
@@ -390,6 +477,26 @@ mod tests {
         assert_eq!(v[1].modified, "2026-11-28T02:00:00.000Z");
         assert_eq!(tag(x, "NextContinuationToken").unwrap(), "t&1");
         assert_eq!(tag(x, "IsTruncated").unwrap(), "true");
+    }
+
+    #[test]
+    fn parses_common_prefixes() {
+        let x = "<R><Prefix>a/</Prefix><CommonPrefixes><Prefix>a/db/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>a/web/</Prefix></CommonPrefixes></R>";
+        assert_eq!(parse_prefixes(x), vec!["a/db/", "a/web/"]);
+    }
+
+    #[test]
+    fn parses_bucket_list() {
+        let x = "<ListAllMyBucketsResult><Buckets><Bucket><Name>a-1</Name><CreationDate>x</CreationDate></Bucket><Bucket><Name>b&amp;2</Name></Bucket></Buckets></ListAllMyBucketsResult>";
+        assert_eq!(parse_buckets(x), vec!["a-1", "b&2"]);
+        assert!(parse_buckets("<Error/>").is_empty());
+    }
+
+    #[test]
+    fn service_target_has_no_bucket() {
+        let mut c = client("", false);
+        c.st.bucket.clear();
+        assert_eq!(c.target(""), ("https://oss-cn-hangzhou.aliyuncs.com".to_string(), "oss-cn-hangzhou.aliyuncs.com".to_string(), "/".to_string()));
     }
 
     #[test]

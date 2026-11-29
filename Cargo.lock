@@ -5841,6 +5841,7 @@ dependencies = [
  "gpui_xterm",
  "keyring",
  "libc",
+ "otter-helper",
  "rand 0.10.3",
  "regex",
  "rusqlite",
@@ -5857,6 +5858,15 @@ dependencies = [
  "winreg",
  "winresource",
  "zeroize",
+]
+
+[[package]]
+name = "otter-helper"
+version = "0.2.0"
+dependencies = [
+ "hmac 0.12.1",
+ "sha2 0.10.9",
+ "ureq",
 ]
 
 [[package]]

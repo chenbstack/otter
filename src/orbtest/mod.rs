@@ -54,6 +54,7 @@ macro_rules! per_distro_tools {
 }
 
 mod appstore;
+mod backupstore;
 mod cron;
 mod database;
 mod docker;
@@ -61,6 +62,7 @@ mod firewall;
 mod harness;
 mod mounts;
 mod provision;
+mod sftpsudo;
 mod system;
 mod toolbox;
 mod toolmore;

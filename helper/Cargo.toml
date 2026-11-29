@@ -1,6 +1,6 @@
 [package]
 name = "otter-helper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Otter 放在服务器上的一次性命令行小工具(决策 0016):备份上传、下载、清理"
@@ -8,6 +8,14 @@ publish = false
 
 # 独立工程,不属于主 crate 的工作区:主 crate 依赖 gpui 等,这里要保持小而快编
 [workspace]
+
+[lib]
+name = "otter_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "otter-helper"
+path = "src/main.rs"
 
 [dependencies]
 ureq = { version = "3", default-features = false, features = ["rustls"] }

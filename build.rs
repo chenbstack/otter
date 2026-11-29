@@ -20,8 +20,31 @@ fn pack_payload() {
     }
 }
 
+/// 服务器端小工具 otter-helper 的内嵌:把 `target/helper/<架构>/otter-helper`(`scripts/build-helper.sh` 产出)
+/// 压缩进 OUT_DIR;没构建过就写空文件,App 里相关功能会提示「这个版本没有带 helper」。版本号取自 helper/Cargo.toml。
+fn pack_helper() {
+    use std::io::Write;
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for arch in ["x86_64", "aarch64"] {
+        let path = format!("target/helper/{arch}/otter-helper");
+        println!("cargo:rerun-if-changed={path}");
+        let mut bytes = Vec::new();
+        if let Ok(data) = std::fs::read(&path) {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            enc.write_all(&data).unwrap();
+            bytes = enc.finish().unwrap();
+        }
+        std::fs::write(out.join(format!("helper-{arch}.gz")), bytes).unwrap();
+    }
+    println!("cargo:rerun-if-changed=helper/Cargo.toml");
+    let toml = std::fs::read_to_string("helper/Cargo.toml").unwrap_or_default();
+    let ver = toml.lines().find_map(|l| l.trim().strip_prefix("version = \"").and_then(|v| v.strip_suffix('"'))).unwrap_or("0.0.0");
+    println!("cargo:rustc-env=HELPER_VERSION={ver}");
+}
+
 fn main() {
     pack_payload();
+    pack_helper();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/logo/otter.ico");
     #[cfg(windows)]

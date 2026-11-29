@@ -45,6 +45,8 @@ pub(crate) struct CronUi {
     /// 正在读库列表的请求标记
     loading: Option<String>,
     keep: u32,
+    /// 备份完成后上传到的备份存储
+    store: Option<i64>,
     /// 任务编号:新建时生成,编辑沿用;旧版本建的任务没有编号,保存时补一个
     id: String,
     /// 编辑的是 `/etc/cron.d` 里的任务(root 装的)
@@ -112,6 +114,7 @@ impl Home {
                 cf.inst = Some(t.ctr.clone());
                 cf.dbs = t.dbs.clone();
                 cf.keep = t.keep;
+                cf.store = t.store;
                 if !t.id.is_empty() {
                     cf.id = t.id.clone();
                 }
@@ -280,8 +283,15 @@ impl Home {
         if dbs.is_empty() {
             return self.cron_notice("至少选一个要备份的库", cx);
         }
-        let (ctr, keep, id) = (inst.container.name.clone(), cf.keep, cf.id.clone());
-        let body = match inst.kind.sched_script(&ctr, &id, &dbs, keep) {
+        let (ctr, keep, id, store) = (inst.container.name.clone(), cf.keep, cf.id.clone(), cf.store.filter(|sid| self.bstores.iter().any(|r| r.id == *sid)));
+        let remote = match store.map(|sid| self.bs_remote(sid, inst.kind, &ctr)).transpose() {
+            Ok(r) => r,
+            Err(e) => {
+                self.dock.notice = Some((e.into(), Instant::now()));
+                return cx.notify();
+            }
+        };
+        let body = match inst.kind.sched_script(&ctr, &id, &dbs, keep, remote.as_ref()) {
             Ok(b) => b,
             Err(e) => {
                 self.dock.notice = Some((e.into(), Instant::now()));
@@ -289,7 +299,7 @@ impl Home {
             }
         };
         // 备份任务一律以 root 运行、装在 /opt/otter 和 /etc/cron.d:不受登录用户的 docker 权限影响,脚本和备份都在 /opt/otter 下
-        let cmd = dbinst::sched_cmd("@@BIN@@", &ctr, &id, &dbs, keep);
+        let cmd = dbinst::sched_cmd("@@BIN@@", &ctr, &id, &dbs, keep, store);
         let mut script = match dbinst::sched_install_root(&ctr, &id, &body, &sched, &cmd) {
             Ok(s) => s,
             Err(e) => {
@@ -306,9 +316,38 @@ impl Home {
         let migrate = line.map(|l| sysops::crontab_replace(&info.user_text, Some(l), None));
         self.dock.sys.cron_form = None;
         self.dock.sys.cron_row = None;
+        // 选了备份存储:先把 helper 和凭据配到这台服务器上,配好再装任务(App 不在线时 cron 也能上传)
+        if let Some(row) = store.and_then(|sid| self.bstores.iter().find(|r| r.id == sid).cloned()) {
+            match self.ensure_start(row, None, false) {
+                Ok(e) => {
+                    self.dock.sys.cron_ens = Some((e, job, migrate));
+                    self.dock.notice = Some(("正在配置备份存储…".into(), Instant::now()));
+                }
+                Err(m) => self.dock.notice = Some((m.into(), Instant::now())),
+            }
+            return cx.notify();
+        }
         self.sys_run(job, cx);
         if let Some(text) = migrate {
             self.cron_write("迁移旧备份任务", text, cx);
+        }
+    }
+
+    /// 每次渲染前:备份存储配好了就装定时任务
+    pub(crate) fn cron_ens_pump(&mut self, cx: &mut Context<Self>) {
+        let Some((mut e, job, migrate)) = self.dock.sys.cron_ens.take() else { return };
+        match self.ensure_step(&mut e) {
+            None => self.dock.sys.cron_ens = Some((e, job, migrate)),
+            Some(Ok(_)) => {
+                self.sys_run(job, cx);
+                if let Some(text) = migrate {
+                    self.cron_write("迁移旧备份任务", text, cx);
+                }
+            }
+            Some(Err(m)) => {
+                self.dock.notice = Some((format!("备份存储配置失败,任务没有保存:{m}").into(), Instant::now()));
+                cx.notify();
+            }
         }
     }
 
@@ -461,6 +500,17 @@ impl Home {
                     cx.notify();
                 }))
             }));
+            if !self.bstores.is_empty() {
+                let mut opts: Vec<(Option<i64>, String)> = vec![(None, "只留在服务器".into())];
+                opts.extend(self.bstores.iter().map(|r| (Some(r.id), r.name.clone())));
+                let st_row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0)).children(opts.into_iter().enumerate().map(|(i, (sid, name))| {
+                    chip(("cron-store", i), name, cf.store == sid).on_click(cx.listener(move |this, _, _, cx| {
+                        this.dock.sys.cf.store = sid;
+                        cx.notify();
+                    }))
+                }));
+                sections.push(labeled("上传到", "备份成功后由服务器上的 otter-helper 上传,App 不在线也能传;保留份数同时清理存储里这个任务的旧备份", st_row).into_any_element());
+            }
             sections.push(labeled("保留份数", "只清理这个定时任务自己产生的旧备份,手动备份不会被删;备份存在服务器的备份目录,可在「数据库」页下载、恢复", keep_row).into_any_element());
         } else if cf.ty == TaskType::Prune {
             let o = cf.prune;

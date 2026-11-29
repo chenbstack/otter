@@ -20,6 +20,9 @@ mod ctfiles;
 mod docker;
 mod docker_install;
 mod srvdata;
+mod backupstore;
+mod backupstore_browse;
+mod backupstore_ui;
 mod web;
 mod dbinst;
 mod crontasks;
@@ -200,6 +203,10 @@ struct Home {
     keys: Vec<store::KeyRow>,
     /// 钥匙串页的弹窗:添加 / 重命名 / 删除
     key_modal: Option<keychain::KeyModal>,
+    /// 备份存储(对象存储账号)和它的弹窗
+    bstores: Vec<store::BackupStoreRow>,
+    bs_modal: Option<backupstore_ui::BsModal>,
+    bs_browse: Option<backupstore_browse::BsBrowse>,
     /// 节点导入预览弹窗
     import: Option<import::ImportDialog>,
     /// 节点页「新建节点」旁的下拉菜单是否展开
@@ -303,6 +310,7 @@ impl Home {
             None if demo => mock::keys(),
             None => vec![],
         };
+        let bstores = store.as_ref().and_then(|s| s.list_backup_stores().ok()).unwrap_or_default();
         let node_sort = store.as_ref().and_then(|s| s.get_setting("node_sort")).map_or(nodes::NodeSort::Manual, |v| nodes::NodeSort::from_key(&v));
         Self {
             store,
@@ -326,6 +334,9 @@ impl Home {
             grants: Vec::new(),
             keys,
             key_modal: None,
+            bstores,
+            bs_modal: None,
+            bs_browse: None,
             import: None,
             add_menu: false,
             key_copied: None,
@@ -441,6 +452,7 @@ impl Render for Home {
                 window.request_animation_frame();
             }
         }
+        self.bs_pump(cx);
         self.sync_docker(window, cx);
         self.sync_os(cx);
         self.sync_last_connected();
@@ -468,7 +480,7 @@ impl Render for Home {
         let takeover = self.takeover_overlay(cx);
         let body = div().relative().flex_1().min_h_0().flex().flex_col().child(body).children(overlay).children(takeover);
         let drawer = if is_files_tab { None } else { self.files_drawer(window, cx) };
-        let dialog = self.leave_dialog(cx).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
+        let dialog = self.leave_dialog(cx).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.bs_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
         // 容器页的抽屉、确认框、提示盖在整个窗口上(含标题栏)
         let dock_layer = if self.dock_visible() { self.dock_overlays(window, cx) } else { Vec::new() };
         let term_body = on_node_tab && self.active_term().is_some();

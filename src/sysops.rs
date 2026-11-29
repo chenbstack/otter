@@ -762,6 +762,23 @@ mod tests {
     }
 
     #[test]
+    fn compose_read_script_marks_missing_and_unreadable() {
+        use crate::pages::composeedit::read_script;
+        let s = read_script("/a b/compose.yaml");
+        assert!(s.starts_with("f='/a b/compose.yaml';"));
+        // 找不到、读不了都有单独标记,不会当成空文件
+        assert!(s.contains("@@M") && s.contains("@@D") && s.contains("@@$w"));
+    }
+
+    #[test]
+    fn compose_map_script_quotes_path_and_picks_longest_mount() {
+        use crate::pages::composeedit::map_script;
+        let s = map_script("/app/it's/compose.yaml");
+        assert!(s.starts_with("p='/app/it'\\''s/compose.yaml';"));
+        assert!(s.contains("length($1)>l") && s.contains("index(p,$1\"/\")==1"));
+    }
+
+    #[test]
     fn probe_script_and_parse() {
         let sc = probe_script("/mnt/a b'c");
         assert!(sc.starts_with("p='/mnt/a b'\\''c';") && sc.contains("timeout 5"));

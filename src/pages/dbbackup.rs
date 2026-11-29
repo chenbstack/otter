@@ -34,20 +34,28 @@ pub(super) struct BackupDlg {
     pub rs_file: Option<String>,
     /// 正在下载的 (文件名, 下载 tag),进度从执行层取
     pub dl: Option<(String, String)>,
+    /// 备份后上传到的备份存储;None 只留在服务器本地
+    pub store: Option<i64>,
+    /// 「备份到」下拉是否展开
+    pub store_open: bool,
+    /// 正在把存储配到服务器上(装 helper、写凭据),完成后做 `ens_then`
+    pub ens: Option<crate::backupstore_ui::Ensure>,
+    /// None = 做一次新备份;Some(文件) = 只上传这份
+    pub ens_then: Option<String>,
 }
 
 impl BackupDlg {
     pub fn new(db: String) -> Self {
-        Self { db, data: None, last: Instant::now(), starting: false, launched: None, err: None, restore_ask: None, rs_pre: false, del_ask: None, restoring: false, watch: Instant::now(), want: false, deleting: None, rs_file: None, dl: None }
+        Self { db, data: None, last: Instant::now(), starting: false, launched: None, err: None, restore_ask: None, rs_pre: false, del_ask: None, restoring: false, watch: Instant::now(), want: false, deleting: None, rs_file: None, dl: None, store: None, store_open: false, ens: None, ens_then: None }
     }
 
     /// 备份/恢复确实在进行(不含刚发起后的观察窗口):此时不能再发起新的
     fn active(&self) -> bool {
-        self.starting || matches!(&self.data, Some(Ok(b)) if !b.running.is_empty() || b.restore.as_deref() == Some("running"))
+        self.starting || self.ens.is_some() || matches!(&self.data, Some(Ok(b)) if !b.running.is_empty() || b.restore.as_deref() == Some("running"))
     }
 
     fn busy(&self) -> bool {
-        self.starting || Instant::now() < self.watch || matches!(&self.data, Some(Ok(b)) if !b.running.is_empty() || b.restore.as_deref() == Some("running"))
+        self.starting || self.ens.is_some() || Instant::now() < self.watch || matches!(&self.data, Some(Ok(b)) if !b.running.is_empty() || b.restore.as_deref() == Some("running") || b.files.iter().any(|f| f.up == Some(crate::backupstore::UpState::Running)))
     }
 
     /// 该刷新列表了(有任务在跑,隔 `POLL` 一次)
@@ -77,8 +85,8 @@ impl Home {
             d.data = Some(Ok(Backups {
                 dir: "/opt/otter/databases/backups/demo-db".into(),
                 files: vec![
-                    dbinst::BackupFile { name: "app_20261125-101500.dump".into(), db: "app".into(), size: 48_300_000, mtime: 1_795_600_000, pre: false, auto: false },
-                    dbinst::BackupFile { name: "app_20261124-030000-pre.dump".into(), db: "app".into(), size: 47_100_000, mtime: 1_795_500_000, pre: true, auto: false },
+                    dbinst::BackupFile { name: "app_20261125-101500.dump".into(), db: "app".into(), size: 48_300_000, mtime: 1_795_600_000, pre: false, auto: false, up: None },
+                    dbinst::BackupFile { name: "app_20261124-030000-pre.dump".into(), db: "app".into(), size: 47_100_000, mtime: 1_795_500_000, pre: true, auto: false, up: None },
                 ],
                 ..Default::default()
             }));
@@ -176,6 +184,13 @@ impl Home {
                     }
                 }
             }
+            Some("bkup") => match r {
+                Ok(_) => {
+                    refresh = true;
+                    b.watch = Instant::now() + Duration::from_secs(10);
+                }
+                Err(e) => b.err = Some(e),
+            },
             Some("bkmv") => match r {
                 Ok(o) => {
                     self.dock.notice = Some((format!("已迁移备份:{}", o.trim().trim_start_matches("migrated").trim()).into(), Instant::now()));
@@ -226,7 +241,31 @@ impl Home {
             cx.notify();
             return;
         }
-        match inst.kind.backup_script(&inst.container.name, &b.db) {
+        if let Some(sid) = b.store {
+            let Some(row) = self.bstores.iter().find(|r| r.id == sid).cloned() else {
+                b.err = Some("选的备份存储已经被删除".into());
+                cx.notify();
+                return;
+            };
+            b.starting = true;
+            b.ens_then = None;
+            match self.ensure_start(row, None, false) {
+                Ok(e) => {
+                    if let Some(b) = self.dock.dbm.bk.as_mut() {
+                        b.ens = Some(e);
+                    }
+                }
+                Err(m) => {
+                    if let Some(b) = self.dock.dbm.bk.as_mut() {
+                        b.starting = false;
+                        b.err = Some(m);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        match inst.kind.backup_script(&inst.container.name, &b.db, None) {
             Ok(s) => {
                 b.starting = true;
                 let tag = format!("dbm:bkrun:{}", inst.container.name);
@@ -238,6 +277,69 @@ impl Home {
             Err(e) => b.err = Some(e),
         }
         cx.notify();
+    }
+
+    /// 补传/重试上传一份已有备份
+    fn dbm_bk_upload(&mut self, file: String, cx: &mut Context<Self>) {
+        let Some(b) = self.dock.dbm.bk.as_ref() else { return };
+        if b.active() {
+            return;
+        }
+        let Some(row) = b.store.or_else(|| self.bstores.first().map(|r| r.id)).and_then(|sid| self.bstores.iter().find(|r| r.id == sid).cloned()) else {
+            self.dock.notice = Some(("先到「节点 → 备份存储」添加一个存储".into(), Instant::now()));
+            cx.notify();
+            return;
+        };
+        match self.ensure_start(row, None, false) {
+            Ok(e) => {
+                if let Some(b) = self.dock.dbm.bk.as_mut() {
+                    b.err = None;
+                    b.ens = Some(e);
+                    b.ens_then = Some(file);
+                }
+            }
+            Err(m) => {
+                if let Some(b) = self.dock.dbm.bk.as_mut() {
+                    b.err = Some(m);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 每次渲染前:推进「配存储」流程,配好就启动备份/上传
+    pub(crate) fn dbm_bk_pump(&mut self) {
+        let Some(mut e) = self.dock.dbm.bk.as_mut().and_then(|b| b.ens.take()) else { return };
+        let Some(inst) = self.dbm_inst() else { return };
+        let Some(res) = self.ensure_step(&mut e) else {
+            if let Some(b) = self.dock.dbm.bk.as_mut() {
+                b.ens = Some(e);
+            }
+            return;
+        };
+        let Some(b) = self.dock.dbm.bk.as_mut() else { return };
+        let (db, then, store) = (b.db.clone(), b.ens_then.take(), e.store_id());
+        let ctr = inst.container.name.clone();
+        let script = match (&res, &then) {
+            (Err(m), _) => Err(m.clone()),
+            (Ok(_), None) => self.bs_remote(store, inst.kind, &ctr).and_then(|r| inst.kind.backup_script(&ctr, &db, Some(&r))),
+            (Ok(_), Some(f)) => self.bs_remote(store, inst.kind, &ctr).and_then(|r| crate::backupstore::upload_one_script(&r, &ctr, f)),
+        };
+        match script {
+            Ok(sc) => {
+                let tag = format!("dbm:{}:{ctr}", if then.is_some() { "bkup" } else { "bkrun" });
+                if let Some(d) = self.dbm_docker() {
+                    d.host_run(&tag, sc, 60);
+                    self.dock.dbm.inflight.push(tag);
+                }
+            }
+            Err(m) => {
+                if let Some(b) = self.dock.dbm.bk.as_mut() {
+                    b.starting = false;
+                    b.err = Some(m);
+                }
+            }
+        }
     }
 
     /// 中止服务器上进行中的备份(`part` 是 `.part` 文件名)
@@ -415,6 +517,70 @@ impl Home {
             .child(if backing { "备份中…" } else { "立即备份" })
             .on_click(cx.listener(|this, _, _, cx| this.dbm_bk_start(cx)));
 
+        // 备份目的地:按钮显示当前选择,点开一个面板选(只留在服务器 / 各个备份存储)
+        let store_name = b.store.and_then(|id| self.bstores.iter().find(|r| r.id == id)).map(|r| r.name.clone());
+        let on = store_name.is_some();
+        let mut dest = div().relative().flex_shrink_0().mr(px(6.0)).child(
+            div()
+                .id("dbm-bk-store")
+                .h(px(30.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(if on { c::accent().opacity(0.4) } else { c::field_border() })
+                .text_size(px(t::TYPE_CAPTION))
+                .text_color(if on { c::accent() } else { c::muted() })
+                .when(!self.bstores.is_empty(), |d| d.cursor_pointer().hover(|s| s.bg(c::field_hover())).when(b.store_open, |d| d.bg(c::field_hover())))
+                .child(icon(IconName::CloudBackup, 13.0, if on { c::accent() } else { c::muted() }))
+                .child(match &store_name {
+                    Some(n) => format!("上传到 {n}"),
+                    None if self.bstores.is_empty() => "只留在服务器(可在节点页添加存储)".to_string(),
+                    None => "只留在服务器".to_string(),
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.bstores.is_empty() {
+                        if let Some(b) = this.dock.dbm.bk.as_mut() {
+                            b.store_open = !b.store_open;
+                        }
+                    }
+                    cx.notify();
+                })),
+        );
+        if b.store_open && !self.bstores.is_empty() {
+            let mut items = vec![crate::ui::MenuItem::new("只留在服务器").sub("不上传,只保存在服务器上").icon(IconName::HardDrive)];
+            items.extend(self.bstores.iter().map(|r| crate::ui::MenuItem::new(r.name.clone()).sub(r.bucket.clone()).icon(IconName::CloudBackup)));
+            let selected = b.store.and_then(|id| self.bstores.iter().position(|r| r.id == id)).map(|i| i + 1).unwrap_or(0);
+            let ids: Vec<i64> = self.bstores.iter().map(|r| r.id).collect();
+            let (t1, t2) = (cx.entity(), cx.entity());
+            dest = dest.child(div().absolute().top(px(34.0)).right_0().w(px(crate::ui::DROPDOWN_W)).h(px(0.0)).child(crate::ui::dropdown_menu(
+                "dbm-bk-store-menu",
+                items,
+                Some(selected),
+                crate::ui::MenuSide::Below,
+                0.0,
+                move |i, _, cx| {
+                    t1.update(cx, |h, cx| {
+                        if let Some(b) = h.dock.dbm.bk.as_mut() {
+                            b.store = i.checked_sub(1).and_then(|k| ids.get(k).copied());
+                            b.store_open = false;
+                        }
+                        cx.notify();
+                    })
+                },
+                move |_, cx| {
+                    t2.update(cx, |h, cx| {
+                        if let Some(b) = h.dock.dbm.bk.as_mut() {
+                            b.store_open = false;
+                        }
+                        cx.notify();
+                    })
+                },
+            )));
+        }
+
         let head = div()
             .flex()
             .flex_row()
@@ -447,7 +613,10 @@ impl Home {
         if running {
             notes = notes.child(banner(true, "正在恢复所选备份…".into(), c::accent()));
         }
-        if b.starting && !running && !backing {
+        if let Some(e) = &b.ens {
+            notes = notes.child(banner(true, e.status().into(), c::accent()));
+        }
+        if b.starting && !running && !backing && b.ens.is_none() {
             notes = notes.child(banner(true, "正在启动…".into(), c::accent()));
         }
         if let Some(e) = &b.err {
@@ -548,7 +717,9 @@ impl Home {
                     i += 1;
                 }
                 for f in &d.files {
-                    let (n1, n2, n3) = (f.name.clone(), f.name.clone(), f.name.clone());
+                    let (n1, n2, n3, n4) = (f.name.clone(), f.name.clone(), f.name.clone(), f.name.clone());
+                    let can_up = !self.bstores.is_empty() && !matches!(f.up, Some(crate::backupstore::UpState::Running | crate::backupstore::UpState::Ok(_)));
+                    let up_tip = if matches!(f.up, Some(crate::backupstore::UpState::Fail(_))) { "重试上传" } else { "上传到备份存储" };
                     let line = div()
                         .flex()
                         .flex_row()
@@ -557,7 +728,12 @@ impl Home {
                         .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).child(fmt_time(f.mtime)))
                         .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(dbinst::fmt_size(f.size)))
                         .children(f.pre.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("恢复前")))
-                        .children(f.auto.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("定时")));
+                        .children(f.auto.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("定时")))
+                        .children(f.up.as_ref().map(|u| match u {
+                            crate::backupstore::UpState::Running => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::accent().opacity(0.18)).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child("上传中"),
+                            crate::backupstore::UpState::Ok(_) => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::online().opacity(0.16)).text_size(px(t::TYPE_CAPTION)).text_color(c::online()).child("已上传"),
+                            crate::backupstore::UpState::Fail(m) => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::danger().opacity(0.14)).max_w(px(260.0)).truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(format!("上传失败:{m}")),
+                        }));
                     // 正在下载这一份:下面多一条进度条和百分比
                     let downloading = dl.as_ref().filter(|(n, _)| *n == f.name);
                     let left = div()
@@ -579,6 +755,11 @@ impl Home {
                         }))
                         .into_any_element();
                     let ops = vec![
+                        if can_up {
+                            super::syspages::tip(icon_btn_c(("dbm-bk-up", i), IconName::CloudBackup, c::muted()), up_tip).on_click(cx.listener(move |this, _, _, cx| this.dbm_bk_upload(n4.clone(), cx))).into_any_element()
+                        } else {
+                            div().size(px(0.0)).into_any_element()
+                        },
                         if downloading.is_some() {
                             spin(i, c::accent())
                         } else {
@@ -638,8 +819,9 @@ impl Home {
             .flex_row()
             .items_center()
             .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n > 0 { format!("{n} 份备份") } else { "备份".to_string() }))
+            .child(dest)
             .child(start);
-        let has_notes = running || (b.starting && !backing) || b.err.is_some();
+        let has_notes = running || (b.starting && !backing) || b.err.is_some() || b.ens.is_some();
         let body = div()
             .p(px(20.0))
             .flex()

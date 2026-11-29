@@ -12,6 +12,16 @@ pub const DB: &str = "/opt/otter/databases";
 pub const JOBS: &str = "/opt/otter/jobs";
 pub const TMP: &str = "/opt/otter/tmp";
 pub const LOCK: &str = "/opt/otter/.lock";
+/// otter-helper 所在目录(决策 0016):只放 App 推送的那个二进制
+pub const BIN: &str = "/opt/otter/bin";
+pub const HELPER: &str = "/opt/otter/bin/otter-helper";
+/// 备份存储的凭据目录(root 0700),每个存储一个 `storage-<编号>.env`(0600)
+pub const SECRETS: &str = "/opt/otter/secrets";
+
+pub fn storage_env(id: &str) -> String {
+    format!("{SECRETS}/storage-{id}.env")
+}
+
 /// 所有 compose 文件的统一位置:`docker/compose/<名>/`
 pub const COMPOSE: &str = "/opt/otter/docker/compose";
 
@@ -34,8 +44,8 @@ pub fn name_of_domain(d: &str) -> String {
 /// 初始化脚本(要 root,可重复执行):建目录、设权限、没有 `otter.json` 就写一个
 pub fn init_script() -> String {
     format!(
-        "set -e; mkdir -p {r}/docker/compose {r}/jobs {r}/tmp {w}/conf/conf.d {w}/conf/backup {w}/sites {w}/acme-webroot {w}/certs {w}/accounts {w}/secrets/acme {w}/secrets/dns {w}/bin {w}/logs; \
-         chmod 755 {r} {w}; chmod 700 {w}/secrets; \
+        "set -e; mkdir -p {r}/docker/compose {r}/jobs {r}/tmp {r}/bin {r}/secrets {w}/conf/conf.d {w}/conf/backup {w}/sites {w}/acme-webroot {w}/certs {w}/accounts {w}/secrets/acme {w}/secrets/dns {w}/bin {w}/logs; \
+         chmod 755 {r} {w}; chmod 700 {w}/secrets {r}/secrets; \
          [ -f {r}/otter.json ] || printf '{{\"layout\":{l},\"created\":\"%s\",\"by\":\"otter\"}}\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > {r}/otter.json",
         r = ROOT,
         w = WEB,

@@ -120,7 +120,7 @@ fn run_case(d: Distro, c: Case) {
     assert_eq!(count(&vm), "3");
 
     // 立即备份 → 文件出现、非空
-    let o = vm.exec("备份", &k.backup_script(c.ctr, "shop").unwrap());
+    let o = vm.exec("备份", &k.backup_script(c.ctr, "shop", None).unwrap());
     assert!(o.contains("started"), "{o}");
     let b = wait("备份完成", 90, || Some(backups(&vm, &c, "shop")).filter(|b| !b.files.is_empty() && b.running.is_empty()));
     assert!(b.failed.is_empty(), "{:?}", b.failed);
@@ -148,8 +148,8 @@ fn run_case(d: Distro, c: Case) {
     // 定时备份:装任务、手动跑两次,保留 1 份;手动备份不受影响
     let ext = k.backup_ext().unwrap();
     let id = "ab12cd";
-    let body = k.sched_script(c.ctr, id, &["shop".to_string()], 1).unwrap();
-    let cmd = sched_cmd("@@BIN@@", c.ctr, id, &["shop".to_string()], 1);
+    let body = k.sched_script(c.ctr, id, &["shop".to_string()], 1, None).unwrap();
+    let cmd = sched_cmd("@@BIN@@", c.ctr, id, &["shop".to_string()], 1, None);
     vm.exec("装定时备份", &sched_install_root(c.ctr, id, &body, "30 2 * * *", &cmd).unwrap());
     let cron = vm.sh(&format!("cat {}", sched_crond_file(c.ctr, id)));
     let t = parse_sched(cron.split_once(" root ").unwrap().1.trim()).expect("解析不了任务行");

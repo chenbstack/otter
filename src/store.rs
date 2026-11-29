@@ -149,6 +149,21 @@ const MIGRATIONS: &[&str] = &[
          msg   TEXT NOT NULL
      );
      CREATE INDEX logs_ts ON logs(ts);",
+    // v10:备份存储(S3 兼容对象存储账号)。secret key 加密后存 nonce/ciphertext,access key 明文
+    "CREATE TABLE backup_stores (
+         id         INTEGER PRIMARY KEY,
+         name       TEXT NOT NULL,
+         endpoint   TEXT NOT NULL,
+         region     TEXT NOT NULL,
+         bucket     TEXT NOT NULL,
+         prefix     TEXT NOT NULL DEFAULT '',
+         path_style INTEGER NOT NULL DEFAULT 0,
+         access_key TEXT NOT NULL,
+         nonce      BLOB NOT NULL,
+         ciphertext BLOB NOT NULL
+     );",
+    // v11:备份存储记下厂商(阿里云、腾讯云……),编辑时回填区域选择;旧记录是 custom
+    "ALTER TABLE backup_stores ADD COLUMN provider TEXT NOT NULL DEFAULT 'custom';",
 ];
 
 /// 日志保留天数
@@ -212,6 +227,21 @@ pub struct NewKey<'a> {
     pub fingerprint: &'a str,
     pub has_passphrase: bool,
     pub source: &'a str,
+}
+
+/// 备份存储(不含 secret key)
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct BackupStoreRow {
+    pub id: i64,
+    pub name: String,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub path_style: bool,
+    pub access_key: String,
+    /// 厂商标识(见 `backupstore::PROVIDERS`),没有对应的就是 custom
+    pub provider: String,
 }
 
 /// 钥匙串密钥的秘密槽位:只有私钥 PEM(钥匙串不保存口令);沿用节点的槽位名
@@ -460,6 +490,63 @@ impl Store {
         self.conn.execute("DELETE FROM keys WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
     }
 
+    // ---- 备份存储 ----
+
+    pub fn list_backup_stores(&self) -> Result<Vec<BackupStoreRow>, String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let mut st = self.conn.prepare("SELECT id, name, endpoint, region, bucket, prefix, path_style, access_key, provider FROM backup_stores ORDER BY id").map_err(e)?;
+        st.query_map([], |r| {
+            Ok(BackupStoreRow { id: r.get(0)?, name: r.get(1)?, endpoint: r.get(2)?, region: r.get(3)?, bucket: r.get(4)?, prefix: r.get(5)?, path_style: r.get(6)?, access_key: r.get(7)?, provider: r.get(8)? })
+        })
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)
+    }
+
+    /// 新增备份存储。密文绑定 id,所以先插入再 `seal`;失败整体回滚。
+    pub fn add_backup_store(&mut self, b: &BackupStoreRow, seal: impl FnOnce(i64) -> Result<(Vec<u8>, Vec<u8>), String>) -> Result<i64, String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let tx = self.conn.transaction().map_err(e)?;
+        tx.execute(
+            "INSERT INTO backup_stores (name, endpoint, region, bucket, prefix, path_style, access_key, provider, nonce, ciphertext) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,x'',x'')",
+            params![b.name, b.endpoint, b.region, b.bucket, b.prefix, b.path_style, b.access_key, b.provider],
+        )
+        .map_err(e)?;
+        let id = tx.last_insert_rowid();
+        let (n, c) = seal(id)?;
+        tx.execute("UPDATE backup_stores SET nonce=?1, ciphertext=?2 WHERE id=?3", params![n, c, id]).map_err(e)?;
+        tx.commit().map_err(e)?;
+        Ok(id)
+    }
+
+    /// 更新备份存储;`secret` 为 Some 时同时换 secret key。
+    pub fn update_backup_store(&self, b: &BackupStoreRow, secret: Option<(Vec<u8>, Vec<u8>)>) -> Result<(), String> {
+        let e = |e: rusqlite::Error| e.to_string();
+        let n = self
+            .conn
+            .execute(
+                "UPDATE backup_stores SET name=?1, endpoint=?2, region=?3, bucket=?4, prefix=?5, path_style=?6, access_key=?7, provider=?8 WHERE id=?9",
+                params![b.name, b.endpoint, b.region, b.bucket, b.prefix, b.path_style, b.access_key, b.provider, b.id],
+            )
+            .map_err(e)?;
+        if n == 0 {
+            return Err("备份存储不存在".into());
+        }
+        if let Some((nonce, ct)) = secret {
+            self.conn.execute("UPDATE backup_stores SET nonce=?1, ciphertext=?2 WHERE id=?3", params![nonce, ct, b.id]).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// (nonce, 密文)
+    pub fn backup_store_secret(&self, id: i64) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.conn.query_row("SELECT nonce, ciphertext FROM backup_stores WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_backup_store(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("DELETE FROM backup_stores WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// 把节点移到另一个分组(拖拽用),不动其他字段。
     pub fn move_node(&self, id: NodeId, group_id: i64) -> Result<(), String> {
         let n = self.conn.execute("UPDATE nodes SET group_id=?1, position=(SELECT COALESCE(MAX(position), 0) + 1 FROM nodes) WHERE id=?2", params![group_id, id.0]).map_err(|e| e.to_string())?;
@@ -650,6 +737,27 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backup_store_crud() {
+        let mut s = Store::open_memory().unwrap();
+        let b = BackupStoreRow { name: "oss".into(), endpoint: "https://s3.example.com".into(), region: "us-east-1".into(), bucket: "bk".into(), prefix: "otter".into(), path_style: true, access_key: "AK".into(), ..Default::default() };
+        let id = s.add_backup_store(&b, |id| Ok((vec![id as u8], vec![9, 9]))).unwrap();
+        assert_eq!(s.backup_store_secret(id).unwrap(), (vec![id as u8], vec![9, 9]));
+        let mut b2 = s.list_backup_stores().unwrap().remove(0);
+        assert_eq!(b2.id, id);
+        assert!(b2.path_style);
+        b2.name = "new".into();
+        s.update_backup_store(&b2, None).unwrap();
+        assert_eq!(s.backup_store_secret(id).unwrap().1, vec![9, 9]);
+        s.update_backup_store(&b2, Some((vec![1], vec![2]))).unwrap();
+        assert_eq!(s.backup_store_secret(id).unwrap(), (vec![1], vec![2]));
+        assert_eq!(s.list_backup_stores().unwrap()[0].name, "new");
+        s.delete_backup_store(id).unwrap();
+        assert!(s.list_backup_stores().unwrap().is_empty());
+        assert!(s.add_backup_store(&b, |_| Err("x".into())).is_err());
+        assert!(s.list_backup_stores().unwrap().is_empty());
+    }
+
     #[test]
     fn settings_roundtrip() {
         let st = Store::open_memory().unwrap();

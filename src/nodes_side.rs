@@ -10,6 +10,7 @@ impl Home {
         let body = match self.nodes_view {
             NodesView::Hosts => self.hosts_view(window, cx),
             NodesView::Keychain => self.keychain_view(cx),
+            NodesView::BackupStores => self.backup_stores_view(cx),
             NodesView::KnownHosts => self.known_hosts_view(cx),
             NodesView::Logs => self.logs_page(cx),
             NodesView::Settings => self.settings_page(window, cx),
@@ -21,6 +22,7 @@ impl Home {
         match v {
             NodesView::Hosts => self.groups.iter().map(|g| g.nodes.len()).sum(),
             NodesView::Keychain => self.keys.len(),
+            NodesView::BackupStores => self.bstores.len(),
             NodesView::KnownHosts => self.known_hosts.len() + self.grants.len(),
             // 日志条数没有参考意义,不显示
             NodesView::Logs | NodesView::Settings => 0,
