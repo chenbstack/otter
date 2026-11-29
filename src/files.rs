@@ -430,6 +430,9 @@ pub struct Files {
     back: Vec<String>,
     fwd: Vec<String>,
     selected: Option<String>,
+    /// 多选(远程栏):Cmd/Ctrl 点击逐个加减,Shift 点击选一段;非空时以它为准,只在 `picked_dir` 这个目录里有效
+    picked: Vec<String>,
+    picked_dir: String,
     /// 「本地」开关:打开后左边多一栏本机文件
     local: bool,
     /// 左栏的来源:本地,或另一台服务器
@@ -459,7 +462,12 @@ pub struct Files {
     /// 连上后是否已把路径定位到远程主目录
     path_ready: bool,
     /// 等待确认删除的项(真实服务器上的删除不可恢复)
-    confirm_del: Option<String>,
+    confirm_del: Option<Vec<String>>,
+    /// 正在重命名的项:(哪一栏 1 本地 / 2 远程, 原名);输入框在 `ren_input`
+    renaming: Option<(u8, String)>,
+    /// 刚在服务器上新建的文件夹:(所在目录, 名字);目录列表刷新出它后自动进入重命名
+    rename_pending: Option<(String, String)>,
+    ren_input: Option<Entity<InputState>>,
     /// 右键菜单:哪一栏、哪一项(None 是空白处)、弹出位置
     ctx: Option<CtxMenu>,
     /// 表格排序:远程栏、本地栏(本地栏的会记忆)
@@ -593,6 +601,8 @@ impl Files {
             back: vec![],
             fwd: vec![],
             selected: None,
+            picked: Vec::new(),
+            picked_dir: String::new(),
             local: false,
             left: LeftSrv::default(),
             lpath: PREFS.lock().ok().and_then(|p| p.0.clone()).unwrap_or_else(crate::platform::home_string),
@@ -614,6 +624,9 @@ impl Files {
             sftp: None,
             path_ready: false,
             confirm_del: None,
+            renaming: None,
+            rename_pending: None,
+            ren_input: None,
             ctx: None,
             sort: (SortKey::Name, true),
             lsort: PREFS.lock().ok().and_then(|p| p.1).unwrap_or((SortKey::Name, true)),
@@ -649,6 +662,16 @@ impl Files {
             let s = cx.new(|cx| InputState::new(window, cx).placeholder("筛选本地目录"));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();
             self.lsearch = Some(s);
+        }
+        if self.ren_input.is_none() {
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder("新名字"));
+            cx.subscribe_in(&s, window, |this: &mut Home, _, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_rename(cx);
+                }
+            })
+            .detach();
+            self.ren_input = Some(s);
         }
         for which in [1u8, 2] {
             let slot = if which == 1 { &mut self.laddr } else { &mut self.addr };
@@ -752,6 +775,7 @@ impl Home {
             fs.sftp = None;
             fs.path_ready = false;
             fs.confirm_del = None;
+            fs.renaming = None;
         }
         fs.target = target;
         fs.node = sel;
@@ -986,14 +1010,19 @@ impl Home {
     }
 
     fn download_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(name) = self.files.selected.clone() else { return };
-        let Some(e) = self.listing().into_iter().find(|e| e.name == name) else { return };
+        let names = self.picked_names();
+        if names.is_empty() {
+            return;
+        }
+        let listing = self.listing();
         let dest = self.download_dir();
         let _ = std::fs::create_dir_all(&dest);
-        let remote = join(&self.files.path, &name);
         if let Some(s) = self.files.sftp.as_ref() {
-            s.download(&remote, e.kind == Kind::Dir, dest.clone());
-            self.files.notice = Some(format!("开始下载 {name} → {}", dest.display()).into());
+            for name in &names {
+                let Some(e) = listing.iter().find(|e| &e.name == name) else { continue };
+                s.download(&join(&self.files.path, name), e.kind == Kind::Dir, dest.clone());
+            }
+            self.files.notice = Some(if names.len() == 1 { format!("开始下载 {} → {}", names[0], dest.display()) } else { format!("开始下载 {} 项 → {}", names.len(), dest.display()) }.into());
         }
         cx.notify();
     }
@@ -1183,6 +1212,7 @@ impl Home {
     }
 
     fn new_folder(&mut self, cx: &mut Context<Self>) {
+        self.files.rename_pending = None;
         let names: HashSet<String> = self.listing().into_iter().map(|e| e.name).collect();
         let name = (1..)
             .map(|i| if i == 1 { "新建文件夹".to_string() } else { format!("新建文件夹 {i}") })
@@ -1192,7 +1222,8 @@ impl Home {
         if self.sftp_real() {
             if let Some(s) = self.files.sftp.as_ref().filter(|s| matches!(s.status(), SftpStatus::Ready)) {
                 s.mkdir(&join(&dir, &name));
-                self.files.selected = Some(name);
+                self.files.selected = Some(name.clone());
+                self.files.rename_pending = Some((dir.clone(), name));
             }
             cx.notify();
             return;
@@ -1222,6 +1253,7 @@ impl Home {
                     items.push((MenuItem::new("打开").icon(IconName::FolderOpen), 10));
                 }
                 items.push((MenuItem::new("上传到服务器").icon(IconName::Upload), 1));
+                items.push((MenuItem::new("重命名").icon(IconName::Pencil), 4));
                 items.push((MenuItem::new("复制路径").icon(IconName::Copy), 11));
             }
             (1, false) => {
@@ -1234,6 +1266,9 @@ impl Home {
                 }
                 if self.sftp_real() {
                     items.push((MenuItem::new("下载到本地").icon(IconName::Download), 3));
+                }
+                if self.sftp_real() {
+                    items.push((MenuItem::new("重命名").icon(IconName::Pencil), 4));
                 }
                 items.push((MenuItem::new("复制路径").icon(IconName::Copy), 11));
                 items.push((MenuItem::new("删除").icon(IconName::Trash), 2));
@@ -1293,6 +1328,7 @@ impl Home {
                 self.files.notice = Some("已复制路径".into());
                 cx.notify();
             }
+            (4, Some(n)) => self.start_rename(which, n, window, cx),
             (12, _) => {
                 if which == 1 {
                     cx.notify();
@@ -1432,14 +1468,17 @@ impl Home {
     }
 
     /// 本地栏「新建文件夹」:真的在本机创建
-    fn local_mkdir(&mut self, cx: &mut Context<Self>) {
+    fn local_mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.files.lpath.clone();
         let name = (1..)
             .map(|i| if i == 1 { "新建文件夹".to_string() } else { format!("新建文件夹 {i}") })
             .find(|n| !Path::new(&ljoin(&dir, n)).exists())
             .unwrap();
         match std::fs::create_dir(ljoin(&dir, &name)) {
-            Ok(()) => self.files.lsel = Some(name),
+            Ok(()) => {
+                self.files.lsel = Some(name.clone());
+                self.start_rename(1, name, window, cx);
+            }
             Err(e) => self.files.notice = Some(format!("创建失败:{e}").into()),
         }
         cx.notify();
@@ -1449,7 +1488,7 @@ impl Home {
     fn more_action(&mut self, which: u8, act: u8, window: &mut Window, cx: &mut Context<Self>) {
         self.files.more = 0;
         match (which, act) {
-            (1, 0) => self.local_mkdir(cx),
+            (1, 0) => self.local_mkdir(window, cx),
             (1, 1) => {
                 if let Some(name) = self.files.lsel.clone() {
                     let p = PathBuf::from(ljoin(&self.files.lpath, &name));
@@ -1520,22 +1559,148 @@ impl Home {
         cx.notify();
     }
 
+    /// 远程栏当前选中的名字:多选时是整组,否则是单选的那一项
+    fn picked_names(&self) -> Vec<String> {
+        let fs = &self.files;
+        if !fs.picked.is_empty() && fs.picked_dir == fs.path {
+            return fs.picked.clone();
+        }
+        fs.selected.clone().into_iter().collect()
+    }
+
+    /// 点击一行的选择逻辑:普通点击单选;Cmd/Ctrl 点击加减;Shift 点击从上次点的那项选到这项
+    fn pick(&mut self, name: &str, ev: &ClickEvent, order: &[String]) {
+        let m = ev.modifiers();
+        let cur = self.picked_names();
+        let fs = &mut self.files;
+        if m.shift && fs.selected.is_some() {
+            let anchor = fs.selected.clone().unwrap_or_default();
+            let (a, b) = (order.iter().position(|n| *n == anchor), order.iter().position(|n| n == name));
+            if let (Some(a), Some(b)) = (a, b) {
+                fs.picked = order[a.min(b)..=a.max(b)].to_vec();
+                fs.picked_dir = fs.path.clone();
+                return;
+            }
+        }
+        if m.platform || m.control {
+            let mut set = cur;
+            match set.iter().position(|n| n == name) {
+                Some(i) => {
+                    set.remove(i);
+                }
+                None => set.push(name.to_string()),
+            }
+            fs.picked = if set.len() > 1 { set.clone() } else { Vec::new() };
+            fs.picked_dir = fs.path.clone();
+            fs.selected = set.last().cloned();
+            return;
+        }
+        fs.picked.clear();
+        fs.selected = Some(name.to_string());
+    }
+
+    fn start_rename(&mut self, which: u8, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.files.ren_input.clone() else { return };
+        self.files.renaming = Some((which, name.clone()));
+        input.update(cx, |s, cx| {
+            s.set_value(name.clone(), window, cx);
+            // 默认选中不含扩展名的部分太费事,整体选中即可
+            s.select_all(window, cx);
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let (Some((which, old)), Some(input)) = (self.files.renaming.clone(), self.files.ren_input.clone()) else { return };
+        let new = input.read(cx).value().trim().to_string();
+        if new == old {
+            self.files.renaming = None;
+            cx.notify();
+            return;
+        }
+        if !crate::sftp::valid_new_name(&new) {
+            self.files.notice = Some("名字不合法:不能为空,不能含 / 或 \\".into());
+            cx.notify();
+            return;
+        }
+        if which == 1 {
+            let (from, to) = (ljoin(&self.files.lpath, &old), ljoin(&self.files.lpath, &new));
+            if Path::new(&to).exists() {
+                self.files.notice = Some(format!("重命名失败:{new} 已存在").into());
+            } else {
+                match std::fs::rename(&from, &to) {
+                    Ok(()) => {
+                        self.files.lsel = Some(new);
+                        self.files.renaming = None;
+                    }
+                    Err(e) => self.files.notice = Some(format!("重命名失败:{e}").into()),
+                }
+            }
+        } else if let Some(s) = self.files.sftp.as_ref().filter(|s| matches!(s.status(), SftpStatus::Ready)) {
+            s.rename(&join(&self.files.path, &old), &join(&self.files.path, &new));
+            self.files.selected = Some(new);
+            self.files.renaming = None;
+        } else {
+            self.files.notice = Some("还没连上服务器".into());
+        }
+        cx.notify();
+    }
+
+    /// 行内重命名的输入框:替换行里的名字;回车确认,Esc 放弃,失焦按确认处理(名字没变就等于放弃)
+    fn rename_field(&self, which: u8, name: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (w, old) = self.files.renaming.as_ref()?;
+        if *w != which || old != name {
+            return None;
+        }
+        let input = self.files.ren_input.clone()?;
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(24.0))
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .rounded(px(t::RADIUS_SM))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::accent().opacity(0.7))
+                .text_size(px(t::TYPE_BODY))
+                // 在输入框里点、拖选文字时,不要触发整行的选中和拖拽
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" && this.files.renaming.is_some() {
+                        this.files.renaming = None;
+                        cx.notify();
+                    }
+                }))
+                .child(Input::new(&input).appearance(false).with_size(px(13.0 / 0.875)))
+                .into_any_element(),
+        )
+    }
+
     fn confirm_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(name) = self.files.confirm_del.take() else { return };
-        let is_dir = self.listing().iter().any(|e| e.name == name && e.kind == Kind::Dir);
-        let path = join(&self.files.path, &name);
+        let Some(names) = self.files.confirm_del.take() else { return };
+        let listing = self.listing();
         if let Some(s) = self.files.sftp.as_ref() {
-            s.remove(&path, is_dir);
-            self.files.notice = Some(format!("正在删除 {name}…").into());
+            for name in &names {
+                let is_dir = listing.iter().any(|e| &e.name == name && e.kind == Kind::Dir);
+                s.remove(&join(&self.files.path, name), is_dir);
+            }
+            self.files.notice = Some(if names.len() == 1 { format!("正在删除 {}…", names[0]) } else { format!("正在删除 {} 项…", names.len()) }.into());
         }
         self.files.selected = None;
+        self.files.picked.clear();
         cx.notify();
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         if self.sftp_real() {
             // 真实服务器上的删除不可恢复:先在工具栏下方二次确认
-            self.files.confirm_del = self.files.selected.clone();
+            let names = self.picked_names();
+            self.files.confirm_del = (!names.is_empty()).then_some(names);
             cx.notify();
             return;
         }
@@ -1729,7 +1894,10 @@ impl Home {
                             .items_center()
                             .gap(px(9.0))
                             .child(icon(ic, 15.0, color))
-                            .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).text_color(if on { c::text() } else { c::secondary() }).child(name)),
+                            .child(match self.rename_field(1, &name, cx) {
+                                Some(f) => f,
+                                None => div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).text_color(if on { c::text() } else { c::secondary() }).child(name.clone()).into_any_element(),
+                            }),
                     )
                     .child(
                         div()
@@ -1881,7 +2049,16 @@ impl Home {
     }
 
     /// 文件管理的完整界面;`tab_mode` 为真时作为标签内容铺满,否则作为抽屉。
-    fn files_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>, w: f32, tab_mode: bool, embed: bool) -> AnyElement {
+    fn files_panel(&mut self, window: &mut Window, cx: &mut Context<Self>, w: f32, tab_mode: bool, embed: bool) -> AnyElement {
+        // 新建文件夹后,等列表里出现它就进入重命名;换了目录就放弃
+        if let Some((dir, name)) = self.files.rename_pending.clone() {
+            if dir != self.files.path {
+                self.files.rename_pending = None;
+            } else if self.listing().iter().any(|e| e.name == name) {
+                self.files.rename_pending = None;
+                self.start_rename(2, name, window, cx);
+            }
+        }
         self.sync_sftp(cx);
         if self.files.local {
             self.restore_left(cx);
@@ -2129,7 +2306,7 @@ impl Home {
         });
 
         // 删除确认条(真实服务器上删除不可恢复)
-        let confirm = fs.confirm_del.clone().map(|name| {
+        let confirm = fs.confirm_del.clone().map(|names| {
             div()
                 .flex()
                 .flex_row()
@@ -2145,7 +2322,7 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .text_color(c::danger())
                 .child(icon(IconName::Trash, 13.0, c::danger()))
-                .child(div().flex_1().min_w_0().truncate().child(format!("确认删除「{name}」?服务器上的删除无法恢复")))
+                .child(div().flex_1().min_w_0().truncate().child(if names.len() == 1 { format!("确认删除「{}」?服务器上的删除无法恢复", names[0]) } else { format!("确认删除选中的 {} 项?服务器上的删除无法恢复", names.len()) }))
                 .child(
                     div()
                         .id("del-cancel")
@@ -2243,16 +2420,21 @@ impl Home {
             let (t, s) = if query.is_empty() { ("空文件夹", "把文件拖到这里即可上传") } else { ("没有匹配的文件", "换个关键词试试") };
             rows = rows.child(super::empty_state(IconName::FolderOpen, t, s));
         }
+        let picked = self.picked_names();
+        let order: std::rc::Rc<Vec<String>> = std::rc::Rc::new(entries.iter().map(|e| e.name.clone()).collect());
         for (i, e) in entries.iter().enumerate() {
             let (ic, color) = file_icon(e);
-            let on = selected.as_ref().is_some_and(|s| s.name == e.name);
+            let on = picked.contains(&e.name);
             let name_el = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(9.0))
                 .child(icon(ic, 15.0, color))
-                .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).text_color(if on { c::text() } else { c::secondary() }).child(e.name.clone()))
+                .child(match self.rename_field(2, &e.name, cx) {
+                    Some(f) => f,
+                    None => div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).text_color(if on { c::text() } else { c::secondary() }).child(e.name.clone()).into_any_element(),
+                })
                 .when_some(e.link.clone(), |d, l| d.child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child(format!("→ {l}"))))
                 .when(e.mount.is_some(), |d| {
                     d.child(div().flex_shrink_0().px(px(5.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child("挂载"))
@@ -2273,6 +2455,7 @@ impl Home {
             let name = e.name.clone();
             let enter = e.is_dir().then(|| join(&path, &e.name));
             let name_r = e.name.clone();
+            let order2 = order.clone();
             let row_w = list_w - 16.0;
             let drag_item = DragRemote { name: e.name.clone(), is_dir: e.is_dir(), left: false };
             let folder_to = e.is_dir().then(|| join(&path, &e.name));
@@ -2310,7 +2493,10 @@ impl Home {
                         let n = name_r.clone();
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            this.files.selected = Some(n.clone());
+                            if !this.picked_names().contains(&n) {
+                                this.files.picked.clear();
+                                this.files.selected = Some(n.clone());
+                            }
                             this.files.ctx = Some(CtxMenu { which: 2, name: Some(n.clone()), pos: ev.position });
                             cx.notify();
                         })
@@ -2321,7 +2507,7 @@ impl Home {
                         {
                             this.go(to.clone(), cx);
                         } else {
-                            this.files.selected = Some(name.clone());
+                            this.pick(&name, ev, &order2);
                             cx.notify();
                         }
                     })),
@@ -2407,7 +2593,7 @@ impl Home {
             .text_size(px(t::TYPE_CAPTION))
             .text_color(c::ghost())
             .child(if query.is_empty() { format!("{} 项", all.len()) } else { format!("{} / {} 项", entries.len(), all.len()) })
-            .when_some(selected.as_ref(), |d, e| d.child(div().truncate().text_color(c::muted()).child(format!("已选 {}", e.name))))
+            .when_some(selected.as_ref(), |d, e| d.child(div().truncate().text_color(c::muted()).child(if picked.len() > 1 { format!("已选 {} 项", picked.len()) } else { format!("已选 {}", e.name) })))
             .child(div().flex_1())
             .children(up_info)
             .children(real_up)

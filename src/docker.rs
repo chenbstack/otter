@@ -1542,6 +1542,19 @@ async fn ctfs_run(r: &Runner, name: &str, sh: &crate::sftp::Shared, cmd: crate::
             }
             ctfs_list(r, name, sh, &sftp::parent_of(&path)).await;
         }
+        F::Rename { from, to } => {
+            if !crate::ctfiles::safe_path(&from) || !crate::ctfiles::safe_path(&to) {
+                sftp::notice(sh, "重命名失败:路径不合法".into());
+            } else {
+                let script = "[ -e \"$2\" ] || [ -L \"$2\" ] && { echo 目标已存在 >&2; exit 1; }; mv -- \"$1\" \"$2\"";
+                match r.docker_raw(&arg(&["sh", "-c", script, "sh", &from, &to]), None, false, Duration::from_secs(30)).await {
+                    Ok(o) if o.code == 0 => {}
+                    Ok(o) => sftp::notice(sh, format!("重命名失败:{}", ct_friendly(&raw_last_line(&o)))),
+                    Err(e) => sftp::notice(sh, format!("重命名失败:{e}")),
+                }
+            }
+            ctfs_list(r, name, sh, &sftp::parent_of(&from)).await;
+        }
         F::Upload { locals, remote_dir } => {
             let names: Vec<String> = locals.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
             let id = sftp::new_transfer(sh, sftp::transfer_name(&names), Direction::Up, 1);

@@ -75,6 +75,8 @@ pub(crate) enum Cmd {
     List(String),
     Mkdir(String),
     Remove { path: String, is_dir: bool },
+    /// 重命名(同目录或移动);目的已存在时拒绝,不覆盖
+    Rename { from: String, to: String },
     Upload { locals: Vec<PathBuf>, remote_dir: String },
     Download { remote: String, is_dir: bool, local_dir: PathBuf },
 }
@@ -286,11 +288,26 @@ impl Sftp {
         let _ = self.cmd.send(Cmd::List(path.to_string()));
     }
 
+    /// 写操作发出后把受影响的目录标成「加载中」:界面据此继续轮询,操作完成、目录重读好时马上刷新(否则要等下一次鼠标移动才看到变化)
+    fn mark_loading(&self, path: &str) {
+        if let Ok(mut d) = self.sh.dirs.lock() {
+            d.entry(parent_of(path)).or_default().loading = true;
+        }
+    }
+
     pub fn mkdir(&self, path: &str) {
+        self.mark_loading(path);
         let _ = self.cmd.send(Cmd::Mkdir(path.to_string()));
     }
 
+    pub fn rename(&self, from: &str, to: &str) {
+        self.mark_loading(from);
+        self.mark_loading(to);
+        let _ = self.cmd.send(Cmd::Rename { from: from.to_string(), to: to.to_string() });
+    }
+
     pub fn remove(&self, path: &str, is_dir: bool) {
+        self.mark_loading(path);
         let _ = self.cmd.send(Cmd::Remove { path: path.to_string(), is_dir });
     }
 
@@ -354,9 +371,10 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
     *sh.status.lock().unwrap() = Status::Ready;
     logs::push(logs::Level::Debug, label, "SFTP 已就绪");
 
+    let root = Arc::new(Elevate { session: session.clone(), password: conn.auth.password.clone() });
     while let Some(cmd) = rx.recv().await {
-        let (sftp, sh) = (sftp.clone(), sh.clone());
-        tokio::spawn(async move { handle(cmd, &sftp, &sh).await });
+        let (sftp, sh, root) = (sftp.clone(), sh.clone(), root.clone());
+        tokio::spawn(async move { handle(cmd, &sftp, &sh, &root).await });
     }
     // session 在这里释放,连接关闭
     drop(session);
@@ -389,13 +407,16 @@ pub(crate) fn parent_of(path: &str) -> String {
     }
 }
 
-async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared) {
+async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared, root: &Elevate) {
     match cmd {
         Cmd::List(path) => relist(sftp, sh, &path).await,
         Cmd::Mkdir(path) => {
-            match sftp.create_dir(path.clone()).await {
-                Ok(()) => {}
-                Err(e) => notice(sh, format!("新建文件夹失败:{e}")),
+            if let Err(e) = sftp.create_dir(path.clone()).await {
+                // 登录用户没权限时,改用 sudo 在服务器上建
+                match root.run(&mkdir_script(&path)).await {
+                    Ok(()) => notice(sh, "已用 sudo 新建文件夹".into()),
+                    Err(why) => notice(sh, format!("新建文件夹失败:{e}{}", why.hint())),
+                }
             }
             relist(sftp, sh, &parent_of(&path)).await;
         }
@@ -403,13 +424,122 @@ async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared) {
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
             match remove_tree(sftp, path.clone(), is_dir).await {
                 Ok(()) => notice(sh, format!("已删除 {name}")),
-                Err(e) => notice(sh, format!("删除 {name} 失败:{e}")),
+                Err(e) => match root.run(&crate::sysops::remove_script(&path)).await {
+                    Ok(()) => notice(sh, format!("已用 sudo 删除 {name}")),
+                    Err(why) => notice(sh, format!("删除 {name} 失败:{e}{}", why.hint())),
+                },
             }
             relist(sftp, sh, &parent_of(&path)).await;
         }
-        Cmd::Upload { locals, remote_dir } => upload(sftp, sh, locals, remote_dir).await,
+        Cmd::Rename { from, to } => {
+            let short = from.rsplit('/').next().unwrap_or(&from).to_string();
+            if sftp.try_exists(to.clone()).await.unwrap_or(false) {
+                notice(sh, format!("重命名失败:{} 已存在", to.rsplit('/').next().unwrap_or(&to)));
+            } else if let Err(e) = sftp.rename(from.clone(), to.clone()).await {
+                match root.run(&rename_script(&from, &to)).await {
+                    Ok(()) => notice(sh, format!("已用 sudo 重命名 {short}")),
+                    Err(why) => notice(sh, format!("重命名失败:{e}{}", why.hint())),
+                }
+            }
+            relist(sftp, sh, &parent_of(&from)).await;
+            if parent_of(&to) != parent_of(&from) {
+                relist(sftp, sh, &parent_of(&to)).await;
+            }
+        }
+        Cmd::Upload { locals, remote_dir } => upload(sftp, sh, root, locals, remote_dir).await,
         Cmd::Download { remote, is_dir, local_dir } => download(sftp, sh, remote, is_dir, local_dir).await,
     }
+}
+
+// ---- sudo 兜底 ---------------------------------------------------------------
+/// 登录用户做不了时,经 SSH exec 用 sudo 重试:免密 sudo 直接用,否则用节点保存的密码(`sudo -S`,密码走 stdin,不进命令行和日志)。
+pub(crate) struct Elevate {
+    session: Arc<SshHandle<Client>>,
+    password: Option<zeroize::Zeroizing<String>>,
+}
+
+pub(crate) enum ElevateErr {
+    /// sudo 需要密码但节点没保存,或密码不对、用户不在 sudoers
+    NoSudo(String),
+    /// sudo 可用,但命令本身失败
+    Failed(String),
+}
+
+impl ElevateErr {
+    /// 接在原始错误后面的补充说明
+    fn hint(&self) -> String {
+        match self {
+            ElevateErr::NoSudo(m) => format!("(sudo 也不行:{m})"),
+            ElevateErr::Failed(m) if m.is_empty() => String::new(),
+            ElevateErr::Failed(m) => format!(";sudo 重试:{m}"),
+        }
+    }
+}
+
+/// 把 `sudo` 的失败原因归类成给人看的一句话;不是 sudo 自己的问题返回 None
+fn sudo_problem(stderr: &str) -> Option<String> {
+    let low = stderr.to_lowercase();
+    if low.contains("sudo: command not found") || low.contains("sudo: not found") {
+        Some("服务器没有 sudo".into())
+    } else if low.contains("password is required") || low.contains("a terminal is required") {
+        Some("需要密码,请在节点里保存登录密码".into())
+    } else if low.contains("not in the sudoers") || low.contains("may not run sudo") {
+        Some("当前用户没有 sudo 权限".into())
+    } else if low.contains("incorrect password") || low.contains("sorry, try again") {
+        Some("节点里保存的密码不对".into())
+    } else {
+        None
+    }
+}
+
+impl Elevate {
+    /// 以 root 跑一段 shell 脚本(已经是 root 就直接跑)。脚本输出以 `OK` 结尾算成功,`ERR:原因` 算失败;
+    /// 不带这两种标记的脚本(如 mkdir)按退出码判断。
+    async fn run(&self, script: &str) -> Result<(), ElevateErr> {
+        let q = crate::sysops::quote(script);
+        let t = std::time::Duration::from_secs(120);
+        let r = match self.password.as_deref() {
+            Some(pw) => {
+                let data = format!("{pw}\n");
+                crate::docker::exec(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then read -r _pw; sh -c {q}; else sudo -k; sudo -S -p '' sh -c {q}; fi"), Some(data.as_bytes()), t).await
+            }
+            None => crate::docker::exec(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q}; fi"), None, t).await,
+        };
+        let o = r.map_err(ElevateErr::Failed)?;
+        if let Some(m) = sudo_problem(&o.stderr) {
+            return Err(ElevateErr::NoSudo(m));
+        }
+        let out = o.stdout.trim();
+        if let Some((_, msg)) = out.split_once("ERR:") {
+            return Err(ElevateErr::Failed(msg.trim().to_string()));
+        }
+        if o.code != 0 {
+            let m = o.stderr.trim();
+            return Err(ElevateErr::Failed(m.lines().last().unwrap_or("").to_string()));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn mkdir_script(path: &str) -> String {
+    format!("mkdir -p -- {}", crate::sysops::quote(path))
+}
+
+/// 重命名脚本:目的已存在就拒绝(不覆盖),否则 `mv`
+pub(crate) fn rename_script(from: &str, to: &str) -> String {
+    let (f, t) = (crate::sysops::quote(from), crate::sysops::quote(to));
+    format!("if [ -e {t} ] || [ -L {t} ]; then echo 'ERR:目标已存在'; exit 0; fi; o=$(mv -- {f} {t} 2>&1) && echo OK || echo \"ERR:$o\"")
+}
+
+/// 新名字是否合法:单个路径分量、不含分隔符
+pub fn valid_new_name(name: &str) -> bool {
+    safe_component(name)
+}
+
+/// 把临时文件放到目的路径(root 身份),成功后删临时文件
+pub(crate) fn place_script(tmp: &str, dest: &str) -> String {
+    let (t, d) = (crate::sysops::quote(tmp), crate::sysops::quote(dest));
+    format!("cp -f -- {t} {d} && rm -f -- {t}")
 }
 
 pub(crate) fn new_transfer(sh: &Shared, name: String, dir: Direction, total: u64) -> u64 {
@@ -523,7 +653,7 @@ fn remove_tree<'a>(sftp: &'a SftpSession, path: String, is_dir: bool) -> std::pi
     })
 }
 
-async fn upload(sftp: &SftpSession, sh: &Shared, locals: Vec<PathBuf>, remote_dir: String) {
+async fn upload(sftp: &SftpSession, sh: &Shared, root: &Elevate, locals: Vec<PathBuf>, remote_dir: String) {
     let names: Vec<String> = locals.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
     let rd = remote_dir.clone();
     let plan = tokio::task::spawn_blocking(move || plan_upload(&locals, &rd)).await.unwrap_or_default();
@@ -535,13 +665,23 @@ async fn upload(sftp: &SftpSession, sh: &Shared, locals: Vec<PathBuf>, remote_di
                 // 已存在不算错
                 if let Err(e) = sftp.create_dir(it.remote.clone()).await {
                     if !sftp.try_exists(it.remote.clone()).await.unwrap_or(false) {
-                        return Err(format!("{}:{e}", it.remote));
+                        root.run(&mkdir_script(&it.remote)).await.map_err(|w| format!("{}:{e}{}", it.remote, w.hint()))?;
                     }
                 }
                 continue;
             }
             let mut src = tokio::fs::File::open(&it.local).await.map_err(|e| format!("{}:{e}", it.local.display()))?;
-            let mut dst = sftp.create(it.remote.clone()).await.map_err(|e| format!("{}:{e}", it.remote))?;
+            // 目的位置写不了:先传到登录用户能写的临时文件,传完用 sudo 放过去
+            let (mut dst, staged) = match sftp.create(it.remote.clone()).await {
+                Ok(f) => (f, None),
+                Err(e) => {
+                    let tmp = format!("/tmp/.otter-up-{}-{id}", std::process::id());
+                    match sftp.create(tmp.clone()).await {
+                        Ok(f) => (f, Some(tmp)),
+                        Err(_) => return Err(format!("{}:{e}", it.remote)),
+                    }
+                }
+            };
             let mut buf = vec![0u8; CHUNK];
             loop {
                 let n = src.read(&mut buf).await.map_err(fmt_err)?;
@@ -552,6 +692,13 @@ async fn upload(sftp: &SftpSession, sh: &Shared, locals: Vec<PathBuf>, remote_di
                 progress(sh, id, n as u64);
             }
             dst.shutdown().await.map_err(|e| format!("{}:{e}", it.remote))?;
+            if let Some(tmp) = staged {
+                let placed = root.run(&place_script(&tmp, &it.remote)).await;
+                if placed.is_err() {
+                    let _ = sftp.remove_file(tmp).await;
+                }
+                placed.map_err(|w| format!("{}:没有写入权限{}", it.remote, w.hint()))?;
+            }
         }
         Ok(())
     }
@@ -764,6 +911,27 @@ async fn relay(from_s: &SftpSession, to_s: &SftpSession, sh: &Shared, remote: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudo_scripts_quote_paths() {
+        assert_eq!(mkdir_script("/opt/it's"), r"mkdir -p -- '/opt/it'\''s'");
+        assert_eq!(place_script("/tmp/a", "/etc/b c"), "cp -f -- '/tmp/a' '/etc/b c' && rm -f -- '/tmp/a'");
+    }
+
+    #[test]
+    fn rename_script_refuses_existing() {
+        let s = rename_script("/a/it's", "/a/b");
+        assert!(s.contains(r"'/a/it'\''s'") && s.contains("目标已存在"));
+        assert!(valid_new_name("新名字.txt") && !valid_new_name("a/b") && !valid_new_name("..") && !valid_new_name(""));
+    }
+
+    #[test]
+    fn sudo_problem_classified() {
+        assert!(sudo_problem("sudo: a password is required").unwrap().contains("密码"));
+        assert!(sudo_problem("bob is not in the sudoers file").unwrap().contains("sudo 权限"));
+        assert!(sudo_problem("sh: sudo: command not found").unwrap().contains("没有 sudo"));
+        assert_eq!(sudo_problem("mkdir: cannot create directory: File exists"), None);
+    }
 
     #[test]
     fn join_and_parent() {
