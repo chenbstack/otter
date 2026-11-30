@@ -269,6 +269,7 @@ impl Home {
             d.refresh();
         }
         d.want_volume_sizes(want_sizes);
+        d.want_full(self.page.is_docker());
         d.want_stats(matches!(self.page, Page::Containers | Page::Stacks));
         self.dock.mon = d.monitor();
         self.dock.mon_err = d.monitor_error().map(Into::into);

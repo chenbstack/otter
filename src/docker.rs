@@ -714,6 +714,8 @@ struct Shared {
     want_volume_sizes: AtomicBool,
     /// 当前页要看容器的 CPU/内存(容器页、堆栈页);`docker stats` 会让 dockerd 和 containerd 明显吃 CPU,不看就不采
     want_stats: AtomicBool,
+    /// 当前页是 Docker 的页(容器、堆栈、镜像、存储卷…):要完整刷新(镜像、存储卷、无容器的堆栈)。其他页只读 `docker ps`,少打扰 dockerd
+    want_full: AtomicBool,
     closed: AtomicBool,
     /// 探测出的 docker 调用方式(容器终端照它拼命令);探测完成前是 None
     sudo: Mutex<Option<Sudo>>,
@@ -783,6 +785,7 @@ impl Docker {
             touched: AtomicU64::new(now_ms()),
             want_volume_sizes: AtomicBool::new(false),
             want_stats: AtomicBool::new(false),
+            want_full: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             sudo: Mutex::new(None),
             session: Mutex::new(None),
@@ -889,6 +892,14 @@ impl Docker {
     }
 
     /// 存储卷页在前台时才取体积(`docker system df -v` 比较慢)
+    /// 进入 Docker 页时立刻补读一次完整数据,离开后恢复只读 `ps`
+    pub fn want_full(&self, on: bool) {
+        let was = self.sh.want_full.swap(on, Ordering::Relaxed);
+        if on && !was {
+            self.refresh();
+        }
+    }
+
     pub fn want_stats(&self, on: bool) {
         self.sh.want_stats.store(on, Ordering::Relaxed);
     }
@@ -2347,7 +2358,7 @@ struct Pollers {
     df_busy: Arc<AtomicBool>,
 }
 
-async fn refresh_ps(r: &Runner, sh: &Shared) -> Result<(), String> {
+async fn refresh_ps(r: &Runner, sh: &Shared, full: bool) -> Result<(), String> {
     let t = Duration::from_secs(20);
     // 五条命令互不依赖,同一条连接上并行发,总耗时≈最慢的一条而不是它们相加
     let need_ver = {
@@ -2362,24 +2373,26 @@ async fn refresh_ps(r: &Runner, sh: &Shared) -> Result<(), String> {
     let vol_args = ["volume".to_string(), "ls".into(), "--format".into(), VOLUMES_FORMAT.into()];
     let (ps, imgs, vols, idle_out, ver) = tokio::join!(
         r.docker(&ps_args, t),
-        r.docker(&img_args, t),
-        r.docker(&vol_args, t),
-        exec(&r.session, &scan_cmd, None, t),
+        async { if full { Some(r.docker(&img_args, t).await) } else { None } },
+        async { if full { Some(r.docker(&vol_args, t).await) } else { None } },
+        async { if full { Some(exec(&r.session, &scan_cmd, None, t).await) } else { None } },
         async { if need_ver { r.docker(&ver_args, t).await.ok() } else { None } },
     );
     let ps = ps?;
     if ps.code != 0 {
         return Err(ps.stderr.trim().to_string());
     }
-    let (imgs, vols) = (imgs?, vols?);
+    let imgs = imgs.transpose()?;
+    let vols = vols.transpose()?;
     // 以下没有 await:读出快照、改完、写回是一步,不会和统计刷新互相覆盖
     let mut snap = sh.snapshot.lock().unwrap().as_deref().cloned().unwrap_or_default();
     snap.containers = parse_ps(&ps.stdout);
     // 没有容器的堆栈:读不到(目录不存在、没权限)就当没有
-    snap.idle = match idle_out {
-        Ok(o) => o.stdout.lines().map(str::trim).filter(|n| valid_project(n) && !snap.containers.iter().any(|c| c.project.as_deref() == Some(*n))).map(String::from).collect(),
-        Err(_) => Vec::new(),
-    };
+    match idle_out {
+        Some(Ok(o)) => snap.idle = o.stdout.lines().map(str::trim).filter(|n| valid_project(n) && !snap.containers.iter().any(|c| c.project.as_deref() == Some(*n))).map(String::from).collect(),
+        Some(Err(_)) => snap.idle = Vec::new(),
+        None => {}
+    }
     if let Some(o) = ver {
         if o.code == 0 {
             let (v, a) = o.stdout.trim().split_once('|').unwrap_or(("", ""));
@@ -2387,10 +2400,10 @@ async fn refresh_ps(r: &Runner, sh: &Shared) -> Result<(), String> {
             snap.arch = crate::appstore::norm_arch(a);
         }
     }
-    if imgs.code == 0 {
+    if let Some(imgs) = imgs.filter(|o| o.code == 0) {
         snap.images = parse_images(&imgs.stdout);
     }
-    if vols.code == 0 {
+    if let Some(vols) = vols.filter(|o| o.code == 0) {
         let old: HashMap<String, Option<String>> = snap.volumes.iter().map(|v| (v.name.clone(), v.size.clone())).collect();
         snap.volumes = parse_volumes(&vols.stdout);
         for v in &mut snap.volumes {
@@ -2659,7 +2672,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
         let due = |t: &Option<Instant>, every: Duration| t.map(|t| t.elapsed() >= every).unwrap_or(true);
         if due(&pol.last_ps, Duration::from_secs(crate::prefs::page_secs())) {
             pol.last_ps = Some(Instant::now());
-            if let Err(e) = refresh_ps(&runner, &sh).await {
+            if let Err(e) = refresh_ps(&runner, &sh, sh.want_full.load(Ordering::Relaxed)).await {
                 *sh.problem.lock().unwrap() = Some(classify(&e));
                 logs::push(logs::Level::Warn, label, format!("Docker 刷新失败:{e}"));
                 sh.bump();
@@ -2906,7 +2919,7 @@ async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &st
         Ok(o) => format!("创建失败:{}", last_line(&o)),
         Err(e) => format!("创建失败:{e}"),
     };
-    let _ = refresh_ps(r, sh).await;
+    let _ = refresh_ps(r, sh, sh.want_full.load(Ordering::Relaxed)).await;
     sh.busy.lock().unwrap().remove(&key);
     fail(msg);
 }
@@ -2932,7 +2945,7 @@ async fn run_drop(r: &Runner, sh: &Shared, name: &str) {
             Err(e) => format!("删除堆栈失败:{e}"),
         }
     };
-    let _ = refresh_ps(r, sh).await;
+    let _ = refresh_ps(r, sh, sh.want_full.load(Ordering::Relaxed)).await;
     logs::push(logs::Level::Info, "Docker", msg.clone());
     set_notice(sh, msg);
     sh.bump();
@@ -2987,7 +3000,7 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
         res = r.docker(&["volume".into(), "prune".into(), "-f".into()], timeout).await;
     }
     // 先把列表刷新到最新再撤掉"进行中",否则动画结束后要等下一轮轮询才看到变化
-    let _ = refresh_ps(r, sh).await;
+    let _ = refresh_ps(r, sh, sh.want_full.load(Ordering::Relaxed)).await;
     sh.busy.lock().unwrap().remove(&key);
     let msg = match res {
         Ok(o) if o.code == 0 && prune => {
@@ -3255,6 +3268,7 @@ mod tests {
         conn.auth.agent = false;
         conn.auth.key = Some(crate::terminal::ssh::KeyAuth { pem: zeroize::Zeroizing::new(std::fs::read_to_string(key).unwrap()), passphrase: None, label: "test".into() });
         let d = Docker::connect(conn, None);
+        d.want_full(true);
         for _ in 0..300 {
             if let Status::HostPrompt(_) = d.status() {
                 d.answer_host(true);
@@ -3299,6 +3313,7 @@ mod tests {
         conn.auth.agent = false;
         conn.auth.password = Some(zeroize::Zeroizing::new(pw.to_string()));
         let d = Docker::connect(conn, None);
+        d.want_full(true);
         let wait = |cond: &dyn Fn() -> bool, what: &str| {
             for _ in 0..400 {
                 if cond() {
