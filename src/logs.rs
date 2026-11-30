@@ -150,6 +150,11 @@ pub fn start_writer() {
 pub fn push(level: Level, host: &str, msg: impl Into<String>) {
     let ts = chrono::Local::now().timestamp_millis();
     let entry = Entry { time: fmt_time(ts), ts, level, host: host.to_string(), msg: msg.into() };
+    if let Ok(f) = FILE_TX.lock() {
+        if let Some(tx) = f.as_ref() {
+            let _ = tx.send(file_line(&entry));
+        }
+    }
     if let Ok(w) = WRITER.lock() {
         if let Some(tx) = w.as_ref() {
             let _ = tx.send(Msg::Entry(entry.clone()));
@@ -189,4 +194,207 @@ pub fn clear() {
         log.clear();
     }
     VERSION.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---- 文件日志 -----------------------------------------------------------------
+// `~/Library/Logs/Otter/otter.log`:和界面日志同一份内容,另外多记所有经 SSH 执行的命令(见 `ssh_cmd`)。
+// 单文件到 5 MB 轮转,留 5 份。排查问题先看它。
+
+static FILE_TX: Mutex<Option<std::sync::mpsc::Sender<String>>> = Mutex::new(None);
+const FILE_MAX: u64 = 5 * 1024 * 1024;
+const FILE_KEEP: usize = 5;
+
+/// 日志文件路径
+pub fn file_path() -> std::path::PathBuf {
+    let home = crate::platform::home_dir();
+    #[cfg(target_os = "macos")]
+    let dir = home.join("Library/Logs/Otter");
+    #[cfg(not(target_os = "macos"))]
+    let dir = home.join(".otter/logs");
+    dir.join("otter.log")
+}
+
+fn file_line(e: &Entry) -> String {
+    use chrono::TimeZone as _;
+    let t = chrono::Local.timestamp_millis_opt(e.ts).single().map(|t| t.format("%Y-%m-%d %H:%M:%S%.3f").to_string()).unwrap_or_default();
+    let lv = match e.level {
+        Level::Debug => "DEBUG",
+        Level::Info => "INFO ",
+        Level::Warn => "WARN ",
+        Level::Error => "ERROR",
+    };
+    let host = if e.host.is_empty() { String::new() } else { format!("[{}] ", e.host) };
+    format!("{t} {lv} {host}{}\n", e.msg.replace('\n', "⏎").replace('\r', ""))
+}
+
+fn rotate(path: &std::path::Path) {
+    for i in (1..FILE_KEEP).rev() {
+        let from = path.with_extension(format!("log.{i}"));
+        if from.exists() {
+            let _ = std::fs::rename(&from, path.with_extension(format!("log.{}", i + 1)));
+        }
+    }
+    let _ = std::fs::rename(path, path.with_extension("log.1"));
+}
+
+/// 启动文件日志:后台线程写,不阻塞界面。启动时先写一行版本和系统信息
+pub fn start_file() {
+    let path = file_path();
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let spawned = std::thread::Builder::new().name("log-file".into()).spawn(move || {
+        use std::io::Write as _;
+        let open = |p: &std::path::Path| std::fs::OpenOptions::new().create(true).append(true).open(p).ok();
+        let mut f = open(&path);
+        let mut size = f.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+        while let Ok(first) = rx.recv() {
+            let mut batch = first;
+            while let Ok(more) = rx.try_recv() {
+                batch.push_str(&more);
+                if batch.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            if size + batch.len() as u64 > FILE_MAX {
+                drop(f.take());
+                rotate(&path);
+                f = open(&path);
+                size = 0;
+            }
+            if let Some(w) = f.as_mut() {
+                if w.write_all(batch.as_bytes()).is_ok() {
+                    size += batch.len() as u64;
+                }
+            }
+        }
+    });
+    if spawned.is_ok() {
+        if let Ok(mut w) = FILE_TX.lock() {
+            *w = Some(tx);
+        }
+        push(Level::Info, "", format!("Otter {} 启动({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
+    }
+}
+
+/// 命令文本里的敏感内容打码:`password=…`、`token: …` 这类键值、mysql 的 `-p密码`、长 base64 串(多半是写进服务器的文件内容)
+pub fn redact(s: &str) -> String {
+    const KEYS: [&str; 8] = ["password", "passwd", "secret", "token", "authorization", "api_key", "apikey", "private"];
+    let b = s.as_bytes();
+    let low = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        // 长 base64 串
+        if b[i].is_ascii_alphanumeric() || b[i] == b'+' || b[i] == b'/' {
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'+' | b'/' | b'=')) {
+                j += 1;
+            }
+            if j - i >= 40 {
+                out.push_str(&format!("<{} 字节编码内容>", j - i));
+                i = j;
+                continue;
+            }
+        }
+        if let Some(k) = KEYS.iter().find(|k| low[i..].starts_with(**k)) {
+            let mut j = i + k.len();
+            // 键名后面可以再跟几个字母/下划线(PASSWORD_FILE、TOKEN_KEY),然后是 = 或 :
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') && j - i < 24 {
+                j += 1;
+            }
+            if j < b.len() && (b[j] == b'=' || b[j] == b':') {
+                let mut v = j + 1;
+                while v < b.len() && b[v] == b' ' {
+                    v += 1;
+                }
+                let quote = if v < b.len() && (b[v] == b'\'' || b[v] == b'"') { Some(b[v]) } else { None };
+                let mut e = if quote.is_some() { v + 1 } else { v };
+                while e < b.len() && match quote {
+                    Some(q) => b[e] != q,
+                    None => !b[e].is_ascii_whitespace() && b[e] != b';' && b[e] != b'\'' && b[e] != b'"',
+                } {
+                    e += 1;
+                }
+                if quote.is_some() && e < b.len() {
+                    e += 1;
+                }
+                // `Authorization: Bearer xxx`:连后面的凭据一起遮
+                if quote.is_none() && matches!(low[v..e].as_ref(), "bearer" | "basic") {
+                    while e < b.len() && b[e] == b' ' {
+                        e += 1;
+                    }
+                    while e < b.len() && !b[e].is_ascii_whitespace() && b[e] != b'"' && b[e] != b'\'' {
+                        e += 1;
+                    }
+                }
+                out.push_str(&s[i..=j]);
+                out.push_str("***");
+                i = e;
+                continue;
+            }
+        }
+        // mysql -pSECRET / -p'SECRET'
+        if b[i] == b'-' && i + 2 < b.len() && b[i + 1] == b'p' && (i == 0 || b[i - 1] == b' ') && !b[i + 2].is_ascii_whitespace() && b[i + 2] != b'-' {
+            let mut e = i + 2;
+            while e < b.len() && !b[e].is_ascii_whitespace() {
+                e += 1;
+            }
+            out.push_str("-p***");
+            i = e;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 记一次经 SSH 执行的命令。成功的相同命令 30 秒内只记一次(界面轮询会反复跑同一条);失败、超时一定记。`stdin` 内容永不记。
+pub fn ssh_cmd(cmd: &str, started: std::time::Instant, res: Result<(u32, &[u8]), &str>) {
+    use std::collections::HashMap;
+    static SEEN: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+    let ms = started.elapsed().as_millis();
+    let text: String = redact(cmd).chars().take(200).collect::<String>().replace('\n', "⏎");
+    let ok = matches!(res, Ok((0, _)));
+    if ok {
+        if let Ok(mut g) = SEEN.lock() {
+            let m = g.get_or_insert_with(HashMap::new);
+            if m.len() > 500 {
+                m.retain(|_, t| t.elapsed().as_secs() < 30);
+            }
+            if m.get(&text).is_some_and(|t| t.elapsed().as_secs() < 30) {
+                return;
+            }
+            m.insert(text.clone(), std::time::Instant::now());
+        }
+    }
+    match res {
+        Ok((0, _)) => push(Level::Debug, "", format!("ssh 执行 {text} → 0 ({ms}ms)")),
+        Ok((code, err)) => {
+            let e = String::from_utf8_lossy(err);
+            let last: String = redact(e.trim().lines().last().unwrap_or("")).chars().take(300).collect();
+            push(Level::Warn, "", format!("ssh 执行 {text} → 退出码 {code} ({ms}ms):{last}"));
+        }
+        Err(e) => push(Level::Warn, "", format!("ssh 执行 {text} → 失败 ({ms}ms):{e}")),
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_masked() {
+        assert_eq!(redact("docker exec -e MYSQL_ROOT_PASSWORD=abc123 x"), "docker exec -e MYSQL_ROOT_PASSWORD=*** x");
+        assert_eq!(redact(r#"curl -H "Authorization: Bearer xyz" u"#), r#"curl -H "Authorization:***" u"#);
+        assert_eq!(redact("mysql -uroot -pSecret1 -e 'x'"), "mysql -uroot -p*** -e 'x'");
+        assert_eq!(redact("export TOKEN='a b c'; ls"), "export TOKEN=***; ls");
+        let b64 = "A".repeat(60);
+        assert_eq!(redact(&format!("printf %s {b64} | base64 -d")), "printf %s <60 字节编码内容> | base64 -d");
+        assert_eq!(redact("ls -la /opt/otter 中文"), "ls -la /opt/otter 中文");
+    }
 }

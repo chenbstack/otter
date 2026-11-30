@@ -663,6 +663,12 @@ enum Cmd {
     CtFs { name: String, sh: Arc<crate::sftp::Shared>, cmd: crate::sftp::Cmd },
 }
 
+/// 记一条界面提示(同时写日志)
+fn set_notice(sh: &Shared, msg: String) {
+    crate::logs::push(crate::logs::Level::Info, "Docker", msg.clone());
+    *sh.notice.lock().unwrap() = Some(msg);
+}
+
 struct Shared {
     status: Mutex<Status>,
     host_prompt: PendingHost,
@@ -1085,6 +1091,13 @@ pub(crate) async fn exec(session: &SshHandle<Client>, cmd: &str, stdin: Option<&
 }
 
 pub(crate) async fn exec_raw(session: &SshHandle<Client>, cmd: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<RawOutput, String> {
+    let started = std::time::Instant::now();
+    let r = exec_raw_inner(session, cmd, stdin, timeout).await;
+    crate::logs::ssh_cmd(cmd, started, r.as_ref().map(|o| (o.code, o.err.as_slice())).map_err(|e| e.as_str()));
+    r
+}
+
+async fn exec_raw_inner(session: &SshHandle<Client>, cmd: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<RawOutput, String> {
     let fut = async {
         let mut ch = session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
         // 统一用 C 语言环境:程序按英文报错判断「没权限」「不存在」等,服务器是中文系统时报错会变成「权限不够」而漏判
@@ -1487,8 +1500,22 @@ async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, c
         crate::dbinst::DbKind::backup_prelude(ctr),
         n = shell_quote(name)
     );
+    // 备份目录在 /opt/otter 下,要 root 才写得进去:和备份、恢复同一个身份(能 sudo 就用 root);sudo 要密码时,密码是 stdin 的第一行
+    let q = shell_quote(&script);
+    let (cmd, first): (String, Option<zeroize::Zeroizing<String>>) = match r.sudo {
+        Sudo::No => (format!("sh -c {q}"), None),
+        Sudo::Passwordless => (format!("if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q}; fi"), None),
+        Sudo::WithPassword => {
+            let pw = r.password.as_deref().map(String::as_str).unwrap_or("");
+            (format!("if [ \"$(id -u)\" = 0 ]; then read -r _pw; sh -c {q}; else sudo -k; sudo -S -p '' sh -c {q}; fi"), Some(zeroize::Zeroizing::new(format!("{pw}\n"))))
+        }
+    };
+    crate::logs::push(crate::logs::Level::Info, "数据库", format!("上传备份 {name} ({size} 字节)到 {ctr}"));
     let mut ch = r.session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
-    ch.exec(true, format!("sh -c {}", shell_quote(&script))).await.map_err(|e| format!("执行失败:{e}"))?;
+    ch.exec(true, cmd).await.map_err(|e| format!("执行失败:{e}"))?;
+    if let Some(p) = &first {
+        ch.data(p.as_bytes()).await.map_err(|e| format!("写入失败:{e}"))?;
+    }
     let mut enc = gzip.then(|| flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
     let mut buf = vec![0u8; 256 * 1024];
     let (mut done, mut last) = (0u64, Instant::now());
@@ -1509,8 +1536,13 @@ async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, c
             }
             None => buf[..n].to_vec(),
         };
-        if !chunk.is_empty() && ch.data(&chunk[..]).await.is_err() {
-            break;
+        if !chunk.is_empty() {
+            // 服务器那端已经退出(没权限、没空间)时写不进去,不能一直等
+            match tokio::time::timeout(Duration::from_secs(30), ch.data(&chunk[..])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => return Err("服务器 30 秒没有接收数据,上传已中止(可能目录没有写权限或磁盘已满)".into()),
+            }
         }
         if last.elapsed() >= Duration::from_millis(150) {
             last = Instant::now();
@@ -1538,9 +1570,11 @@ async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, c
     };
     tokio::time::timeout(Duration::from_secs(120), wait).await.map_err(|_| "等服务器写完超时".to_string())?;
     if code == Some(0) {
+        crate::logs::push(crate::logs::Level::Info, "数据库", format!("上传备份 {name} 完成"));
         Ok(name.to_string())
     } else {
         let m = String::from_utf8_lossy(&err).trim().lines().last().unwrap_or("上传中断,请重试").to_string();
+        crate::logs::push(crate::logs::Level::Warn, "数据库", format!("上传备份 {name} 失败:{m}"));
         Err(m)
     }
 }
@@ -1607,6 +1641,9 @@ fn raw_last_line(o: &RawOutput) -> String {
 /// 容器里的文件操作。结果写进和 SFTP 同一套共享状态,界面不用区分。
 async fn ctfs_run(r: &Runner, name: &str, sh: &crate::sftp::Shared, cmd: crate::sftp::Cmd) {
     use crate::sftp::{self, Cmd as F, Direction};
+    if !matches!(cmd, F::List(_)) {
+        crate::logs::push(crate::logs::Level::Info, "容器文件", format!("{name}: {}", cmd.describe()));
+    }
     let arg = |v: &[&str]| -> Vec<String> { ["exec", name].iter().chain(v).map(|x| x.to_string()).collect() };
     match cmd {
         F::List(path) => ctfs_list(r, name, sh, &path).await,
@@ -1977,7 +2014,7 @@ async fn sys_job(r: &Runner, sh: &Shared, job: crate::sysops::Job) {
         }
     }
     logs::push(logs::Level::Info, "服务器", msg.clone());
-    *sh.notice.lock().unwrap() = Some(msg);
+    set_notice(sh, msg);
     sh.bump();
     if let Some((kind, script, root)) = job.reload {
         if track {
@@ -2052,7 +2089,7 @@ async fn run_login(r: &Runner, sh: &Shared, registry: &str, user: &str, pass: &s
     let label = if registry.is_empty() { "Docker Hub" } else { registry };
     let key = format!("登录:{label}");
     if (!registry.is_empty() && !safe_name(registry)) || user.is_empty() || user.chars().any(|c| c.is_control()) || pass.is_empty() || pass.contains(['\n', '\r']) {
-        *sh.notice.lock().unwrap() = Some("登录失败:仓库地址、用户名或密码里有不支持的字符".into());
+        set_notice(sh, "登录失败:仓库地址、用户名或密码里有不支持的字符".into());
         sh.bump();
         return;
     }
@@ -2074,7 +2111,7 @@ async fn run_login(r: &Runner, sh: &Shared, registry: &str, user: &str, pass: &s
         Err(e) => format!("登录 {label} 失败:{e}"),
     };
     logs::push(logs::Level::Info, "Docker", msg.clone());
-    *sh.notice.lock().unwrap() = Some(msg);
+    set_notice(sh, msg);
     load_registries(r, sh).await;
 }
 
@@ -2107,7 +2144,7 @@ async fn run_daemon(r: &Runner, sh: &Shared, text: &str, restart: bool, verb: &'
         Err(e) => format!("{verb}失败:{e}"),
     };
     logs::push(logs::Level::Info, "Docker", msg.clone());
-    *sh.notice.lock().unwrap() = Some(msg);
+    set_notice(sh, msg);
     load_daemon(r, sh).await;
 }
 
@@ -2148,7 +2185,7 @@ async fn read_daemon_text(r: &Runner) -> Result<String, String> {
 /// 登录 HTTP 仓库:先看 daemon.json 的 insecure-registries 里有没有它。有就直接登录;没有就把凭据暂存,让界面去向用户确认「加入并重启 Docker」。
 async fn run_login_http(r: &Runner, sh: &Shared, registry: &str, user: &str, pass: zeroize::Zeroizing<String>) {
     if registry.is_empty() || !safe_name(registry) || registry.contains("://") {
-        *sh.notice.lock().unwrap() = Some("登录失败:HTTP 仓库要填 主机:端口,不带 http://".into());
+        set_notice(sh, "登录失败:HTTP 仓库要填 主机:端口,不带 http://".into());
         sh.bump();
         return;
     }
@@ -2160,7 +2197,7 @@ async fn run_login_http(r: &Runner, sh: &Shared, registry: &str, user: &str, pas
             sh.bump();
         }
         Err(e) => {
-            *sh.notice.lock().unwrap() = Some(format!("登录 {registry} 失败:{e}"));
+            set_notice(sh, format!("登录 {registry} 失败:{e}"));
             sh.bump();
         }
     }
@@ -2170,7 +2207,7 @@ async fn run_login_http(r: &Runner, sh: &Shared, registry: &str, user: &str, pas
 async fn run_insecure(r: &Runner, sh: &Shared, host: &str) {
     let pending = sh.pending_login.lock().unwrap().take();
     let Some((registry, user, pass)) = pending.filter(|p| p.0 == host) else {
-        *sh.notice.lock().unwrap() = Some("登录请求已过期,请重新添加仓库".into());
+        set_notice(sh, "登录请求已过期,请重新添加仓库".into());
         sh.bump();
         return;
     };
@@ -2178,7 +2215,7 @@ async fn run_insecure(r: &Runner, sh: &Shared, host: &str) {
     sh.busy.lock().unwrap().insert(key.clone());
     sh.bump();
     let say = |m: String| {
-        *sh.notice.lock().unwrap() = Some(m);
+        set_notice(sh, m);
         sh.bump();
     };
     let step = async {
@@ -2527,6 +2564,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         continue;
                     }
                     Cmd::HostSh { tag, script, secs, input } => {
+                        crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
                         let (r, sh2) = (runner.clone(), sh.clone());
                         tokio::spawn(async move {
                             let t = Duration::from_secs(secs);
@@ -2537,6 +2575,10 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                                 Ok(o) => Err(last_line(&o)),
                                 Err(e) => Err(e),
                             };
+                            match &res {
+                                Ok(_) => crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成")),
+                                Err(e) => crate::logs::push(crate::logs::Level::Warn, "任务", format!("{tag} 失败:{}", crate::logs::redact(e))),
+                            }
                             sh2.db.lock().unwrap().insert(tag, res);
                             sh2.bump();
                         });
@@ -2568,6 +2610,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         continue;
                     }
                     Cmd::Act(a) => {
+                        crate::logs::push(crate::logs::Level::Info, "Docker", format!("操作 {}", action_label(&a)));
                         let (r, sh2) = (runner.clone(), sh.clone());
                         tokio::spawn(async move { run_action(&r, &sh2, a).await });
                         // 操作后很快刷新一次
@@ -2726,7 +2769,7 @@ async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &st
     let key = format!("创建:{project}");
     let fail = |msg: String| {
         logs::push(logs::Level::Info, "Docker", msg.clone());
-        *sh.notice.lock().unwrap() = Some(msg);
+        set_notice(sh, msg);
         sh.bump();
     };
     if !valid_project(project) {
@@ -2803,8 +2846,21 @@ async fn run_drop(r: &Runner, sh: &Shared, name: &str) {
     };
     let _ = refresh_ps(r, sh).await;
     logs::push(logs::Level::Info, "Docker", msg.clone());
-    *sh.notice.lock().unwrap() = Some(msg);
+    set_notice(sh, msg);
     sh.bump();
+}
+
+/// 操作的日志文案:带容器名等参数;含文件内容、凭据的几种只记名字
+fn action_label(a: &Action) -> String {
+    let d = format!("{a:?}");
+    let name = d.split(['(', ' ', '{']).next().unwrap_or("");
+    if matches!(name, "SaveDaemon" | "SaveRestartDaemon" | "ConfirmInsecure" | "Logout") {
+        return name.to_string();
+    }
+    if let Action::ComposeCreate { project, dir, overwrite, .. } = a {
+        return format!("ComposeCreate {project} → {dir} (覆盖={overwrite})");
+    }
+    crate::logs::redact(&d).chars().take(200).collect()
 }
 
 async fn run_action(r: &Runner, sh: &Shared, a: Action) {
@@ -2829,7 +2885,7 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
     }
     let prune = matches!(a, Action::PruneImages | Action::PruneVolumes);
     if !prune && !safe_name(a.target()) {
-        *sh.notice.lock().unwrap() = Some(format!("{}失败:名称「{}」含有不支持的字符", a.verb(), a.target()));
+        set_notice(sh, format!("{}失败:名称「{}」含有不支持的字符", a.verb(), a.target()));
         sh.bump();
         return;
     }
@@ -2865,7 +2921,7 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
     // 容器的启动/停止/重启/删除成功时,按钮上的动画和列表变化已经说明了结果,不再弹提示;失败仍提示
     let quiet_ok = matches!(a, Action::Start(_) | Action::Stop(_) | Action::Restart(_) | Action::Remove(_)) && msg.starts_with('已');
     if !quiet_ok {
-        *sh.notice.lock().unwrap() = Some(msg);
+        set_notice(sh, msg);
     }
     sh.bump();
     if matches!(a, Action::Logout(_)) {

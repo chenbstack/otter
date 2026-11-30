@@ -334,7 +334,12 @@ impl Home {
             this.logs_verbose = !this.logs_verbose;
             cx.notify();
         }));
-        let actions = div().id("logs-actions").flex().flex_row().gap(px(8.0)).child(toggle).child(clear);
+        // 文件日志:在访达里选中它(含每条 ssh 命令的记录,排查问题先看它)
+        let file = button("logs-file", IconName::FolderOpen, "日志文件").on_click(|_, _, _| {
+            let p = crate::logs::file_path();
+            let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+        });
+        let actions = div().id("logs-actions").flex().flex_row().gap(px(8.0)).child(file).child(toggle).child(clear);
         let body = if entries.is_empty() {
             empty_state(IconName::ScrollText, "暂无日志", "连接、认证、主机密钥等事件会记录在这里,保留 30 天").into_any_element()
         } else {

@@ -40,6 +40,8 @@ pub(super) struct BackupDlg {
     pub store: Option<i64>,
     /// 「备份到」下拉是否展开
     pub store_open: bool,
+    /// 服务器上记的目的地是否已经取过(只取一次;用户自己改过就不再覆盖)
+    pub dest_done: bool,
     /// 正在把存储配到服务器上(装 helper、写凭据),完成后做 `ens_then`
     pub ens: Option<crate::backupstore_ui::Ensure>,
     /// None = 做一次新备份;Some(文件) = 只上传这份
@@ -48,7 +50,7 @@ pub(super) struct BackupDlg {
 
 impl BackupDlg {
     pub fn new(db: String) -> Self {
-        Self { db, data: None, last: Instant::now(), starting: false, launched: None, err: None, restore_ask: None, rs_pre: false, del_ask: None, restoring: false, watch: Instant::now(), want: false, deleting: None, rs_file: None, dl: None, up: None, store: None, store_open: false, ens: None, ens_then: None }
+        Self { db, data: None, last: Instant::now(), starting: false, launched: None, err: None, restore_ask: None, rs_pre: false, del_ask: None, restoring: false, watch: Instant::now(), want: false, deleting: None, rs_file: None, dl: None, up: None, store: None, store_open: false, dest_done: false, ens: None, ens_then: None }
     }
 
     /// 备份/恢复确实在进行(不含刚发起后的观察窗口):此时不能再发起新的
@@ -97,6 +99,29 @@ impl Home {
         cx.notify();
     }
 
+    /// 数据库备份页的用户操作写日志:容器、库、动作、文件
+    fn bk_log(&self, what: &str, detail: impl AsRef<str>) {
+        let (db, ctr) = (self.dock.dbm.bk.as_ref().map(|b| b.db.clone()).unwrap_or_default(), self.dbm_inst().map(|i| i.container.name).unwrap_or_default());
+        crate::logs::push(crate::logs::Level::Info, "数据库", format!("用户操作:{what} 容器={ctr} 库={db} {}", detail.as_ref()));
+    }
+
+    /// 把当前选的备份目的地记到服务器上,下次打开自动选中
+    fn dbm_bk_remember_dest(&mut self) {
+        let Some(inst) = self.dbm_inst() else { return };
+        let Some(b) = self.dock.dbm.bk.as_ref() else { return };
+        if self.demo {
+            return;
+        }
+        self.bk_log("记住备份目的地", format!("{:?}", b.store));
+        if let Ok(s) = dbinst::backup_dest_script(&inst.container.name, &b.db, b.store) {
+            let tag = format!("dbm:bkdest:{}", inst.container.name);
+            if let Some(d) = self.dbm_docker() {
+                d.host_run(&tag, s, 30);
+                self.dock.dbm.inflight.push(tag);
+            }
+        }
+    }
+
     fn dbm_bk_close(&mut self, cx: &mut Context<Self>) {
         self.dock.dbm.bk = None;
         cx.notify();
@@ -116,7 +141,8 @@ impl Home {
         match dbinst::backup_list_script(&inst.container.name) {
             Ok(s) => {
                 if let Some(d) = self.dbm_docker() {
-                    d.shell_run(&tag, &s);
+                    // 和备份、恢复同一个身份(能 sudo 就用 root):登录用户可能进不了 /opt/otter/databases,列表会指到别的目录
+                    d.host_run(&tag, s, 30);
                     self.dock.dbm.inflight.push(tag);
                 }
                 if let Some(b) = self.dock.dbm.bk.as_mut() {
@@ -139,6 +165,15 @@ impl Home {
         match tag.split(':').nth(1) {
             Some("bkls") => {
                 b.data = Some(r.map(|o| dbinst::parse_backups(&o, &b.db)));
+                // 服务器上记着上次选的备份目的地:第一次读到列表时套用(存储已经不在本机就当没记)
+                if !b.dest_done {
+                    if let Some(Ok(d)) = &b.data {
+                        b.dest_done = true;
+                        if let Some(v) = &d.dest {
+                            b.store = v.parse::<i64>().ok().filter(|id| self.bstores.iter().any(|r| r.id == *id));
+                        }
+                    }
+                }
                 if let (Some(before), Some(Ok(d))) = (b.launched, &b.data) {
                     // 列表里出现了这次备份(进行中或已完成/失败),或等太久了,占位行才撤掉
                     if d.running.len() + d.files.len() + d.failed.len() > before || Instant::now() >= b.watch {
@@ -179,6 +214,7 @@ impl Home {
                         b.watch = Instant::now() + Duration::from_secs(10);
                     }
                     Err(e) => {
+                        crate::logs::push(crate::logs::Level::Error, "数据库", format!("{}失败:{e}", if backup { "备份" } else { "恢复" }));
                         b.restoring = false;
                         b.rs_file = None;
                         b.launched = None;
@@ -226,6 +262,11 @@ impl Home {
                     Err(e) => b.err = Some(e),
                 }
             }
+            Some("bkdest") => {
+                if let Err(e) = r {
+                    crate::logs::push(crate::logs::Level::Warn, "数据库", format!("记住备份目的地失败:{e}"));
+                }
+            }
             Some("bkdl") => {
                 b.dl = None;
                 match r {
@@ -238,10 +279,13 @@ impl Home {
         if refresh {
             // 立刻再读一次列表,让「进行中」马上出现
             b.want = true;
+            // 保持几秒的刷新,否则没有别的事在做时界面不重绘,要等下一次鼠标移动才看到新列表
+            b.watch = b.watch.max(Instant::now() + Duration::from_secs(3));
         }
     }
 
     fn dbm_bk_start(&mut self, cx: &mut Context<Self>) {
+        self.bk_log("立即备份", String::new());
         let Some(inst) = self.dbm_inst() else { return };
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         if b.active() {
@@ -293,6 +337,7 @@ impl Home {
 
     /// 补传/重试上传一份已有备份
     fn dbm_bk_upload(&mut self, file: String, cx: &mut Context<Self>) {
+        self.bk_log("补传备份到存储", file.clone());
         let Some(b) = self.dock.dbm.bk.as_ref() else { return };
         if b.active() {
             return;
@@ -356,6 +401,7 @@ impl Home {
 
     /// 中止服务器上进行中的备份(`part` 是 `.part` 文件名)
     fn dbm_bk_cancel(&mut self, part: String, cx: &mut Context<Self>) {
+        self.bk_log("中止备份", part.clone());
         let Some(inst) = self.dbm_inst() else { return };
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.err = None;
@@ -379,6 +425,7 @@ impl Home {
     }
 
     fn dbm_bk_restore(&mut self, file: String, cx: &mut Context<Self>) {
+        self.bk_log("恢复", format!("{file}(先备份当前数据={})", self.dock.dbm.bk.as_ref().is_some_and(|b| b.rs_pre)));
         let Some(inst) = self.dbm_inst() else { return };
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.restore_ask = None;
@@ -406,6 +453,7 @@ impl Home {
 
     /// 把旧位置的备份迁到 /opt/otter/databases/backups/(用户点了才做)
     fn dbm_bk_migrate(&mut self, cx: &mut Context<Self>) {
+        self.bk_log("迁移旧位置备份", String::new());
         let Some(inst) = self.dbm_inst() else { return };
         if self.demo {
             self.dock.notice = Some(("演示数据,不会真的迁移".into(), Instant::now()));
@@ -433,6 +481,7 @@ impl Home {
     }
 
     fn dbm_bk_delete(&mut self, file: String, cx: &mut Context<Self>) {
+        self.bk_log("删除备份", file.clone());
         let Some(inst) = self.dbm_inst() else { return };
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.del_ask = None;
@@ -449,7 +498,7 @@ impl Home {
                 b.deleting = Some(file.clone());
                 let tag = format!("dbm:bkdel:{}", inst.container.name);
                 if let Some(d) = self.dbm_docker() {
-                    d.shell_run(&tag, &s);
+                    d.host_run(&tag, s, 60);
                     self.dock.dbm.inflight.push(tag);
                 }
             }
@@ -460,6 +509,7 @@ impl Home {
 
     /// 下载:先让用户选保存位置,再从服务器读回来
     fn dbm_bk_download(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.bk_log("下载备份到本地", file.clone());
         let Some(inst) = self.dbm_inst() else { return };
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.err = None;
@@ -498,6 +548,7 @@ impl Home {
 
     /// 上传备份文件:选本地文件 → 看文件头是不是这个库能恢复的格式 → 流式传到服务器备份目录,命名成 `<库>_<时间>.<扩展名>` 出现在列表里
     fn dbm_bk_pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bk_log("上传备份文件(选择文件)", String::new());
         let Some(inst) = self.dbm_inst() else { return };
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.err = None;
@@ -628,7 +679,9 @@ impl Home {
                         if let Some(b) = h.dock.dbm.bk.as_mut() {
                             b.store = i.checked_sub(1).and_then(|k| ids.get(k).copied());
                             b.store_open = false;
+                            b.dest_done = true;
                         }
+                        h.dbm_bk_remember_dest();
                         cx.notify();
                     })
                 },

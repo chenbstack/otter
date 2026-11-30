@@ -919,6 +919,8 @@ pub struct Backups {
     pub failed: Vec<(String, String)>,
     /// 这个库的恢复状态:`running` / `ok` / `fail <原因>`
     pub restore: Option<String>,
+    /// 服务器上记住的备份目的地(`.dest-<库>`):`none` 只留在服务器,或备份存储编号
+    pub dest: Option<String>,
 }
 
 impl DbKind {
@@ -960,7 +962,7 @@ impl DbKind {
     /// 脚本开头:算出备份目录 `$D`(登录用户主目录下),必要时建好,磁盘够用
     pub(crate) fn backup_prelude(ctr: &str) -> String {
         format!(
-            r#"command -v docker >/dev/null 2>&1 || {{ echo "找不到 docker" >&2; exit 1; }}; U="${{SUDO_USER:-$(id -un)}}"; H=$(getent passwd "$U" | cut -d: -f6); [ -n "$H" ] || H="$HOME"; LG="$H/otter-backups/{ctr}"; D="{bk}/{ctr}"; mkdir -p "$D" 2>/dev/null && [ -w "$D" ] || D="$LG"; mkdir -p "$D" || exit 1; chmod 700 "$D"; chown "$U" "$D" 2>/dev/null; [ "$D" = "$LG" ] && chown "$U" "$H/otter-backups" 2>/dev/null; umask 077; "#,
+            r#"command -v docker >/dev/null 2>&1 || {{ echo "找不到 docker" >&2; exit 1; }}; U="${{SUDO_USER:-$(id -un)}}"; D="{bk}/{ctr}"; mkdir -p "$D" 2>/dev/null && [ -w "$D" ] || {{ echo "当前账号不能写 $D,请用 root 登录,或在节点里保存可 sudo 的密码" >&2; exit 1; }}; chmod 700 "$D"; chown "$U" "$D" 2>/dev/null; umask 077; "#,
             bk = format!("{}/backups", crate::srvdata::DB)
         )
     }
@@ -1016,7 +1018,7 @@ impl DbKind {
             (String::new(), String::new())
         };
         Ok(format!(
-            r#"{}{space}{}F={file_q}; [ -f "$D/$F" ] || {{ echo "备份文件不存在" >&2; exit 1; }}; ST="$D/.restore-{db}"; case "$F" in *.sql.gz) gzip -t "$D/$F" || {{ echo "备份文件已损坏(gzip 校验失败)" >&2; exit 1; }};; esac; if [ -f "$ST" ] && [ "$(head -n1 "$ST")" = running ]; then echo "这个库正在恢复中" >&2; exit 1; fi; st() {{ printf '%s\n' "$1" >"$ST"; chown "$U" "$ST" 2>/dev/null; }}; st running; ( trap '' HUP; cd "$D" || exit 1; {dump}F="$D/$F"; if {feed}; then st ok; else m=$(tail -n1 "$ST.err" 2>/dev/null | tr '\t' ' '); st "fail ${{m:-恢复失败}}"; fi; rm -f "$ST.err" ) </dev/null >/dev/null 2>&1 & echo started
+            r#"{}{space}{}F={file_q}; [ -f "$D/$F" ] || {{ echo "备份文件不存在:$D/$F(当前用户 $(id -un);目录里:$(ls -1A "$D" 2>&1 | head -8 | tr '\n' ' '))" >&2; exit 1; }}; ST="$D/.restore-{db}"; case "$F" in *.sql.gz) gzip -t "$D/$F" || {{ echo "备份文件已损坏(gzip 校验失败)" >&2; exit 1; }};; esac; if [ -f "$ST" ] && [ "$(head -n1 "$ST")" = running ]; then echo "这个库正在恢复中" >&2; exit 1; fi; st() {{ printf '%s\n' "$1" >"$ST"; chown "$U" "$ST" 2>/dev/null; }}; st running; ( trap '' HUP; cd "$D" || exit 1; {dump}F="$D/$F"; if {feed}; then st ok; else m=$(tail -n1 "$ST.err" 2>/dev/null | tr '\t' ' '); st "fail ${{m:-恢复失败}}"; fi; rm -f "$ST.err" ) </dev/null >/dev/null 2>&1 & echo started
 "#,
             Self::backup_prelude(ctr),
             self.dump_fn(ctr, db),
@@ -1179,10 +1181,19 @@ pub fn backup_list_script(ctr: &str) -> Result<String, String> {
         return Err("容器名里有不支持的字符".into());
     }
     Ok(format!(
-        r#"LG="$HOME/otter-backups/{ctr}"; D="{bk}/{ctr}"; if [ ! -d "$D" ]; then p="$D"; while [ ! -d "$p" ]; do p=$(dirname "$p"); done; [ -w "$p" ] || D="$LG"; fi; printf 'H\t%s\n' "$D"; if [ "$D" != "$LG" ] && [ -d "$LG" ]; then n=$(ls -1p "$LG" 2>/dev/null | grep -v '/$' | grep -vE '\.(part|err|rc|fail)$' | wc -l); [ "$n" -gt 0 ] && printf 'L\t%s\t%s\n' "$n" "$(du -sk "$LG" | cut -f1)"; fi; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
+        r#"D="{bk}/{ctr}"; printf 'H\t%s\n' "$D"; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .dest-*; do [ -f "$f" ] && printf 'D\t%s\t%s\n' "${{f#.dest-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
 "#,
         bk = format!("{}/backups", crate::srvdata::DB)
     ))
+}
+
+/// 记住这个库的备份目的地到服务器:`<备份目录>/.dest-<库>` 一行,`none` 或备份存储编号
+pub fn backup_dest_script(ctr: &str, db: &str, store: Option<i64>) -> Result<String, String> {
+    if !valid_container(ctr) || !valid_ident(db) {
+        return Err("容器名或库名里有不支持的字符".into());
+    }
+    let v = store.map(|i| i.to_string()).unwrap_or_else(|| "none".into());
+    Ok(format!("D=\"{bk}/{ctr}\"; mkdir -p \"$D\" && printf '%s\\n' {v} > \"$D/.dest-{db}\"\n", bk = format!("{}/backups", crate::srvdata::DB)))
 }
 
 /// 把旧位置 `~/otter-backups/<容器名>/` 的备份迁到 `/opt/otter/databases/backups/<容器名>/`(同盘瞬间完成,跨盘 mv 会复制再删);已存在同名文件的跳过。输出 `migrated <个数>`
@@ -1218,7 +1229,7 @@ pub fn backup_delete_script(ctr: &str, file: &str) -> Result<String, String> {
     if !valid_container(ctr) || !valid_backup_file(file) || file.ends_with(".part") {
         return Err("文件名里有不支持的字符".into());
     }
-    Ok(format!("D=\"{bk}/{ctr}\"; [ -d \"$D\" ] || D=\"$HOME/otter-backups/{ctr}\"; rm -f \"$D/\"{} \"$D/.upload-\"{}\n", sq(file), sq(file), bk = format!("{}/backups", crate::srvdata::DB)))
+    Ok(format!("D=\"{bk}/{ctr}\"; rm -f \"$D/\"{} \"$D/.upload-\"{}\n", sq(file), sq(file), bk = format!("{}/backups", crate::srvdata::DB)))
 }
 
 /// 上传前看一眼文件开头:是不是这个数据库能恢复的备份。返回「要不要先压缩」。
@@ -1277,6 +1288,7 @@ pub fn parse_backups(out: &str, db: &str) -> Backups {
             ["P", name, size] if mine(name) && owner(name).is_some_and(|(d, _, _)| d == db) => b.running.push((name.to_string(), size.parse().unwrap_or(0))),
             ["E", name, msg] if mine(name) && owner(name).is_some_and(|(d, _, _)| d == db) => b.failed.push((name.to_string(), msg.to_string())),
             ["R", d, state] if *d == db => b.restore = Some(state.to_string()),
+            ["D", d, v] if *d == db => b.dest = Some(v.trim().to_string()),
             ["U", name, state] if mine(name) => {
                 if let Some(u) = crate::backupstore::parse_upload(state) {
                     ups.push((name.to_string(), u));
@@ -1591,6 +1603,24 @@ mod tests {
         assert_eq!(publ, ["db.example.com"]);
         // 节点地址是本机回环(如 OrbStack 的 127.0.0.1)不算
         assert!(classify_addrs("", "127.0.0.1").1.is_empty());
+    }
+
+    #[test]
+    fn backup_dest_is_remembered() {
+        let d = std::env::temp_dir().join(format!("otter-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let bk = format!("{}/backups", crate::srvdata::DB);
+        for (store, want) in [(Some(7), "7"), (None, "none")] {
+            let sc = backup_dest_script("my-db", "shop", store).unwrap().replace(&bk, d.to_str().unwrap());
+            assert!(std::process::Command::new("sh").arg("-c").arg(&sc).status().unwrap().success());
+            let ls = backup_list_script("my-db").unwrap().replace(&bk, d.to_str().unwrap());
+            let out = std::process::Command::new("sh").arg("-c").arg(&ls).output().unwrap();
+            let b = parse_backups(&String::from_utf8_lossy(&out.stdout), "shop");
+            assert_eq!(b.dest.as_deref(), Some(want));
+            assert_eq!(parse_backups(&String::from_utf8_lossy(&out.stdout), "other").dest, None);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(backup_dest_script("c;x", "shop", None).is_err());
     }
 
     #[test]

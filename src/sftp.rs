@@ -71,6 +71,22 @@ pub struct Transfer {
     pub state: TransferState,
 }
 
+impl Cmd {
+    /// 给日志用的一句话(不含文件内容)
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Cmd::List(p) => format!("列目录 {p}"),
+            Cmd::Mkdir(p) => format!("新建文件夹 {p}"),
+            Cmd::Remove { path, .. } => format!("删除 {path}"),
+            Cmd::Rename { from, to } => format!("重命名 {from} → {to}"),
+            Cmd::Upload { locals, remote_dir } => format!("上传 {} 项到 {remote_dir}", locals.len()),
+            Cmd::Download { remote, local_dir, .. } => format!("下载 {remote} → {}", local_dir.display()),
+            Cmd::ReadText(p) => format!("读文本 {p}"),
+            Cmd::WriteText { path, data, .. } => format!("写文本 {path} ({} 字节)", data.len()),
+        }
+    }
+}
+
 pub(crate) enum Cmd {
     List(String),
     Mkdir(String),
@@ -471,6 +487,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
 }
 
 pub(crate) fn notice(sh: &Shared, msg: String) {
+    logs::push(logs::Level::Info, "文件", msg.clone());
     if let Ok(mut n) = sh.notice.lock() {
         *n = Some(msg);
     }
@@ -478,6 +495,13 @@ pub(crate) fn notice(sh: &Shared, msg: String) {
 
 /// 写入编辑结果并把等待数减一
 pub(crate) fn set_edit(sh: &Shared, msg: EditMsg) {
+    match &msg {
+        EditMsg::Loaded { path, stamp, .. } => logs::push(logs::Level::Info, "文件", format!("已读取 {path} ({} 字节)", stamp.size)),
+        EditMsg::LoadFailed { path, err } => logs::push(logs::Level::Warn, "文件", format!("读取 {path} 失败:{err}")),
+        EditMsg::Saved { path, sudo, .. } => logs::push(logs::Level::Info, "文件", format!("已保存 {path}{}", if *sudo { "(sudo)" } else { "" })),
+        EditMsg::Conflict { path } => logs::push(logs::Level::Warn, "文件", format!("保存 {path} 冲突:服务器上的文件已被改动")),
+        EditMsg::SaveFailed { path, err } => logs::push(logs::Level::Warn, "文件", format!("保存 {path} 失败:{err}")),
+    }
     let _ = sh.edit_wait.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
     if let Ok(mut e) = sh.edit.lock() {
         *e = Some(msg);
@@ -505,6 +529,9 @@ pub(crate) fn parent_of(path: &str) -> String {
 }
 
 async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared, root: &Elevate) {
+    if !matches!(cmd, Cmd::List(_)) {
+        logs::push(logs::Level::Info, "SFTP", cmd.describe());
+    }
     match cmd {
         Cmd::List(path) => relist(sftp, sh, &path).await,
         Cmd::Mkdir(path) => {

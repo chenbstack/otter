@@ -296,6 +296,7 @@ impl Home {
                     update_ui::restore(&s);
                     logs::restore(&s);
                     logs::start_writer();
+                    logs::start_file();
                     store = Some(s);
                     g
                 }

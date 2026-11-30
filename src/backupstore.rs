@@ -280,7 +280,7 @@ pub fn upload_one_script(r: &Remote, ctr: &str, file: &str) -> Result<String, St
         return Err("容器名或文件名里有不支持的字符".into());
     }
     Ok(format!(
-        r#"U="${{SUDO_USER:-$(id -un)}}"; D="{bk}/{ctr}"; [ -d "$D" ] || D="$(getent passwd "$U" | cut -d: -f6)/otter-backups/{ctr}"; [ -f "$D/"{f} ] || {{ echo "备份文件不存在" >&2; exit 1; }}; {upfn}( trap '' HUP; up_to {f} ) </dev/null >/dev/null 2>&1 & echo started
+        r#"U="${{SUDO_USER:-$(id -un)}}"; D="{bk}/{ctr}"; [ -f "$D/"{f} ] || {{ echo "备份文件不存在" >&2; exit 1; }}; {upfn}( trap '' HUP; up_to {f} ) </dev/null >/dev/null 2>&1 & echo started
 "#,
         bk = format!("{}/backups", srvdata::DB),
         f = quote(file),
