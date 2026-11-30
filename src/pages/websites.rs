@@ -25,7 +25,7 @@ const DLG_W_ISSUE: f32 = 580.0;
 const DLG_W_LOG: f32 = 760.0;
 const DLG_W_MIGRATE: f32 = 820.0;
 const COL_MIG_KIND: f32 = 90.0;
-const COL_MIG_CERT: f32 = 80.0;
+const COL_MIG_CERT: f32 = 130.0;
 const MIG_STATE_H: f32 = 160.0;
 const MIG_LOG_H: f32 = 200.0;
 const LOG_H: f32 = 360.0;
@@ -560,6 +560,10 @@ impl Home {
 
     fn web_helper_fail(&mut self, msg: String, cx: &mut Context<Self>) {
         self.web_mut().busy = None;
+        if self.web_ui().mig_open && !self.web_ui().mig_started && self.web_ui().mig.is_none() {
+            self.web_mut().mig_err = Some(msg);
+            return cx.notify();
+        }
         if self.web_ui().dlg.is_some() {
             self.web_mut().err = Some(msg);
         } else {
@@ -1102,7 +1106,8 @@ impl Home {
                 crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:扫描 1Panel 的 OpenResty(只读) 容器={container}"));
                 let w = self.web_mut();
                 (w.mig_c, w.mig_open, w.mig, w.mig_why, w.mig_err, w.mig_started) = (container, true, None, None, None, false);
-                self.web_run("读取 1Panel 配置", script, OpTag::MigScan, cx);
+                // 先确认 otter-helper 装好:账号和证书元数据由它在服务器上读 1Panel 的库
+                self.web_with_helper(Then::Run { label: "读取 1Panel 配置", script, tag: OpTag::MigScan }, cx);
             }
             Err(e) => self.web_notice(e, cx),
         }
@@ -1111,7 +1116,13 @@ impl Home {
     /// 扫描结果出来:能迁就列出要做的事让用户确认,不能迁就说清楚原因
     fn web_migrate_review(&mut self, out: &str, cx: &mut Context<Self>) {
         let container = std::mem::take(&mut self.web_mut().mig_c);
-        let sc = web::migrate::parse_scan(&container, out);
+        let mut sc = web::migrate::parse_scan(&container, out);
+        if let Some(st) = self.web_state() {
+            (sc.known_acme, sc.known_dns) = (st.acme.clone(), st.dns.clone());
+        }
+        if let Some(e) = &sc.p1_err {
+            crate::logs::push(crate::logs::Level::Warn, "网站", format!("1Panel 迁入:读不到账号数据,证书按上传证书迁入:{e}"));
+        }
         match web::migrate::plan(&sc) {
             Err(why) => {
                 crate::logs::push(crate::logs::Level::Warn, "网站", format!("1Panel 迁入预检不通过:{}", why.join(";")));
@@ -1120,6 +1131,11 @@ impl Home {
             }
             Ok(p) => {
                 for ps in &p.sites {
+                    match &ps.renew {
+                        web::migrate::CertPlan::Acme(a) => crate::logs::push(crate::logs::Level::Info, "网站", format!("1Panel 迁入 {} 的证书按 ACME 证书迁入:{} {} 验证 {}", ps.spec.name, a.ca, a.method, if a.auto { "自动续期" } else { "手动续期" })),
+                        web::migrate::CertPlan::Upload { why } => crate::logs::push(crate::logs::Level::Info, "网站", format!("1Panel 迁入 {} 的证书按上传证书迁入:{why}", ps.spec.name)),
+                        web::migrate::CertPlan::None => {}
+                    }
                     if !ps.notes.is_empty() {
                         crate::logs::push(crate::logs::Level::Info, "网站", format!("1Panel 迁入 {} 没有迁入的配置:{}", ps.spec.name, ps.notes.join(";")));
                     }
@@ -1243,7 +1259,7 @@ impl Home {
         } else if let Some(p) = &w.mig {
             // ---- 确认方案 ----
             sub = format!("{} · {} 个站点,预检通过", p.container, p.sites.len());
-            let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_MIG_KIND))).child(head("证书").w(px(COL_MIG_CERT))).child(head("不迁移的配置").flex_1().min_w_0());
+            let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_MIG_KIND))).child(head("证书 / 续期").w(px(COL_MIG_CERT))).child(head("不迁移的配置").flex_1().min_w_0());
             let rows: Vec<_> = p
                 .sites
                 .iter()
@@ -1255,7 +1271,7 @@ impl Home {
                     row(("wmig-row", i))
                         .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
                         .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
-                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(if s.cert.is_some() { c::online() } else { c::ghost() }).child(if s.cert.is_some() { "复制" } else { "无" }))
+                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => c::online(), web::migrate::CertPlan::Acme(_) => c::secondary(), web::migrate::CertPlan::Upload { .. } => c::warn(), web::migrate::CertPlan::None => c::ghost() }).child(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => "自动续期", web::migrate::CertPlan::Acme(_) => "ACME · 手动续期", web::migrate::CertPlan::Upload { .. } => "上传证书 · 不续期", web::migrate::CertPlan::None => "无" }))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if s.notes.is_empty() { c::ghost() } else { c::warn() }).child(SharedString::from(skipped)))
                 })
                 .collect();
@@ -1283,8 +1299,18 @@ impl Home {
                 .child(step(IconName::ShieldCheck, c::online(), "3 校验 / 回滚", "逐站点复测;任何一步失败,自动停掉新的并恢复旧容器".into()));
             let note = |text: String| div().flex().flex_row().items_start().gap(px(8.0)).child(div().pt(px(2.0)).child(icon(IconName::Info, 12.0, c::muted()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text)));
             let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note("不迁移:WAF 规则、访问统计、面板里的站点备注。静态资源缓存、代理超时、客户端超时会按 Otter 的写法迁入".into()));
-            if p.sites.iter().any(|s| s.cert.is_some()) {
-                notes = notes.child(note("证书按上传证书迁入,不会自动续期;Let's Encrypt / ZeroSSL 签发的,迁入后到「证书」页用 Otter 重新申请即可自动续期".into()));
+            let n_acme = p.sites.iter().filter(|s| matches!(s.renew, web::migrate::CertPlan::Acme(_))).count();
+            if n_acme > 0 {
+                let accts: Vec<String> = p.sites.iter().filter_map(|s| match &s.renew { web::migrate::CertPlan::Acme(a) => a.dns.as_ref().map(|d| d.name.clone()), _ => None }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+                let dns_text = if accts.is_empty() { String::new() } else { format!(",DNS 账号「{}」的密钥由服务器直接从 1Panel 的库读取,不经过本机", accts.join("」「")) };
+                notes = notes.child(note(format!("{n_acme} 张证书按 ACME 证书迁入:ACME 账号用同一邮箱在 Otter 重新注册{dns_text},到期前由服务器上的定时任务自动续期")));
+            }
+            for (i, s) in p.sites.iter().enumerate() {
+                if let web::migrate::CertPlan::Upload { why } = &s.renew {
+                    if i < 6 {
+                        notes = notes.child(note(format!("{} 的证书按上传证书迁入,不会自动续期:{why}", s.spec.listeners.iter().flat_map(|l| l.domains.iter()).next().cloned().unwrap_or_else(|| s.spec.name.clone()))));
+                    }
+                }
             }
             body = self.web_body().child(table_flow(header, rows)).child(steps).child(notes);
             let busy = w.busy.is_some();

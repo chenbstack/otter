@@ -28,9 +28,12 @@ for p in $(echo "$T" | sed -n 's/^[[:space:]]*ssl_certificate[[:space:]][[:space
   c=$(docker exec "$C" cat "$p" 2>/dev/null)
   [ -n "$c" ] && {{ echo "$c" | openssl x509 -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || echo "$c" | openssl x509 -noout -enddate -issuer -subject 2>/dev/null || true; }}
 done
+echo '@@P1'
+H={h}; if [ -x $H ]; then $H panel1 scan 2>&1 | head -c 400000; else echo 'ERR 服务器上没有 otter-helper'; fi
 echo OK
 "#,
-        c = quote(container)
+        c = quote(container),
+        h = srvdata::HELPER
     ))
 }
 
@@ -58,8 +61,96 @@ impl MigSite {
     }
 }
 
+/// 1Panel 的证书记录(`website_ssls`)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct P1Ssl {
+    pub primary: String,
+    pub domains: Vec<String>,
+    /// http | dnsAccount | dnsManual | manual | selfSigned
+    pub provider: String,
+    pub acme_id: i64,
+    pub dns_id: i64,
+    pub auto_renew: bool,
+    pub expire: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct P1Acme {
+    pub id: i64,
+    pub email: String,
+    /// letsencrypt | zerossl | buypass | google | freessl | custom
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct P1Dns {
+    pub id: i64,
+    pub name: String,
+    /// 1Panel 的类型名:CloudFlare、AliYun、TencentCloud……
+    pub kind: String,
+    /// 账号字段齐全、Otter 支持这家服务商
+    pub ok: bool,
+    pub why: String,
+}
+
+/// `otter-helper panel1 scan` 读到的账号数据(不含密钥)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct P1Data {
+    pub acme: Vec<P1Acme>,
+    pub dns: Vec<P1Dns>,
+    pub ssls: Vec<P1Ssl>,
+}
+
+/// 1Panel 的 DNS 类型 → Otter 的服务商 id;Otter 不支持的返回 None
+pub fn p1_provider(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "CloudFlare" => "cloudflare",
+        "AliYun" => "aliyun",
+        "DnsPod" => "dnspod",
+        "TencentCloud" => "tencent",
+        "HuaweiCloud" => "huawei",
+        "Volcengine" => "volcengine",
+        "BaiduCloud" => "baidu",
+        "Godaddy" => "godaddy",
+        "NameCom" => "namecom",
+        "NameSilo" => "namesilo",
+        _ => return None,
+    })
+}
+
+fn parse_p1(text: &str) -> Result<P1Data, String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && *l != "OK").ok_or("没有输出")?;
+    if !line.starts_with('{') {
+        return Err(line.trim_start_matches("ERR").trim().chars().take(160).collect());
+    }
+    let v: Value = serde_json::from_str(line).map_err(|e| format!("输出不是 JSON:{e}"))?;
+    let arr = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+    let split = |s: &str| -> Vec<String> { s.split(',').map(|d| d.trim().to_lowercase()).filter(|d| !d.is_empty()).collect() };
+    Ok(P1Data {
+        acme: arr("acme").iter().map(|a| P1Acme { id: a["id"].as_i64().unwrap_or(0), email: a["email"].as_str().unwrap_or("").trim().to_string(), kind: a["type"].as_str().unwrap_or("").to_string() }).collect(),
+        dns: arr("dns").iter().map(|a| P1Dns { id: a["id"].as_i64().unwrap_or(0), name: a["name"].as_str().unwrap_or("").to_string(), kind: a["type"].as_str().unwrap_or("").to_string(), ok: a["ok"].as_bool().unwrap_or(false) && p1_provider(a["type"].as_str().unwrap_or("")).is_some(), why: a["why"].as_str().unwrap_or("").to_string() }).collect(),
+        ssls: arr("ssls")
+            .iter()
+            .map(|a| {
+                let primary = a["primary"].as_str().unwrap_or("").trim().to_lowercase();
+                let mut domains = vec![primary.clone()];
+                domains.extend(split(a["domains"].as_str().unwrap_or("")));
+                let mut seen = std::collections::BTreeSet::new();
+                domains.retain(|d| !d.is_empty() && seen.insert(d.clone()));
+                P1Ssl { primary, domains, provider: a["provider"].as_str().unwrap_or("").to_string(), acme_id: a["acme_id"].as_i64().unwrap_or(0), dns_id: a["dns_id"].as_i64().unwrap_or(0), auto_renew: a["auto_renew"].as_bool().unwrap_or(false), expire: a["expire"].as_str().unwrap_or("").to_string() }
+            })
+            .collect(),
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MigScan {
+    /// 1Panel 的账号和证书记录;读不到时 None,原因在 `p1_err`
+    pub p1: Option<P1Data>,
+    pub p1_err: Option<String>,
+    /// 这台服务器上 Otter 已有的账号(新账号不和它们重名)
+    pub known_acme: Vec<AcmeAcct>,
+    pub known_dns: Vec<DnsAcct>,
     pub container: String,
     pub image: String,
     pub running: bool,
@@ -498,6 +589,13 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
 /// 解析 `scan_script` 的输出
 pub fn parse_scan(container: &str, out: &str) -> MigScan {
     let mut sc = MigScan { container: container.to_string(), ..Default::default() };
+    let (out, p1) = out.split_once("@@P1\n").unwrap_or((out, ""));
+    if !p1.is_empty() {
+        match parse_p1(p1) {
+            Ok(d) => sc.p1 = Some(d),
+            Err(e) => sc.p1_err = Some(e),
+        }
+    }
     let (head, rest) = out.split_once("@@CONF\n").unwrap_or((out, ""));
     for l in head.lines() {
         if let Some(r) = l.strip_prefix("@@RUN ") {
@@ -575,9 +673,52 @@ pub struct PlanSite {
     pub spec: SiteSpec,
     /// 宿主机上的证书和私钥
     pub cert: Option<(String, String)>,
+    /// 证书迁入后怎么管:没有证书、按上传证书、按 ACME 证书(自带账号和续期)
+    pub renew: CertPlan,
     /// 宿主机上的静态站点目录
     pub root: Option<String>,
     pub notes: Vec<String>,
+}
+
+/// 一个证书迁入后的归宿
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum CertPlan {
+    #[default]
+    None,
+    /// 按上传证书迁入,不会自动续期;`why` 是没能迁成 ACME 证书的原因
+    Upload { why: String },
+    Acme(AcmeCert),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcmeCert {
+    pub ca: String,
+    pub email: String,
+    /// http | dns
+    pub method: String,
+    pub main: String,
+    pub domains: Vec<String>,
+    /// 1Panel 里勾了自动续期
+    pub auto: bool,
+    /// DNS 验证用的账号
+    pub dns: Option<DnsUse>,
+}
+
+impl AcmeCert {
+    pub fn acct_id(&self) -> String {
+        acme_acct_id(&self.ca, &self.email)
+    }
+}
+
+/// 要迁的 DNS 账号:1Panel 里的 id → Otter 的账号 id
+#[derive(Clone, Debug, PartialEq)]
+pub struct DnsUse {
+    pub p1_id: i64,
+    pub id: String,
+    pub name: String,
+    pub provider: &'static str,
+    /// Otter 里已有同 id 的账号,不覆盖它的密钥
+    pub exists: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -586,6 +727,62 @@ pub struct MigPlan {
     pub restart: String,
     pub sites: Vec<PlanSite>,
     pub warnings: Vec<String>,
+    /// 要新注册的 ACME 账号(已有的不在里面)
+    pub new_acme: Vec<AcmeAcct>,
+    /// 现有的账号索引 + 新增,迁入时整体写回
+    pub acme_index: Vec<AcmeAcct>,
+    pub dns_index: Vec<DnsAcct>,
+}
+
+fn ca_label(ca: &str) -> &'static str {
+    if ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" }
+}
+
+/// 在 1Panel 的证书记录里找和这张证书域名一致的那条(有多条取到期最晚的)
+fn match_ssl<'a>(p1: &'a P1Data, domains: &[String]) -> Option<&'a P1Ssl> {
+    let want: std::collections::BTreeSet<String> = domains.iter().map(|d| d.to_lowercase()).collect();
+    p1.ssls.iter().filter(|x| !want.is_empty() && x.domains.iter().cloned().collect::<std::collections::BTreeSet<_>>() == want).max_by(|a, b| a.expire.cmp(&b.expire))
+}
+
+/// 这张证书能不能迁成 ACME 证书:账号、验证方式、DNS 服务商都支持才行,否则说明原因后按上传证书迁
+fn cert_plan(sc: &MigScan, cert_domains: &[String]) -> CertPlan {
+    let up = |why: &str| CertPlan::Upload { why: why.to_string() };
+    let Some(p1) = &sc.p1 else { return up(&format!("没读到 1Panel 的账号数据{}", sc.p1_err.as_ref().map(|e| format!("({e})")).unwrap_or_default())) };
+    let Some(ssl) = match_ssl(p1, cert_domains) else { return up("1Panel 里没有这张证书的申请记录") };
+    let method = match ssl.provider.as_str() {
+        "http" => "http",
+        "dnsAccount" => "dns",
+        "dnsManual" => return up("1Panel 里是手动 DNS 验证,没有账号可迁"),
+        "selfSigned" => return up("自签证书"),
+        _ => return up("手动上传的证书,没有账号可迁"),
+    };
+    let Some(acct) = p1.acme.iter().find(|a| a.id == ssl.acme_id) else { return up("1Panel 里找不到这张证书的 ACME 账号") };
+    if !matches!(acct.kind.as_str(), "letsencrypt" | "zerossl") {
+        return up(&format!("证书颁发机构 {} Otter 暂不支持", acct.kind));
+    }
+    if !acct.email.contains('@') || acct.email.contains(char::is_whitespace) || acct.email.contains(['\'', '"', ';', '$', '`', '\\']) || !valid_name(&acme_acct_id(&acct.kind, &acct.email)) {
+        return up("ACME 账号的邮箱不合法");
+    }
+    if ssl.domains.iter().any(|d| !valid_domain(d)) {
+        return up("域名里有 Otter 不支持的写法");
+    }
+    if method == "http" && ssl.domains.iter().any(|d| d.starts_with("*.")) {
+        return up("泛域名只能用 DNS 验证");
+    }
+    let dns = if method == "dns" {
+        let Some(d) = p1.dns.iter().find(|d| d.id == ssl.dns_id) else { return up("1Panel 里找不到这张证书的 DNS 账号") };
+        let Some(prov) = p1_provider(&d.kind).filter(|_| d.ok) else {
+            return up(&if d.ok { format!("DNS 服务商 {} Otter 暂不支持", d.kind) } else { format!("DNS 账号「{}」不能迁:{}", d.name, if d.why.is_empty() { format!("{} Otter 暂不支持", d.kind) } else { d.why.clone() }) });
+        };
+        let id = srvdata::name_of_domain(&format!("{prov}-{}", d.name));
+        if !valid_name(&id) {
+            return up(&format!("DNS 账号名「{}」不能转成 Otter 的账号 id", d.name));
+        }
+        Some(DnsUse { p1_id: d.id, exists: sc.known_dns.iter().any(|k| k.id == id), id, name: d.name.clone(), provider: prov })
+    } else {
+        None
+    };
+    CertPlan::Acme(AcmeCert { ca: acct.kind.clone(), email: acct.email.clone(), method: method.into(), main: ssl.primary.clone(), domains: ssl.domains.clone(), auto: ssl.auto_renew, dns })
 }
 
 /// 检查能不能迁、生成方案。`Err` 是不能迁的原因(一行一条)
@@ -648,16 +845,42 @@ pub fn plan(sc: &MigScan) -> Result<MigPlan, Vec<String>> {
             },
             None => None,
         };
-        sites.push(PlanSite { spec, cert, root, notes: s.notes.clone() });
+        let renew = match (&cert, &s.cert) {
+            (Some(_), Some((c, _))) => cert_plan(sc, sc.certs.iter().find(|x| &x.path == c).map(|x| x.domains.as_slice()).unwrap_or(&[])),
+            _ => CertPlan::None,
+        };
+        sites.push(PlanSite { spec, cert, renew, root, notes: s.notes.clone() });
     }
     if !why.is_empty() {
         return Err(why);
     }
-    let mut warnings = vec!["1Panel 的 WAF 规则、访问统计、面板里的站点备注不会迁入".to_string(), "旧容器会停止并改成不自启,它的所有文件原样保留".to_string(), "切换有几秒钟的中断;失败会自动回滚到原来的容器".to_string()];
-    if sites.iter().any(|s| s.cert.is_some()) {
-        warnings.push("证书按上传的证书迁入,不会自动续期;Let's Encrypt/ZeroSSL 签发的,迁入后到「证书」页用 Otter 重新申请即可获得自动续期".into());
+    // 账号索引:现有的 + 这次要迁的(同一个 CA+邮箱、同一个 DNS 账号只记一次)
+    let (mut new_acme, mut acme_index, mut dns_index) = (Vec::new(), sc.known_acme.clone(), sc.known_dns.clone());
+    for ps in &sites {
+        if let CertPlan::Acme(a) = &ps.renew {
+            let id = a.acct_id();
+            if !acme_index.iter().any(|x| x.id == id) {
+                let n = AcmeAcct { id, ca: a.ca.clone(), email: a.email.clone() };
+                acme_index.push(n.clone());
+                new_acme.push(n);
+            }
+            if let Some(d) = &a.dns {
+                if !dns_index.iter().any(|x| x.id == d.id) {
+                    dns_index.push(DnsAcct { id: d.id.clone(), name: d.name.clone(), provider: d.provider.to_string() });
+                }
+            }
+        }
     }
-    Ok(MigPlan { container: sc.container.clone(), restart: if sc.restart.is_empty() { "no".into() } else { sc.restart.clone() }, sites, warnings })
+    let mut warnings = vec!["1Panel 的 WAF 规则、访问统计、面板里的站点备注不会迁入".to_string(), "旧容器会停止并改成不自启,它的所有文件原样保留".to_string(), "切换有几秒钟的中断;失败会自动回滚到原来的容器".to_string()];
+    let n_acme = sites.iter().filter(|s| matches!(s.renew, CertPlan::Acme(_))).count();
+    let n_up = sites.iter().filter(|s| matches!(s.renew, CertPlan::Upload { .. })).count();
+    if n_acme > 0 {
+        warnings.push(format!("{n_acme} 张证书连同 ACME 账号、DNS 账号一起迁入,到期前由服务器上的定时任务自动续期(1Panel 里没勾自动续期的除外)"));
+    }
+    if n_up > 0 {
+        warnings.push(format!("{n_up} 张证书按上传证书迁入,不会自动续期;原因见站点表的「续期」列"));
+    }
+    Ok(MigPlan { container: sc.container.clone(), restart: if sc.restart.is_empty() { "no".into() } else { sc.restart.clone() }, sites, warnings, new_acme, acme_index, dns_index })
 }
 
 /// 迁入任务的脚本(后台任务里执行,root)。顺序:检查 → 复制 → 拉镜像 → 校验配置 → 基线探测 →
@@ -682,7 +905,11 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
             return Err(format!("站点名 {n} 不合法"));
         }
         if let Some((c, k)) = &s.cert {
-            let meta = meta_json(&CertMeta { source: "upload".into(), auto: false, domains: s.spec.listeners.iter().flat_map(|l| l.domains.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(), ..Default::default() });
+            let domains: Vec<String> = s.spec.listeners.iter().flat_map(|l| l.domains.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            let meta = match &s.renew {
+                CertPlan::Acme(a) => meta_json(&CertMeta { source: "acme".into(), main: a.main.clone(), domains: a.domains.clone(), acct: Some(a.acct_id()), ca: Some(a.ca.clone()), method: Some(a.method.clone()), dns: a.dns.as_ref().map(|d| d.id.clone()), auto: a.auto, staging: false }),
+                _ => meta_json(&CertMeta { source: "upload".into(), auto: false, domains, ..Default::default() }),
+            };
             copy += &format!(
                 "echo '  证书 {n}'\nD={w}/certs/{n}; mkdir -p $D\ncp -L {c} $D/fullchain.pem && cp -L {k} $D/privkey.pem || {{ echo '读不了证书文件'; exit 1; }}\nchmod 600 $D/privkey.pem; chmod 644 $D/fullchain.pem\nopenssl x509 -in $D/fullchain.pem -noout 2>/dev/null || {{ echo '证书 {n} 无法解析'; exit 1; }}\na=$(openssl x509 -in $D/fullchain.pem -noout -pubkey 2>/dev/null | openssl sha256 2>/dev/null); b=$(openssl pkey -in $D/privkey.pem -pubout 2>/dev/null | openssl sha256 2>/dev/null)\n[ -n \"$a\" ] && [ \"$a\" = \"$b\" ] || {{ echo '证书 {n} 和私钥不匹配'; exit 1; }}\n{meta}\n",
                 c = quote(c),
@@ -700,6 +927,49 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
         for l in &s.spec.listeners {
             probes.push(format!("{host}:{}:{}", l.port, if l.ssl() { "https" } else { "http" }));
         }
+    }
+    // DNS 账号:密钥由服务器上的 helper 直接从 1Panel 的库写进 secrets(不经过 App);索引整体写回
+    let mut dns_done: Vec<&str> = Vec::new();
+    let mut accts = String::new();
+    for s in &p.sites {
+        if let CertPlan::Acme(AcmeCert { dns: Some(d), .. }) = &s.renew {
+            if d.exists || dns_done.contains(&d.id.as_str()) {
+                continue;
+            }
+            dns_done.push(&d.id);
+            if !valid_name(&d.id) {
+                return Err(format!("DNS 账号 id {} 不合法", d.id));
+            }
+            accts += &format!("echo '  DNS 账号 {n}'\n{h} panel1 dns-env --id {pid} --out {w}/secrets/dns/{id}.env || {{ echo '读不出 1Panel 的 DNS 账号「{n}」'; exit 1; }}\n", n = d.name.replace(['\'', '"', '\\', '$', '`', '\n'], ""), h = srvdata::HELPER, pid = d.p1_id, id = d.id);
+        }
+    }
+    if !dns_done.is_empty() {
+        let idx: Vec<Value> = p.dns_index.iter().map(|a| json!({"id": a.id, "name": a.name, "provider": a.provider})).collect();
+        accts = format!("umask 077; mkdir -p {w}/secrets/dns {w}/accounts; chmod 700 {w}/secrets\n{accts}umask 022\n{}\n", write_file_cmd(&format!("{w}/accounts/dns.json"), &(serde_json::to_string_pretty(&idx).unwrap_or_default() + "\n"), "644"));
+    }
+    copy += &accts;
+    // 切换成功后:注册 ACME 账号(失败只提示,续期时 helper 会按索引里的邮箱重新注册)、写索引、装续期任务
+    let mut post = String::new();
+    if p.sites.iter().any(|s| matches!(s.renew, CertPlan::Acme(_))) {
+        post += "echo \"==> 注册 ACME 账号、安装续期任务\"\n";
+        for a in &p.new_acme {
+            if !valid_name(&a.id) {
+                return Err(format!("ACME 账号 id {} 不合法", a.id));
+            }
+            post += &format!(
+                "umask 077; mkdir -p {w}/secrets/acme; chmod 700 {w}/secrets\nif out=$({h} acme register --work {w} --acct {id} --ca {ca} --email {email} 2>&1); then echo '  账号 {id} 已注册'; else echo \"  账号 {id} 注册失败,续期时会重试:$(printf '%s' \"$out\" | tail -n 2 | tr '\\n' ' ')\"; fi\numask 022\n",
+                h = srvdata::HELPER,
+                id = quote(&a.id),
+                ca = a.ca,
+                email = quote(&a.email)
+            );
+        }
+        let idx: Vec<Value> = p.acme_index.iter().map(|a| json!({"id": a.id, "ca": a.ca, "email": a.email, "created": if p.new_acme.iter().any(|n| n.id == a.id) { chrono::Utc::now().format("%Y-%m-%d").to_string() } else { String::new() }})).collect();
+        post += &write_file_cmd(&format!("{w}/accounts/acme.json"), &(serde_json::to_string_pretty(&idx).unwrap_or_default() + "\n"), "644");
+        post.push('\n');
+        let first = p.sites.iter().find(|s| matches!(s.renew, CertPlan::Acme(_))).map(|s| s.spec.name.clone()).unwrap_or_default();
+        post += &cron_ensure_cmd(&first);
+        post.push('\n');
     }
     let restart = &p.restart;
     let image = spec.image();
@@ -767,6 +1037,7 @@ if [ $HAVE_CURL = 1 ]; then
   [ -z "$bad" ] || rollback "这些站点切换后访问不了:$(echo $bad | tr '\n' ' ')"
 fi
 rm -f $BASE $AFTER
+@POST@
 echo "==> 迁入完成:@COUNT@ 个站点已由 Otter 的 OpenResty 接管,旧容器 $OLD 已停止,文件原样保留"
 "#,
     )
@@ -776,6 +1047,7 @@ echo "==> 迁入完成:@COUNT@ 个站点已由 Otter 的 OpenResty 接管,旧容
     .replace("@ROOTS@", roots.trim_end())
     .replace("@INIT@", &srvdata::init_script())
     .replace("@COPY@", &copy)
+    .replace("@POST@", &post)
     .replace("@NGINX@", &write_file_cmd(&format!("{w}/conf/nginx.conf"), &nginx_conf(), "644"))
     .replace("@DEFAULT@", &write_file_cmd(&format!("{w}/conf/conf.d/00-default.conf"), &default_conf(80, 443), "644"))
     .replace("@COMPOSE@", &write_file_cmd(&format!("{}/compose.yml", spec.dir()), &spec.compose(), "644"))
@@ -853,6 +1125,102 @@ mod tests {
         assert!(script.contains("'proxy.test:80:http'"));
         assert!(script.contains("'static.test:443:https'"));
         assert!(!script.contains("@"), "有没替换的占位符");
+    }
+
+    /// 脚本里 `printf %s '<base64>' | base64 -d` 写的文件内容都解开,拼在脚本后面,方便断言
+    fn expanded(script: &str) -> String {
+        let mut out = script.to_string();
+        for part in script.split("printf %s '").skip(1) {
+            if let Some((b, _)) = part.split_once("' | base64 -d") {
+                if let Some(t) = srvdata::b64_decode(b).and_then(|v| String::from_utf8(v).ok()) {
+                    out += &format!("\n@@FILE\n{t}");
+                }
+            }
+        }
+        out
+    }
+
+    fn scan_with_p1(p1: &str) -> MigScan {
+        parse_scan("c", &format!("{}@@P1\n{p1}\nOK\n", scan_text()))
+    }
+
+    fn static_renew(sc: &MigScan) -> CertPlan {
+        plan(sc).unwrap().sites.into_iter().find(|s| s.spec.name == "static.test").unwrap().renew
+    }
+
+    const P1_DNS: &str = r#"{"db":"/opt/1panel/db/agent.db","acme":[{"id":2,"email":"me@example.com","type":"letsencrypt"},{"id":5,"email":"z@example.com","type":"google"}],"dns":[{"id":3,"name":"主账号","type":"CloudFlare","ok":true,"why":""},{"id":4,"name":"aws","type":"AWSRoute53","ok":false,"why":"暂不支持 AWSRoute53"}],"ssls":[{"id":1,"primary":"static.test","domains":"","provider":"dnsAccount","acme_id":2,"dns_id":3,"auto_renew":true,"expire":"2027-02-28 14:06:56+00:00"}]}"#;
+
+    #[test]
+    fn acme_cert_migrates_with_accounts_and_renewal() {
+        let sc = scan_with_p1(P1_DNS);
+        assert!(sc.p1_err.is_none(), "{:?}", sc.p1_err);
+        let CertPlan::Acme(a) = static_renew(&sc) else { panic!("{:?}", static_renew(&sc)) };
+        assert_eq!((a.ca.as_str(), a.email.as_str(), a.method.as_str(), a.auto), ("letsencrypt", "me@example.com", "dns", true));
+        assert_eq!(a.domains, ["static.test"]);
+        let d = a.dns.clone().unwrap();
+        assert_eq!((d.p1_id, d.provider, d.exists), (3, "cloudflare", false));
+        let p = plan(&sc).unwrap();
+        assert_eq!(p.new_acme.len(), 1);
+        assert_eq!(p.dns_index.len(), 1);
+        let script = expanded(&job_script(&p).unwrap());
+        assert!(script.contains(&format!("panel1 dns-env --id 3 --out /opt/otter/websites/secrets/dns/{}.env", d.id)), "{script}");
+        assert!(script.contains("acme register --work /opt/otter/websites --acct letsencrypt-me-at-example.com --ca letsencrypt --email me@example.com") || script.contains("acme register"), "{script}");
+        assert!(script.contains("\"source\": \"acme\"") && script.contains("\"method\": \"dns\"") && script.contains("\"auto\": true"), "{script}");
+        assert!(script.contains("otter:cert-renew") && script.contains("accounts/acme.json") && script.contains("accounts/dns.json"), "{script}");
+        // 注册、续期任务都在切换成功之后,DNS 密钥在切换之前
+        let at = |x: &str| script.find(x).unwrap_or_else(|| panic!("缺 {x}"));
+        assert!(at("panel1 dns-env") < at("docker stop $OLD") && at("acme register") > at("复测各站点") && at("otter:cert-renew") > at("复测各站点"));
+        assert!(p.warnings.iter().any(|w| w.contains("自动续期")));
+    }
+
+    #[test]
+    fn existing_accounts_are_reused_not_overwritten() {
+        let mut sc = scan_with_p1(P1_DNS);
+        let CertPlan::Acme(a) = static_renew(&sc) else { panic!() };
+        sc.known_acme = vec![AcmeAcct { id: a.acct_id(), ca: "letsencrypt".into(), email: "me@example.com".into() }];
+        sc.known_dns = vec![DnsAcct { id: a.dns.unwrap().id, name: "x".into(), provider: "cloudflare".into() }];
+        let p = plan(&sc).unwrap();
+        assert!(p.new_acme.is_empty());
+        let script = job_script(&p).unwrap();
+        assert!(!script.contains("panel1 dns-env") && !script.contains("acme register"), "{script}");
+    }
+
+    #[test]
+    fn falls_back_to_upload_with_a_reason() {
+        let why = |sc: &MigScan| match static_renew(sc) {
+            CertPlan::Upload { why } => why,
+            o => panic!("{o:?}"),
+        };
+        // DNS 服务商不支持
+        let aws = P1_DNS.replace("\"dns_id\":3", "\"dns_id\":4");
+        assert!(why(&scan_with_p1(&aws)).contains("AWSRoute53"), "{}", why(&scan_with_p1(&aws)));
+        // 颁发机构不支持
+        assert!(why(&scan_with_p1(&P1_DNS.replace("\"acme_id\":1", "").replace("\"acme_id\":2", "\"acme_id\":5"))).contains("google"));
+        // 手动上传 / 手动 DNS
+        assert!(why(&scan_with_p1(&P1_DNS.replace("dnsAccount", "manual"))).contains("手动上传"));
+        assert!(why(&scan_with_p1(&P1_DNS.replace("dnsAccount", "dnsManual"))).contains("手动 DNS"));
+        // 没有对应的申请记录
+        assert!(why(&scan_with_p1(&P1_DNS.replace("\"primary\":\"static.test\"", "\"primary\":\"other.test\""))).contains("没有这张证书"));
+        // 读不到账号数据
+        let sc = parse_scan("c", &format!("{}@@P1\nERR 服务器上没有 otter-helper\nOK\n", scan_text()));
+        assert!(sc.p1.is_none() && sc.p1_err.as_deref().unwrap().contains("otter-helper"));
+        assert!(why(&sc).contains("没读到"));
+        // 兜底的上传证书照旧能迁
+        let p = plan(&sc).unwrap();
+        let script = expanded(&job_script(&p).unwrap());
+        assert!(script.contains("\"source\": \"upload\"") && !script.contains("acme register"));
+    }
+
+    #[test]
+    fn http_validation_cert_migrates_without_dns_account() {
+        let http = P1_DNS.replace("dnsAccount", "http").replace("\"dns_id\":3", "\"dns_id\":0");
+        let sc = scan_with_p1(&http);
+        let CertPlan::Acme(a) = static_renew(&sc) else { panic!() };
+        assert_eq!((a.method.as_str(), a.dns.is_none()), ("http", true));
+        assert!(!job_script(&plan(&sc).unwrap()).unwrap().contains("panel1 dns-env"));
+        // 泛域名不能用 HTTP 验证
+        let wild = http.replace("\"domains\":\"\"", "\"domains\":\"*.static.test\"");
+        assert!(matches!(static_renew(&scan_with_p1(&wild)), CertPlan::Upload { .. }));
     }
 
     #[test]
