@@ -2697,8 +2697,22 @@ echo OK
 
 // ---------------------------------------------------------------- 账号
 
-pub fn dns_providers() -> [(&'static str, &'static str, [&'static str; 2]); 3] {
-    [("cloudflare", "Cloudflare", ["CF_Token", ""]), ("aliyun", "阿里云", ["Ali_Key", "Ali_Secret"]), ("dnspod", "DNSPod", ["DP_Id", "DP_Key"])]
+/// 支持的 DNS 服务商:(id, 名称, 密钥文件变量, 输入框提示)。变量名要和 helper 的 `dns.rs` 对得上
+pub type DnsProv = (&'static str, &'static str, [&'static str; 2], [&'static str; 2]);
+
+pub fn dns_providers() -> [DnsProv; 10] {
+    [
+        ("cloudflare", "Cloudflare", ["CF_Token", ""], ["具有 Zone.DNS 编辑权限的 API Token", ""]),
+        ("aliyun", "阿里云", ["Ali_Key", "Ali_Secret"], ["AccessKey ID", "AccessKey Secret"]),
+        ("dnspod", "DNSPod", ["DP_Id", "DP_Key"], ["DNSPod ID", "DNSPod Token"]),
+        ("tencent", "腾讯云", ["TC_Id", "TC_Key"], ["SecretId", "SecretKey"]),
+        ("huawei", "华为云", ["HW_Key", "HW_Secret"], ["Access Key ID", "Secret Access Key"]),
+        ("volcengine", "火山引擎", ["VE_Key", "VE_Secret"], ["AccessKey ID", "Secret AccessKey"]),
+        ("baidu", "百度云", ["BD_Key", "BD_Secret"], ["AccessKey ID", "Secret AccessKey"]),
+        ("godaddy", "GoDaddy", ["GD_Key", "GD_Secret"], ["API Key", "API Secret"]),
+        ("namecom", "Name.com", ["NC_User", "NC_Token"], ["用户名", "API Token"]),
+        ("namesilo", "NameSilo", ["NS_Key", ""], ["API Key", ""]),
+    ]
 }
 
 /// 保存 DNS 账号:密钥写进 `secrets/dns/<id>.env`(0600),索引写进 `accounts/dns.json`
@@ -2706,7 +2720,7 @@ pub fn dns_account_script(id: &str, provider: &str, name: &str, values: [&str; 2
     if !valid_name(id) {
         return Err("账号 id 不合法".into());
     }
-    let (_, _, keys) = dns_providers().into_iter().find(|p| p.0 == provider).ok_or("不支持的 DNS 服务商")?;
+    let (_, _, keys, _) = dns_providers().into_iter().find(|p| p.0 == provider).ok_or("不支持的 DNS 服务商")?;
     let mut env = String::new();
     for (k, v) in keys.iter().zip(values) {
         if k.is_empty() {

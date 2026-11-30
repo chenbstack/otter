@@ -999,7 +999,7 @@ impl Home {
             }
             Dlg::Dns => {
                 let (name, k1, k2) = (self.web_val(0, cx), self.web_val(1, cx), self.web_val(2, cx));
-                let prov = web::dns_providers()[self.web_ui().d_prov.min(2)];
+                let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
                 if name.is_empty() {
                     Err("给账号起个名字".into())
                 } else {
@@ -2959,22 +2959,17 @@ impl Home {
         let w = self.web_ui();
         let Some(ins) = (w.ins.len() >= 3).then(|| w.ins.clone()) else { return div().id("web-dlg-empty") };
         let provs = web::dns_providers();
-        let mut chips = div().flex().flex_row().gap(px(4.0));
+        let mut chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
         for (i, p) in provs.iter().enumerate() {
             chips = chips.child(opt_chip(("wn-p", i), p.1, w.d_prov == i).on_click(cx.listener(move |this, _, _, cx| {
                 this.web_mut().d_prov = i;
                 cx.notify();
             })));
         }
-        let keys = provs[w.d_prov.min(2)].2;
-        let hints: [&'static str; 3] = match w.d_prov {
-            0 => ["", "具有 Zone.DNS 编辑权限的 API Token", ""],
-            1 => ["", "AccessKey ID", "AccessKey Secret"],
-            _ => ["", "DNSPod ID", "DNSPod Token"],
-        };
-        let mut body = self.web_body().child(labeled("服务商", "", chips)).child(field("账号名", "用来在申请证书时区分", &ins[0])).child(field(keys[0], hints[1], &ins[1]));
+        let (keys, hints) = (provs[w.d_prov.min(9)].2, provs[w.d_prov.min(9)].3);
+        let mut body = self.web_body().child(labeled("服务商", "", chips)).child(field("账号名", "用来在申请证书时区分", &ins[0])).child(field(keys[0], hints[0], &ins[1]));
         if !keys[1].is_empty() {
-            body = body.child(field(keys[1], hints[2], &ins[2]));
+            body = body.child(field(keys[1], hints[1], &ins[2]));
         }
         body = body.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("密钥保存在服务器 /opt/otter/websites/secrets/dns/,权限 600,只有 root 能读。这样 Otter 不开着,服务器也能自动续期;之后界面不会再显示它,要改就重新添加。"));
         let err = w.err.clone().map(|e| (e, c::danger()));
