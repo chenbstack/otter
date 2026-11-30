@@ -54,6 +54,14 @@ impl Http {
         self.send("POST", url, headers, Some((content_type, body)))
     }
 
+    pub fn put(&self, url: &str, headers: &[(&str, &str)], content_type: &str, body: &[u8]) -> R<Resp> {
+        self.send("PUT", url, headers, Some((content_type, body)))
+    }
+
+    pub fn patch(&self, url: &str, headers: &[(&str, &str)], content_type: &str, body: &[u8]) -> R<Resp> {
+        self.send("PATCH", url, headers, Some((content_type, body)))
+    }
+
     fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<(&str, &[u8])>) -> R<Resp> {
         let mut last = String::new();
         for attempt in 0..3 {
@@ -73,7 +81,9 @@ impl Http {
                 ("GET", _) => build!(self.agent.get(url)).call(),
                 ("HEAD", _) => build!(self.agent.head(url)).call(),
                 ("DELETE", _) => build!(self.agent.delete(url)).call(),
-                (_, Some((ct, data))) => build!(self.agent.post(url).header("content-type", ct)).send(data),
+                ("PUT", Some((ct, data))) => build!(self.agent.put(url).header("content-type", ct)).send(data),
+                ("PATCH", Some((ct, data))) => build!(self.agent.patch(url).header("content-type", ct)).send(data),
+                ("POST", Some((ct, data))) => build!(self.agent.post(url).header("content-type", ct)).send(data),
                 _ => return Err(op("内部错误:请求方法不支持")),
             };
             match res {

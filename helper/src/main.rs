@@ -7,6 +7,7 @@ mod b64;
 mod cert;
 mod der;
 mod dns;
+mod dns_more;
 mod http;
 mod keys;
 mod util;

@@ -34,28 +34,34 @@ pub fn detect(env: &HashMap<String, String>) -> R<&'static str> {
     if env.contains_key("CF_Token") {
         return Ok("cloudflare");
     }
+    if env.contains_key("CFK_Key") {
+        return Ok("cloudflare-key");
+    }
     if env.contains_key("Ali_Key") {
         return Ok("aliyun");
     }
     if env.contains_key("DP_Id") {
         return Ok("dnspod");
     }
+    if let Some(k) = crate::dns_more::detect(env) {
+        return Ok(k);
+    }
     #[cfg(feature = "test-dns")]
     if env.contains_key("CHALLTESTSRV") {
         return Ok("challtestsrv");
     }
-    Err(cfg("DNS 密钥文件里没有认得的变量(CF_Token / Ali_Key+Ali_Secret / DP_Id+DP_Key)"))
+    Err(cfg("DNS 密钥文件里没有认得的变量(CF_Token / CFK_Email+CFK_Key / Ali_Key+Ali_Secret / DP_Id+DP_Key / TC_Id+TC_Key / GD_Key+GD_Secret / NC_User+NC_Token / NS_Key / HW_Key+HW_Secret / VE_Key+VE_Secret / BD_Key+BD_Secret)"))
 }
 
 pub fn provider(env: &HashMap<String, String>, http: Http) -> R<Box<dyn Provider>> {
     Ok(match detect(env)? {
-        "cloudflare" => Box::new(Cloudflare { http, base: "https://api.cloudflare.com/client/v4".into(), token: need(env, "CF_Token")? }),
+        "cloudflare" => Box::new(Cloudflare { http, base: "https://api.cloudflare.com/client/v4".into(), token: need(env, "CF_Token")?, email: String::new() }),
+        "cloudflare-key" => Box::new(Cloudflare { http, base: "https://api.cloudflare.com/client/v4".into(), token: need(env, "CFK_Key")?, email: need(env, "CFK_Email")? }),
         "aliyun" => Box::new(Aliyun { http, base: "https://alidns.aliyuncs.com/".into(), key: need(env, "Ali_Key")?, secret: need(env, "Ali_Secret")? }),
         "dnspod" => Box::new(DnsPod { http, base: "https://dnsapi.cn".into(), token: format!("{},{}", need(env, "DP_Id")?, need(env, "DP_Key")?) }),
         #[cfg(feature = "test-dns")]
-        _ => Box::new(ChallTest { http, base: need(env, "CHALLTESTSRV")? }),
-        #[cfg(not(feature = "test-dns"))]
-        _ => unreachable!(),
+        "challtestsrv" => Box::new(ChallTest { http, base: need(env, "CHALLTESTSRV")? }),
+        k => crate::dns_more::build(k, env, http)?,
     })
 }
 
@@ -102,14 +108,16 @@ impl Solver for DnsSolver {
 struct Cloudflare {
     http: Http,
     base: String,
+    /// API Token;`email` 非空时是 Global API Key(1Panel 的写法)
     token: String,
+    email: String,
 }
 
 impl Cloudflare {
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> R<Value> {
         let auth = format!("Bearer {}", self.token);
         let url = format!("{}{path}", self.base);
-        let h = [("authorization", auth.as_str())];
+        let h: Vec<(&str, &str)> = if self.email.is_empty() { vec![("authorization", auth.as_str())] } else { vec![("x-auth-email", self.email.as_str()), ("x-auth-key", self.token.as_str())] };
         let r = match (method, body) {
             ("GET", _) => self.http.get(&url, &h)?,
             ("DELETE", _) => self.http.delete(&url, &h)?,
@@ -276,14 +284,14 @@ impl Provider for ChallTest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     /// 本地假 HTTP 服务:每个请求交给 `f(请求文本)` 得到 JSON 响应;返回(地址, 记录到的请求)
-    fn mock(f: impl Fn(&str) -> String + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    pub(crate) fn mock(f: impl Fn(&str) -> String + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
         let log = Arc::new(Mutex::new(vec![]));
@@ -349,7 +357,7 @@ mod tests {
                 r#"{"success":false,"errors":[{"message":"unexpected"}]}"#.into()
             }
         });
-        let mut c = Cloudflare { http: Http::new(None).unwrap(), base, token: "tok".into() };
+        let mut c = Cloudflare { http: Http::new(None).unwrap(), base, token: "tok".into(), email: String::new() };
         let h = c.add("_acme-challenge.www.example.com", "VAL").unwrap();
         assert_eq!(h, "z1/r9");
         c.del(&h).unwrap();
@@ -362,7 +370,7 @@ mod tests {
     #[test]
     fn cloudflare_error_is_readable() {
         let (base, _) = mock(|_| r#"{"success":false,"errors":[{"code":9109,"message":"Invalid access token"}]}"#.into());
-        let mut c = Cloudflare { http: Http::new(None).unwrap(), base, token: "bad".into() };
+        let mut c = Cloudflare { http: Http::new(None).unwrap(), base, token: "bad".into(), email: String::new() };
         let e = c.add("_acme-challenge.example.com", "v").unwrap_err();
         assert!(e.1.contains("Invalid access token"), "{e:?}");
     }
