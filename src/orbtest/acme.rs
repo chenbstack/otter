@@ -17,7 +17,7 @@ rm -rf /opt/otter /tmp/acmetest
 true
 "#;
 
-fn helper_binary(arch: &str) -> Vec<u8> {
+pub(super) fn helper_binary(arch: &str) -> Vec<u8> {
     use std::io::Write;
     let a = if arch == "x86_64" { "x86_64" } else { "aarch64" };
     let p = format!("{}/target/helper-test/{a}/otter-helper", env!("CARGO_MANIFEST_DIR"));

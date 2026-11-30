@@ -312,3 +312,74 @@ fn migrate(d: Distro) {
     vm.exec("清理", "docker rm -f otter-openresty 1Panel-openresty-test orbtest-mig-be >/dev/null 2>&1; rm -rf /opt/otter /opt/1panel");
 }
 distros!(migrate_1panel, migrate, gate, UFW);
+
+/// 假 1Panel 的账号库:gorm 风格建表。ACME 账号 + Cloudflare DNS 账号 + 一张用 DNS 验证、勾了自动续期的证书
+const FAKE_1PANEL_DB: &str = r#"
+mkdir -p /opt/1panel/db
+command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 >/dev/null; }
+python3 - <<'PY'
+import sqlite3
+c = sqlite3.connect('/opt/1panel/db/agent.db')
+c.executescript("""
+CREATE TABLE `website_acme_accounts` (`id` integer,`created_at` datetime,`email` text NOT NULL,`url` text NOT NULL,`private_key` text NOT NULL,`type` text NOT NULL DEFAULT 'letsencrypt',`eab_kid` text,`eab_hmac_key` text,`key_type` text NOT NULL DEFAULT 'RSA2048',PRIMARY KEY (`id`));
+CREATE TABLE `website_dns_accounts` (`id` integer,`created_at` datetime,`name` text NOT NULL,`type` text NOT NULL,`authorization` text NOT NULL,PRIMARY KEY (`id`));
+CREATE TABLE `website_ssls` (`id` integer,`primary_domain` text,`domains` text,`provider` text,`dns_account_id` integer,`acme_account_id` integer,`auto_renew` numeric,`expire_date` datetime,`private_key` text,`pem` text,PRIMARY KEY (`id`));
+""")
+c.execute("insert into website_acme_accounts(email,url,private_key,type) values('me@example.com','https://x/acct/1','PRIVATE-KEY-OF-1PANEL','letsencrypt')")
+c.execute("""insert into website_dns_accounts(name,type,authorization) values('cf','CloudFlare','{"email":"a@b.c","apiKey":"CFSECRET123"}')""")
+c.execute("insert into website_dns_accounts(name,type,authorization) values('aws','AWSRoute53','{}')")
+c.execute("insert into website_ssls(primary_domain,domains,provider,dns_account_id,acme_account_id,auto_renew,expire_date) values('static.test','','dnsAccount',1,1,1,'2027-01-01 00:00:00+00:00')")
+c.commit()
+PY
+true
+"#;
+
+fn migrate_accounts(d: Distro) {
+    let vm = Vm::acquire(d);
+    vm.exec("布置假 1Panel", FAKE_1PANEL);
+    vm.exec("假 1Panel 账号库", FAKE_1PANEL_DB);
+    let arch = vm.sh("uname -m").trim().to_string();
+    let gz = crate::srvdata::b64(&super::acme::helper_binary(&arch));
+    vm.exec("推送 helper", &format!("mkdir -p /opt/otter/bin && printf %s '{gz}' | base64 -d | gunzip > /opt/otter/bin/otter-helper && chmod 755 /opt/otter/bin/otter-helper && /opt/otter/bin/otter-helper version"));
+    let before = vm.sh("find /opt/1panel -type f -exec md5sum {} + | sort");
+
+    let out = parse_op(&vm.exec("扫描", &crate::web::migrate::scan_script("1Panel-openresty-test").unwrap())).unwrap();
+    assert!(!out.contains("CFSECRET123") && !out.contains("PRIVATE-KEY-OF-1PANEL"), "扫描输出里不能有密钥");
+    let sc = crate::web::migrate::parse_scan("1Panel-openresty-test", &out);
+    assert!(sc.p1_err.is_none(), "{:?}\n{out}", sc.p1_err);
+    let p1 = sc.p1.as_ref().expect("应读到账号数据");
+    assert_eq!((p1.acme.len(), p1.dns.len(), p1.ssls.len()), (1, 2, 1), "{p1:?}");
+    assert!(p1.dns.iter().any(|d| d.kind == "CloudFlare" && d.ok) && p1.dns.iter().any(|d| d.kind == "AWSRoute53" && !d.ok));
+    let p = crate::web::migrate::plan(&sc).unwrap_or_else(|e| panic!("预检不通过:{e:?}"));
+    let st = p.sites.iter().find(|s| s.spec.name == "static.test").unwrap();
+    let crate::web::migrate::CertPlan::Acme(a) = &st.renew else { panic!("应迁成 ACME 证书:{:?}", st.renew) };
+    let dns_id = a.dns.as_ref().unwrap().id.clone();
+
+    // 注册账号要连真正的 Let's Encrypt,测试里换成空操作(注册流程在 acme 用例里用 Pebble 测过)
+    let script = crate::web::migrate::job_script(&p).unwrap().replace("/opt/otter/bin/otter-helper acme register", "/opt/otter/bin/otter-helper version; echo");
+    let (code, log) = run_job(&vm, &script);
+    assert_eq!(code, 0, "{log}");
+    assert!(log.contains("注册 ACME 账号、安装续期任务") && log.contains("迁入完成"), "{log}");
+    assert!(!log.contains("CFSECRET123"), "密钥不能进任务日志:{log}");
+
+    let meta = vm.sh("cat /opt/otter/websites/certs/static.test/meta.json");
+    let m: serde_json::Value = serde_json::from_str(&meta).unwrap_or_else(|e| panic!("{e}: {meta}"));
+    assert_eq!((m["source"].as_str(), m["method"].as_str(), m["auto"].as_bool(), m["main"].as_str()), (Some("acme"), Some("dns"), Some(true), Some("static.test")), "{meta}");
+    assert_eq!((m["acct"].as_str(), m["ca"].as_str(), m["dns"].as_str()), (Some("letsencrypt-me-at-example.com"), Some("letsencrypt"), Some(dns_id.as_str())), "{meta}");
+    let env = vm.sh(&format!("stat -c %a /opt/otter/websites/secrets/dns/{dns_id}.env; cat /opt/otter/websites/secrets/dns/{dns_id}.env"));
+    assert_eq!(env.trim(), "600\nCF_Token=CFSECRET123", "DNS 密钥文件");
+    assert!(!vm.sh("ls /opt/otter/websites/secrets/dns").contains("aws"), "不支持的 DNS 账号不该迁");
+    assert!(vm.sh("cat /opt/otter/websites/accounts/acme.json").contains("me@example.com"));
+    assert!(vm.sh("cat /opt/otter/websites/accounts/dns.json").contains(&dns_id));
+    assert!(vm.sh("grep -l otter:cert-renew /etc/cron.d/* 2>/dev/null").contains("cron.d"), "续期定时任务没装");
+    // 状态页能读出来:证书是 ACME 来源、自动续期
+    let state = parse_state(&vm.sh(&state_script()));
+    let c = state.certs.iter().find(|c| c.name == "static.test").unwrap();
+    assert!(c.meta.source == "acme" && c.meta.auto && c.meta.dns.as_deref() == Some(dns_id.as_str()), "{c:?}");
+    assert!(state.acme.iter().any(|a| a.email == "me@example.com") && state.dns.iter().any(|d| d.id == dns_id && d.provider == "cloudflare"));
+    // 1Panel 的库和文件一个字节没变
+    let after = vm.sh("find /opt/1panel -type f -exec md5sum {} + | sort");
+    assert_eq!(before, after, "1Panel 的文件被改了");
+    vm.exec("清理", "docker rm -f otter-openresty 1Panel-openresty-test orbtest-mig-be >/dev/null 2>&1; rm -rf /opt/otter /opt/1panel");
+}
+distros!(migrate_1panel_accounts, migrate_accounts, gate, UFW);
