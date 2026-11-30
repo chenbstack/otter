@@ -2686,51 +2686,85 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
     Ok(())
 }
 
-/// 资源监控:界面在看时每 2 秒采一次样
+/// 资源监控:界面在看时,服务器上跑一个循环,每 0.5 秒吐一帧(见 `monitor::STREAM_CMD`),
+/// 一条通道一直开着,没有逐次往返。界面不看了就关通道(服务器上的循环随之结束),再看时重开。
 async fn monitor_task(session: Arc<SshHandle<Client>>, sh: Arc<Shared>) {
-    use crate::monitor::{INTERVAL, SAMPLE_CMD, State, parse_sample};
+    use crate::monitor::State;
     let mut st = State::default();
-    let mut tick = tokio::time::interval(INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let watched = |sh: &Shared| now_ms().saturating_sub(sh.touched.load(Ordering::Relaxed)) < WATCH_TTL_MS;
     loop {
-        tick.tick().await;
         if sh.closed.load(Ordering::Relaxed) {
             break;
         }
-        if now_ms().saturating_sub(sh.touched.load(Ordering::Relaxed)) >= WATCH_TTL_MS {
+        if !watched(&sh) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
-        // 第一次:同一条命令里隔 0.4 秒采两遍,一个来回就能算出速率,系统页不用等第二次轮询
-        let first = st.needs_baseline();
-        let cmd = if first { format!("{SAMPLE_CMD}echo '##next'; sleep 0.4\n{SAMPLE_CMD}") } else { SAMPLE_CMD.to_string() };
-        let out = match exec(&session, &cmd, None, Duration::from_secs(15)).await {
-            Ok(o) => o,
-            Err(_) => continue,
-        };
-        let (head, tail) = match out.stdout.split_once("##next\n") {
-            Some((h, t)) if first => (Some(h.to_string()), t.to_string()),
-            _ => (None, out.stdout.clone()),
-        };
-        let now = Instant::now();
-        if let Some(h) = head {
-            if let Ok(raw) = parse_sample(&h) {
-                let _ = st.feed(raw, now - Duration::from_millis(450));
+        st.reset_baseline();
+        match monitor_stream(&session, &sh, &mut st, watched).await {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                logs::push(logs::Level::Debug, "监控", format!("采样流中断:{e}"));
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
-        match parse_sample(&tail) {
-            Ok(raw) => {
-                if let Some(snap) = st.feed(raw, now) {
-                    *sh.monitor.lock().unwrap() = Some(Arc::new(snap));
-                    sh.bump();
-                } else {
-                    tick.reset_after(Duration::from_millis(600));
+    }
+}
+
+/// 开一条流式通道读帧,直到界面不看了(Ok(false))、通道断了(Err)、或这台不是 Linux(Ok(true))
+async fn monitor_stream(session: &SshHandle<Client>, sh: &Shared, st: &mut crate::monitor::State, watched: impl Fn(&Shared) -> bool) -> Result<bool, String> {
+    let mut ch = session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
+    ch.exec(true, crate::monitor::STREAM_CMD).await.map_err(|e| format!("执行失败:{e}"))?;
+    logs::push(logs::Level::Debug, "监控", "开始流式采样");
+    let mut buf = String::new();
+    let mut last_data = Instant::now();
+    loop {
+        tokio::select! {
+            msg = ch.wait() => {
+                let Some(msg) = msg else { return Err("通道关闭".into()) };
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        last_data = Instant::now();
+                        buf.push_str(&String::from_utf8_lossy(&data));
+                    }
+                    ChannelMsg::Eof | ChannelMsg::Close => {
+                        if buf.contains("##unsupported") {
+                            *sh.monitor_err.lock().unwrap() = Some("这台服务器不是 Linux,暂时不能监控系统资源".to_string());
+                            sh.bump();
+                            return Ok(true);
+                        }
+                        return Err("通道关闭".into());
+                    }
+                    _ => {}
+                }
+                // 取出所有完整的帧(以 ##end 结尾);只喂最后一帧之前先把积压的都喂一遍,保证历史连续
+                while let Some(i) = buf.find("##end\n") {
+                    let frame: String = buf.drain(..i + 6).collect();
+                    match crate::monitor::parse_sample(&frame) {
+                        Ok(raw) => {
+                            if let Some(snap) = st.feed(raw, Instant::now()) {
+                                *sh.monitor.lock().unwrap() = Some(Arc::new(snap));
+                                sh.bump();
+                            }
+                        }
+                        Err(e) => {
+                            *sh.monitor_err.lock().unwrap() = Some(e);
+                            sh.bump();
+                            return Ok(true);
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                let msg = if e == "unsupported" { "这台服务器不是 Linux,暂时不能监控系统资源".to_string() } else { e };
-                *sh.monitor_err.lock().unwrap() = Some(msg);
-                sh.bump();
-                break;
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if sh.closed.load(Ordering::Relaxed) || !watched(sh) {
+                    let _ = ch.close().await;
+                    return Ok(false);
+                }
+                if last_data.elapsed() > Duration::from_secs(10) {
+                    let _ = ch.close().await;
+                    return Err("10 秒没有收到数据".into());
+                }
             }
         }
     }

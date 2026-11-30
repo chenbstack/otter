@@ -435,9 +435,9 @@ fn disks_tile(m: &MonSnapshot) -> Stateful<Div> {
     t0.child(body().child(big(format!("{p:.0}"), "%", col)).child(segbar(8.0, vec![(p, col), (100.0 - p, c::field_border())])).child(note(format!("已用 {} · 可用 {} · 共 {}", monitor::fmt_bytes(used as f64), monitor::fmt_bytes(total.saturating_sub(used) as f64), monitor::fmt_bytes(total as f64)))))
 }
 
-/// 数值缓动:采样每 2 秒来一次,数字和条不是跳变,而是在 `DATA_ANIM_MS` 内从旧值滑到新值(缓出)。
+/// 数值缓动:采样每 0.5 秒来一次,数字和条不是跳变,而是在 `DATA_ANIM_MS` 内从旧值滑到新值(缓出)。
 /// 状态放在线程局部表里,按 key 记「起点、终点、开始时刻」;渲染时调 `tw` 取当前值,换服务器时 `tw_reset`。
-const DATA_ANIM_MS: u64 = 350;
+const DATA_ANIM_MS: u64 = 500;
 
 struct Tween {
     from: f64,

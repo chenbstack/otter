@@ -5,11 +5,9 @@
 //! CPU、网络、磁盘 IO 在 `/proc` 里都是累计值,本地用前后两次的差值除以时间得到速率。
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
 
 /// 一条折线保留的点数(2 秒一个点,约 5 分钟)
 pub const HISTORY: usize = 150;
-pub const INTERVAL: Duration = Duration::from_secs(2);
 
 /// 采样命令。用 `awk` 把每个进程的 `/proc/<pid>/stat` 压成「pid、名字、cpu 时间、rss 页数」。
 pub const SAMPLE_CMD: &str = r#"export LC_ALL=C
@@ -24,6 +22,31 @@ echo '##df'; (df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 
 echo '##temp'; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
 echo '##pinfo'; ps -eo pid=,user:20=,nlwp=,args= 2>/dev/null | cut -c1-260
 echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k=length($0);k>0;k--)if(substr($0,k,1)==")"){j=k;break};if(j==0)next;n=split(substr($0,j+2),a," ");print substr($0,1,i-2)"\t"substr($0,i+1,j-i-1)"\t"(a[12]+a[13])"\t"a[22]}'
+"#;
+
+/// 流式采样脚本:在服务器上循环,每 0.5 秒吐一帧(`##end` 结尾)。
+/// 快帧只读几个 /proc 文件(CPU、内存、网络、磁盘、负载);慢帧(开头两帧,之后每 4 帧)再加磁盘用量、温度、进程。
+/// 进程跟着这条 SSH 通道走,断线或界面不看了就被关掉,服务器上不留任何东西。
+pub const STREAM_CMD: &str = r#"export LC_ALL=C
+[ -r /proc/stat ] || { echo '##unsupported'; exit 0; }
+i=0
+while :; do
+echo '##stat'; grep '^cpu' /proc/stat
+echo '##mem'; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo
+echo '##net'; cat /proc/net/dev
+echo '##disk'; cat /proc/diskstats
+echo '##load'; cat /proc/loadavg /proc/uptime
+if [ "$i" -lt 2 ] || [ $((i % 4)) -eq 0 ]; then
+[ "$i" -eq 0 ] && { echo '##host'; hostname 2>/dev/null; uname -sr 2>/dev/null; uname -m 2>/dev/null; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"); grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2; }
+echo '##df'; (df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null || df -P 2>/dev/null)
+echo '##temp'; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
+echo '##pinfo'; ps -eo pid=,user:20=,nlwp=,args= 2>/dev/null | cut -c1-260
+echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k=length($0);k>0;k--)if(substr($0,k,1)==")"){j=k;break};if(j==0)next;n=split(substr($0,j+2),a," ");print substr($0,1,i-2)"\t"substr($0,i+1,j-i-1)"\t"(a[12]+a[13])"\t"a[22]}'
+fi
+i=$((i+1))
+echo '##end'
+sleep 0.5 2>/dev/null || sleep 1
+done
 "#;
 
 /// `/proc/stat` 一行 cpu 的各项计数
@@ -84,6 +107,8 @@ pub struct Raw {
     pub procs: HashMap<u32, (String, u64, u64)>,
     /// pid → (用户, 线程数, 完整命令行);`ps` 不可用时是空的
     pub pinfo: HashMap<u32, (String, u32, String)>,
+    /// 这一帧带了进程、磁盘用量等慢项(流式采样里每 4 帧一次)
+    pub slow: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -155,6 +180,12 @@ pub struct MonSnapshot {
 #[derive(Default)]
 pub struct State {
     prev: Option<(Raw, std::time::Instant)>,
+    /// 上一个慢帧:历史曲线和进程占用按它(约 2 秒窗口)算,和实时读数(0.5 秒窗口)分开
+    slow_prev: Option<(Raw, std::time::Instant)>,
+    host: Option<Host>,
+    cache_procs: Vec<Proc>,
+    cache_disks: Vec<DiskUse>,
+    cache_temp: Option<f32>,
     cpu_h: VecDeque<f32>,
     mem_h: VecDeque<f32>,
     cores_h: Vec<VecDeque<f32>>,
@@ -181,25 +212,67 @@ impl State {
         self.prev.is_none()
     }
 
-    /// 喂入一次新采样;第一次只记基线,返回 None
+    /// 重新开始采样(停过一阵再看):丢掉基线,历史保留
+    pub fn reset_baseline(&mut self) {
+        self.prev = None;
+        self.slow_prev = None;
+    }
+
+    /// 喂入一帧;第一帧只记基线,返回 None。
+    /// 实时读数(数字、条)用相邻两帧(约 0.5 秒);历史曲线和进程列表用相邻两个慢帧(约 2 秒),和以前的口径一致。
+    /// 时间间隔优先用服务器的 /proc/uptime,比本机收到数据的时刻准。
     pub fn feed(&mut self, raw: Raw, at: std::time::Instant) -> Option<MonSnapshot> {
-        let out = self.prev.as_ref().and_then(|(p, t)| {
-            let dt = at.duration_since(*t).as_secs_f32();
+        let dt_of = |p: &Raw, t: &std::time::Instant| if p.uptime > 0.0 && raw.uptime > p.uptime { (raw.uptime - p.uptime) as f32 } else { at.duration_since(*t).as_secs_f32() };
+        if !raw.host.name.is_empty() {
+            self.host = Some(raw.host.clone());
+        }
+        let live = self.prev.as_ref().and_then(|(p, t)| {
+            let dt = dt_of(p, t);
             (dt > 0.2).then(|| compute(p, &raw, dt))
         });
-        self.prev = Some((raw, at));
-        let mut m = out?;
-        // 进程的 CPU 小图:每个进程记最近几次,不在列表里的清掉
-        let live: std::collections::HashSet<u32> = m.procs.iter().map(|p| p.pid).collect();
-        self.proc_h.retain(|pid, _| live.contains(pid));
-        for p in &mut m.procs {
-            let h = self.proc_h.entry(p.pid).or_default();
-            h.push_back(p.cpu);
-            while h.len() > PROC_HIST {
-                h.pop_front();
-            }
-            p.hist = h.iter().copied().collect();
+        let mut win = if raw.slow {
+            self.slow_prev.as_ref().and_then(|(p, t)| {
+                let dt = dt_of(p, t);
+                (dt > 0.2).then(|| compute(p, &raw, dt))
+            })
+        } else {
+            None
+        };
+        if raw.slow {
+            self.slow_prev = Some((raw.clone(), at));
         }
+        self.prev = Some((raw, at));
+        let mut m = live?;
+        if let Some(w) = win.as_mut() {
+            // 进程的 CPU 小图:每个进程记最近几次,不在列表里的清掉
+            let live_pids: std::collections::HashSet<u32> = w.procs.iter().map(|p| p.pid).collect();
+            self.proc_h.retain(|pid, _| live_pids.contains(pid));
+            for p in &mut w.procs {
+                let h = self.proc_h.entry(p.pid).or_default();
+                h.push_back(p.cpu);
+                while h.len() > PROC_HIST {
+                    h.pop_front();
+                }
+                p.hist = h.iter().copied().collect();
+            }
+            self.cache_procs = w.procs.clone();
+            self.cache_disks = w.disks.clone();
+            self.cache_temp = w.temp_c;
+        }
+        m.procs = self.cache_procs.clone();
+        m.disks = self.cache_disks.clone();
+        m.temp_c = self.cache_temp;
+        if let Some(h) = &self.host {
+            m.host = h.clone();
+        }
+        // 历史只在有慢帧窗口时记一点
+        if let Some(w) = &win {
+            self.push_history(w);
+        }
+        Some(self.snapshot(m))
+    }
+
+    fn push_history(&mut self, m: &Metrics) {
         push(&mut self.cpu_h, m.cpu);
         if self.cores_h.len() != m.cores.len() {
             self.cores_h = vec![VecDeque::new(); m.cores.len()];
@@ -213,7 +286,10 @@ impl State {
         push(&mut self.tx_h, m.net_tx);
         push(&mut self.rd_h, m.disk_r);
         push(&mut self.wr_h, m.disk_w);
-        Some(MonSnapshot { now: m, cpu_h: self.cpu_h.iter().copied().collect(), mem_h: self.mem_h.iter().copied().collect(), cores_h: self.cores_h.iter().map(|q| q.iter().copied().collect()).collect(), mem_s: self.mem_s.iter().copied().collect(), rx_h: self.rx_h.iter().copied().collect(), tx_h: self.tx_h.iter().copied().collect(), rd_h: self.rd_h.iter().copied().collect(), wr_h: self.wr_h.iter().copied().collect() })
+    }
+
+    fn snapshot(&self, m: Metrics) -> MonSnapshot {
+        MonSnapshot { now: m, cpu_h: self.cpu_h.iter().copied().collect(), mem_h: self.mem_h.iter().copied().collect(), cores_h: self.cores_h.iter().map(|q| q.iter().copied().collect()).collect(), mem_s: self.mem_s.iter().copied().collect(), rx_h: self.rx_h.iter().copied().collect(), tx_h: self.tx_h.iter().copied().collect(), rd_h: self.rd_h.iter().copied().collect(), wr_h: self.wr_h.iter().copied().collect() }
     }
 }
 
@@ -342,6 +418,7 @@ pub fn parse_sample(text: &str) -> Result<Raw, String> {
         let (Ok(pid), Ok(ticks), Ok(pages)) = (f[0].parse::<u32>(), f[2].parse::<u64>(), f[3].parse::<u64>()) else { continue };
         raw.procs.insert(pid, (f[1].to_string(), ticks, pages * 4096));
     }
+    raw.slow = sections.contains_key("ps");
     Ok(raw)
 }
 
