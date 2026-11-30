@@ -550,7 +550,7 @@ impl Home {
                         .text_color(c::online())
                         // 呼吸:2.4 秒一个周期的正弦明暗,由 dock 的 250ms 定时重绘驱动(不用逐帧动画)
                         .child(div().size(px(6.0)).rounded_full().bg(c::online()).opacity(live_pulse()))
-                        .child("LIVE · 2s"),
+                        .child("LIVE"),
                 )
                 .child(div().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::secondary()).child(who))
                 .child(note(format!("运行 {}", monitor::fmt_uptime(m.now.uptime)))),

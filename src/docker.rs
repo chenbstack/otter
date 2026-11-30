@@ -712,6 +712,8 @@ struct Shared {
     /// 界面最后一次表示「我还在看」的时间(毫秒时间戳);太久没人看就暂停轮询
     touched: AtomicU64,
     want_volume_sizes: AtomicBool,
+    /// 当前页要看容器的 CPU/内存(容器页、堆栈页);`docker stats` 会让 dockerd 和 containerd 明显吃 CPU,不看就不采
+    want_stats: AtomicBool,
     closed: AtomicBool,
     /// 探测出的 docker 调用方式(容器终端照它拼命令);探测完成前是 None
     sudo: Mutex<Option<Sudo>>,
@@ -780,6 +782,7 @@ impl Docker {
             version: AtomicU64::new(1),
             touched: AtomicU64::new(now_ms()),
             want_volume_sizes: AtomicBool::new(false),
+            want_stats: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             sudo: Mutex::new(None),
             session: Mutex::new(None),
@@ -886,6 +889,10 @@ impl Docker {
     }
 
     /// 存储卷页在前台时才取体积(`docker system df -v` 比较慢)
+    pub fn want_stats(&self, on: bool) {
+        self.sh.want_stats.store(on, Ordering::Relaxed);
+    }
+
     pub fn want_volume_sizes(&self, on: bool) {
         self.sh.want_volume_sizes.store(on, Ordering::Relaxed);
     }
@@ -2659,7 +2666,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
             }
         }
         // 资源统计(docker stats 自己要 2 秒多)和磁盘统计放后台跑,不挡住列表刷新和界面发来的命令
-        if due(&pol.last_stats, POLL_STATS) && !pol.stats_busy.swap(true, Ordering::AcqRel) {
+        if sh.want_stats.load(Ordering::Relaxed) && due(&pol.last_stats, POLL_STATS) && !pol.stats_busy.swap(true, Ordering::AcqRel) {
             pol.last_stats = Some(Instant::now());
             let (r, sh2, busy) = (runner.clone(), sh.clone(), pol.stats_busy.clone());
             let label = label.to_string();
