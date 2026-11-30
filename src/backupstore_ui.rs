@@ -147,6 +147,7 @@ impl Home {
     pub(crate) fn bs_pump(&mut self, cx: &mut Context<Self>) {
         self.dbm_bk_pump();
         self.cron_ens_pump(cx);
+        self.web_helper_pump(cx);
     }
 
     // ---- 弹窗状态 ----

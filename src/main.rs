@@ -39,6 +39,7 @@ mod dbconf;
 mod appstore;
 mod json_hl;
 mod group_form;
+mod fedit;
 mod import;
 mod files;
 mod keychain;
@@ -190,6 +191,8 @@ struct Home {
     node_delete: Option<NodeId>,
     /// 新建分组弹窗
     group_form: Option<group_form::GroupForm>,
+    /// 文件页的文本编辑窗口
+    fedit: Option<fedit::FEdit>,
     /// 标签右键菜单:(标签下标, 鼠标位置)
     tab_menu: Option<(usize, Point<Pixels>)>,
     /// 节点页侧栏当前视图
@@ -327,6 +330,7 @@ impl Home {
             settings: Default::default(),
             node_delete: None,
             group_form: None,
+            fedit: None,
             tab_menu: None,
             nodes_view: nodes::NodesView::Hosts,
             logs_verbose: false,
@@ -454,6 +458,7 @@ impl Render for Home {
         }
         self.bs_pump(cx);
         self.sync_docker(window, cx);
+        self.sync_fedit(window, cx);
         self.sync_os(cx);
         self.sync_last_connected();
         let titlebar = self.titlebar(window, cx);
@@ -480,7 +485,7 @@ impl Render for Home {
         let takeover = self.takeover_overlay(cx);
         let body = div().relative().flex_1().min_h_0().flex().flex_col().child(body).children(overlay).children(takeover);
         let drawer = if is_files_tab { None } else { self.files_drawer(window, cx) };
-        let dialog = self.leave_dialog(cx).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.bs_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
+        let dialog = self.fedit_dialog(cx).or_else(|| self.leave_dialog(cx)).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.bs_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
         // 容器页的抽屉、确认框、提示盖在整个窗口上(含标题栏)
         let dock_layer = if self.dock_visible() { self.dock_overlays(window, cx) } else { Vec::new() };
         let term_body = on_node_tab && self.active_term().is_some();

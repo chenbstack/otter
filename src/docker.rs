@@ -151,6 +151,8 @@ pub struct Snapshot {
     pub arch: String,
     /// Docker 引擎版本(`docker version` 的 Server.Version),没取到是空
     pub version: String,
+    /// Otter 目录下有 docker-compose.yml、但一个容器也没有的堆栈名(比如创建时启动失败留下的)
+    pub idle: Vec<String>,
 }
 
 impl Snapshot {
@@ -440,6 +442,11 @@ pub fn to_stacks(snap: &Snapshot, expanded: &HashMap<String, bool>) -> Vec<Stack
             ports: c.ports.clone(),
         });
     }
+    for n in &snap.idle {
+        if !groups.contains_key(n) {
+            order.push(n.clone());
+        }
+    }
     order.sort_by(|a, b| (a == "独立容器").cmp(&(b == "独立容器")).then(a.cmp(b)));
     order
         .into_iter()
@@ -531,10 +538,13 @@ pub enum Action {
     Sys(crate::sysops::Job),
     /// 按 compose 文件重新部署堆栈(`docker compose up -d`)
     /// 新建堆栈:建目录、写 docker-compose.yml,再 `docker compose up -d`
-    ComposeCreate { project: String, dir: String, text: String, env: String },
+    /// `overwrite`:上一次创建已经写了文件但启动失败,改完再试时允许覆盖那份文件
+    ComposeCreate { project: String, dir: String, text: String, env: String, overwrite: bool },
     ComposeUp { project: String, dir: String, files: Vec<String>, envs: Vec<String>, pull: bool },
     /// 删除堆栈:按项目名 `docker compose -p <名> down`(停止并删除容器和网络,数据卷和 compose 文件保留)
     ComposeDown(String),
+    /// 删除没有容器的堆栈:把 Otter 目录下它的整个目录挪到回收站 `/opt/otter/trash`
+    DropStack(String),
     /// 在没装 Docker 的服务器上一键安装(只在「没有安装 Docker」页出现):安装源,以及装完是否配置 Docker Hub 镜像加速
     InstallDocker { source: crate::docker_install::Source, accel: bool },
 }
@@ -557,7 +567,7 @@ impl Action {
             Action::SaveDaemon(_) | Action::SaveRestartDaemon(_) => Vec::new(),
             Action::Logout(h) => v(&["logout"], h),
             Action::ComposeDown(p) => ["compose", "-p", p, "down", "--remove-orphans"].map(String::from).to_vec(),
-            Action::ConfirmInsecure(_) | Action::Sys(_) | Action::ComposeCreate { .. } | Action::InstallDocker { .. } => Vec::new(),
+            Action::ConfirmInsecure(_) | Action::Sys(_) | Action::ComposeCreate { .. } | Action::InstallDocker { .. } | Action::DropStack(_) => Vec::new(),
             Action::ComposeUp { project, dir, files, envs, pull } => {
                 let mut v: Vec<String> = ["compose", "-p", project, "--project-directory", dir].map(String::from).to_vec();
                 for f in files {
@@ -576,7 +586,7 @@ impl Action {
     }
     pub fn target(&self) -> &str {
         match self {
-            Action::Start(n) | Action::Stop(n) | Action::Restart(n) | Action::Remove(n) | Action::Pull(n) | Action::RemoveImage(n) | Action::RemoveVolume(n) | Action::Logout(n) | Action::ConfirmInsecure(n) | Action::ComposeDown(n) => n,
+            Action::Start(n) | Action::Stop(n) | Action::Restart(n) | Action::Remove(n) | Action::Pull(n) | Action::RemoveImage(n) | Action::RemoveVolume(n) | Action::Logout(n) | Action::ConfirmInsecure(n) | Action::ComposeDown(n) | Action::DropStack(n) => n,
             Action::Sys(j) => &j.target,
             Action::ComposeUp { project, .. } | Action::ComposeCreate { project, .. } => project,
             Action::PruneImages => "未使用的镜像",
@@ -602,7 +612,7 @@ impl Action {
             Action::ConfirmInsecure(_) => "启用 HTTP 仓库",
             Action::Sys(_) => "执行",
             Action::ComposeUp { .. } => "应用",
-            Action::ComposeDown(_) => "删除堆栈",
+            Action::ComposeDown(_) | Action::DropStack(_) => "删除堆栈",
             Action::ComposeCreate { .. } => "创建",
             Action::InstallDocker { .. } => "安装",
         }
@@ -647,6 +657,8 @@ enum Cmd {
     HostSh { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>> },
     /// 把服务器上的一个文件下载到本地(整个读进内存,上限 `FETCH_MAX`);结果是本地路径
     Fetch { tag: String, remote: String, local: std::path::PathBuf },
+    /// 上传本地文件到服务器的备份目录(`gzip`:边读边压缩)
+    Put { tag: String, local: std::path::PathBuf, ctr: String, name: String, gzip: bool },
     /// 容器里的文件操作:界面是 SFTP 那套文件管理,命令在这里换成 docker exec / docker cp
     CtFs { name: String, sh: Arc<crate::sftp::Shared>, cmd: crate::sftp::Cmd },
 }
@@ -929,6 +941,11 @@ impl Docker {
         let _ = self.cmd.send(Cmd::Fetch { tag: tag.to_string(), remote: remote.to_string(), local });
     }
 
+    /// 上传本地文件到数据库容器 `ctr` 的备份目录,命名为 `name`;进度同下载(`fetch_progress`),结果用 `db_take`
+    pub fn put(&self, tag: &str, local: std::path::PathBuf, ctr: &str, name: &str, gzip: bool) {
+        let _ = self.cmd.send(Cmd::Put { tag: tag.to_string(), local, ctr: ctr.to_string(), name: name.to_string(), gzip });
+    }
+
     pub fn db_take(&self, tag: &str) -> Option<Result<String, String>> {
         self.sh.db.lock().ok().and_then(|mut m| m.remove(tag))
     }
@@ -1070,7 +1087,8 @@ pub(crate) async fn exec(session: &SshHandle<Client>, cmd: &str, stdin: Option<&
 pub(crate) async fn exec_raw(session: &SshHandle<Client>, cmd: &str, stdin: Option<&[u8]>, timeout: Duration) -> Result<RawOutput, String> {
     let fut = async {
         let mut ch = session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
-        ch.exec(true, cmd).await.map_err(|e| format!("执行失败:{e}"))?;
+        // 统一用 C 语言环境:程序按英文报错判断「没权限」「不存在」等,服务器是中文系统时报错会变成「权限不够」而漏判
+        ch.exec(true, format!("export LC_ALL=C; {cmd}")).await.map_err(|e| format!("执行失败:{e}"))?;
         if let Some(data) = stdin {
             ch.data(data).await.map_err(|e| format!("写入失败:{e}"))?;
             let _ = ch.eof().await;
@@ -1452,6 +1470,81 @@ async fn fetch_file(r: &Runner, sh: &Shared, tag: &str, remote: &str, local: &st
     Ok(local.display().to_string())
 }
 
+/// 上传一个本地文件到服务器的备份目录:先写隐藏的临时文件 `.incoming-<名>`,传完才改名,中途失败不留半截文件。
+/// 内容边读边流式发送(不进内存);`gzip` 时边读边压缩(MySQL 的 .sql 文本)。进度按本地已读字节数,放进 `Shared.fetch`
+async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, ctr: &str, name: &str, gzip: bool) -> Result<String, String> {
+    use tokio::io::AsyncReadExt as _;
+    if !crate::dbinst::valid_container(ctr) || !crate::dbinst::valid_backup_file(name) {
+        return Err("文件名或容器名里有不支持的字符".into());
+    }
+    let size = std::fs::metadata(local).map_err(|e| format!("读取本地文件失败:{e}"))?.len();
+    let mut f = tokio::fs::File::open(local).await.map_err(|e| format!("读取本地文件失败:{e}"))?;
+    sh.fetch.lock().unwrap().insert(tag.to_string(), (0, size));
+    sh.bump();
+    // 备份目录的算法和备份、恢复脚本是同一份(`backup_prelude`),否则文件会落在别的目录里,恢复时找不到
+    let script = format!(
+        r#"export LC_ALL=C; {}F={n}; [ -w "$D" ] || {{ echo "当前账号不能写入备份目录 $D" >&2; exit 1; }}; [ -e "$D/$F" ] && {{ echo "服务器上已有同名备份" >&2; exit 1; }}; T="$D/.incoming-$F"; trap 'rm -f "$T"' EXIT; (cat > "$T") && mv "$T" "$D/$F" && trap - EXIT"#,
+        crate::dbinst::DbKind::backup_prelude(ctr),
+        n = shell_quote(name)
+    );
+    let mut ch = r.session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
+    ch.exec(true, format!("sh -c {}", shell_quote(&script))).await.map_err(|e| format!("执行失败:{e}"))?;
+    let mut enc = gzip.then(|| flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+    let mut buf = vec![0u8; 256 * 1024];
+    let (mut done, mut last) = (0u64, Instant::now());
+    let mut err = Vec::new();
+    // 服务器那一端可能马上就失败退出(没权限、同名):发送中途收到退出状态就停下
+    let mut code = None;
+    loop {
+        let n = f.read(&mut buf).await.map_err(|e| format!("读取本地文件失败:{e}"))?;
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+        let chunk: Vec<u8> = match enc.as_mut() {
+            Some(e) => {
+                use std::io::Write as _;
+                e.write_all(&buf[..n]).map_err(|e| format!("压缩失败:{e}"))?;
+                std::mem::take(e.get_mut())
+            }
+            None => buf[..n].to_vec(),
+        };
+        if !chunk.is_empty() && ch.data(&chunk[..]).await.is_err() {
+            break;
+        }
+        if last.elapsed() >= Duration::from_millis(150) {
+            last = Instant::now();
+            sh.fetch.lock().unwrap().insert(tag.to_string(), (done, size));
+            sh.bump();
+        }
+    }
+    if let Some(e) = enc {
+        use std::io::Write as _;
+        let tail = e.finish().map_err(|e| format!("压缩失败:{e}"))?;
+        if !tail.is_empty() {
+            let _ = ch.data(&tail[..]).await;
+        }
+    }
+    let _ = ch.eof().await;
+    let wait = async {
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), wait).await.map_err(|_| "等服务器写完超时".to_string())?;
+    if code == Some(0) {
+        Ok(name.to_string())
+    } else {
+        let m = String::from_utf8_lossy(&err).trim().lines().last().unwrap_or("上传中断,请重试").to_string();
+        Err(m)
+    }
+}
+
 fn last_line(o: &Output) -> String {
     let t = if o.stderr.trim().is_empty() { &o.stdout } else { &o.stderr };
     t.trim().lines().last().unwrap_or("未知错误").trim().to_string()
@@ -1614,6 +1707,84 @@ async fn ctfs_run(r: &Runner, name: &str, sh: &crate::sftp::Shared, cmd: crate::
             .await;
             sftp::finish(sh, id, res);
         }
+        F::ReadText(path) => {
+            let r: Result<_, String> = async {
+                if !crate::ctfiles::safe_path(&path) {
+                    return Err("路径不合法".to_string());
+                }
+                // 先量大小再读,免得把大文件整个拉回来
+                let st = r.docker_raw(&arg(&["sh", "-c", "[ -d \"$1\" ] && { echo dir; exit 0; }; stat -c '%Y %s' -- \"$1\"", "sh", &path]), None, false, Duration::from_secs(30)).await?;
+                if st.code != 0 {
+                    return Err(ct_friendly(&raw_last_line(&st)));
+                }
+                let line = String::from_utf8_lossy(&st.out).trim().to_string();
+                if line == "dir" {
+                    return Err("这是文件夹".into());
+                }
+                let mut it = line.split_whitespace();
+                let mtime = it.next().and_then(|v| v.parse::<i64>().ok());
+                let size = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                if size > sftp::EDIT_MAX {
+                    return Err(format!("文件太大({} MB,上限 {} MB),请下载后编辑", size / 1024 / 1024, sftp::EDIT_MAX / 1024 / 1024));
+                }
+                let o = r.docker_raw(&arg(&["cat", "--", &path]), None, false, Duration::from_secs(60)).await?;
+                if o.code != 0 {
+                    return Err(ct_friendly(&raw_last_line(&o)));
+                }
+                let (text, style) = sftp::decode_text(&o.out)?;
+                Ok((text, style, sftp::Stamp { mtime, size }))
+            }
+            .await;
+            sftp::set_edit(
+                sh,
+                match r {
+                    Ok((text, style, stamp)) => sftp::EditMsg::Loaded { path, text, style, stamp },
+                    Err(err) => sftp::EditMsg::LoadFailed { path, err },
+                },
+            );
+        }
+        F::WriteText { path, data, expect } => {
+            let r: Result<Option<sftp::Stamp>, String> = async {
+                if !crate::ctfiles::safe_path(&path) {
+                    return Err("路径不合法".to_string());
+                }
+                let stat = async {
+                    let o = r.docker_raw(&arg(&["stat", "-c", "%Y %s", "--", &path]), None, false, Duration::from_secs(30)).await.ok()?;
+                    if o.code != 0 {
+                        return None;
+                    }
+                    let s = String::from_utf8_lossy(&o.out).to_string();
+                    let mut it = s.split_whitespace();
+                    Some(sftp::Stamp { mtime: it.next()?.parse().ok(), size: it.next()?.parse().ok()? })
+                };
+                if let (Some(exp), Some(now)) = (expect, stat.await) {
+                    if exp != now {
+                        return Ok(None);
+                    }
+                }
+                // 写进已有文件的内容,保留它的属主和权限
+                let o = r.docker_raw(&["exec".to_string(), "-i".to_string(), name.to_string(), "sh".into(), "-c".into(), "cat > \"$1\"".into(), "sh".into(), path.clone()], Some(&data), false, Duration::from_secs(60)).await?;
+                if o.code != 0 {
+                    return Err(ct_friendly(&raw_last_line(&o)));
+                }
+                let o = r.docker_raw(&arg(&["stat", "-c", "%Y %s", "--", &path]), None, false, Duration::from_secs(30)).await.ok();
+                let stamp = o.and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.out).to_string();
+                    let mut it = s.split_whitespace();
+                    Some(sftp::Stamp { mtime: it.next()?.parse().ok(), size: it.next()?.parse().ok()? })
+                });
+                Ok(Some(stamp.unwrap_or(sftp::Stamp { mtime: None, size: data.len() as u64 })))
+            }
+            .await;
+            sftp::set_edit(
+                sh,
+                match r {
+                    Ok(Some(stamp)) => sftp::EditMsg::Saved { path, stamp, sudo: false },
+                    Ok(None) => sftp::EditMsg::Conflict { path },
+                    Err(err) => sftp::EditMsg::SaveFailed { path, err },
+                },
+            );
+        }
     }
 }
 
@@ -1689,7 +1860,7 @@ async fn lens_run(r: &Runner, sh: &Shared, path: &str, depth: u32, scan: u64, fi
         (true, Sudo::WithPassword) => (format!("if [ \"$(id -u)\" = 0 ]; then read -r _pw; {base}; else sudo -k; sudo -S -p '' {base}; fi"), Some(format!("{}\n", r.password.as_deref().map(String::as_str).unwrap_or("")))),
         (true, _) => (format!("if [ \"$(id -u)\" = 0 ]; then {base}; else sudo -n {base}; fi"), None),
     };
-    if let Err(e) = ch.exec(true, cmd).await {
+    if let Err(e) = ch.exec(true, format!("export LC_ALL=C; {cmd}")).await {
         return push(crate::sysops::LensEv::Done { scan, err: Some(format!("执行失败:{e}")), stopped: false });
     }
     if let Some(pw) = pw {
@@ -2136,6 +2307,12 @@ async fn refresh_ps(r: &Runner, sh: &Shared) -> Result<(), String> {
     let vols = r.docker(&["volume".into(), "ls".into(), "--format".into(), VOLUMES_FORMAT.into()], t).await?;
     let mut snap = sh.snapshot.lock().unwrap().as_deref().cloned().unwrap_or_default();
     snap.containers = parse_ps(&ps.stdout);
+    // 没有容器的堆栈:读不到(目录不存在、没权限)就当没有
+    let scan = format!("for d in {}/*/; do [ -f \"${{d}}docker-compose.yml\" ] && basename \"$d\"; done; true", crate::srvdata::COMPOSE);
+    snap.idle = match exec(&r.session, &format!("sh -c {}", shell_quote(&scan)), None, t).await {
+        Ok(o) => o.stdout.lines().map(str::trim).filter(|n| valid_project(n) && !snap.containers.iter().any(|c| c.project.as_deref() == Some(*n))).map(String::from).collect(),
+        Err(_) => Vec::new(),
+    };
     if snap.arch.is_empty() || snap.version.is_empty() {
         if let Ok(o) = r.docker(&["version".into(), "--format".into(), "{{.Server.Version}}|{{.Server.Arch}}".into()], t).await {
             if o.code == 0 {
@@ -2375,6 +2552,16 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         });
                         continue;
                     }
+                    Cmd::Put { tag, local, ctr, name, gzip } => {
+                        let (r, sh2) = (sys.clone(), sh.clone());
+                        tokio::spawn(async move {
+                            let res = put_file(&r, &sh2, &tag, &local, &ctr, &name, gzip).await;
+                            sh2.fetch.lock().unwrap().remove(&tag);
+                            sh2.db.lock().unwrap().insert(tag, res);
+                            sh2.bump();
+                        });
+                        continue;
+                    }
                     Cmd::CtFs { name, sh: fsh, cmd } => {
                         let r = runner.clone();
                         tokio::spawn(async move { ctfs_run(&r, &name, &fsh, cmd).await });
@@ -2465,8 +2652,77 @@ pub fn valid_project(s: &str) -> bool {
     ch.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.len() <= 63 && ch.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
 }
 
+/// `compose up` 的报错里能认出来的两类问题,翻成人话。变量名用「」括起、行号写成「第 N 行」,
+/// 界面靠这个格式找回位置去标注编辑器(见 `compose_issue`)
+pub fn explain_up_error(stderr: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static VAR: OnceLock<regex::Regex> = OnceLock::new();
+    static YAML: OnceLock<regex::Regex> = OnceLock::new();
+    let var = VAR.get_or_init(|| regex::Regex::new(r"required variable (\w+) is missing a value(?:: ([^\n]*))?").unwrap());
+    if let Some(c) = var.captures(stderr) {
+        let note = c.get(2).map(|m| m.as_str().trim()).filter(|n| !n.is_empty() && *n != "required").map(|n| format!("(compose 里的说明:{n})")).unwrap_or_default();
+        return Some(format!("变量「{}」没有值,compose 里要求必须提供{note}。请在 .env 里填上它再创建", &c[1]));
+    }
+    let yaml = YAML.get_or_init(|| regex::Regex::new(r"(?s)yaml:.*?line (\d+):? ?([^\n]*)").unwrap());
+    if let Some(c) = yaml.captures(stderr) {
+        return Some(format!("compose 文件第 {} 行有语法问题:{}", &c[1], c[2].trim()));
+    }
+    None
+}
+
+/// 界面从创建失败的提示里取回要标注的位置
+#[derive(Debug, PartialEq)]
+pub enum ComposeIssue {
+    /// 缺少值的变量
+    Var(String),
+    /// compose 文件的行(从 1 开始)
+    Line(usize),
+}
+
+pub fn compose_issue(notice: &str) -> Option<ComposeIssue> {
+    let tail = notice.split_once("但启动失败:")?.1;
+    if let Some(rest) = tail.strip_prefix("变量「") {
+        return rest.split_once('」').map(|(v, _)| ComposeIssue::Var(v.to_string()));
+    }
+    let rest = tail.strip_prefix("compose 文件第 ")?;
+    rest.split_once(" 行").and_then(|(n, _)| n.parse().ok()).map(ComposeIssue::Line)
+}
+
+/// 从拉取镜像的报错里取出仓库地址 `主机:端口`(只认带端口的自建仓库;Docker Hub 等标准 443 仓库不会有 HTTP 问题)
+pub fn registry_of_error(stderr: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?:^|[\s\x22'/])((?:[A-Za-z0-9][A-Za-z0-9.\-]*|\[[0-9a-fA-F:]+\]):\d{1,5})/").unwrap());
+    let low = stderr.to_lowercase();
+    if !(low.contains("no such image") || low.contains("gave http response to https client") || low.contains("pull access denied") || low.contains("manifest unknown")) {
+        return None;
+    }
+    re.captures(stderr).map(|c| c[1].to_string())
+}
+
+/// 这条报错是不是「拿 HTTPS 访问了只有 HTTP 的仓库」:`daemon_text` 是 daemon.json 的内容(读不到传 None)。
+/// 是就给出该怎么办;仓库已经在 insecure-registries 里、或认不出仓库,返回 None 保持原报错
+pub fn explain_registry_error(stderr: &str, daemon_text: Option<&str>) -> Option<String> {
+    let host = registry_of_error(stderr)?;
+    let explicit = stderr.to_lowercase().contains("gave http response to https client");
+    let known = daemon_text.is_some_and(|t| crate::daemon_conf::has_insecure(t, &host).unwrap_or(false));
+    if known && !explicit {
+        return None;
+    }
+    if known {
+        return Some(format!("仓库 {host} 已经在 insecure-registries 里,但拉取还是失败了,可能要重启 Docker 让配置生效"));
+    }
+    Some(format!("拉不到镜像:仓库 {host} 还没有配置成 HTTP 仓库。Docker 默认用 HTTPS 访问仓库,如果它只提供 HTTP,需要先在「仓库」页添加它(类型选 HTTP,会自动加入 insecure-registries 并重启 Docker),再重新应用。若它本来就是 HTTPS,请检查镜像名、标签和仓库登录"))
+}
+
+async fn registry_hint(r: &Runner, stderr: &str) -> Option<String> {
+    registry_of_error(stderr)?;
+    let text = read_daemon_text(r).await.ok();
+    explain_registry_error(stderr, text.as_deref())
+}
+
 /// 新建堆栈:先用当前用户建目录写文件,没权限再用管理员权限;写好后 `docker compose up -d`
-async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &str, env: &str) {
+async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &str, env: &str, overwrite: bool) {
     let key = format!("创建:{project}");
     let fail = |msg: String| {
         logs::push(logs::Level::Info, "Docker", msg.clone());
@@ -2482,15 +2738,16 @@ async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &st
     let dir = dir.trim_end_matches('/');
     let file = format!("{dir}/docker-compose.yml");
     let q = shell_quote(&file);
+    let exists_check = if overwrite { "" } else { "if [ -e \"$f\" ]; then echo '这个目录里已经有 docker-compose.yml' >&2; exit 1; fi; " };
     let script = format!(
-        "f={q}; if [ -e \"$f\" ]; then echo '这个目录里已经有 docker-compose.yml' >&2; exit 1; fi; mkdir -p -- {} && cat > \"$f\"",
+        "export LC_ALL=C; f={q}; {exists_check}mkdir -p -- {} && cat > \"$f\"",
         shell_quote(dir)
     );
     sh.busy.lock().unwrap().insert(key.clone());
     sh.bump();
     let mut root = false;
     let mut res = sys_exec(r, &script, false, Some(text), Duration::from_secs(30)).await;
-    if matches!(&res, Ok(o) if o.code != 0 && o.stderr.to_lowercase().contains("ermission")) {
+    if matches!(&res, Ok(o) if o.code != 0 && { let e = o.stderr.to_lowercase(); e.contains("ermission") || e.contains("权限") || e.contains("not permitted") || e.contains("read-only") }) {
         root = true;
         res = sys_exec(r, &script, true, Some(text), Duration::from_secs(30)).await;
     }
@@ -2505,15 +2762,49 @@ async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &st
             let a = Action::ComposeUp { project: project.to_string(), dir: dir.to_string(), files: vec![file.clone()], envs: Vec::new(), pull: false };
             match r.docker(&a.args(), Duration::from_secs(600)).await {
                 Ok(o) if o.code == 0 => format!("已创建:{project}"),
-                Ok(o) => format!("创建失败:文件已写入 {file},但启动失败:{}", o.stderr.trim().lines().last().unwrap_or("未知错误")),
+                Ok(o) => match explain_up_error(&o.stderr) {
+                    Some(hint) => format!("创建失败:文件已写入 {file},但启动失败:{hint}"),
+                    None => match registry_hint(r, &o.stderr).await {
+                        Some(h) => format!("创建失败:文件已写入 {file},但启动失败:{h}"),
+                        None => format!("创建失败:文件已写入 {file},但启动失败:{}", o.stderr.trim().lines().last().unwrap_or("未知错误")),
+                    },
+                },
                 Err(e) => format!("创建失败:文件已写入 {file},但启动失败:{e}"),
             }
         }
         Ok(o) => format!("创建失败:{}", last_line(&o)),
         Err(e) => format!("创建失败:{e}"),
     };
+    let _ = refresh_ps(r, sh).await;
     sh.busy.lock().unwrap().remove(&key);
     fail(msg);
+}
+
+/// 没有容器的堆栈:目录挪进回收站(不直接删),再刷新列表
+async fn run_drop(r: &Runner, sh: &Shared, name: &str) {
+    let msg = if !valid_project(name) {
+        format!("删除堆栈失败:名称「{name}」含有不支持的字符")
+    } else {
+        let dir = crate::srvdata::compose_dir(name);
+        let script = format!(
+            "d={}; if [ -n \"$(docker ps -aq --filter \"label=com.docker.compose.project={name}\" 2>/dev/null)\" ]; then echo '这个堆栈还有容器,请先删除容器' >&2; exit 1; fi; mkdir -p {t} && mv -- \"$d\" {t}/{name}-$(date +%Y%m%d%H%M%S)",
+            shell_quote(&dir),
+            t = crate::srvdata::ROOT.to_string() + "/trash"
+        );
+        let mut res = sys_exec(r, &script, false, None, Duration::from_secs(30)).await;
+        if matches!(&res, Ok(o) if o.code != 0 && { let e = o.stderr.to_lowercase(); e.contains("ermission") || e.contains("not permitted") }) {
+            res = sys_exec(r, &script, true, None, Duration::from_secs(30)).await;
+        }
+        match res {
+            Ok(o) if o.code == 0 => format!("已删除堆栈:{name}(目录在服务器的 {}/trash 里)", crate::srvdata::ROOT),
+            Ok(o) => format!("删除堆栈失败:{}", last_line(&o)),
+            Err(e) => format!("删除堆栈失败:{e}"),
+        }
+    };
+    let _ = refresh_ps(r, sh).await;
+    logs::push(logs::Level::Info, "Docker", msg.clone());
+    *sh.notice.lock().unwrap() = Some(msg);
+    sh.bump();
 }
 
 async fn run_action(r: &Runner, sh: &Shared, a: Action) {
@@ -2528,8 +2819,12 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
         run_daemon(r, sh, text, matches!(a, Action::SaveRestartDaemon(_)), a.verb()).await;
         return;
     }
-    if let Action::ComposeCreate { project, dir, text, env } = &a {
-        run_create(r, sh, project, dir, text, env).await;
+    if let Action::DropStack(name) = &a {
+        run_drop(r, sh, name).await;
+        return;
+    }
+    if let Action::ComposeCreate { project, dir, text, env, overwrite } = &a {
+        run_create(r, sh, project, dir, text, env, *overwrite).await;
         return;
     }
     let prune = matches!(a, Action::PruneImages | Action::PruneVolumes);
@@ -2560,7 +2855,10 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
             }
         }
         Ok(o) if o.code == 0 => format!("已{}:{}", a.verb(), a.target()),
-        Ok(o) => format!("{}失败:{}", a.verb(), o.stderr.trim().lines().last().unwrap_or("未知错误")),
+        Ok(o) => {
+            let hint = if matches!(a, Action::ComposeUp { .. } | Action::Pull(_)) { registry_hint(r, &o.stderr).await } else { None };
+            format!("{}失败:{}", a.verb(), hint.unwrap_or_else(|| o.stderr.trim().lines().last().unwrap_or("未知错误").to_string()))
+        }
         Err(e) => format!("{}失败:{e}", a.verb()),
     };
     logs::push(logs::Level::Info, "Docker", msg.clone());
@@ -2629,6 +2927,33 @@ pub fn demo_snapshot(stacks: &[Stack]) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_errors_are_explained() {
+        let e = "Error response from daemon: No such image: 10.0.124.130:8000/artrank/exam-grade-custom:latest";
+        assert_eq!(registry_of_error(e).as_deref(), Some("10.0.124.130:8000"));
+        let m = explain_registry_error(e, None).unwrap();
+        assert!(m.contains("10.0.124.130:8000") && m.contains("「仓库」页"));
+        // 已经配置过:不再提示;明确是 HTTP/HTTPS 不匹配时提示重启
+        let cfg = r#"{"insecure-registries":["10.0.124.130:8000"]}"#;
+        assert!(explain_registry_error(e, Some(cfg)).is_none());
+        let h = "Get \"https://10.0.124.130:8000/v2/\": http: server gave HTTP response to HTTPS client";
+        assert!(explain_registry_error(h, Some(cfg)).unwrap().contains("重启 Docker"));
+        // 没有端口的标准仓库、无关报错:不处理
+        assert!(registry_of_error("Error response from daemon: No such image: nginx:latest").is_none());
+        assert!(registry_of_error("No such image: mysql:8 ").is_none());
+        assert!(registry_of_error("No such image: redis:7").is_none());
+    }
+
+    #[test]
+    fn up_errors_are_explained() {
+        let e = "error while interpolating x-backend-environment.SENSITIVE_DATA_SM4_KEY: required variable SENSITIVE_DATA_SM4_KEY is missing a value: required";
+        let m = format!("创建失败:文件已写入 /x/docker-compose.yml,但启动失败:{}", explain_up_error(e).unwrap());
+        assert_eq!(compose_issue(&m), Some(ComposeIssue::Var("SENSITIVE_DATA_SM4_KEY".into())));
+        let m = format!("创建失败:文件已写入 /x,但启动失败:{}", explain_up_error("yaml: line 12: did not find expected key").unwrap());
+        assert_eq!(compose_issue(&m), Some(ComposeIssue::Line(12)));
+        assert!(explain_up_error("pull access denied").is_none());
+    }
 
     #[test]
     fn compose_up_passes_all_files_and_envs() {

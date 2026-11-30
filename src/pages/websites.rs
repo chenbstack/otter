@@ -65,6 +65,21 @@ enum OpTag {
     JobStart,
 }
 
+/// 确认服务器上的 otter-helper 就绪之后要做的事
+enum Then {
+    Run { label: &'static str, script: String, tag: OpTag },
+    Job { title: &'static str, body: String, cert: Option<String> },
+}
+
+/// 正在确认/安装 otter-helper(探测架构和版本 → 需要就推送 → 继续 `then`)
+struct HelperEns {
+    tag: String,
+    deploying: bool,
+    then: Then,
+}
+
+static HELPER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Clone, Copy, PartialEq)]
 enum ConfAct {
     Uninstall,
@@ -165,6 +180,9 @@ pub(crate) struct WebUi {
     /// 整体配置抽屉的编辑器
     conf_ed: Option<Entity<gpui_kit::component::input::EditorState>>,
     i_warn: Option<Vec<String>>,
+    helper: Option<HelperEns>,
+    /// 这次连接里已经提示/升级过旧版续期脚本,不再重复
+    renew_checked: bool,
     // DNS 账号表单
     d_prov: usize,
     // 日志窗口
@@ -492,6 +510,97 @@ impl Home {
         w.seen = Some(Instant::now());
         if (back || refocus) && !self.demo {
             self.web_refresh();
+        }
+    }
+
+    /// 先确认服务器上有这个版本的 otter-helper(没有就推送),再做 `then`
+    fn web_with_helper(&mut self, then: Then, cx: &mut Context<Self>) {
+        if self.demo {
+            return self.web_helper_go(then, cx);
+        }
+        if self.web_ui().busy.is_some() || self.web_ui().helper.is_some() {
+            return;
+        }
+        let tag = format!("webhelper:{}", HELPER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let Some(d) = self.sys_docker() else { return self.web_helper_fail("先连接一台服务器".into(), cx) };
+        d.host_run(&tag, crate::backupstore::probe_script(), 20);
+        let w = self.web_mut();
+        w.busy = Some("准备 otter-helper");
+        w.err = None;
+        w.helper = Some(HelperEns { tag, deploying: false, then });
+        cx.notify();
+    }
+
+    fn web_helper_go(&mut self, then: Then, cx: &mut Context<Self>) {
+        self.web_mut().busy = None;
+        match then {
+            Then::Run { label, script, tag } => self.web_run(label, script, tag, cx),
+            Then::Job { title, body, cert } => self.web_job_start(title, body, cert, cx),
+        }
+    }
+
+    fn web_helper_fail(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.web_mut().busy = None;
+        if self.web_ui().dlg.is_some() {
+            self.web_mut().err = Some(msg);
+        } else {
+            self.web_notice(msg, cx);
+        }
+        cx.notify();
+    }
+
+    /// 每次渲染前(`bs_pump` 调用):推进「确认 helper」;另外发现旧版(acme.sh)续期脚本时自动换成新版
+    pub(crate) fn web_helper_pump(&mut self, cx: &mut Context<Self>) {
+        use crate::backupstore as bs;
+        if self.demo {
+            return;
+        }
+        let Some(mut e) = self.web_mut().helper.take() else { return self.web_renew_upgrade(cx) };
+        let Some(r) = self.sys_docker().and_then(|d| d.db_take(&e.tag)) else {
+            self.web_mut().helper = Some(e);
+            return;
+        };
+        let out = match r {
+            Ok(o) => o,
+            Err(m) => return self.web_helper_fail(if e.deploying { format!("安装 otter-helper 失败:{m}") } else { format!("连不上服务器:{m}") }, cx),
+        };
+        if e.deploying {
+            return self.web_helper_go(e.then, cx);
+        }
+        let (arch, os, ver) = bs::parse_probe(&out);
+        if os != "Linux" {
+            return self.web_helper_fail(format!("暂不支持这个系统({})", if os.is_empty() { "未知" } else { &os }), cx);
+        }
+        if bs::version_ok(&ver) {
+            return self.web_helper_go(e.then, cx);
+        }
+        let Some(gz) = bs::helper_gz(&arch) else { return self.web_helper_fail(format!("这个版本的 Otter 没有带 {arch} 架构的 otter-helper"), cx) };
+        if let Some(d) = self.sys_docker() {
+            d.host_run_in(&e.tag, bs::deploy_script(), crate::srvdata::b64(gz), 120);
+        }
+        e.deploying = true;
+        self.web_mut().helper = Some(e);
+    }
+
+    /// 服务器上还是 acme.sh 时代的续期脚本、又有自动续期的证书:装上新版(顺便确认 helper),保持原来的续期时间
+    fn web_renew_upgrade(&mut self, cx: &mut Context<Self>) {
+        let w = self.web_ui();
+        if self.page != Page::Websites || w.renew_checked || w.busy.is_some() || w.dlg.is_some() || w.job.is_some() {
+            return;
+        }
+        let Some(Ok(st)) = &w.st else { return };
+        if st.renew_layout.is_none() {
+            return;
+        }
+        let stale = st.renew_layout != Some(web::RENEW_LAYOUT);
+        let has_auto = st.certs.iter().any(|c| c.meta.source == "acme" && c.meta.auto);
+        let (min, hour) = st.cron.as_deref().and_then(|c| {
+            let mut f = c.split_whitespace();
+            Some((f.next()?.parse::<u32>().ok()?, f.next()?.parse::<u32>().ok()?))
+        }).unwrap_or((17, 3));
+        self.web_mut().renew_checked = true;
+        if stale && has_auto {
+            self.web_with_helper(Then::Run { label: "升级续期脚本", script: web::cron_script(min, hour), tag: OpTag::Plain }, cx);
         }
     }
 
@@ -892,6 +1001,8 @@ impl Home {
             Dlg::Logs => return,
         };
         match res {
+            // 注册 ACME 账号要用服务器上的 otter-helper:先确认装好、版本对得上
+            Ok((label, script)) if matches!(dlg, Dlg::Acme) => self.web_with_helper(Then::Run { label, script, tag: OpTag::Save }, cx),
             Ok((label, script)) => self.web_run(label, script, OpTag::Save, cx),
             Err(e) => {
                 self.web_mut().err = Some(e);
@@ -952,7 +1063,7 @@ impl Home {
             Ok(body) => {
                 let name = req.name.clone();
                 self.web_mut().busy = None;
-                self.web_job_start("申请证书", body, Some(name), cx);
+                self.web_with_helper(Then::Job { title: "申请证书", body, cert: Some(name) }, cx);
             }
             Err(e) => self.web_mut().err = Some(e),
         }
@@ -2569,7 +2680,7 @@ impl Home {
         let err = w.err.clone().map(|e| (e, c::danger()));
         let can = !self.web_val(0, cx).is_empty() && w.i_ca.is_some();
         let foot = self.web_footer(err, if warned { "仍然申请" } else { "申请" }, can, cx);
-        self.web_modal("web-dlg-issue", DLG_W_ISSUE, [self.web_title("申请证书", "免费证书,通过 acme.sh 在服务器上申请").into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        self.web_modal("web-dlg-issue", DLG_W_ISSUE, [self.web_title("申请证书", "免费证书,由服务器上的 otter-helper 直接向证书颁发机构申请").into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     fn web_dlg_dns(&self, cx: &mut Context<Self>) -> Stateful<Div> {

@@ -34,6 +34,8 @@ pub(super) struct BackupDlg {
     pub rs_file: Option<String>,
     /// 正在下载的 (文件名, 下载 tag),进度从执行层取
     pub dl: Option<(String, String)>,
+    /// 正在上传的 (服务器上的文件名, 上传 tag),进度同下载
+    pub up: Option<(String, String)>,
     /// 备份后上传到的备份存储;None 只留在服务器本地
     pub store: Option<i64>,
     /// 「备份到」下拉是否展开
@@ -46,7 +48,7 @@ pub(super) struct BackupDlg {
 
 impl BackupDlg {
     pub fn new(db: String) -> Self {
-        Self { db, data: None, last: Instant::now(), starting: false, launched: None, err: None, restore_ask: None, rs_pre: false, del_ask: None, restoring: false, watch: Instant::now(), want: false, deleting: None, rs_file: None, dl: None, store: None, store_open: false, ens: None, ens_then: None }
+        Self { db, data: None, last: Instant::now(), starting: false, launched: None, err: None, restore_ask: None, rs_pre: false, del_ask: None, restoring: false, watch: Instant::now(), want: false, deleting: None, rs_file: None, dl: None, up: None, store: None, store_open: false, ens: None, ens_then: None }
     }
 
     /// 备份/恢复确实在进行(不含刚发起后的观察窗口):此时不能再发起新的
@@ -214,6 +216,16 @@ impl Home {
                 }
                 Err(e) => b.err = Some(e),
             },
+            Some("bkput") => {
+                b.up = None;
+                match r {
+                    Ok(n) => {
+                        self.dock.notice = Some((format!("已上传备份 {n}").into(), Instant::now()));
+                        refresh = true;
+                    }
+                    Err(e) => b.err = Some(e),
+                }
+            }
             Some("bkdl") => {
                 b.dl = None;
                 match r {
@@ -484,6 +496,56 @@ impl Home {
         .detach();
     }
 
+    /// 上传备份文件:选本地文件 → 看文件头是不是这个库能恢复的格式 → 流式传到服务器备份目录,命名成 `<库>_<时间>.<扩展名>` 出现在列表里
+    fn dbm_bk_pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inst) = self.dbm_inst() else { return };
+        let Some(b) = self.dock.dbm.bk.as_mut() else { return };
+        b.err = None;
+        if self.demo {
+            self.dock.notice = Some(("演示数据,没有真的上传".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        let Some(ext) = inst.kind.backup_ext() else { return };
+        let (kind, db, ctr) = (inst.kind, b.db.clone(), inst.container.name.clone());
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("上传备份".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            // 只读开头一小段判断格式
+            let head = std::fs::File::open(&path).and_then(|mut f| {
+                use std::io::Read as _;
+                let mut buf = vec![0u8; 8192];
+                let n = f.read(&mut buf)?;
+                buf.truncate(n);
+                Ok(buf)
+            });
+            let _ = this.update(cx, |this, cx| {
+                let checked = head.map_err(|e| format!("读取本地文件失败:{e}")).and_then(|h| dbinst::check_upload(kind, &h));
+                let name = format!("{db}_{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+                let tag = format!("dbm:bkput:{ctr}");
+                match checked {
+                    Err(e) => {
+                        if let Some(b) = this.dock.dbm.bk.as_mut() {
+                            b.err = Some(e);
+                        }
+                    }
+                    Ok(gzip) => {
+                        if let Some(d) = this.dbm_docker() {
+                            d.put(&tag, path, &ctr, &name, gzip);
+                            this.dock.dbm.inflight.push(tag.clone());
+                            if let Some(b) = this.dock.dbm.bk.as_mut() {
+                                b.up = Some((name, tag));
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn dbm_bk_overlays(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v = Vec::new();
         v.extend(self.dbm_bk_dialog(cx));
@@ -618,6 +680,26 @@ impl Home {
         }
         if b.starting && !running && !backing && b.ens.is_none() {
             notes = notes.child(banner(true, "正在启动…".into(), c::accent()));
+        }
+        if let Some((name, tag)) = &b.up {
+            let (done, total) = self.dbm_docker().and_then(|d| d.fetch_progress(tag)).unwrap_or((0, 1));
+            let frac = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
+            notes = notes.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).truncate().child(format!("正在上传 {name}")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().flex_1().h(px(4.0)).rounded_full().bg(c::field_hover()).child(div().h_full().w(relative(frac)).rounded_full().bg(c::accent())))
+                            .child(div().w(px(130.0)).flex_none().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("{:.0}%  {} / {}", frac * 100.0, dbinst::fmt_size(done), dbinst::fmt_size(total)))),
+                    ),
+            );
         }
         if let Some(e) = &b.err {
             notes = notes.child(banner(false, e.clone(), c::danger()));
@@ -814,14 +896,24 @@ impl Home {
             Some(Ok(d)) => d.files.len(),
             _ => 0,
         };
+        let uploading = b.up.is_some();
+        let upload = super::syspages::tip(
+            icon_btn_c(("dbm-bk-pick", 0), IconName::Upload, if uploading { c::accent() } else { c::muted() }).on_click(cx.listener(move |this, _, window, cx| {
+                if !uploading {
+                    this.dbm_bk_pick_upload(window, cx);
+                }
+            })),
+            "上传备份文件到服务器",
+        );
         let bar = div()
             .flex()
             .flex_row()
             .items_center()
             .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n > 0 { format!("{n} 份备份") } else { "备份".to_string() }))
             .child(dest)
+            .child(upload)
             .child(start);
-        let has_notes = running || (b.starting && !backing) || b.err.is_some() || b.ens.is_some();
+        let has_notes = running || (b.starting && !backing) || b.err.is_some() || b.ens.is_some() || b.up.is_some();
         let body = div()
             .p(px(20.0))
             .flex()

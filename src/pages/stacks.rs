@@ -361,14 +361,16 @@ impl Home {
         let s = &self.node().stacks[ix];
         let up = s.running();
         let total = s.services.len();
-        let (label, fg, bg) = status_of(up, total);
+        let (label, fg, bg) = if total == 0 { ("未启动", c::muted(), c::idle_soft()) } else { status_of(up, total) };
         let agg = aggregate(s.services.iter());
         let hide = self.hide_charts;
-        let first = &s.services[0];
-        let image = if total > 1 {
+        let image = if total == 0 {
+            "没有容器:启动失败或还没启动,可以编辑 compose 后重新部署".to_string()
+        } else if total > 1 {
+            let first = &s.services[0];
             format!("{} +{}", first.image, total - 1)
         } else {
-            first.image.clone()
+            s.services[0].image.clone()
         };
 
         // 每个服务一个小方块,一眼看出几个在跑
@@ -447,13 +449,21 @@ impl Home {
             .children((s.name != "独立容器").then(|| {
                 let name = s.name.clone();
                 let list: Vec<String> = s.services.iter().map(|x| x.name.clone()).collect();
+                let idle = list.is_empty();
                 super::syspages::tip(super::dockerpages::icon_btn(("stack-del", ix), IconName::Trash, c::danger().opacity(0.85)), "删除堆栈").on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
+                    if idle {
+                        this.ask(super::dockerpages::DockAsk { title: "删除堆栈", tile: IconName::Layers, name: name.clone(), detail: "没有容器的 Compose 堆栈", body: "把这个堆栈的目录(compose 文件和 .env)挪到服务器的 /opt/otter/trash,需要时可以从那里找回", label: "删除堆栈", action: crate::docker::Action::DropStack(name.clone()), list: Vec::new() }, cx);
+                        return;
+                    }
                     this.ask(super::dockerpages::DockAsk { title: "删除堆栈", tile: IconName::Layers, name: name.clone(), detail: "Compose 堆栈", body: "停止并删除堆栈里的所有容器和网络。数据卷和 compose 文件会保留,以后可以重新部署", label: "删除堆栈", action: crate::docker::Action::ComposeDown(name.clone()), list: list.clone() }, cx);
                 }))
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let st = &mut this.node_mut().stacks[ix];
+                if st.services.is_empty() {
+                    return;
+                }
                 st.expanded = !st.expanded;
                 cx.notify();
             }));

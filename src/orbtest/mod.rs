@@ -53,6 +53,7 @@ macro_rules! per_distro_tools {
     };
 }
 
+mod acme;
 mod appstore;
 mod backupstore;
 mod cron;

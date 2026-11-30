@@ -1,12 +1,21 @@
 //! otter-helper:Otter 放在服务器上的一次性命令行小工具(决策 0016)。
 //! 只被 cron 或 SSH 调用,跑完即退出;不常驻、不监听、不联网找事做。
-//! 退出码:0 成功,2 参数错,3 连不上存储或认证失败,4 操作失败,5 存储配置缺失或不全。
+//! 退出码:0 成功,2 参数错,3 连不上存储/CA/DNS 或认证失败,4 操作失败,5 配置缺失或不全,6 CA 拒绝(限流、验证失败等)。
+
+mod acme;
+mod b64;
+mod cert;
+mod der;
+mod dns;
+mod http;
+mod keys;
+mod util;
 
 use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 1;
+const API: u32 = 2;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -15,7 +24,18 @@ const USAGE: &str = "用法:
   otter-helper download --store ID <远端键> <本地文件>
   otter-helper buckets  --store ID
   otter-helper list     --store ID [前缀]
-  otter-helper prune    --store ID --prefix 前缀 --keep N [--contains 文本]";
+  otter-helper prune    --store ID --prefix 前缀 --keep N [--contains 文本]
+  otter-helper acme register --acct ID --ca letsencrypt|zerossl --email 邮箱 [--staging] [--work 目录]
+  otter-helper cert issue --acct ID --ca CA --email 邮箱 --domains a.com,*.a.com --out 目录
+                          (--dns DNS账号 | --webroot 目录) [--staging] [--work 目录] [--dns-wait 秒]
+  otter-helper cert renew --certs 目录 --webroot 目录 [--within 天数] [--only 名字] [--work 目录]
+  otter-helper cert info  <fullchain.pem>
+  (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
+
+/// 不带值的选项
+const FLAGS: &[&str] = &["staging"];
+/// 网站模块的数据目录(账号、DNS 密钥、索引都在它下面)
+const WORK: &str = "/opt/otter/websites";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +67,11 @@ fn split_args<'a>(args: &'a [String], known: &[&str]) -> Result<(Vec<(&'a str, &
         if let Some(name) = a.strip_prefix("--") {
             if !known.contains(&name) {
                 return Err(usage(format!("不认识的选项 {a}")));
+            }
+            if FLAGS.contains(&name) {
+                opts.push((name, "1"));
+                i += 1;
+                continue;
             }
             let v = args.get(i + 1).ok_or_else(|| usage(format!("{a} 缺少值")))?;
             opts.push((name, v.as_str()));
@@ -140,12 +165,120 @@ fn run(args: &[String]) -> R {
             }
             prune(&client(&o)?, prefix, keep, opt(&o, "contains"))
         }
+        "acme" => acme_cmd(rest),
+        "cert" => cert_cmd(rest),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(())
         }
         other => Err(usage(format!("不认识的子命令 {other}"))),
     }
+}
+
+fn net_opts(o: &[(&str, &str)]) -> cert::Net {
+    cert::Net { directory: opt(o, "directory").map(str::to_string), ca_file: opt(o, "ca-file").map(str::to_string), dns_wait: opt(o, "dns-wait").and_then(|v| v.parse().ok()).unwrap_or(30) }
+}
+
+const NET_OPTS: &[&str] = &["work", "directory", "ca-file", "dns-wait"];
+
+fn need<'a>(o: &[(&str, &'a str)], name: &str) -> Result<&'a str, (i32, String)> {
+    opt(o, name).ok_or_else(|| usage(format!("缺少 --{name}")))
+}
+
+fn known(extra: &[&'static str]) -> Vec<&'static str> {
+    NET_OPTS.iter().chain(extra).copied().collect()
+}
+
+fn check_ca(ca: &str) -> R {
+    acme::directory_url(ca, false).map(|_| ())
+}
+
+fn acme_cmd(args: &[String]) -> R {
+    let sub = args.first().map(String::as_str);
+    if sub != Some("register") {
+        return Err(usage("acme 只有 register 子命令"));
+    }
+    let (o, p) = split_args(&args[1..], &known(&["acct", "ca", "email", "staging"]))?;
+    if !p.is_empty() {
+        return Err(usage("register 不需要位置参数"));
+    }
+    let (acct, ca, email) = (need(&o, "acct")?, need(&o, "ca")?, need(&o, "email")?);
+    check_ca(ca)?;
+    let work = Path::new(opt(&o, "work").unwrap_or(WORK));
+    let (_, created) = cert::ensure_account(work, &net_opts(&o), acct, ca, email, opt(&o, "staging").is_some())?;
+    println!("OK {acct} {}", if created { "created" } else { "exists" });
+    Ok(())
+}
+
+fn cert_cmd(args: &[String]) -> R {
+    let Some(sub) = args.first() else { return Err(usage("cert 缺少子命令(issue、renew、info)")) };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "issue" => {
+            let (o, p) = split_args(rest, &known(&["acct", "ca", "email", "domains", "out", "dns", "webroot", "staging"]))?;
+            if !p.is_empty() {
+                return Err(usage("issue 不需要位置参数"));
+            }
+            let domains: Vec<String> = need(&o, "domains")?.split(',').map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty()).collect();
+            if domains.is_empty() || domains.iter().any(|d| !valid_domain(d)) {
+                return Err(usage("--domains 里有不合法的域名"));
+            }
+            let ca = need(&o, "ca")?;
+            check_ca(ca)?;
+            let dns = opt(&o, "dns");
+            if dns.is_some() == opt(&o, "webroot").is_some() {
+                return Err(usage("--dns 和 --webroot 要二选一"));
+            }
+            let work = Path::new(opt(&o, "work").unwrap_or(WORK));
+            let out = Path::new(need(&o, "out")?);
+            let n = net_opts(&o);
+            let not_after = cert::issue(&cert::Issue { work, net: &n, domains, acct: need(&o, "acct")?, ca, email: need(&o, "email")?, staging: opt(&o, "staging").is_some(), dns, webroot: opt(&o, "webroot").map(Path::new), out })?;
+            println!("OK {} {}", util::iso8601(not_after), out.join("fullchain.pem").display());
+            Ok(())
+        }
+        "renew" => {
+            let (o, p) = split_args(rest, &known(&["certs", "webroot", "within", "only"]))?;
+            if !p.is_empty() {
+                return Err(usage("renew 不需要位置参数"));
+            }
+            let within: i64 = opt(&o, "within").map(|v| v.parse().map_err(|_| usage("--within 要是天数"))).transpose()?.unwrap_or(30);
+            let work = Path::new(opt(&o, "work").unwrap_or(WORK));
+            let res = cert::renew_all(work, &net_opts(&o), Path::new(need(&o, "certs")?), Path::new(need(&o, "webroot")?), within, opt(&o, "only"))?;
+            let (mut ok, mut bad, mut skip) = (0, 0, 0);
+            for r in &res {
+                match r {
+                    cert::Outcome::Renewed(n) => {
+                        ok += 1;
+                        println!("RENEWED {n}");
+                    }
+                    cert::Outcome::Skip(n, why) => {
+                        skip += 1;
+                        println!("SKIP {n} {why}");
+                    }
+                    cert::Outcome::Fail(n, why) => {
+                        bad += 1;
+                        println!("FAIL {n} {}", why.replace('\n', " "));
+                    }
+                }
+            }
+            println!("OK renewed={ok} failed={bad} skipped={skip}");
+            Ok(())
+        }
+        "info" => {
+            let (_, p) = split_args(rest, &[])?;
+            let [f] = p[..] else { return Err(usage("info 需要 <fullchain.pem>")) };
+            let i = cert::info(Path::new(f))?;
+            println!("OK {} {}", util::iso8601(i.not_after), i.names.join(","));
+            Ok(())
+        }
+        other => Err(usage(format!("不认识的 cert 子命令 {other}"))),
+    }
+}
+
+/// 域名:小写字母数字和短横线分段,可有一个开头的 `*.`
+fn valid_domain(d: &str) -> bool {
+    let d = d.strip_prefix("*.").unwrap_or(d);
+    d.len() <= 253 && d.contains('.') && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 /// 测连通和权限:列出、写一个小对象、读大小、删除
@@ -214,6 +347,35 @@ mod tests {
         assert_eq!(p, vec!["f", "k"]);
         assert!(split_args(&["--bad".to_string(), "1".to_string()], &["store"]).is_err());
         assert!(split_args(&["--store".to_string()], &["store"]).is_err());
+    }
+
+    #[test]
+    fn domain_rules() {
+        for d in ["example.com", "*.example.com", "a-b.c.example.co.uk", "xn--fiq228c.com"] {
+            assert!(valid_domain(d), "{d}");
+        }
+        for d in ["localhost", "-a.com", "a..com", "a.com/x", "a b.com", "*.*.com", "a.com;rm"] {
+            assert!(!valid_domain(d), "{d}");
+        }
+    }
+
+    #[test]
+    fn flags_take_no_value() {
+        let a: Vec<String> = ["--staging", "--acct", "x"].iter().map(|s| s.to_string()).collect();
+        let (o, p) = split_args(&a, &["staging", "acct"]).unwrap();
+        assert_eq!((opt(&o, "staging"), opt(&o, "acct"), p.len()), (Some("1"), Some("x"), 0));
+    }
+
+    #[test]
+    fn issue_needs_exactly_one_method() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let base = ["issue", "--acct", "a", "--ca", "letsencrypt", "--email", "e@x.org", "--domains", "a.com", "--out", "/tmp/x"];
+        assert_eq!(cert_cmd(&a(&base)).unwrap_err().0, 2);
+        let mut both = base.to_vec();
+        both.extend(["--dns", "d", "--webroot", "/w"]);
+        assert_eq!(cert_cmd(&a(&both)).unwrap_err().0, 2);
+        let bad: Vec<&str> = base.iter().map(|x| if *x == "letsencrypt" { "evilca" } else { x }).chain(["--webroot", "/w"]).collect();
+        assert_eq!(cert_cmd(&a(&bad)).unwrap_err().0, 2);
     }
 
     #[test]

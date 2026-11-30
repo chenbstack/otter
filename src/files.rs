@@ -592,6 +592,15 @@ struct CtxMenu {
 }
 
 impl Files {
+    /// 当前后端(服务器 SFTP 或容器)的连接,编辑窗口读写文件用
+    pub(crate) fn sftp(&self) -> Option<&Sftp> {
+        self.sftp.as_ref()
+    }
+
+    pub(crate) fn set_notice(&mut self, msg: String) {
+        self.notice = Some(msg.into());
+    }
+
     pub fn new() -> Self {
         Self {
             open: false,
@@ -1264,6 +1273,9 @@ impl Home {
                 if is_dir {
                     items.push((MenuItem::new("打开").icon(IconName::FolderOpen), 10));
                 }
+                if self.sftp_real() && !is_dir {
+                    items.push((MenuItem::new("编辑").icon(IconName::FilePen), 13));
+                }
                 if self.sftp_real() {
                     items.push((MenuItem::new("下载到本地").icon(IconName::Download), 3));
                 }
@@ -1329,6 +1341,10 @@ impl Home {
                 cx.notify();
             }
             (4, Some(n)) => self.start_rename(which, n, window, cx),
+            (13, Some(n)) if which != 1 => {
+                let full = join(&self.files.path, &n);
+                self.fedit_open(full, window, cx);
+            }
             (12, _) => {
                 if which == 1 {
                     cx.notify();

@@ -79,6 +79,72 @@ pub(crate) enum Cmd {
     Rename { from: String, to: String },
     Upload { locals: Vec<PathBuf>, remote_dir: String },
     Download { remote: String, is_dir: bool, local_dir: PathBuf },
+    /// 读一个文本文件给编辑器
+    ReadText(String),
+    /// 把编辑后的内容(已按原文件的换行/BOM 编码)写回;`expect` 是打开时的 mtime/大小,不一致说明服务器上被改过
+    WriteText { path: String, data: Vec<u8>, expect: Option<Stamp> },
+}
+
+/// 在线编辑能打开的文件大小上限
+pub const EDIT_MAX: u64 = 2 * 1024 * 1024;
+
+/// 文件的 mtime(Unix 秒)和大小:保存前比较,发现服务器上的文件被别人改过
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stamp {
+    pub mtime: Option<i64>,
+    pub size: u64,
+}
+
+/// 原文件的换行风格和 BOM,保存时原样还原,避免整文件 diff
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextStyle {
+    pub crlf: bool,
+    pub bom: bool,
+}
+
+/// 编辑相关的异步结果,界面用 `take_edit` 取走
+#[derive(Clone, Debug)]
+pub enum EditMsg {
+    Loaded { path: String, text: String, style: TextStyle, stamp: Stamp },
+    LoadFailed { path: String, err: String },
+    Saved { path: String, stamp: Stamp, sudo: bool },
+    /// 服务器上的文件在打开后被改过
+    Conflict { path: String },
+    SaveFailed { path: String, err: String },
+}
+
+/// 字节 → 编辑器文本。拒绝过大、含 NUL(二进制)、不是 UTF-8 的内容;CRLF 统一成 LF 交给编辑器
+pub fn decode_text(b: &[u8]) -> Result<(String, TextStyle), String> {
+    if b.len() as u64 > EDIT_MAX {
+        return Err(format!("文件太大(超过 {} MB),请下载后编辑", EDIT_MAX / 1024 / 1024));
+    }
+    if b.contains(&0) {
+        return Err("不是文本文件(含二进制内容),不能在这里编辑".into());
+    }
+    let (bom, body) = match b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(r) => (true, r),
+        None => (false, b),
+    };
+    let text = std::str::from_utf8(body).map_err(|_| "不是 UTF-8 编码的文本,不能在这里编辑".to_string())?;
+    // 只有每个换行都是 CRLF 才算 CRLF 文件;混用的原样保留,不动
+    let (n_lf, n_crlf) = (text.matches('\n').count(), text.matches("\r\n").count());
+    let crlf = n_crlf > 0 && n_crlf == n_lf;
+    let text = if crlf { text.replace("\r\n", "\n") } else { text.to_string() };
+    Ok((text, TextStyle { crlf, bom }))
+}
+
+/// 编辑器文本 → 写回服务器的字节(还原 CRLF 和 BOM)
+pub fn encode_text(text: &str, st: TextStyle) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 8);
+    if st.bom {
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    if st.crlf {
+        out.extend_from_slice(text.replace('\n', "\r\n").as_bytes());
+    } else {
+        out.extend_from_slice(text.as_bytes());
+    }
+    out
 }
 
 pub(crate) struct Shared {
@@ -92,6 +158,9 @@ pub(crate) struct Shared {
     next_id: AtomicU64,
     /// 就绪后的 SFTP 会话,服务器之间中转时从这里取
     session: Mutex<Option<Arc<SftpSession>>>,
+    /// 编辑器的读写结果(同一时间只有一个编辑窗口);`edit_wait` 是还没出结果的请求数,界面据此继续轮询
+    edit: Mutex<Option<EditMsg>>,
+    edit_wait: AtomicU64,
 }
 
 /// 界面持有的一端;丢弃它会断开连接。
@@ -186,6 +255,8 @@ impl Sftp {
             steps: Arc::new(Mutex::new(Vec::new())),
             next_id: AtomicU64::new(1),
             session: Mutex::new(None),
+            edit: Mutex::new(None),
+            edit_wait: AtomicU64::new(0),
         });
         let sh2 = sh.clone();
         let join = runtime().spawn(async move {
@@ -219,6 +290,8 @@ impl Sftp {
             steps: Arc::new(Mutex::new(Vec::new())),
             next_id: AtomicU64::new(1),
             session: Mutex::new(None),
+            edit: Mutex::new(None),
+            edit_wait: AtomicU64::new(0),
         });
         let sh2 = sh.clone();
         let join = runtime().spawn(async move {
@@ -319,6 +392,22 @@ impl Sftp {
         let _ = self.cmd.send(Cmd::Download { remote: remote.to_string(), is_dir, local_dir });
     }
 
+    /// 请求读一个文本文件;结果经 `take_edit` 取回
+    pub fn edit_read(&self, path: &str) {
+        self.sh.edit_wait.fetch_add(1, Ordering::Relaxed);
+        let _ = self.cmd.send(Cmd::ReadText(path.to_string()));
+    }
+
+    /// 请求把编辑后的内容写回;`expect` 为 None 表示不检查冲突(用户已确认覆盖)
+    pub fn edit_write(&self, path: &str, data: Vec<u8>, expect: Option<Stamp>) {
+        self.sh.edit_wait.fetch_add(1, Ordering::Relaxed);
+        let _ = self.cmd.send(Cmd::WriteText { path: path.to_string(), data, expect });
+    }
+
+    pub fn take_edit(&self) -> Option<EditMsg> {
+        self.sh.edit.lock().ok().and_then(|mut e| e.take())
+    }
+
     pub fn transfers(&self) -> Vec<Transfer> {
         self.sh.transfers.lock().map(|t| t.clone()).unwrap_or_default()
     }
@@ -337,7 +426,7 @@ impl Sftp {
         }
         let loading = self.sh.dirs.lock().map(|d| d.values().any(|s| s.loading)).unwrap_or(false);
         let moving = self.sh.transfers.lock().map(|t| t.iter().any(|x| x.state == TransferState::Running)).unwrap_or(false);
-        loading || moving || self.sh.notice.lock().map(|n| n.is_some()).unwrap_or(false)
+        loading || moving || self.sh.edit_wait.load(Ordering::Relaxed) > 0 || self.sh.edit.lock().map(|e| e.is_some()).unwrap_or(false) || self.sh.notice.lock().map(|n| n.is_some()).unwrap_or(false)
     }
 }
 
@@ -384,6 +473,14 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
 pub(crate) fn notice(sh: &Shared, msg: String) {
     if let Ok(mut n) = sh.notice.lock() {
         *n = Some(msg);
+    }
+}
+
+/// 写入编辑结果并把等待数减一
+pub(crate) fn set_edit(sh: &Shared, msg: EditMsg) {
+    let _ = sh.edit_wait.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+    if let Ok(mut e) = sh.edit.lock() {
+        *e = Some(msg);
     }
 }
 
@@ -448,7 +545,100 @@ async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared, root: &Elevate) {
         }
         Cmd::Upload { locals, remote_dir } => upload(sftp, sh, root, locals, remote_dir).await,
         Cmd::Download { remote, is_dir, local_dir } => download(sftp, sh, remote, is_dir, local_dir).await,
+        Cmd::ReadText(path) => edit_read(sftp, sh, root, path).await,
+        Cmd::WriteText { path, data, expect } => edit_write(sftp, sh, root, path, data, expect).await,
     }
+}
+
+/// 读文本:先用登录用户读,没权限再用 `sudo base64`
+async fn edit_read(sftp: &SftpSession, sh: &Shared, root: &Elevate, path: String) {
+    let r = async {
+        let md = sftp.metadata(path.clone()).await.map_err(fmt_err)?;
+        if md.file_type().is_dir() {
+            return Err("这是文件夹".to_string());
+        }
+        let size = md.size.unwrap_or(0);
+        if size > EDIT_MAX {
+            return Err(format!("文件太大({} MB,上限 {} MB),请下载后编辑", size / 1024 / 1024, EDIT_MAX / 1024 / 1024));
+        }
+        let direct = async {
+            let f = sftp.open(path.clone()).await.map_err(fmt_err)?;
+            let mut buf = Vec::new();
+            f.take(EDIT_MAX + 1).read_to_end(&mut buf).await.map_err(fmt_err)?;
+            Ok::<_, String>(buf)
+        }
+        .await;
+        let bytes = match direct {
+            Ok(b) => b,
+            Err(e) => {
+                let script = format!("if b=$(base64 < {} 2>&1); then printf '%s' \"$b\"; else echo \"ERR:$b\"; fi", crate::sysops::quote(&path));
+                let out = root.run_out(&script).await.map_err(|w| format!("{e}{}", w.hint()))?;
+                crate::srvdata::b64_decode(&out).ok_or_else(|| format!("{e};sudo 读取的内容无法解码"))?
+            }
+        };
+        let (text, style) = decode_text(&bytes)?;
+        Ok((text, style, Stamp { mtime: md.mtime.map(|t| t as i64), size }))
+    }
+    .await;
+    set_edit(
+        sh,
+        match r {
+            Ok((text, style, stamp)) => EditMsg::Loaded { path, text, style, stamp },
+            Err(err) => EditMsg::LoadFailed { path, err },
+        },
+    );
+}
+
+/// 写回文本:原地截断写(保留属主、权限、硬链接);没权限时先传临时文件,再用 sudo 覆盖过去
+async fn edit_write(sftp: &SftpSession, sh: &Shared, root: &Elevate, path: String, data: Vec<u8>, expect: Option<Stamp>) {
+    use russh_sftp::protocol::OpenFlags;
+    let stat = |md: &russh_sftp::protocol::FileAttributes| Stamp { mtime: md.mtime.map(|t| t as i64), size: md.size.unwrap_or(0) };
+    if let (Some(exp), Ok(now)) = (expect, sftp.metadata(path.clone()).await) {
+        if stat(&now) != exp {
+            set_edit(sh, EditMsg::Conflict { path });
+            return;
+        }
+    }
+    let direct = async {
+        let mut f = sftp.open_with_flags(path.clone(), OpenFlags::WRITE | OpenFlags::TRUNCATE).await.map_err(fmt_err)?;
+        f.write_all(&data).await.map_err(fmt_err)?;
+        f.shutdown().await.map_err(fmt_err)
+    }
+    .await;
+    let mut sudo = false;
+    let r = match direct {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            sudo = true;
+            let tmp = format!("/tmp/.otter-edit-{}-{}", std::process::id(), sh.next_id.fetch_add(1, Ordering::Relaxed));
+            let staged = async {
+                let mut f = sftp.create(tmp.clone()).await.map_err(fmt_err)?;
+                f.write_all(&data).await.map_err(fmt_err)?;
+                f.shutdown().await.map_err(fmt_err)
+            }
+            .await;
+            match staged {
+                Err(_) => Err(e),
+                Ok(()) => {
+                    let placed = root.run(&place_script(&tmp, &path)).await;
+                    if placed.is_err() {
+                        let _ = sftp.remove_file(tmp).await;
+                    }
+                    placed.map_err(|w| format!("{e}{}", w.hint()))
+                }
+            }
+        }
+    };
+    set_edit(
+        sh,
+        match r {
+            Ok(()) => {
+                let stamp = sftp.metadata(path.clone()).await.map(|m| stat(&m)).unwrap_or(Stamp { mtime: None, size: data.len() as u64 });
+                EditMsg::Saved { path, stamp, sudo }
+            }
+            Err(err) => EditMsg::SaveFailed { path, err },
+        },
+    );
 }
 
 // ---- sudo 兜底 ---------------------------------------------------------------
@@ -496,6 +686,11 @@ impl Elevate {
     /// 以 root 跑一段 shell 脚本(已经是 root 就直接跑)。脚本输出以 `OK` 结尾算成功,`ERR:原因` 算失败;
     /// 不带这两种标记的脚本(如 mkdir)按退出码判断。
     async fn run(&self, script: &str) -> Result<(), ElevateErr> {
+        self.run_out(script).await.map(|_| ())
+    }
+
+    /// 同 `run`,成功时返回脚本的标准输出
+    async fn run_out(&self, script: &str) -> Result<String, ElevateErr> {
         let q = crate::sysops::quote(script);
         let t = std::time::Duration::from_secs(120);
         let r = match self.password.as_deref() {
@@ -517,7 +712,7 @@ impl Elevate {
             let m = o.stderr.trim();
             return Err(ElevateErr::Failed(m.lines().last().unwrap_or("").to_string()));
         }
-        Ok(())
+        Ok(o.stdout)
     }
 }
 
@@ -911,6 +1106,21 @@ async fn relay(from_s: &SftpSession, to_s: &SftpSession, sh: &Shared, remote: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_roundtrips_with_style() {
+        for raw in ["a\nb\n", "a\r\nb\r\n", "\u{feff}a\r\nb", "", "无换行", "a\r\nb\nc\r\n"] {
+            let (t, st) = decode_text(raw.as_bytes()).unwrap();
+            assert_eq!(encode_text(&t, st), raw.as_bytes(), "{raw:?}");
+        }
+        assert!(decode_text("a\r\nb\r\n".as_bytes()).unwrap().1.crlf);
+        // 换行混用:不当作 CRLF,原样保留 \r
+        let (t, st) = decode_text(b"a\r\nb\n").unwrap();
+        assert!(!st.crlf && t == "a\r\nb\n");
+        assert!(decode_text(b"MZ\0\x01").unwrap_err().contains("二进制"));
+        assert!(decode_text(&[0xff, 0xfe, 0x41]).unwrap_err().contains("UTF-8"));
+        assert!(decode_text(&vec![b'a'; EDIT_MAX as usize + 1]).unwrap_err().contains("太大"));
+    }
 
     #[test]
     fn sudo_scripts_quote_paths() {

@@ -323,7 +323,7 @@ impl Home {
             }
             if matches!(tag.split(':').nth(1), Some("dbs" | "users" | "redis" | "params")) {
                 match &r {
-                    Err(e) if dbinst::is_starting(e) && m.tries < 40 => {
+                    Err(e) if (dbinst::is_starting(e) || dbinst::is_mysql_initializing(kind, e)) && m.tries < 40 => {
                         m.tries += 1;
                         m.starting = true;
                         m.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
@@ -2154,8 +2154,14 @@ impl Home {
                 let owner = d.extra.clone();
                 let can_reset = pg && !owner.is_empty() && admin.as_deref() != Some(owner.as_str());
                 let name = d.name.clone();
-                let has_pw = pg && dbsecret::key(&owner, "").is_some_and(|k| saved.contains(&k));
-                let owner2 = owner.clone();
+                // PostgreSQL:库的所属用户;MySQL:库级权限里第一个存了密码的用户
+                let pw_user: Option<(String, String)> = if pg {
+                    dbsecret::key(&owner, "").filter(|k| saved.contains(k)).map(|_| (owner.clone(), String::new()))
+                } else {
+                    d.owners.iter().find(|(u, h)| dbsecret::key(u, h).is_some_and(|k| saved.contains(&k))).cloned()
+                };
+                let has_pw = pw_user.is_some();
+                let pw_user = pw_user.unwrap_or_default();
                 use super::dockerpages::icon_btn_c;
                 use super::syspages::tip;
                 r.child(
@@ -2166,7 +2172,7 @@ impl Home {
                         .justify_end()
                         .items_center()
                         .gap(px(2.0))
-                        .children(has_pw.then(|| tip(icon_btn_c(("dbm-db-secret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(owner2.clone(), String::new(), cx)))))
+                        .children(has_pw.then(|| tip(icon_btn_c(("dbm-db-secret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(pw_user.0.clone(), pw_user.1.clone(), cx)))))
                         .child(tip(icon_btn_c(("dbm-db-bk", i), IconName::DatabaseBackup, c::muted()), "备份与恢复").on_click(cx.listener({
                             let n = name.clone();
                             move |this, _, _, cx| this.dbm_bk_open(n.clone(), cx)
@@ -2284,7 +2290,7 @@ impl Home {
     /// 演示模式:不连服务器,给一份固定的示例数据
     fn dbm_demo(&mut self, inst: &DbInstance) {
         let m = &mut self.dock.dbm;
-        let db = |n: &str, e: &str, s: u64, sys: bool| DbRow { name: n.into(), extra: e.into(), enc: if e.starts_with("utf") { String::new() } else { "UTF8".into() }, conns: Some(if sys { 0 } else { ((s >> 24) % 6 + 1) as _ }), size: Some(s), collate: "en_US.utf8".into(), tables: Some(5), desc: if sys { String::new() } else { match n { "app" => "主业务库", "analytics" => "报表与埋点", "billing" => "订单与账单", _ => "指标归档" }.into() }, system: sys };
+        let db = |n: &str, e: &str, s: u64, sys: bool| DbRow { name: n.into(), extra: e.into(), enc: if e.starts_with("utf") { String::new() } else { "UTF8".into() }, conns: Some(if sys { 0 } else { ((s >> 24) % 6 + 1) as _ }), size: Some(s), collate: "en_US.utf8".into(), tables: Some(5), desc: if sys { String::new() } else { match n { "app" => "主业务库", "analytics" => "报表与埋点", "billing" => "订单与账单", _ => "指标归档" }.into() }, system: sys, owners: Vec::new() };
         m.dbs = Some(Ok(vec![db("app", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 482 << 20, false), db("analytics", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 1260 << 20, false), db("billing", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 318 << 20, false), db("metrics", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 86 << 20, false), db("postgres", "postgres", 7 << 20, true)]));
         m.users = Some(Ok(vec![UserRow { name: "app_owner".into(), host: "%".into(), flags: "可建库".into(), system: false }, UserRow { name: "readonly".into(), host: "10.0.0.%".into(), flags: String::new(), system: false }, UserRow { name: "backup".into(), host: "localhost".into(), flags: "复制".into(), system: false }, UserRow { name: "postgres".into(), host: "localhost".into(), flags: "超级用户".into(), system: true }]));
         m.cred = Some("postgres".into());

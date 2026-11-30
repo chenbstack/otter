@@ -33,6 +33,8 @@ pub(crate) struct CreateUi {
     env_editor: Option<Entity<EditorState>>,
     tab: Tab,
     creating: bool,
+    /// 上一次创建已经把文件写到服务器上(启动失败):再次创建时覆盖它
+    written: bool,
 }
 
 const DEFAULT_ROOT: &str = "/opt/otter/docker/compose";
@@ -181,6 +183,14 @@ impl Home {
         let name = self.dock.snap.containers.iter().find(|c| c.project.as_deref() == Some(stack)).map(|c| c.name.clone());
         match (name, self.comp_docker()) {
             (Some(n), Some(d)) => d.ct_load(CtKind::Compose, stack, ["inspect", "-f", LABEL_FMT, &n].map(String::from).to_vec(), false),
+            // 没有容器的堆栈(创建时启动失败留下的):文件在 Otter 的固定位置,直接读
+            (None, Some(d)) if self.dock.snap.idle.iter().any(|n| n == stack) => {
+                let dir = crate::srvdata::compose_dir(stack);
+                let path = format!("{dir}/docker-compose.yml");
+                d.sys_load(Kind::ComposeFile, &read_script(&path), false);
+                self.dock.comp.path = path;
+                self.dock.comp.dir = dir;
+            }
             _ => self.dock.comp.phase = Phase::Err("找不到这个堆栈的容器".into()),
         }
         // 丢掉上次没取走的结果
@@ -192,7 +202,7 @@ impl Home {
     }
 
     /// 收到「应用」的结果:成功关闭抽屉,失败恢复按钮(失败原因由通知条显示)
-    pub(super) fn comp_applied(&mut self, notice: &str, cx: &mut Context<Self>) {
+    pub(super) fn comp_applied(&mut self, notice: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock.comp.create.creating {
             if notice.starts_with("已创建") {
                 self.dock.comp.create.creating = false;
@@ -200,6 +210,11 @@ impl Home {
                 cx.notify();
             } else if notice.starts_with("创建失败") {
                 self.dock.comp.create.creating = false;
+                // 文件已经写下去了:再点「创建」要允许覆盖它,并把问题标在编辑器里
+                if notice.contains("文件已写入") {
+                    self.dock.comp.create.written = true;
+                    self.create_mark_issue(notice, window, cx);
+                }
             }
         }
         if !self.dock.comp.applying {
@@ -755,6 +770,7 @@ impl Home {
         }
         c.open = true;
         c.creating = false;
+        c.written = false;
         c.tab = Tab::Compose;
         c.last_auto = default_dir("");
         let (n, p, e) = (c.name.clone(), c.path.clone(), c.editor.clone());
@@ -768,6 +784,66 @@ impl Home {
             }
             let f = n.focus_handle(cx);
             window.focus(&f, cx);
+        }
+        cx.notify();
+    }
+
+    /// 清掉编辑器里上一次的问题标注
+    fn create_clear_marks(&mut self, cx: &mut Context<Self>) {
+        let c = &self.dock.comp.create;
+        for e in [c.editor.clone(), c.env_editor.clone()].into_iter().flatten() {
+            e.update(cx, |s, cx| {
+                if let Some(set) = s.diagnostics_mut() {
+                    set.clear();
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    /// 启动失败的原因能认出位置时,在编辑器里标出来:
+    /// 缺变量 → .env 里补一行 `NAME=`(没有才补)并切过去,compose 里用到它的行也标上;语法问题 → 标那一行
+    fn create_mark_issue(&mut self, notice: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::docker::{ComposeIssue, compose_issue};
+        let Some(issue) = compose_issue(notice) else { return };
+        let c = &self.dock.comp.create;
+        let (Some(ce), Some(ee)) = (c.editor.clone(), c.env_editor.clone()) else { return };
+        let mark = |e: &Entity<EditorState>, line: usize, msg: &str, cx: &mut Context<Self>| {
+            let text = e.read(cx).value().to_string();
+            let Some(l) = text.lines().nth(line) else { return };
+            let range = lsp_types::Range::new(lsp_types::Position::new(line as u32, 0), lsp_types::Position::new(line as u32, l.encode_utf16().count() as u32));
+            let d = lsp_types::Diagnostic { range, severity: Some(lsp_types::DiagnosticSeverity::ERROR), message: msg.to_string(), ..Default::default() };
+            e.update(cx, |s, cx| {
+                if let Some(set) = s.diagnostics_mut() {
+                    set.push(d);
+                }
+                cx.notify();
+            });
+        };
+        self.create_clear_marks(cx);
+        match issue {
+            ComposeIssue::Line(n) => {
+                mark(&ce, n.saturating_sub(1), "docker compose 在这里报了语法问题", cx);
+                self.dock.comp.create.tab = Tab::Compose;
+            }
+            ComposeIssue::Var(name) => {
+                let uses: Vec<usize> = ce.read(cx).value().lines().enumerate().filter(|(_, l)| l.contains(&format!("${{{name}")) || l.contains(&format!("${name}"))).map(|(i, _)| i).collect();
+                for i in uses {
+                    mark(&ce, i, &format!("变量 {name} 没有值,到 .env 里填上"), cx);
+                }
+                let mut env = ee.read(cx).value().to_string();
+                let has = env.lines().any(|l| l.trim_start().strip_prefix(name.as_str()).is_some_and(|r| r.trim_start().starts_with('=')));
+                if !has {
+                    if !env.is_empty() && !env.ends_with('\n') {
+                        env.push('\n');
+                    }
+                    env.push_str(&format!("{name}="));
+                    ee.update(cx, |s, cx| s.set_value(&env, window, cx));
+                }
+                let line = env.lines().position(|l| l.trim_start().strip_prefix(name.as_str()).is_some_and(|r| r.trim_start().starts_with('='))).unwrap_or(0);
+                mark(&ee, line, "在这里填上这个变量的值", cx);
+                self.dock.comp.create.tab = Tab::Env;
+            }
         }
         cx.notify();
     }
@@ -830,7 +906,9 @@ impl Home {
         if env.trim().is_empty() {
             env.clear();
         }
-        self.dock_act(Action::ComposeCreate { project: name, dir, text, env }, cx);
+        let overwrite = self.dock.comp.create.written;
+        self.create_clear_marks(cx);
+        self.dock_act(Action::ComposeCreate { project: name, dir, text, env, overwrite }, cx);
     }
 
     /// 新建抽屉

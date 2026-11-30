@@ -5841,6 +5841,7 @@ dependencies = [
  "gpui_xterm",
  "keyring",
  "libc",
+ "lsp-types",
  "otter-helper",
  "rand 0.10.3",
  "regex",
@@ -5862,9 +5863,11 @@ dependencies = [
 
 [[package]]
 name = "otter-helper"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hmac 0.12.1",
+ "ring",
+ "serde_json",
  "sha2 0.10.9",
  "ureq",
 ]

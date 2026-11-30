@@ -276,7 +276,7 @@ impl Home {
         let snap = (ver != self.dock.seen).then(|| d.snapshot()).flatten();
         self.dock.seen = ver;
         if let Some(n) = notice {
-            self.comp_applied(&n, cx);
+            self.comp_applied(&n, window, cx);
             self.dock.notice = Some((n.into(), Instant::now()));
         }
         if let Some(s) = snap {

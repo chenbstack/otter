@@ -78,6 +78,32 @@ pub fn b64(data: &[u8]) -> String {
     out
 }
 
+/// 标准 base64 解码,忽略空白(`base64` 命令会按 76 列换行);非法字符返回 None
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for ch in s.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 /// 读 `otter.json` 里的布局版本
 pub fn parse_layout(text: &str) -> Option<u32> {
     serde_json::from_str::<serde_json::Value>(text.trim()).ok()?.get("layout")?.as_u64().map(|v| v as u32)
@@ -103,6 +129,15 @@ mod tests {
         assert_eq!(b64(b"fo"), "Zm8=");
         assert_eq!(b64(b"foo"), "Zm9v");
         assert_eq!(b64("你好\n".as_bytes()), "5L2g5aW9Cg==");
+    }
+
+    #[test]
+    fn base64_roundtrips() {
+        for d in [&b""[..], b"f", b"fo", b"foo", "你好\n".as_bytes(), &[0u8, 255, 128, 7]] {
+            assert_eq!(b64_decode(&b64(d)).unwrap(), d);
+        }
+        assert_eq!(b64_decode("Zm9v\nYmFy\n").unwrap(), b"foobar");
+        assert!(b64_decode("a*b").is_none());
     }
 
     #[test]

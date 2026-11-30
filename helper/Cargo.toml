@@ -1,9 +1,9 @@
 [package]
 name = "otter-helper"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-description = "Otter 放在服务器上的一次性命令行小工具(决策 0016):备份上传、下载、清理"
+description = "Otter 放在服务器上的一次性命令行小工具(决策 0016):备份上传、下载、清理,证书申请与续期"
 publish = false
 
 # 独立工程,不属于主 crate 的工作区:主 crate 依赖 gpui 等,这里要保持小而快编
@@ -21,6 +21,12 @@ path = "src/main.rs"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sha2 = "0.10"
 hmac = "0.12"
+ring = "0.17"
+serde_json = "1"
+
+[features]
+# 仅测试用:加一个把 TXT 写进 Pebble 的 challtestsrv 的假 DNS 服务商。发版二进制不带(决策 0017)
+test-dns = []
 
 [profile.release]
 opt-level = "s"

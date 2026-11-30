@@ -145,7 +145,7 @@ pub(crate) fn chip(id: (&'static str, usize), label: impl Into<SharedString>, ac
         .child(label.into())
 }
 
-pub(super) fn tip(b: Stateful<Div>, text: &'static str) -> Stateful<Div> {
+pub(crate) fn tip(b: Stateful<Div>, text: &'static str) -> Stateful<Div> {
     b.tooltip(move |_, cx| cx.new(|_| crate::files::Tip(text.into())).into())
 }
 

@@ -8,7 +8,6 @@ use crate::srvdata::{self, b64, valid_name, write_file_cmd};
 use crate::sysops::quote;
 
 pub const CONTAINER: &str = "otter-openresty";
-pub const ACME_IMAGE: &str = "neilpang/acme.sh";
 pub mod conf;
 pub mod global;
 pub mod patch;
@@ -1695,6 +1694,7 @@ if [ "$N" != host-nginx ] && command -v nginx >/dev/null 2>&1 && pgrep -x nginx 
 echo '@@ACME'; cat $W/accounts/acme.json 2>/dev/null
 echo '@@DNS'; cat $W/accounts/dns.json 2>/dev/null
 echo '@@CRON'; cat @CRON@ 2>/dev/null
+echo '@@RENEWSH'; sed -n 2p @RENEWSH@ 2>/dev/null
 echo '@@RENEW'; tail -n 30 $W/logs/renew.log 2>/dev/null
 echo '@@HEALTH'
 [ -d $W/secrets ] && echo "secrets $(stat -c %a $W/secrets 2>/dev/null || stat -f %Lp $W/secrets 2>/dev/null)"
@@ -1704,6 +1704,7 @@ echo '@@END'
 "#,
     )
     .replace("@CRON@", CRON_FILE)
+    .replace("@RENEWSH@", RENEW_SH)
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1719,6 +1720,8 @@ pub struct CertMeta {
     pub method: Option<String>,
     pub dns: Option<String>,
     pub auto: bool,
+    /// 用 Let's Encrypt 的测试环境申请的(续期也要用测试环境)
+    pub staging: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -1847,6 +1850,8 @@ pub struct WebState {
     pub dns: Vec<DnsAcct>,
     /// 续期 cron 的计划(如 `17 3 * * *`);没装是 None
     pub cron: Option<String>,
+    /// 续期脚本的版本(见 [`RENEW_LAYOUT`]);没装是 None
+    pub renew_layout: Option<u32>,
     pub renew_log: Vec<String>,
     /// 权限体检发现的问题
     pub health: Vec<String>,
@@ -1947,6 +1952,7 @@ fn parse_meta(text: &str) -> CertMeta {
         method: s("method"),
         dns: s("dns"),
         auto: v.get("auto").and_then(Value::as_bool).unwrap_or(false),
+        staging: v.get("staging").and_then(Value::as_bool).unwrap_or(false),
     }
 }
 
@@ -2072,6 +2078,7 @@ pub fn parse_state(out: &str) -> WebState {
             "CRON" => {
                 st.cron = text.lines().map(str::trim).find(|l| l.contains("renew.sh") && !l.starts_with('#')).map(|l| l.split_whitespace().take(5).collect::<Vec<_>>().join(" "));
             }
+            "RENEWSH" => st.renew_layout = text.split("layout ").nth(1).and_then(|r| r.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()),
             "RENEW" => st.renew_log = text.lines().map(str::to_string).collect(),
             "HEALTH" => {
                 for l in text.lines() {
@@ -2461,12 +2468,14 @@ pub fn site_toggle_script(file: &str, enable: bool) -> Result<String, String> {
 // ---------------------------------------------------------------- 证书
 
 fn meta_json(m: &CertMeta) -> String {
-    serde_json::to_string_pretty(&json!({
+    let mut v = json!({
         "source": m.source, "main": m.main, "domains": m.domains, "acct": m.acct, "ca": m.ca, "method": m.method, "dns": m.dns, "auto": m.auto,
         "created": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    }))
-    .unwrap_or_default()
-        + "\n"
+    });
+    if m.staging {
+        v["staging"] = json!(true);
+    }
+    serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
 }
 
 fn reload_cmd() -> String {
@@ -2575,15 +2584,6 @@ pub fn dns_providers() -> [(&'static str, &'static str, [&'static str; 2]); 3] {
     [("cloudflare", "Cloudflare", ["CF_Token", ""]), ("aliyun", "阿里云", ["Ali_Key", "Ali_Secret"]), ("dnspod", "DNSPod", ["DP_Id", "DP_Key"])]
 }
 
-/// acme.sh 的 dns 插件名
-pub fn dns_plugin(provider: &str) -> &'static str {
-    match provider {
-        "cloudflare" => "dns_cf",
-        "aliyun" => "dns_ali",
-        _ => "dns_dp",
-    }
-}
-
 /// 保存 DNS 账号:密钥写进 `secrets/dns/<id>.env`(0600),索引写进 `accounts/dns.json`
 pub fn dns_account_script(id: &str, provider: &str, name: &str, values: [&str; 2], all: &[DnsAcct]) -> Result<String, String> {
     if !valid_name(id) {
@@ -2680,28 +2680,21 @@ pub fn issue_job_script(r: &IssueReq, accts: &[AcmeAcct]) -> Result<String, Stri
     let mut list: Vec<Value> = accts.iter().filter(|a| a.id != acct).map(|a| json!({"id": a.id, "ca": a.ca, "email": a.email, "created": ""})).collect();
     list.push(json!({"id": acct, "ca": r.ca, "email": r.email, "created": chrono::Utc::now().format("%Y-%m-%d").to_string()}));
     let acct_json = serde_json::to_string_pretty(&list).unwrap_or_default() + "\n";
-    let meta = meta_json(&CertMeta { source: "acme".into(), main: r.domains[0].clone(), domains: r.domains.clone(), acct: Some(acct.clone()), ca: Some(r.ca.clone()), method: Some(r.method.clone()), dns: r.dns.as_ref().map(|d| d.id.clone()), auto: r.auto });
-    let dargs = r.domains.iter().map(|d| format!("-d {}", quote(d))).collect::<Vec<_>>().join(" ");
-    let mode = match (&r.method[..], &r.dns) {
-        ("dns", Some(d)) => format!("--dns {}", dns_plugin(&d.provider)),
-        _ => "-w /webroot".to_string(),
+    let meta = meta_json(&CertMeta { source: "acme".into(), main: r.domains[0].clone(), domains: r.domains.clone(), acct: Some(acct.clone()), ca: Some(r.ca.clone()), method: Some(r.method.clone()), dns: r.dns.as_ref().map(|d| d.id.clone()), auto: r.auto, staging: r.staging });
+    let method = match (&r.method[..], &r.dns) {
+        ("dns", Some(d)) => format!("--dns {}", quote(&d.id)),
+        _ => "--webroot \"$AW\"".to_string(),
     };
-    let envf = r.dns.as_ref().filter(|_| r.method == "dns").map(|d| format!("--env-file \"$W/secrets/dns/{}.env\"", d.id)).unwrap_or_default();
     let body = fill(
         r#"set -e
-@PRE@; CN=@NAME@; A=$W/secrets/acme/@ACCT@
+@PRE@; CN=@NAME@
 [ "$CERTS" = NONE ] && { echo '这个 OpenResty 没有挂载证书目录,Otter 管不了它的证书'; exit 1; }
 @GA@
 AW=$ACME; [ "$AW" = NONE ] && AW=$W/acme-webroot
-mkdir -p $A $CERTS/$CN $W/accounts $W/bin $W/logs; chmod 700 $W/secrets $A
-echo "==> 准备 acme.sh 镜像"
-docker image inspect @IMG@ >/dev/null 2>&1 || docker pull @IMG@
-acme() { docker run --rm --entrypoint acme.sh -v "$A":/acme.sh -v "$AW":/webroot -v "$CERTS":/certs @ENVF@ @IMG@ "$@"; }
+mkdir -p $CERTS/$CN $W/accounts $W/bin $W/logs; chmod 700 $W/secrets 2>/dev/null || true
+[ -x @H@ ] || { echo '服务器上没有 otter-helper(Otter 会在申请前自动安装,请重试)'; exit 1; }
 echo "==> 向 @CAN@ 申请证书(@MODE_TEXT@)"
-acme --issue @DARGS@ @MODE@ --server @CA@ --accountemail @EMAIL@ -k 2048 --force @STAGING@
-echo "==> 安装证书"
-acme --install-cert -d @MAIN@ --fullchain-file /certs/$CN/fullchain.pem --key-file /certs/$CN/privkey.pem
-chmod 600 $CERTS/$CN/privkey.pem; chmod 644 $CERTS/$CN/fullchain.pem
+@H@ cert issue --work "$W" --acct @ACCT@ --ca @CA@ --email @EMAIL@ --domains @DOMAINS@ @METHOD@ --out "$CERTS/$CN" @STAGING@
 @META@
 @ACCTJSON@
 @RELOAD@
@@ -2709,19 +2702,17 @@ chmod 600 $CERTS/$CN/privkey.pem; chmod 644 $CERTS/$CN/fullchain.pem
 echo "==> 证书已签发"
 "#,
     )
+    .replace("@H@", srvdata::HELPER)
     .replace("@GA@", if r.method == "http" { "[ \"$ACME\" = NONE ] && { echo '这个 OpenResty 没有挂载验证目录(acme-challenge),不能用 HTTP 验证;请改用 DNS 验证'; exit 1; }" } else { "" })
     .replace("@NAME@", &r.name)
-    .replace("@ACCT@", &acct)
-    .replace("@IMG@", ACME_IMAGE)
-    .replace("@ENVF@", &envf)
+    .replace("@ACCT@", &quote(&acct))
     .replace("@CAN@", if r.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })
     .replace("@MODE_TEXT@", if r.method == "dns" { "DNS 验证" } else { "HTTP 验证" })
-    .replace("@DARGS@", &dargs)
-    .replace("@MODE@", &mode)
+    .replace("@DOMAINS@", &quote(&r.domains.join(",")))
+    .replace("@METHOD@", &method)
     .replace("@CA@", &r.ca)
     .replace("@EMAIL@", &quote(&r.email))
     .replace("@STAGING@", if r.staging { "--staging" } else { "" })
-    .replace("@MAIN@", &quote(&r.domains[0]))
     .replace("@META@", &write_file_cmd("$CERTS/$CN/meta.json", &meta, "644").replace("'$CERTS/$CN/meta.json'", "\"$CERTS/$CN/meta.json\""))
     .replace("@ACCTJSON@", &write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &acct_json, "644"))
     .replace("@RELOAD@", &reload_cmd())
@@ -2737,7 +2728,7 @@ fn acme_index(list: &[AcmeAcct], extra: Option<&AcmeAcct>, created: &str) -> Str
     serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
 }
 
-/// 单独注册 ACME 账号(不申请证书):在 acme.sh 容器里 `--register-account`,账号数据放 `secrets/acme/<id>`,索引写 `accounts/acme.json`。
+/// 单独注册 ACME 账号(不申请证书):`otter-helper acme register`,账号数据放 `secrets/acme/<id>`,索引写 `accounts/acme.json`。
 /// 失败时输出 `ERR:` 开头的行(不写索引)
 pub fn acme_account_script(ca: &str, email: &str, all: &[AcmeAcct]) -> Result<String, String> {
     if !email.contains('@') || email.contains(char::is_whitespace) || email.contains(['\'', '"', ';', '$', '`', '\\']) {
@@ -2759,19 +2750,18 @@ pub fn acme_account_script(ca: &str, email: &str, all: &[AcmeAcct]) -> Result<St
         "{}\n{}",
         srvdata::lock_prelude(),
         fill(
-            r#"@PRE@; A=$W/secrets/acme/@ACCT@
-umask 077; mkdir -p $A $W/accounts; chmod 700 $W/secrets $A
-docker image inspect @IMG@ >/dev/null 2>&1 || docker pull @IMG@ >/dev/null 2>&1 || { rmdir $A 2>/dev/null; echo 'ERR:拉取 acme.sh 镜像失败,请检查服务器能否访问 Docker Hub'; exit 0; }
-if out=$(docker run --rm --entrypoint acme.sh -v "$A":/acme.sh @IMG@ --register-account --server @CA@ --accountemail @EMAIL@ 2>&1); then
+            r#"@PRE@; umask 077; mkdir -p $W/secrets/acme $W/accounts; chmod 700 $W/secrets
+[ -x @H@ ] || { echo 'ERR:服务器上没有 otter-helper,请重试'; exit 0; }
+if out=$(@H@ acme register --work "$W" --acct @ACCT@ --ca @CA@ --email @EMAIL@ 2>&1); then
 @IDX@
   echo OK
 else
-  rm -rf $A; echo "ERR:向 @CAN@ 注册失败:$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+  echo "ERR:向 @CAN@ 注册失败:$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
 fi
 "#,
         )
-        .replace("@ACCT@", &id)
-        .replace("@IMG@", ACME_IMAGE)
+        .replace("@H@", srvdata::HELPER)
+        .replace("@ACCT@", &quote(&id))
         .replace("@CA@", ca)
         .replace("@CAN@", if ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })
         .replace("@EMAIL@", &quote(email))
@@ -2839,44 +2829,39 @@ pub fn preflight_warnings(out: &str, running: bool) -> Vec<String> {
 pub fn renew_sh() -> String {
     fill(
         r##"#!/bin/sh
-# managed by otter (layout 1) —— 由 Otter 生成,改了会被覆盖;要自定义请复制一份并改 cron
+# managed by otter (layout 2) —— 由 Otter 生成,改了会被覆盖;要自定义请复制一份并改 cron
 @PRE@; LOG=$W/logs/renew.log
 [ "$CERTS" = NONE ] && exit 0
 AW=$ACME; [ "$AW" = NONE ] && AW=$W/acme-webroot
 mkdir -p $W/logs
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
-jget() { sed -n "s/.*\"$2\": *\"\([^\"]*\)\".*/\1/p" "$1" | head -n1; }
-changed=0
-for d in $CERTS/*/; do
-  n=$(basename "$d"); m="$d/meta.json"
-  [ -f "$m" ] || continue
-  [ "$(jget "$m" source)" = acme ] || continue
-  grep -q '"auto": *true' "$m" || continue
-  openssl x509 -in "$d/fullchain.pem" -noout -checkend @SECS@ >/dev/null 2>&1 && continue
-  main=$(jget "$m" main); acct=$(jget "$m" acct); dns=$(jget "$m" dns)
-  [ -n "$main" ] && [ -n "$acct" ] || { log "$n 缺少续期信息,跳过"; continue; }
-  envf=""; [ -n "$dns" ] && [ -f "$W/secrets/dns/$dns.env" ] && envf="--env-file $W/secrets/dns/$dns.env"
-  if out=$(docker run --rm --entrypoint acme.sh -v "$W/secrets/acme/$acct":/acme.sh -v "$AW":/webroot -v "$CERTS":/certs $envf @IMG@ --renew -d "$main" --force 2>&1); then
-    chmod 600 "$d/privkey.pem"; log "$n 续期成功"; changed=1
-  else
-    log "$n 续期失败: $(echo "$out" | tail -n 3 | tr '\n' ' ')"
-  fi
-done
-if [ $changed = 1 ]; then
+[ -x @H@ ] || { log "缺少 otter-helper,无法续期(在 Otter 里打开网站页会自动补上)"; exit 0; }
+# 和 Otter 的操作、手动续期共用一把锁,不同时跑
+if command -v flock >/dev/null 2>&1; then exec 9>@LOCK@; flock -n 9 || { log "另一个操作正在进行,本次跳过"; exit 0; }; fi
+if ! out=$(@H@ cert renew --work "$W" --certs "$CERTS" --webroot "$AW" --within @DAYS@ 2>&1); then
+  log "续期出错: $(echo "$out" | tail -n 3 | tr '\n' ' ')"; exit 0
+fi
+echo "$out" | sed -n -e 's/^RENEWED \(.*\)$/\1 续期成功/p' -e 's/^FAIL \([^ ]*\) \(.*\)$/\1 续期失败: \2/p' | while IFS= read -r l; do log "$l"; done
+if echo "$out" | grep -q '^RENEWED '; then
   if docker exec $N $B -t >/dev/null 2>&1 && docker exec $N $B -s reload >/dev/null 2>&1; then log "已重载 OpenResty"; else log "重载 OpenResty 失败,请手工检查"; fi
 fi
 exit 0
 "##,
     )
-    .replace("@SECS@", &(RENEW_DAYS * 86400).to_string())
-    .replace("@IMG@", ACME_IMAGE)
+    .replace("@H@", srvdata::HELPER)
+    .replace("@LOCK@", srvdata::LOCK)
+    .replace("@DAYS@", &RENEW_DAYS.to_string())
 }
+
+/// 续期脚本的版本(读 renew.sh 第二行 `layout N`);1 是 acme.sh 时代的旧脚本
+pub const RENEW_LAYOUT: u32 = 2;
 
 /// 申请证书成功后顺手装上续期任务(已经有就不动):分钟数按证书名取个固定值,避免都在同一分钟请求 CA
 fn cron_ensure_cmd(name: &str) -> String {
     let h: u32 = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     let line = format!("# otter:cert-renew 由 Otter 管理:每天检查证书,不到 {RENEW_DAYS} 天到期的自动续期\n{} {} * * * root {RENEW_SH}\n", h % 60, 2 + (h / 60) % 3);
-    format!("if [ ! -f {CRON_FILE} ]; then\n{}\n{}\nfi", write_file_cmd(RENEW_SH, &renew_sh(), "755"), write_file_cmd(CRON_FILE, &line, "644"))
+    // 续期脚本每次都刷新(旧版的脚本不认 helper 签发的证书);cron 计划已有就不动,免得改掉用户调过的时间
+    format!("mkdir -p {WEB}/bin {WEB}/logs\n{}\nif [ ! -f {CRON_FILE} ]; then\n{}\nfi", write_file_cmd(RENEW_SH, &renew_sh(), "755"), write_file_cmd(CRON_FILE, &line, "644"), WEB = srvdata::WEB)
 }
 
 /// 安装或更新续期脚本和 cron(每天一次;分钟数固定在 `minute`,小时在凌晨)
@@ -3067,8 +3052,16 @@ pub fn explain(log: &str) -> Option<&'static str> {
     let has = |k: &str| low.contains(k);
     if has("端口 80 已被占用") || has("端口 443 已被占用") {
         Some("80/443 端口被其他程序占用,先停掉它再试")
-    } else if has("too many failed authorizations") || has("rate limit") || has("too many certificates") {
-        Some("触发了 Let's Encrypt 的频率限制,请等一段时间再试,或先勾选「测试环境」试申请")
+    } else if has("too many failed authorizations") || has("rate limit") || has("too many certificates") || has("触发 ca 限流") {
+        Some("触发了证书颁发机构的频率限制,请等一段时间再试,或先勾选「测试环境」试申请")
+    } else if has("验证目录") && has("不可写") {
+        Some("验证目录不可写:检查 OpenResty 的 acme-challenge 目录(网站页「接管」时挂载的那个)权限")
+    } else if has("dns 密钥文件") {
+        Some("DNS 账号的密钥文件不见了:到「DNS 账号」里重新保存一次")
+    } else if has("找不到") && has("所属的域名") {
+        Some("DNS 账号下没有这个域名:确认域名托管在这个服务商,且密钥有修改解析的权限")
+    } else if has("invalid access token") || has("invalidaccesskeyid") || has("signaturedoesnotmatch") || has("login failed") {
+        Some("DNS 服务商的密钥无效或权限不足")
     } else if has("dns problem") || has("nxdomain") || has("no valid ip addresses") {
         Some("域名解析有问题:确认域名已经解析到这台服务器")
     } else if has("connection refused") || has("timeout during connect") || has("fetching http") && has("invalid response") {
@@ -3514,8 +3507,8 @@ mod tests {
     fn acme_account_scripts() {
         let a = AcmeAcct { id: acme_acct_id("letsencrypt", "me@x.com"), ca: "letsencrypt".into(), email: "me@x.com".into() };
         let s = acme_account_script("zerossl", "you@y.org", &[a.clone()]).unwrap();
-        assert!(s.contains("--register-account --server zerossl"));
-        assert!(s.contains("secrets/acme/zerossl-you-at-y.org"));
+        assert!(s.contains("otter-helper acme register") && s.contains("--ca zerossl") && s.contains("--acct 'zerossl-you-at-y.org'") && !s.contains("docker"));
+        assert!(s.contains("ERR:向 ZeroSSL 注册失败"));
         assert!(acme_account_script("letsencrypt", "me@x.com", &[a.clone()]).is_err());
         assert!(acme_account_script("letsencrypt", "a b@x.com", &[]).is_err());
         assert!(acme_account_script("other", "me@x.com", &[]).is_err());
@@ -3523,6 +3516,61 @@ mod tests {
         assert!(acme_account_delete_script(&a.id, &[a.clone()], &[used]).is_err());
         let d = acme_account_delete_script(&a.id, &[a.clone()], &[]).unwrap();
         assert!(d.contains("rm -rf") && d.contains(&format!("secrets/acme/{}", a.id)));
+    }
+
+    fn issue_req(method: &str, staging: bool) -> IssueReq {
+        let dns = (method == "dns").then(|| DnsAcct { id: "cf".into(), name: "主域".into(), provider: "cloudflare".into() });
+        IssueReq { name: "a.example.com".into(), domains: vec!["a.example.com".into(), "*.a.example.com".into()], ca: "letsencrypt".into(), email: "me@x.com".into(), method: method.into(), dns, staging, auto: true }
+    }
+
+    #[test]
+    fn issue_script_calls_helper_not_acme_sh() {
+        let mut r = issue_req("dns", true);
+        let s = issue_job_script(&r, &[]).unwrap();
+        assert!(!s.contains("acme.sh") && !s.contains("docker pull") && !s.contains("docker run"), "{s}");
+        assert!(s.contains("/opt/otter/bin/otter-helper cert issue --work \"$W\" --acct 'letsencrypt-me-at-x.com' --ca letsencrypt --email 'me@x.com' --domains 'a.example.com,*.a.example.com' --dns 'cf' --out \"$CERTS/$CN\" --staging"), "{s}");
+        // 密钥不在命令行上:DNS 密钥只通过账号 id 在服务器上按文件读
+        assert!(!s.contains("CF_Token"));
+        r.method = "http".into();
+        r.dns = None;
+        r.domains = vec!["a.example.com".into()];
+        r.staging = false;
+        let s = issue_job_script(&r, &[]).unwrap();
+        assert!(s.contains("--webroot \"$AW\" --out") && !s.contains("--staging") && !s.contains("--dns"), "{s}");
+        // 这次申请的是测试环境,meta 里记下来,续期才会用同一个环境
+        r.staging = true;
+        let m = meta_json(&CertMeta { source: "acme".into(), staging: true, ..Default::default() });
+        assert!(m.contains("\"staging\": true"));
+        assert!(!meta_json(&CertMeta::default()).contains("staging"));
+        assert!(parse_meta(&m).staging);
+    }
+
+    #[test]
+    fn renew_script_layout_two() {
+        let s = renew_sh();
+        assert!(s.lines().nth(1).unwrap().contains(&format!("layout {RENEW_LAYOUT}")));
+        assert!(s.contains("otter-helper cert renew --work \"$W\" --certs \"$CERTS\" --webroot \"$AW\" --within 30"), "{s}");
+        assert!(s.contains("flock -n 9") && !s.contains("acme.sh") && !s.contains("docker run"));
+        // 申请完装上的续期脚本也是新版:已有 cron 时只刷新脚本、不动时间
+        assert!(cron_ensure_cmd("a").contains("if [ ! -f /etc/cron.d/otter-websites ]"));
+    }
+
+    #[test]
+    fn renew_layout_is_parsed() {
+        let st = parse_state(&STATE.replace("@@RENEW\n", "@@RENEWSH\n# managed by otter (layout 1) —— x\n@@RENEW\n"));
+        assert_eq!(st.renew_layout, Some(1));
+        assert_eq!(parse_state(STATE).renew_layout, None);
+        let st = parse_state(&STATE.replace("@@RENEW\n", "@@RENEWSH\n# managed by otter (layout 2) —— x\n@@RENEW\n"));
+        assert_eq!(st.renew_layout, Some(RENEW_LAYOUT));
+    }
+
+    #[test]
+    fn explain_helper_errors() {
+        assert!(explain("触发 CA 限流(HTTP 429 rateLimited):too many").unwrap().contains("频率限制"));
+        assert!(explain("验证目录不可写:写不了 /x").unwrap().contains("验证目录"));
+        assert!(explain("DNS 密钥文件里缺少 CF_Token").unwrap().contains("密钥文件"));
+        assert!(explain("Cloudflare 账号下找不到 _acme-challenge.a.com 所属的域名").unwrap().contains("没有这个域名"));
+        assert!(explain("Cloudflare 接口失败:Invalid access token").unwrap().contains("密钥无效"));
     }
 
     /// 真机上读取脚本在每个文件后多输出一个换行:文件以换行结尾时正文后面会多一个空行,不能因此判成手改过
@@ -3626,6 +3674,7 @@ mod tests {
             dns_account_script("cf", "cloudflare", "主域", ["tok", ""], &[]).unwrap(),
             dns_account_delete_script("cf", &[]).unwrap(),
             issue_job_script(&req, &[]).unwrap(),
+            acme_account_script("zerossl", "you@y.org", &[]).unwrap(),
             preflight_script(&["a.com".into()]),
             renew_sh(),
             cron_script(17, 3),

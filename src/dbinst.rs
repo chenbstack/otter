@@ -265,7 +265,7 @@ impl DbKind {
     pub fn list_dbs_sql(self) -> &'static str {
         match self {
             DbKind::Postgres => "SELECT d.datname, pg_get_userbyid(d.datdba), pg_encoding_to_char(d.encoding), (SELECT count(*) FROM pg_stat_activity a WHERE a.datname = d.datname), pg_database_size(d.datname), d.datcollate, regexp_replace(COALESCE(shobj_description(d.oid, 'pg_database'), ''), '[\t\r\n]+', ' ', 'g') FROM pg_database d WHERE NOT d.datistemplate ORDER BY 1;\n",
-            DbKind::Mysql | DbKind::Mariadb => "SELECT s.schema_name, s.default_character_set_name, (SELECT COUNT(*) FROM information_schema.processlist p WHERE p.db = s.schema_name), COALESCE(SUM(t.data_length + t.index_length), 0), s.default_collation_name, COUNT(t.table_name) FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name, s.default_character_set_name, s.default_collation_name ORDER BY 1;\n",
+            DbKind::Mysql | DbKind::Mariadb => "SELECT s.schema_name, s.default_character_set_name, (SELECT COUNT(*) FROM information_schema.processlist p WHERE p.db = s.schema_name), COALESCE(SUM(t.data_length + t.index_length), 0), s.default_collation_name, COUNT(t.table_name), COALESCE((SELECT GROUP_CONCAT(CONCAT(d.User, '@', d.Host) SEPARATOR ',') FROM mysql.db d WHERE d.Db = s.schema_name), '') FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name GROUP BY s.schema_name, s.default_character_set_name, s.default_collation_name ORDER BY 1;\n",
             DbKind::Redis => "",
         }
     }
@@ -637,6 +637,8 @@ pub struct DbRow {
     pub desc: String,
     /// 系统库:只读
     pub system: bool,
+    /// 对这个库有库级权限的用户 `(用户, 主机)`(仅 MySQL/MariaDB,来自 mysql.db;用来找到「查看已保存的密码」对应的用户)
+    pub owners: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -665,9 +667,9 @@ pub fn parse_dbs(kind: DbKind, out: &str) -> Vec<DbRow> {
             let at = |i: usize| f.get(i).map(|x| x.trim()).unwrap_or("");
             // PostgreSQL: 名称 所有者 编码 连接 大小 排序规则 描述;MySQL: 名称 字符集 连接 大小 排序规则 表数
             let row = if pg {
-                DbRow { name: f[0].to_string(), extra: at(1).into(), enc: at(2).into(), conns: at(3).parse().ok(), size: at(4).parse().ok(), collate: at(5).into(), tables: None, desc: at(6).into(), system }
+                DbRow { name: f[0].to_string(), extra: at(1).into(), enc: at(2).into(), conns: at(3).parse().ok(), size: at(4).parse().ok(), collate: at(5).into(), tables: None, desc: at(6).into(), system, owners: Vec::new() }
             } else {
-                DbRow { name: f[0].to_string(), extra: at(1).into(), enc: String::new(), conns: at(2).parse().ok(), size: at(3).parse().ok(), collate: at(4).into(), tables: at(5).parse().ok(), desc: String::new(), system }
+                DbRow { name: f[0].to_string(), extra: at(1).into(), enc: String::new(), conns: at(2).parse().ok(), size: at(3).parse().ok(), collate: at(4).into(), tables: at(5).parse().ok(), desc: String::new(), system, owners: at(6).split(',').filter_map(|u| u.rsplit_once('@')).filter(|(n, _)| !n.is_empty()).map(|(n, h)| (n.to_string(), h.to_string())).collect() }
             };
             Some(row)
         })
@@ -834,6 +836,12 @@ pub fn is_starting(msg: &str) -> bool {
     ["can't connect to local", "connection refused", "starting up", "is the server running", "lost connection to mysql server", "closed the connection unexpectedly", "could not connect to server", "loading the dataset"].iter().any(|k| m.contains(k))
 }
 
+/// MySQL 首次启动时,入口脚本先起一个临时服务做初始化(此时 root 还没设密码,用配置的密码登录会报 Access denied),
+/// 初始化完才换成正式服务并设上密码。这段时间的拒绝登录当作"还在启动"重试;真密码错了最多多等一阵就会如实报错。
+pub fn is_mysql_initializing(kind: DbKind, msg: &str) -> bool {
+    kind == DbKind::Mysql && msg.to_lowercase().contains("access denied")
+}
+
 pub fn friendly_error(kind: DbKind, msg: &str) -> String {
     let m = msg.to_lowercase();
     if m.contains("is not running") || m.contains("not running") {
@@ -950,7 +958,7 @@ impl DbKind {
     }
 
     /// 脚本开头:算出备份目录 `$D`(登录用户主目录下),必要时建好,磁盘够用
-    fn backup_prelude(ctr: &str) -> String {
+    pub(crate) fn backup_prelude(ctr: &str) -> String {
         format!(
             r#"command -v docker >/dev/null 2>&1 || {{ echo "找不到 docker" >&2; exit 1; }}; U="${{SUDO_USER:-$(id -un)}}"; H=$(getent passwd "$U" | cut -d: -f6); [ -n "$H" ] || H="$HOME"; LG="$H/otter-backups/{ctr}"; D="{bk}/{ctr}"; mkdir -p "$D" 2>/dev/null && [ -w "$D" ] || D="$LG"; mkdir -p "$D" || exit 1; chmod 700 "$D"; chown "$U" "$D" 2>/dev/null; [ "$D" = "$LG" ] && chown "$U" "$H/otter-backups" 2>/dev/null; umask 077; "#,
             bk = format!("{}/backups", crate::srvdata::DB)
@@ -1171,7 +1179,7 @@ pub fn backup_list_script(ctr: &str) -> Result<String, String> {
         return Err("容器名里有不支持的字符".into());
     }
     Ok(format!(
-        r#"LG="$HOME/otter-backups/{ctr}"; D="{bk}/{ctr}"; [ -d "$D" ] || D="$LG"; printf 'H\t%s\n' "$D"; if [ "$D" != "$LG" ] && [ -d "$LG" ]; then n=$(ls -1p "$LG" 2>/dev/null | grep -v '/$' | grep -vE '\.(part|err|rc|fail)$' | wc -l); [ "$n" -gt 0 ] && printf 'L\t%s\t%s\n' "$n" "$(du -sk "$LG" | cut -f1)"; fi; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
+        r#"LG="$HOME/otter-backups/{ctr}"; D="{bk}/{ctr}"; if [ ! -d "$D" ]; then p="$D"; while [ ! -d "$p" ]; do p=$(dirname "$p"); done; [ -w "$p" ] || D="$LG"; fi; printf 'H\t%s\n' "$D"; if [ "$D" != "$LG" ] && [ -d "$LG" ]; then n=$(ls -1p "$LG" 2>/dev/null | grep -v '/$' | grep -vE '\.(part|err|rc|fail)$' | wc -l); [ "$n" -gt 0 ] && printf 'L\t%s\t%s\n' "$n" "$(du -sk "$LG" | cut -f1)"; fi; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
 "#,
         bk = format!("{}/backups", crate::srvdata::DB)
     ))
@@ -1211,6 +1219,33 @@ pub fn backup_delete_script(ctr: &str, file: &str) -> Result<String, String> {
         return Err("文件名里有不支持的字符".into());
     }
     Ok(format!("D=\"{bk}/{ctr}\"; [ -d \"$D\" ] || D=\"$HOME/otter-backups/{ctr}\"; rm -f \"$D/\"{} \"$D/.upload-\"{}\n", sq(file), sq(file), bk = format!("{}/backups", crate::srvdata::DB)))
+}
+
+/// 上传前看一眼文件开头:是不是这个数据库能恢复的备份。返回「要不要先压缩」。
+/// PostgreSQL 只收 `pg_dump -Fc` 的自定义格式(文件头 `PGDMP`);MySQL/MariaDB 收 gzip 压缩的 SQL,或纯 SQL 文本(上传时压缩)
+pub fn check_upload(kind: DbKind, head: &[u8]) -> Result<bool, String> {
+    let gz = head.starts_with(&[0x1f, 0x8b]);
+    match kind {
+        DbKind::Postgres => {
+            if head.starts_with(b"PGDMP") {
+                Ok(false)
+            } else if gz {
+                Err("这是压缩过的文件。PostgreSQL 只能恢复 pg_dump -Fc 导出的 .dump 文件,请先解压".into())
+            } else {
+                Err("不是 pg_dump -Fc 导出的备份(文件头不对)。纯 SQL 文本请在终端里用 psql 导入".into())
+            }
+        }
+        DbKind::Mysql | DbKind::Mariadb => {
+            if gz {
+                Ok(false)
+            } else if !head.is_empty() && !head.contains(&0) {
+                Ok(true)
+            } else {
+                Err("不是 .sql 文本或 .sql.gz 压缩的备份".into())
+            }
+        }
+        DbKind::Redis => Err("Redis 不支持备份".into()),
+    }
 }
 
 /// 服务器上的备份文件绝对路径
@@ -1382,7 +1417,9 @@ mod tests {
 
     #[test]
     fn parses_mysql_output() {
-        let dbs = parse_dbs(DbKind::Mysql, "information_schema\tutf8mb3\t0\t0\tutf8mb3_general_ci\t60\nshop\tutf8mb4\t2\t16384\tutf8mb4_0900_ai_ci\t5\n");
+        let dbs = parse_dbs(DbKind::Mysql, "information_schema\tutf8mb3\t0\t0\tutf8mb3_general_ci\t60\nshop\tutf8mb4\t2\t16384\tutf8mb4_0900_ai_ci\t5\t\nshop\tutf8mb4\t2\t16384\tutf8mb4_0900_ai_ci\t5\tapp@%,ro@10.0.0.1\n");
+        assert_eq!(dbs[2].owners, vec![("app".to_string(), "%".to_string()), ("ro".to_string(), "10.0.0.1".to_string())]);
+        let dbs = &dbs[..2];
         assert!(dbs[0].system && !dbs[1].system);
         assert_eq!((dbs[1].tables, dbs[1].collate.as_str(), dbs[1].size), (Some(5), "utf8mb4_0900_ai_ci", Some(16384)));
         let us = parse_users(DbKind::Mysql, "app\t%\nroot\tlocalhost\nmysql.sys\tlocalhost\n");
@@ -1425,6 +1462,17 @@ mod tests {
         assert!(DbKind::Postgres.create_db_with_user_sql("a;b", "u", "pw", false, "").is_err());
         assert!(DbKind::Postgres.create_db_with_user_sql("a", "u", "pw", false, "x\u{7}y").is_err());
         assert!(DbKind::Redis.create_db_with_user_sql("a", "u", "pw", false, "").is_err());
+    }
+
+    #[test]
+    fn upload_checks() {
+        assert_eq!(check_upload(DbKind::Postgres, b"PGDMP\x01"), Ok(false));
+        assert!(check_upload(DbKind::Postgres, &[0x1f, 0x8b, 8]).unwrap_err().contains("解压"));
+        assert!(check_upload(DbKind::Postgres, b"-- SQL").is_err());
+        assert_eq!(check_upload(DbKind::Mysql, &[0x1f, 0x8b, 8]), Ok(false));
+        assert_eq!(check_upload(DbKind::Mariadb, b"-- MySQL dump"), Ok(true));
+        assert!(check_upload(DbKind::Mysql, &[0, 1, 2]).is_err());
+        assert!(check_upload(DbKind::Mysql, b"").is_err());
     }
 
     #[test]
