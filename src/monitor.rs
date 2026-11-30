@@ -186,6 +186,8 @@ pub struct State {
     cache_procs: Vec<Proc>,
     cache_disks: Vec<DiskUse>,
     cache_temp: Option<f32>,
+    /// 上一次平滑后的实时读数
+    smooth: Option<Metrics>,
     cpu_h: VecDeque<f32>,
     mem_h: VecDeque<f32>,
     cores_h: Vec<VecDeque<f32>>,
@@ -198,6 +200,9 @@ pub struct State {
 }
 
 const PROC_HIST: usize = 32;
+
+/// 实时读数的平滑系数:新值占 40%,0.5 秒一帧时约 1 秒跟上阶跃
+const EMA_ALPHA: f32 = 0.4;
 
 fn push<T>(q: &mut VecDeque<T>, v: T) {
     q.push_back(v);
@@ -216,6 +221,7 @@ impl State {
     pub fn reset_baseline(&mut self) {
         self.prev = None;
         self.slow_prev = None;
+        self.smooth = None;
     }
 
     /// 喂入一帧;第一帧只记基线,返回 None。
@@ -265,11 +271,36 @@ impl State {
         if let Some(h) = &self.host {
             m.host = h.clone();
         }
+        self.smooth_live(&mut m);
         // 历史只在有慢帧窗口时记一点
         if let Some(w) = &win {
             self.push_history(w);
         }
         Some(self.snapshot(m))
+    }
+
+    /// 实时读数做指数平滑(0.5 秒一帧,时间常数约 1 秒):数字和条不会因为一小段窗口里的零星波动来回跳。历史曲线和进程不走这里
+    fn smooth_live(&mut self, m: &mut Metrics) {
+        if let Some(p) = &self.smooth {
+            let e = |old: f32, new: f32| old + EMA_ALPHA * (new - old);
+            m.cpu = e(p.cpu, m.cpu);
+            m.cpu_user = e(p.cpu_user, m.cpu_user);
+            m.cpu_sys = e(p.cpu_sys, m.cpu_sys);
+            m.cpu_wait = e(p.cpu_wait, m.cpu_wait);
+            if p.cores.len() == m.cores.len() {
+                for (n, o) in m.cores.iter_mut().zip(&p.cores) {
+                    *n = e(*o, *n);
+                }
+            }
+            m.net_rx = e(p.net_rx, m.net_rx);
+            m.net_tx = e(p.net_tx, m.net_tx);
+            m.disk_r = e(p.disk_r, m.disk_r);
+            m.disk_w = e(p.disk_w, m.disk_w);
+            m.disk_riops = e(p.disk_riops, m.disk_riops);
+            m.disk_wiops = e(p.disk_wiops, m.disk_wiops);
+            m.disk_util = e(p.disk_util, m.disk_util);
+        }
+        self.smooth = Some(m.clone());
     }
 
     fn push_history(&mut self, m: &Metrics) {
@@ -665,5 +696,30 @@ mod tests {
     fn formats() {
         assert_eq!(fmt_bytes(1536.0), "1.5 KB");
         assert_eq!(fmt_uptime(86400.0 * 23.0 + 3600.0 * 4.0), "23 天 4 小时");
+    }
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    use super::*;
+
+    fn frame(idle: u64, total: u64, up: f64) -> Raw {
+        Raw { cpu: vec![CpuTimes { user: total - idle, idle, total, ..Default::default() }], uptime: up, mem_total: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn live_cpu_is_smoothed_but_history_is_not() {
+        let mut st = State::default();
+        let t = std::time::Instant::now();
+        // 基线,然后两帧都是 100% 忙
+        assert!(st.feed(frame(0, 0, 1.0), t).is_none());
+        let a = st.feed(frame(0, 50, 1.5), t).unwrap();
+        assert!((a.now.cpu - 100.0).abs() < 0.01, "第一帧没有历史,直接用原值");
+        // 下一帧突然全闲:平滑后不是 0
+        let b = st.feed(frame(50, 100, 2.0), t).unwrap();
+        assert!(b.now.cpu > 50.0 && b.now.cpu < 70.0, "{}", b.now.cpu);
+        // 再来一帧全闲:继续向 0 靠近
+        let c = st.feed(frame(100, 150, 2.5), t).unwrap();
+        assert!(c.now.cpu < b.now.cpu && c.now.cpu > 20.0, "{}", c.now.cpu);
     }
 }
