@@ -635,6 +635,34 @@ pub(crate) fn expand(path: &str) -> PathBuf {
     }
 }
 
+/// 建 TCP 连接。单次只等 3 秒,没连上就立刻重试(首个 SYN 被丢,如内网首包 ARP/路由未就绪,
+/// 等满整个超时才发现不如重来一次);总时长受「连接超时」设置限制。
+async fn tcp_connect(conn: &Conn, label: &str) -> Result<tokio::net::TcpStream, String> {
+    const PER_TRY: std::time::Duration = std::time::Duration::from_secs(3);
+    let total = std::time::Duration::from_secs(connect_secs());
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    loop {
+        n += 1;
+        let left = total.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err("连接超时".into());
+        }
+        match tokio::time::timeout(PER_TRY.min(left), tokio::net::TcpStream::connect((conn.host.as_str(), conn.port))).await {
+            Ok(Ok(st)) => {
+                let _ = st.set_nodelay(true);
+                if n > 1 {
+                    logs::push(logs::Level::Debug, label, format!("第 {n} 次尝试连上 TCP"));
+                }
+                return Ok(st);
+            }
+            // 明确被拒绝、主机名解析不了等:重试没用,直接报
+            Ok(Err(e)) => return Err(format!("连接失败:{e}")),
+            Err(_) => logs::push(logs::Level::Debug, label, format!("TCP 连接 3 秒没响应,重试(第 {n} 次)")),
+        }
+    }
+}
+
 /// 连接服务器、校验主机密钥、认证,返回已认证的会话(终端和 SFTP 共用)。
 /// 过程会通过 `io` 记录步骤和日志;首次连接的指纹确认走 `io.confirm_host`。
 pub(crate) async fn open_authenticated(conn: &Conn, io: &Io) -> Result<client::Handle<Client>, String> {
@@ -643,7 +671,8 @@ pub(crate) async fn open_authenticated(conn: &Conn, io: &Io) -> Result<client::H
     let label = format!("{}@{}:{}", conn.user, conn.host, conn.port);
     io.begin_step(STEP_LABELS[0]);
     logs::push(logs::Level::Debug, &label, format!("正在连接 {}:{}", conn.host, conn.port));
-    let mut session = tokio::time::timeout(std::time::Duration::from_secs(connect_secs()), client::connect(config, (conn.host.as_str(), conn.port), handler))
+    let stream = tcp_connect(conn, &label).await?;
+    let mut session = tokio::time::timeout(std::time::Duration::from_secs(connect_secs()), client::connect_stream(config, stream, handler))
         .await
         .map_err(|_| "连接超时".to_string())?
         .map_err(|e| match e {
