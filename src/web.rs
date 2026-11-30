@@ -11,6 +11,7 @@ pub const CONTAINER: &str = "otter-openresty";
 pub mod conf;
 pub mod global;
 pub mod patch;
+pub mod migrate;
 
 /// 证书目录在容器里的挂载点
 pub const CERT_MOUNT: &str = "/etc/otter/certs";
