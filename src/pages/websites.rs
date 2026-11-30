@@ -1250,7 +1250,8 @@ impl Home {
                 .enumerate()
                 .map(|(i, s)| {
                     let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
-                    let skipped = if s.notes.is_empty() { "无".to_string() } else { format!("{} 项缓存/调优配置", s.notes.len()) };
+                    let kept = if s.spec.adv.proxy_cache.is_some() { "缓存已迁入" } else { "无" };
+                    let skipped = if s.notes.is_empty() { kept.to_string() } else { format!("{};另有 {} 项调优配置不迁", kept, s.notes.len()) };
                     row(("wmig-row", i))
                         .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
                         .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
@@ -1281,7 +1282,7 @@ impl Home {
                 .child(step(IconName::CirclePause, c::warn(), "2 切换", format!("停止 {} 并改成不自启,启动 Otter 的 OpenResty,约几秒中断", p.container)))
                 .child(step(IconName::ShieldCheck, c::online(), "3 校验 / 回滚", "逐站点复测;任何一步失败,自动停掉新的并恢复旧容器".into()));
             let note = |text: String| div().flex().flex_row().items_start().gap(px(8.0)).child(div().pt(px(2.0)).child(icon(IconName::Info, 12.0, c::muted()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text)));
-            let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note("不迁移:WAF 规则、访问统计、面板里的站点备注、缓存类配置(请求仍转发到后端,只是不缓存)".into()));
+            let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note("不迁移:WAF 规则、访问统计、面板里的站点备注。静态资源缓存、代理超时、客户端超时会按 Otter 的写法迁入".into()));
             if p.sites.iter().any(|s| s.cert.is_some()) {
                 notes = notes.child(note("证书按上传证书迁入,不会自动续期;Let's Encrypt / ZeroSSL 签发的,迁入后到「证书」页用 Otter 重新申请即可自动续期".into()));
             }

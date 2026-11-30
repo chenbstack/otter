@@ -216,12 +216,19 @@ location ^~ / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $http_connection;
 }
+location ~* \\.(css|png)$ {
+    proxy_pass http://127.0.0.1:18096;
+    proxy_cache panelc;
+    proxy_cache_key $host$uri;
+    proxy_cache_valid 200 404 1m;
+    expires 10m;
+}
 EOF
 docker run -d --name orbtest-mig-be -p 127.0.0.1:18096:80 openresty/openresty:alpine >/dev/null
 cat > $W/nginx.conf <<'EOF'
 worker_processes 1;
 events { worker_connections 64; }
-http { include /etc/nginx/conf.d/*.conf; }
+http { proxy_cache_path /tmp/panelc keys_zone=panelc:10m; include /etc/nginx/conf.d/*.conf; }
 EOF
 docker run -d --name 1Panel-openresty-test --network host --restart always -v $W:/www -v $W/conf.d:/etc/nginx/conf.d -v $W/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf openresty/openresty:alpine >/dev/null
 sleep 2
@@ -287,6 +294,9 @@ fn migrate(d: Distro) {
     let st = parse_state(&vm.sh(&state_script()));
     assert!(st.running(), "{:?}", st.container);
     assert!(get(&vm, "http", 80, "proxy.test", "/").contains("Welcome to OpenResty"), "迁入后代理站应能访问");
+    // 缓存 location 按 Otter 的写法迁入并真的生效:请求过的 .css 落进缓存目录
+    get(&vm, "http", 80, "proxy.test", "/x.css");
+    assert!(vm.sh("grep -c 'location ~\\* .*css|png' /opt/otter/websites/conf/conf.d/proxy.test.conf; docker exec otter-openresty sh -c 'find /var/cache -path '*otter_*' -type f | wc -l'").trim().lines().all(|l| l.trim() != "0"), "缓存没生效");
     let r = get(&vm, "https", 443, "static.test", "/");
     assert!(r.starts_with("200") && r.contains("static-from-1panel"), "{r}");
     let r = get(&vm, "http", 80, "static.test", "/");

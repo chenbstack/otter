@@ -154,8 +154,23 @@ fn tuning(d: &str) -> bool {
         || d.starts_with("fastcgi_")
         || matches!(
             d,
-            "client_body_timeout" | "client_header_timeout" | "client_body_buffer_size" | "client_header_buffer_size" | "large_client_header_buffers" | "keepalive_timeout" | "keepalive_requests" | "send_timeout" | "sendfile" | "tcp_nopush" | "tcp_nodelay" | "server_tokens" | "proxy_ignore_headers" | "proxy_hide_header" | "proxy_next_upstream" | "proxy_next_upstream_tries" | "proxy_next_upstream_timeout" | "proxy_max_temp_file_size" | "proxy_request_buffering" | "expires" | "etag" | "open_file_cache" | "log_not_found" | "underscores_in_headers"
+            "client_body_buffer_size" | "client_header_buffer_size" | "large_client_header_buffers" | "keepalive_requests" | "send_timeout" | "sendfile" | "tcp_nopush" | "tcp_nodelay" | "server_tokens" | "proxy_ignore_headers" | "proxy_hide_header" | "proxy_next_upstream" | "proxy_next_upstream_tries" | "proxy_next_upstream_timeout" | "proxy_max_temp_file_size" | "proxy_request_buffering" | "expires" | "etag" | "open_file_cache" | "log_not_found" | "underscores_in_headers"
         )
+}
+
+fn secs(v: &str) -> Option<u32> {
+    match v.chars().last()? {
+        's' => v[..v.len() - 1].parse().ok(),
+        'm' => v[..v.len() - 1].parse::<u32>().ok().map(|n| n * 60),
+        _ => v.parse().ok(),
+    }
+}
+
+/// `\.(jpg|png)$` 这种按扩展名匹配的正则 → `jpg png`
+fn cache_exts(path: &str) -> Option<String> {
+    let inner = path.strip_prefix(".*").unwrap_or(path).strip_prefix("\\.(")?.strip_suffix(")$")?;
+    let v: Vec<&str> = inner.split('|').collect();
+    (!v.is_empty() && v.iter().all(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))).then(|| v.join(" "))
 }
 
 const PANEL_INDEX: &str = "index.php index.html index.htm default.php default.htm default.html";
@@ -216,6 +231,9 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
             Some("proxy_read_timeout") if w.len() > 1 => adv.read_timeout = w[1].trim_end_matches('s').parse().ok(),
             Some("proxy_connect_timeout") if w.len() > 1 => adv.connect_timeout = w[1].trim_end_matches('s').parse().ok(),
             Some("proxy_send_timeout") if w.len() > 1 => adv.send_timeout = w[1].trim_end_matches('s').parse().ok(),
+            Some("client_body_timeout") if w.len() > 1 => adv.client_body_timeout = secs(w[1]),
+            Some("client_header_timeout") if w.len() > 1 => adv.client_header_timeout = secs(w[1]),
+            Some("keepalive_timeout") if w.len() > 1 => adv.keepalive = secs(w[1]).filter(|v| *v > 0),
             Some(d) if tuning(d) => note(&mut s, format!("{d} 没有迁入")),
             Some("ssl_ciphers" | "ssl_prefer_server_ciphers" | "ssl_session_cache" | "ssl_session_timeout" | "http2" | "charset" | "proxy_set_header") => {}
             Some("index") if w.len() > 1 => {
@@ -308,6 +326,7 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
     }
     // location
     let mut proxies: Vec<Location> = Vec::new();
+    let mut cache_loc: Option<(ProxyCache, String)> = None;
     let mut spa = false;
     let mut autoindex = false;
     for l in locs {
@@ -323,6 +342,8 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
         let (mut ws, mut host, mut timeout) = (false, false, None::<u32>);
         let mut loc_redirect = None::<(u16, String)>;
         let mut has_cache = false;
+        let mut pc = ProxyCache::default();
+        let mut cache_on = false;
         for k in kids {
             let kw = words(k);
             match kw.first().copied() {
@@ -349,6 +370,15 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 }
                 Some("return") if kw.len() > 2 && matches!(kw[1], "301" | "302" | "307" | "308") => loc_redirect = kw[1].parse().ok().map(|c| (c, kw[2].to_string())),
                 Some("fastcgi_pass") => issue(&mut s, "PHP 站点(fastcgi_pass),暂不支持".into()),
+                Some("proxy_cache") if kw.get(1).is_some_and(|z| *z != "off") => cache_on = true,
+                Some("proxy_cache_key") if kw.len() > 1 => pc.key = Some(kw[1].to_string()),
+                Some("proxy_cache_valid") if kw.len() > 1 => {
+                    let time = kw[kw.len() - 1].to_string();
+                    let codes = if kw.len() > 2 { kw[1..kw.len() - 1].join(" ") } else { "200 301 302".to_string() };
+                    pc.valid.push((codes, time));
+                }
+                Some("proxy_ignore_headers") if kw.len() > 1 => pc.ignore.extend(kw[1..].iter().map(|h| h.to_string())),
+                Some("expires") if kw.len() > 1 => pc.expires = Some(kw[1].to_string()),
                 Some(d) if tuning(d) => {
                     if d.starts_with("proxy_cache") {
                         has_cache = true;
@@ -359,7 +389,19 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 None => {}
             }
         }
-        if regex && has_cache && pass.is_some() {
+        if regex && cache_on && pass.is_some() {
+            if let (Some(exts), None) = (cache_exts(path), &cache_loc) {
+                if pc.valid.is_empty() {
+                    pc.valid.push(("200 301 302".into(), "10m".into()));
+                }
+                pc.exts = exts;
+                // 这条 location 里 tuning 记的缓存类提示作废:已经按缓存迁入
+                s.notes.retain(|n| !n.starts_with(&format!("location {path} 的")));
+                cache_loc = Some((pc, pass.clone().unwrap_or_default()));
+                continue;
+            }
+        }
+        if regex && (has_cache || cache_on) && pass.is_some() {
             // 静态资源缓存用的正则 location:丢掉后请求走 `/` 的代理,内容一样,只是不再缓存
             note(&mut s, format!("缓存 location {path} 没有迁入(请求仍转发到后端,只是不缓存)"));
             continue;
@@ -367,6 +409,9 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
         if regex {
             issue(&mut s, format!("正则 location {path}"));
             continue;
+        }
+        if cache_on && !regex {
+            note(&mut s, format!("location {path} 的缓存配置没有迁入"));
         }
         if let Some(r) = loc_redirect {
             if path == "/" {
@@ -410,6 +455,13 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
     let kind = if !proxies.is_empty() {
         if !proxies.iter().any(|l| l.path == "/") {
             issue(&mut s, "没有 `/` 的代理 location".into());
+        }
+        if let Some((pc, pass)) = cache_loc.take() {
+            if proxies.iter().any(|l| l.path == "/" && l.backend == Backend::Url(pass.clone())) {
+                adv.proxy_cache = Some(pc);
+            } else {
+                issue(&mut s, format!("缓存 location 的后端 {pass} 和 `/` 的不一样"));
+            }
         }
         Some(SiteKind::Proxy { locations: proxies, upstreams: Vec::new() })
     } else if let Some((code, to)) = redirect.clone() {
@@ -840,7 +892,26 @@ server { listen 80; server_name a.example.com; client_body_timeout 60s; proxy_re
         let s = &sc.sites[0];
         assert!(s.issues.is_empty(), "{:?}", s.issues);
         assert_eq!(s.spec.as_ref().unwrap().adv.read_timeout, Some(600));
-        assert!(s.notes.iter().any(|n| n.contains("缓存")), "{:?}", s.notes);
+        let pc = s.spec.as_ref().unwrap().adv.proxy_cache.clone().expect("缓存应迁入");
+        assert_eq!(pc.exts, "jpg png css");
+        assert_eq!(pc.key.as_deref(), Some("$host$uri"));
+        assert_eq!(pc.ignore, ["Set-Cookie"]);
+        assert_eq!(pc.expires.as_deref(), Some("1d"));
+        assert_eq!(pc.valid, [("200 301 302".to_string(), "10m".to_string())]);
+        assert_eq!(s.spec.as_ref().unwrap().adv.client_body_timeout, Some(60));
+        // 渲染 → 读回,缓存配置不丢
+        let mut spec = s.spec.clone().unwrap();
+        spec.name = "a".into();
+        for l in &mut spec.listeners {
+            l.cert = None;
+        }
+        let text = render_site(&spec, &Target::own());
+        assert!(text.contains("proxy_cache_path /var/cache/otter_") && text.contains("location ~* \\.(jpg|png|css)$ {") && text.contains("proxy_cache_key $host$uri;") && text.contains("proxy_ignore_headers Set-Cookie;") && text.contains("client_body_timeout 60s;"), "{text}");
+        let (back, edited) = parse_site(&text).unwrap();
+        assert!(!edited);
+        assert_eq!(back.adv.proxy_cache, spec.adv.proxy_cache);
+        assert_eq!(back.adv.client_body_timeout, Some(60));
+        assert!(spec.check().is_ok());
     }
 
     #[test]

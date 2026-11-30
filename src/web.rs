@@ -315,6 +315,12 @@ pub struct SiteSpec {
 /// 站点的高级选项;都是空/None 就按默认(不写对应指令)
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Advanced {
+    /// 客户端侧超时(秒):读请求体、读请求头、keep-alive;None 沿用全局
+    pub client_body_timeout: Option<u32>,
+    pub client_header_timeout: Option<u32>,
+    pub keepalive: Option<u32>,
+    /// 反向代理站的静态资源缓存(按扩展名匹配的 location 走 proxy_cache)
+    pub proxy_cache: Option<ProxyCache>,
     /// 上传大小上限,如 `100m`、`2g`、`0`(不限);None 沿用全局设置
     pub max_body: Option<String>,
     /// 反向代理读取超时(秒);None 不写,沿用全局默认(OpenResty 全局设置)
@@ -369,6 +375,51 @@ pub struct Advanced {
     pub hotlink_allow: Vec<String>,
     pub hotlink_none: bool,
     pub limits: Limits,
+}
+
+/// 反向代理缓存:`exts` 是缓存的扩展名(空格分隔),后端用 `/` 那条规则的;缓存区由站点自己的 `proxy_cache_path` 提供
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ProxyCache {
+    pub exts: String,
+    /// `proxy_cache_valid`:(状态码列表如 `200 304`,时长如 `10m`)
+    pub valid: Vec<(String, String)>,
+    pub key: Option<String>,
+    /// `proxy_ignore_headers`
+    pub ignore: Vec<String>,
+    /// 给浏览器的 `expires`
+    pub expires: Option<String>,
+}
+
+pub const DEFAULT_CACHE_KEY: &str = "$scheme$proxy_host$request_uri";
+
+pub fn valid_cache_time(v: &str) -> bool {
+    v == "max" || (v.len() <= 8 && v.trim_end_matches(['s', 'm', 'h', 'd', 'w', 'M', 'y']).chars().all(|c| c.is_ascii_digit()) && v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+impl ProxyCache {
+    fn check(&self) -> Result<(), String> {
+        if !word_list_ok(&self.exts, |x| x.chars().all(|c| c.is_ascii_alphanumeric())) {
+            return Err("缓存的扩展名只能写字母和数字,空格分隔".into());
+        }
+        if self.valid.is_empty() || self.valid.len() > 8 {
+            return Err("要写 1–8 条缓存时长".into());
+        }
+        for (codes, t) in &self.valid {
+            if !(codes == "any" || word_list_ok(codes, |c| c.len() == 3 && c.chars().all(|d| d.is_ascii_digit()))) || !valid_cache_time(t) {
+                return Err("缓存时长要写成「状态码 时长」,如 200 304 10m".into());
+            }
+        }
+        if self.key.as_deref().is_some_and(|k| k.is_empty() || k.len() > 200 || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | ':' | '-' | '.' | '/' | '{' | '}'))) {
+            return Err("缓存键只能写变量和 : - . / 这些字符".into());
+        }
+        if self.ignore.len() > 8 || self.ignore.iter().any(|h| h.is_empty() || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
+            return Err("忽略的响应头只能写字母、数字和短横线".into());
+        }
+        if self.expires.as_deref().is_some_and(|e| !valid_cache_time(e)) {
+            return Err("浏览器缓存时长写成 10m、7d 这样".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -535,6 +586,17 @@ impl SiteSpec {
             && !valid_size(b)
         {
             return Err("上传大小要写成 100m、512k、2g 这样,0 表示不限".into());
+        }
+        if let Some(pc) = &self.adv.proxy_cache {
+            if !matches!(self.kind, SiteKind::Proxy { .. }) {
+                return Err("缓存只用于反向代理站点".into());
+            }
+            pc.check()?;
+        }
+        for (v, what) in [(self.adv.client_body_timeout, "读请求体超时"), (self.adv.client_header_timeout, "读请求头超时"), (self.adv.keepalive, "keep-alive 超时")] {
+            if v.is_some_and(|t| t == 0 || t > 86400) {
+                return Err(format!("{what}要在 1–86400 秒之间"));
+            }
         }
         for (v, what) in [(self.adv.read_timeout, "读取超时"), (self.adv.connect_timeout, "连接超时"), (self.adv.send_timeout, "发送超时")] {
             if v.is_some_and(|t| t == 0 || t > 86400) {
@@ -884,6 +946,23 @@ fn header_line(s: &SiteSpec) -> String {
     if s.adv.hsts_preload {
         h += " hsts_pre=1";
     }
+    for (k, v) in [("cbt", s.adv.client_body_timeout), ("cht", s.adv.client_header_timeout), ("ka", s.adv.keepalive)] {
+        if let Some(v) = v {
+            h += &format!(" {k}={v}");
+        }
+    }
+    if let Some(pc) = &s.adv.proxy_cache {
+        h += &format!(" pcx={} pcv={}", esc(&pc.exts), esc(&pc.valid.iter().map(|(c, t)| format!("{}|{}", fesc(c), fesc(t))).collect::<Vec<_>>().join(";")));
+        if let Some(k) = &pc.key {
+            h += &format!(" pck={}", esc(k));
+        }
+        if !pc.ignore.is_empty() {
+            h += &format!(" pci={}", esc(&enc_list(&pc.ignore)));
+        }
+        if let Some(e) = &pc.expires {
+            h += &format!(" pce={}", esc(e));
+        }
+    }
     h += &extras_header(&s.adv);
     h
 }
@@ -1003,6 +1082,18 @@ fn extras_parse(g: &dyn Fn(&str) -> String, flag: &dyn Fn(&str) -> bool, adv: &m
             Some(Rewrite { regex: funesc(re), to: funesc(to), flag: fl.to_string() })
         })
         .collect();
+    adv.client_body_timeout = g("cbt").parse().ok();
+    adv.client_header_timeout = g("cht").parse().ok();
+    adv.keepalive = g("ka").parse().ok();
+    if let Some(exts) = some("pcx") {
+        adv.proxy_cache = Some(ProxyCache {
+            exts,
+            valid: g("pcv").split(';').filter_map(|x| x.split_once('|')).map(|(c, t)| (funesc(c), funesc(t))).collect(),
+            key: some("pck"),
+            ignore: dec_list(&g("pci")),
+            expires: some("pce"),
+        });
+    }
     adv.index_files = some("idx");
     adv.cache_exts = some("cexts");
     adv.cache_time = some("ctime");
@@ -1105,7 +1196,7 @@ fn upstream_blocks(s: &SiteSpec) -> String {
 
 fn locations(s: &SiteSpec, t: &Target) -> String {
     match &s.kind {
-        SiteKind::Proxy { locations, .. } => locations.iter().map(|l| proxy_location(s, l, t)).collect::<String>(),
+        SiteKind::Proxy { locations, .. } => locations.iter().map(|l| proxy_location(s, l, t)).collect::<String>() + &cache_location(s, locations, t),
         SiteKind::Static { spa, index } => {
             let fallback = if *spa { "/index.html" } else { "=404" };
             format!("    root {}/{};\n    index {};\n    location / {{\n        try_files $uri $uri/ {fallback};\n{}    }}\n{}", t.sites_mount(), s.name, s.adv.index_files.as_deref().unwrap_or("index.html index.htm"), if *index { "        autoindex on;\n" } else { "" }, static_asset_locations(s))
@@ -1117,6 +1208,39 @@ fn locations(s: &SiteSpec, t: &Target) -> String {
 /// 配置里用的名字后缀:站点名的哈希,避免 zone/变量在不同站点间重名
 fn zone_id(s: &SiteSpec) -> String {
     format!("otter_{}", &fnv(&s.name)[..8])
+}
+
+/// 反向代理缓存区(站点文件在 http 块里,`proxy_cache_path` 可以直接写在这里;目录 nginx 自己建)
+fn cache_blocks(s: &SiteSpec) -> String {
+    match (&s.kind, &s.adv.proxy_cache) {
+        (SiteKind::Proxy { .. }, Some(_)) => {
+            let z = zone_id(s);
+            format!("proxy_cache_path /var/cache/{z} levels=1:2 keys_zone={z}_cache:20m max_size=1g inactive=7d use_temp_path=off;\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 缓存静态资源的 location:正则优先于 `/`,后端沿用 `/` 那条规则
+fn cache_location(s: &SiteSpec, locs: &[Location], t: &Target) -> String {
+    let Some(pc) = &s.adv.proxy_cache else { return String::new() };
+    let Some(root) = locs.iter().find(|l| l.path == "/" && !l.exact) else { return String::new() };
+    let base = proxy_location(s, &Location { strip: false, ..root.clone() }, t);
+    let re = format!("~* \\.({})$", pc.exts.split_whitespace().collect::<Vec<_>>().join("|"));
+    let mut body = base.replacen("location / {", &format!("location {re} {{"), 1);
+    let tail = body.rfind("    }\n").unwrap_or(body.len());
+    body.truncate(tail);
+    body += &format!("        proxy_cache {}_cache;\n        proxy_cache_key {};\n", zone_id(s), pc.key.as_deref().unwrap_or(DEFAULT_CACHE_KEY));
+    for (codes, time) in &pc.valid {
+        body += &format!("        proxy_cache_valid {codes} {time};\n");
+    }
+    if !pc.ignore.is_empty() {
+        body += &format!("        proxy_ignore_headers {};\n", pc.ignore.join(" "));
+    }
+    if let Some(e) = &pc.expires {
+        body += &format!("        expires {e};\n");
+    }
+    body + "    }\n"
 }
 
 /// 流量限制要用的 zone 和变量,写在站点文件里 server 之前(站点文件在 http 块里)
@@ -1280,6 +1404,11 @@ fn body(s: &SiteSpec, tg: &Target) -> String {
         if let Some(b) = &s.adv.max_body {
             t += &format!("    client_max_body_size {b};\n");
         }
+        for (k, v) in [("client_body_timeout", s.adv.client_body_timeout), ("client_header_timeout", s.adv.client_header_timeout), ("keepalive_timeout", s.adv.keepalive)] {
+            if let Some(v) = v {
+                t += &format!("    {k} {v}s;\n");
+            }
+        }
         if l.port == tg.ports.0 && !l.ssl() {
             t += &acme_loc(tg, s.adv.auth.is_some() || s.adv.ip_mode != 0);
         }
@@ -1295,7 +1424,7 @@ fn body(s: &SiteSpec, tg: &Target) -> String {
         t += "}\n";
         out.push(t);
     }
-    limit_blocks(s) + &upstream_blocks(s) + &out.join("\n")
+    limit_blocks(s) + &cache_blocks(s) + &upstream_blocks(s) + &out.join("\n")
 }
 
 /// 生成站点配置文件全文
