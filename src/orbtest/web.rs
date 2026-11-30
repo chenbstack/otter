@@ -165,3 +165,140 @@ per_distro!(lifecycle, web);
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
+
+// ---------------------------------------------------------------- 从 1Panel 迁入
+
+/// 仿 1Panel 的布局:`/opt/1panel/www`(站点、证书)挂成容器里的 `/www`,host 网络、restart always,
+/// 一个静态站(带自签证书、HTTP 跳 HTTPS)和一个反向代理站。
+const FAKE_1PANEL: &str = r#"
+docker rm -f otter-openresty 1Panel-openresty-test orbtest-mig-be >/dev/null 2>&1
+rm -rf /opt/otter /opt/1panel /etc/cron.d/otter-websites
+W=/opt/1panel/www
+mkdir -p $W/conf.d $W/sites/static.test/index $W/sites/static.test/ssl $W/sites/proxy.test/proxy
+echo '<h1>static-from-1panel</h1>' > $W/sites/static.test/index/index.html
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=static.test -addext subjectAltName=DNS:static.test -keyout $W/sites/static.test/ssl/privkey.pem -out $W/sites/static.test/ssl/fullchain.pem 2>/dev/null
+chmod 644 $W/sites/static.test/ssl/*.pem
+cat > $W/conf.d/static.test.conf <<'EOF'
+server {
+    listen 80;
+    listen 443 ssl;
+    http2 on;
+    server_name static.test;
+    index index.php index.html index.htm default.php default.htm default.html;
+    root /www/sites/static.test/index;
+    ssl_certificate /www/sites/static.test/ssl/fullchain.pem;
+    ssl_certificate_key /www/sites/static.test/ssl/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    if ($scheme = http) {
+        return 301 https://$host$request_uri;
+    }
+    location ~ ^/(\.user.ini|\.htaccess|\.git|\.env|\.svn|\.project|LICENSE|README.md) {
+        return 404;
+    }
+    location ^~ /.well-known/acme-challenge {
+        allow all;
+        root /usr/share/nginx/html;
+    }
+}
+EOF
+cat > $W/conf.d/proxy.test.conf <<'EOF'
+server {
+    listen 80;
+    server_name proxy.test;
+    index index.html;
+    include /www/sites/proxy.test/proxy/*.conf;
+}
+EOF
+cat > $W/sites/proxy.test/proxy/root.conf <<'EOF'
+location ^~ / {
+    proxy_pass http://127.0.0.1:18096;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
+}
+EOF
+docker run -d --name orbtest-mig-be -p 127.0.0.1:18096:80 openresty/openresty:alpine >/dev/null
+cat > $W/nginx.conf <<'EOF'
+worker_processes 1;
+events { worker_connections 64; }
+http { include /etc/nginx/conf.d/*.conf; }
+EOF
+docker run -d --name 1Panel-openresty-test --network host --restart always -v $W:/www -v $W/conf.d:/etc/nginx/conf.d -v $W/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf openresty/openresty:alpine >/dev/null
+sleep 2
+true
+"#;
+
+fn run_job(vm: &Vm, body: &str) -> (i32, String) {
+    let o = vm.exec("启动迁入任务", &job_start_script(body));
+    assert!(parse_op(&o).is_ok(), "{o}");
+    let t = std::time::Instant::now();
+    loop {
+        let p = parse_job_poll(&vm.sh(&job_poll_script(0)));
+        if let Some(st) = p.status {
+            vm.exec("清任务", &job_clear_script());
+            return (st, p.log);
+        }
+        assert!(t.elapsed().as_secs() < 240, "迁入超时:\n{}", p.log);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+fn plan_of(vm: &Vm) -> crate::web::migrate::MigPlan {
+    let out = parse_op(&vm.exec("扫描", &crate::web::migrate::scan_script("1Panel-openresty-test").unwrap())).unwrap();
+    let sc = crate::web::migrate::parse_scan("1Panel-openresty-test", &out);
+    crate::web::migrate::plan(&sc).unwrap_or_else(|e| panic!("预检不通过:{e:?}\n{out}"))
+}
+
+fn migrate(d: Distro) {
+    let vm = Vm::acquire(d);
+    vm.exec("布置假 1Panel", FAKE_1PANEL);
+
+    // 扫描只读:前后对比旧目录和旧容器
+    let before = vm.sh("find /opt/1panel -type f -exec md5sum {} + | sort; docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' 1Panel-openresty-test");
+    let p = plan_of(&vm);
+    assert_eq!(p.sites.len(), 2);
+    let after = vm.sh("find /opt/1panel -type f -exec md5sum {} + | sort; docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' 1Panel-openresty-test");
+    assert_eq!(before, after, "扫描不该改任何东西");
+    assert!(get(&vm, "http", 80, "proxy.test", "/").contains("Welcome to OpenResty"), "迁入前代理站应能访问");
+
+    // 切换前被拒绝:容器名被别的容器占着,旧容器一动不动
+    vm.exec("占名字", "docker run -d --name otter-openresty --label x=1 openresty/openresty:alpine sleep 600 >/dev/null");
+    let (code, log) = run_job(&vm, &crate::web::migrate::job_script(&p).unwrap());
+    assert_ne!(code, 0, "{log}");
+    assert!(log.contains("已被别的容器占用"), "{log}");
+    assert_eq!(vm.sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' 1Panel-openresty-test").trim(), "true always", "预检失败旧容器不能动");
+    vm.exec("放掉名字", "docker rm -f otter-openresty >/dev/null");
+
+    // 切换后失败自动回滚:把新容器里的 nginx -t 注入成失败,旧容器要恢复运行和原来的 restart 策略
+    let inject = crate::web::migrate::job_script(&p).unwrap().replace("docker exec $N nginx -t >/dev/null 2>&1 ||", "false ||");
+    assert!(inject.contains("false ||"));
+    let (code, log) = run_job(&vm, &inject);
+    assert_ne!(code, 0, "{log}");
+    assert!(log.contains("已回滚"), "{log}");
+    assert_eq!(vm.sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' 1Panel-openresty-test").trim(), "true always", "回滚后旧容器要恢复");
+    assert!(vm.sh("docker ps -a --format '{{.Names}}'").lines().all(|n| n != "otter-openresty"), "回滚后不该留下新容器");
+    assert!(get(&vm, "http", 80, "proxy.test", "/").contains("Welcome to OpenResty"), "回滚后代理站应能访问");
+
+    // 成功路径
+    let (code, log) = run_job(&vm, &crate::web::migrate::job_script(&p).unwrap());
+    assert_eq!(code, 0, "{log}");
+    assert!(log.contains("迁入完成"), "{log}");
+    assert_eq!(vm.sh("docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' 1Panel-openresty-test").trim(), "false no");
+    let st = parse_state(&vm.sh(&state_script()));
+    assert!(st.running(), "{:?}", st.container);
+    assert!(get(&vm, "http", 80, "proxy.test", "/").contains("Welcome to OpenResty"), "迁入后代理站应能访问");
+    let r = get(&vm, "https", 443, "static.test", "/");
+    assert!(r.starts_with("200") && r.contains("static-from-1panel"), "{r}");
+    let r = get(&vm, "http", 80, "static.test", "/");
+    assert!(r.starts_with("301"), "HTTP 应跳 HTTPS:{r}");
+    // 证书登记成 Otter 的上传证书;1Panel 的文件一个字节没变
+    assert!(st.certs.iter().any(|c| c.name == "static.test"), "{:?}", st.certs.iter().map(|c| &c.name).collect::<Vec<_>>());
+    let now = vm.sh("find /opt/1panel -type f -exec md5sum {} + | sort; docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' 1Panel-openresty-test");
+    assert_eq!(before.lines().filter(|l| l.contains("/opt/1panel")).collect::<Vec<_>>(), now.lines().filter(|l| l.contains("/opt/1panel")).collect::<Vec<_>>(), "1Panel 的文件被改了");
+    assert!(vm.sh("ls /opt/1panel/www/sites/static.test/ssl/").contains("privkey.pem"));
+    // 重复迁入被拒绝(已经是 Otter 自己的)
+    let (code, log) = run_job(&vm, &crate::web::migrate::job_script(&p).unwrap());
+    assert_ne!(code, 0, "{log}");
+    vm.exec("清理", "docker rm -f otter-openresty 1Panel-openresty-test orbtest-mig-be >/dev/null 2>&1; rm -rf /opt/otter /opt/1panel");
+}
+distros!(migrate_1panel, migrate, gate, UFW);
