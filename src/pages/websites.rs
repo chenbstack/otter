@@ -23,6 +23,9 @@ const DLG_W_SITE: f32 = 560.0;
 const DLG_W_SITE_FORM: f32 = 540.0;
 const DLG_W_ISSUE: f32 = 580.0;
 const DLG_W_LOG: f32 = 760.0;
+const DLG_W_MIGRATE: f32 = 820.0;
+const COL_MIG_KIND: f32 = 90.0;
+const COL_MIG_CERT: f32 = 80.0;
 const LOG_H: f32 = 360.0;
 const COL_SITE_DOMAIN: f32 = 250.0;
 const COL_SITE_KIND: f32 = 190.0;
@@ -150,6 +153,8 @@ pub(crate) struct WebUi {
     tag: OpTag,
     /// 正在读取的 1Panel OpenResty 容器名
     mig_c: String,
+    /// 等用户确认的 1Panel 迁入方案
+    mig: Option<Box<web::migrate::MigPlan>>,
     err: Option<String>,
     dlg: Option<Dlg>,
     ins: Vec<Entity<InputState>>,
@@ -1099,24 +1104,109 @@ impl Home {
                 self.web_ask(WebConfirm { title: "现在还不能迁入", name: container, detail: "迁入要把全部站点一次接过来,有下面这些情况时不会动手".into(), points, label: "知道了", danger: false, act: Pending::Dismiss }, cx);
             }
             Ok(p) => {
-                let mut points: Vec<(IconName, Rgba, String)> = p
-                    .sites
-                    .iter()
-                    .map(|s| {
-                        let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
-                        let extra = if s.notes.is_empty() { String::new() } else { format!("(注意:{})", s.notes.join(";")) };
-                        (IconName::Globe, c::secondary(), format!("{domains} · {}{}{extra}", s.spec.kind.label(), if s.cert.is_some() { " · 带证书" } else { "" }))
-                    })
-                    .collect();
-                points.push((IconName::Copy, c::muted(), "把上面的站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件一个字节不改".to_string()));
-                points.push((IconName::CirclePause, c::warn(), format!("停止 {} 并改成不自启,然后启动 Otter 的 OpenResty;切换有几秒钟的中断", p.container)));
-                for w in &p.warnings {
-                    points.push((IconName::Info, c::muted(), w.clone()));
+                for ps in &p.sites {
+                    if !ps.notes.is_empty() {
+                        crate::logs::push(crate::logs::Level::Info, "网站", format!("1Panel 迁入 {} 没有迁入的配置:{}", ps.spec.name, ps.notes.join(";")));
+                    }
                 }
-                points.push((IconName::Check, c::online(), "切换后任何一步失败,会自动停掉新的并恢复旧容器".to_string()));
-                self.web_ask(WebConfirm { title: "从 1Panel 迁入", name: container, detail: format!("{} 个站点", p.sites.len()), points, label: "迁入", danger: true, act: Pending::Migrate(Box::new(p)) }, cx);
+                self.web_mut().mig = Some(Box::new(p));
+                cx.notify();
             }
         }
+    }
+
+    /// 迁入确认窗点「迁入」
+    fn web_migrate_go(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.web_mut().mig.take() else { return };
+        match web::migrate::job_script(&p) {
+            Ok(body) => {
+                crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:从 1Panel 迁入 容器={} 站点={}", p.container, p.sites.iter().map(|s| s.spec.name.as_str()).collect::<Vec<_>>().join(",")));
+                self.web_with_helper(Then::Job { title: "从 1Panel 迁入", body, cert: None }, cx);
+            }
+            Err(e) => self.web_notice(e, cx),
+        }
+        cx.notify();
+    }
+
+    /// 迁入确认窗:站点表 + 三步过程 + 不迁移的东西
+    fn web_migrate_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let p = self.web_ui().mig.as_ref()?;
+        let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_MIG_KIND))).child(head("证书").w(px(COL_MIG_CERT))).child(head("不迁移的配置").flex_1().min_w_0());
+        let rows: Vec<_> = p
+            .sites
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
+                let skipped = if s.notes.is_empty() { "无".to_string() } else { format!("{} 项缓存/调优配置", s.notes.len()) };
+                row(("wmig-row", i))
+                    .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
+                    .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
+                    .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(if s.cert.is_some() { c::online() } else { c::ghost() }).child(if s.cert.is_some() { "复制" } else { "无" }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if s.notes.is_empty() { c::ghost() } else { c::warn() }).child(SharedString::from(skipped)))
+            })
+            .collect();
+        let step = |ic: IconName, color: Rgba, title: &'static str, desc: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(12.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::line())
+                .child(div().flex().flex_row().items_center().gap(px(6.0)).child(icon(ic, 14.0, color)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).child(title)))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(desc)))
+        };
+        let steps = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .gap(px(10.0))
+            .child(step(IconName::Copy, c::accent(), "1 复制", "站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件原样保留".into()))
+            .child(step(IconName::CirclePause, c::warn(), "2 切换", format!("停止 {} 并改成不自启,启动 Otter 的 OpenResty,约几秒中断", p.container)))
+            .child(step(IconName::ShieldCheck, c::online(), "3 校验 / 回滚", "逐站点复测;任何一步失败,自动停掉新的并恢复旧容器".into()));
+        let note = |ic: IconName, text: String| div().flex().flex_row().items_start().gap(px(8.0)).child(div().pt(px(2.0)).child(icon(ic, 12.0, c::muted()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text)));
+        let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note(IconName::Info, "不迁移:WAF 规则、访问统计、面板里的站点备注、缓存类配置(请求仍转发到后端,只是不缓存)".into()));
+        if p.sites.iter().any(|s| s.cert.is_some()) {
+            notes = notes.child(note(IconName::Info, "证书按上传证书迁入,不会自动续期;Let's Encrypt / ZeroSSL 签发的,迁入后到「证书」页用 Otter 重新申请即可自动续期".into()));
+        }
+        let body = self.web_body().child(table_flow(header, rows)).child(steps).child(notes);
+        let ok = div()
+            .id("wmig-ok")
+            .flex()
+            .items_center()
+            .h(px(34.0))
+            .px(px(16.0))
+            .rounded(px(t::RADIUS_MD))
+            .bg(c::accent())
+            .text_color(c::on_accent())
+            .text_size(px(t::TYPE_CONTROL))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .child("开始迁入")
+            .on_click(cx.listener(|this, _, _, cx| this.web_migrate_go(cx)));
+        let cancel = crate::node_form::ctl_btn("wmig-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            this.web_mut().mig = None;
+            cx.notify();
+        }));
+        let foot = div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("迁入在服务器后台执行,关掉 Otter 不会中断")).child(cancel).child(ok);
+        let title = div().flex().flex_col().gap(px(3.0)).px(px(24.0)).pt(px(24.0)).pb(px(14.0)).child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("从 1Panel 迁入")).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("{} · {} 个站点,全部预检通过", p.container, p.sites.len()))));
+        Some(crate::ui::modal(
+            "web-dlg-mig",
+            DLG_W_MIGRATE,
+            cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.web_mut().mig = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }),
+            [title.into_any_element(), body.into_any_element(), foot.into_any_element()],
+        ))
     }
 
     fn web_ask(&mut self, c: WebConfirm, cx: &mut Context<Self>) {
@@ -2291,6 +2381,9 @@ impl Home {
                 Dlg::Acme => self.web_dlg_acme(cx),
                 Dlg::Logs => self.web_dlg_logs(cx),
             };
+            v.push(m.into_any_element());
+        }
+        if let Some(m) = self.web_migrate_dialog(cx) {
             v.push(m.into_any_element());
         }
         if let Some(m) = self.web_confirm_dialog(cx) {
