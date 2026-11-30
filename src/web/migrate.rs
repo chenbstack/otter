@@ -146,6 +146,18 @@ fn boilerplate_location(w: &[&str]) -> bool {
     w.iter().any(|x| x.contains(".user.ini") || x.contains("acme-challenge"))
 }
 
+/// 只影响性能/缓存/细节调优、不改变站点对外行为的指令:迁入时丢掉,在确认页里说明
+fn tuning(d: &str) -> bool {
+    d.starts_with("proxy_cache")
+        || d.starts_with("proxy_buffer")
+        || d.starts_with("gzip")
+        || d.starts_with("fastcgi_")
+        || matches!(
+            d,
+            "client_body_timeout" | "client_header_timeout" | "client_body_buffer_size" | "client_header_buffer_size" | "large_client_header_buffers" | "keepalive_timeout" | "keepalive_requests" | "send_timeout" | "sendfile" | "tcp_nopush" | "tcp_nodelay" | "server_tokens" | "proxy_ignore_headers" | "proxy_hide_header" | "proxy_next_upstream" | "proxy_next_upstream_tries" | "proxy_next_upstream_timeout" | "proxy_max_temp_file_size" | "proxy_request_buffering" | "expires" | "etag" | "open_file_cache" | "log_not_found" | "underscores_in_headers"
+        )
+}
+
 const PANEL_INDEX: &str = "index.php index.html index.htm default.php default.htm default.html";
 
 /// 一个 server 块 → 站点;转不了的原因记在 `issues`
@@ -201,6 +213,10 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                     adv.tls_protocols = Some(v);
                 }
             }
+            Some("proxy_read_timeout") if w.len() > 1 => adv.read_timeout = w[1].trim_end_matches('s').parse().ok(),
+            Some("proxy_connect_timeout") if w.len() > 1 => adv.connect_timeout = w[1].trim_end_matches('s').parse().ok(),
+            Some("proxy_send_timeout") if w.len() > 1 => adv.send_timeout = w[1].trim_end_matches('s').parse().ok(),
+            Some(d) if tuning(d) => note(&mut s, format!("{d} 没有迁入")),
             Some("ssl_ciphers" | "ssl_prefer_server_ciphers" | "ssl_session_cache" | "ssl_session_timeout" | "http2" | "charset" | "proxy_set_header") => {}
             Some("index") if w.len() > 1 => {
                 let v = w[1..].join(" ");
@@ -306,6 +322,7 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
         let mut pass: Option<String> = None;
         let (mut ws, mut host, mut timeout) = (false, false, None::<u32>);
         let mut loc_redirect = None::<(u16, String)>;
+        let mut has_cache = false;
         for k in kids {
             let kw = words(k);
             match kw.first().copied() {
@@ -332,10 +349,20 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 }
                 Some("return") if kw.len() > 2 && matches!(kw[1], "301" | "302" | "307" | "308") => loc_redirect = kw[1].parse().ok().map(|c| (c, kw[2].to_string())),
                 Some("fastcgi_pass") => issue(&mut s, "PHP 站点(fastcgi_pass),暂不支持".into()),
-                Some("proxy_cache" | "proxy_cache_path" | "proxy_cache_valid") => issue(&mut s, "使用了 proxy_cache".into()),
+                Some(d) if tuning(d) => {
+                    if d.starts_with("proxy_cache") {
+                        has_cache = true;
+                    }
+                    note(&mut s, format!("location {path} 的 {d} 没有迁入"));
+                }
                 Some(d) => issue(&mut s, format!("location {path} 里含有 Otter 还原不了的指令 {d}")),
                 None => {}
             }
+        }
+        if regex && has_cache && pass.is_some() {
+            // 静态资源缓存用的正则 location:丢掉后请求走 `/` 的代理,内容一样,只是不再缓存
+            note(&mut s, format!("缓存 location {path} 没有迁入(请求仍转发到后端,只是不缓存)"));
+            continue;
         }
         if regex {
             issue(&mut s, format!("正则 location {path}"));
@@ -799,6 +826,21 @@ mod tests {
         assert!(sc.sites[0].issues.iter().any(|x| x.contains("upstream")));
         let SiteKind::Redirect { to, code } = &sc.sites[1].spec.as_ref().unwrap().kind else { panic!("{:?}", sc.sites[1]) };
         assert_eq!((to.as_str(), *code), ("https://www.example.com", 301));
+    }
+
+    #[test]
+    fn tuning_and_cache_are_not_blockers() {
+        let t = r#"# configuration file /x/conf.d/a.conf:
+server { listen 80; server_name a.example.com; client_body_timeout 60s; proxy_read_timeout 600s;
+  location / { proxy_pass http://127.0.0.1:8080; proxy_set_header Host $host; }
+  location ~ \.(jpg|png|css)$ { proxy_pass http://127.0.0.1:8080; proxy_cache cache_one; proxy_cache_key $host$uri; proxy_ignore_headers Set-Cookie; expires 1d; }
+}
+"#;
+        let sc = parse_scan("c", &format!("@@RUN true|always|host|x\n@@CONF\n{t}"));
+        let s = &sc.sites[0];
+        assert!(s.issues.is_empty(), "{:?}", s.issues);
+        assert_eq!(s.spec.as_ref().unwrap().adv.read_timeout, Some(600));
+        assert!(s.notes.iter().any(|n| n.contains("缓存")), "{:?}", s.notes);
     }
 
     #[test]
