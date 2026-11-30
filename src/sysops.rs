@@ -115,12 +115,12 @@ pub fn quote(s: &str) -> String {
 }
 
 /// 空间透镜:统计一个目录往下 `depth` 层的占用。`$1` 是目录(由调用方作为参数传入,不拼进脚本)。
-/// `nice`/`ionice` 有就用,降低对服务器的影响;`-x` 不跨文件系统;无权限的报错丢掉。
+/// `nice -n 10`/`ionice -c2 -n7`(尽量低优先级但不饿死:`nice 19` 在 CPU 有负载时会慢 40 倍以上,`ionice -c3` 空闲类在磁盘忙时几乎不推进)有就用,降低对服务器的影响;`-x` 不跨文件系统;无权限的报错丢掉。
 /// `du` 是后序输出:一个目录的行出现,说明它整棵子树统计完了。
 pub fn lens_script(depth: u32, files: bool) -> String {
     let find = if files { format!(" $n find \"$1\" -xdev -maxdepth {depth} -type f -size +1024k -exec du -k -- {{}} + 2>/dev/null | sed 's/^/F:/';") } else { String::new() };
     // 先列一层子目录(很快,界面据此先画出占位卡片),再 du;stdbuf 有就用,让 du 的输出逐行而不是攒满 4K 才出来
-    format!("n=; command -v nice >/dev/null 2>&1 && n='nice -n 19'; command -v ionice >/dev/null 2>&1 && n=\"$n ionice -c3\"; $n find \"$1\" -xdev -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sed 's/^/D:/'; command -v stdbuf >/dev/null 2>&1 && n=\"$n stdbuf -oL\"; $n du -xk -d{depth} -- \"$1\" 2>/dev/null; s=$?;{find} exit $s")
+    format!("n=; command -v nice >/dev/null 2>&1 && n='nice -n 10'; command -v ionice >/dev/null 2>&1 && n=\"$n ionice -c3\"; $n find \"$1\" -xdev -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sed 's/^/D:/'; command -v stdbuf >/dev/null 2>&1 && n=\"$n stdbuf -oL\"; $n du -xk -d{depth} -- \"$1\" 2>/dev/null; s=$?;{find} exit $s")
 }
 
 /// 完整的 exec 命令:`sh -c <脚本> sh <目录>`。`files` 为 false 时不额外找大文件(网络存储上少遍历一遍)
