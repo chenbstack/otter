@@ -17,6 +17,7 @@ const T_START: &str = "appjob-start";
 const T_POLL: &str = "appjob-poll";
 const T_CTL: &str = "appjob-ctl";
 const T_ADOPT: &str = "appjob-adopt";
+const T_ADDR: &str = "appjob-addr";
 const FLAG_IDS: [&str; 8] = ["api-flag-0", "api-flag-1", "api-flag-2", "api-flag-3", "api-flag-4", "api-flag-5", "api-flag-6", "api-flag-7"];
 
 /// 一次安装 / 升级 / 卸载任务的界面状态
@@ -40,6 +41,9 @@ pub(crate) struct AppJob {
     url: String,
     /// 任务成功后要不要把表单收起(卸载)
     close_on_ok: bool,
+    /// 数据库安装:宿主机端口(空 = 不是数据库)和是否只绑在本机
+    db_port: String,
+    db_local: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +65,9 @@ pub(crate) struct AppUi {
     flags: BTreeMap<String, bool>,
     picks: BTreeMap<String, usize>,
     show_pwd: bool,
+    /// 数据库装完后读到的服务器网卡地址(原始输出)
+    addrs: Option<String>,
+    addrs_req: bool,
     auto_container: String,
     last_project: String,
     show_compose: bool,
@@ -221,7 +228,7 @@ impl Home {
         };
         self.dock.api.app = "openresty".into();
         self.dock.api.open = !mode.ends_with("-bg");
-        self.dock.api.job = Some(AppJob { app_id: "openresty".into(), title: "安装 OpenResty".into(), app_name: "OpenResty".into(), container: "otter-openresty".into(), kind: Some("website".into()), starting: false, inflight: false, offset: 0, log: log.into(), started: now, last: now, done, secrets: vec![], notes: String::new(), url: "http://192.168.64.5:80".into(), close_on_ok: false });
+        self.dock.api.job = Some(AppJob { app_id: "openresty".into(), title: "安装 OpenResty".into(), app_name: "OpenResty".into(), container: "otter-openresty".into(), kind: Some("website".into()), starting: false, inflight: false, offset: 0, log: log.into(), started: now, last: now, done, secrets: vec![], notes: String::new(), url: "http://192.168.64.5:80".into(), close_on_ok: false, db_port: String::new(), db_local: false });
     }
 
     pub(super) fn api_close(&mut self, cx: &mut Context<Self>) {
@@ -335,6 +342,7 @@ impl Home {
     pub(crate) fn api_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.api_adopt(cx);
         self.api_pump(cx);
+        self.api_want_addrs();
         self.store_sync(window, cx);
         if !self.dock.api.open || self.dock.api.job.is_some() {
             return;
@@ -433,6 +441,14 @@ impl Home {
         let script = appstore::install_script(&app, &plan, &rec, purge);
         let secrets = self.api_secrets(&app, &v);
         self.api_job_start(&app, &plan, format!("安装 {}", app.name), script, secrets, false, cx);
+        if app.kind.as_deref() == Some("database") {
+            let port = plan.public_values.get("port").cloned().unwrap_or_default();
+            let local = v.params.get("public").is_none_or(|x| x != "true");
+            if let Some(j) = self.dock.api.job.as_mut() {
+                j.db_port = port;
+                j.db_local = local;
+            }
+        }
     }
 
     /// 装完要一次性展示的参数 (名称, 值)
@@ -471,7 +487,11 @@ impl Home {
             notes: post.notes,
             url,
             close_on_ok,
+            db_port: String::new(),
+            db_local: false,
         });
+        self.dock.api.addrs = None;
+        self.dock.api.addrs_req = false;
         if !demo {
             if let Some(d) = self.api_docker() {
                 d.host_run(T_START, appstore::job_start_script(&format!("{}{script}", appstore::job_meta_line(&app.id, container, &title_for_meta))), 60);
@@ -533,6 +553,25 @@ impl Home {
         if h.is_empty() { "服务器地址".into() } else { h.to_string() }
     }
 
+    /// 数据库装完后读一次服务器网卡地址,给完成卡片列内网/公网地址
+    fn api_want_addrs(&mut self) {
+        let Some(j) = self.dock.api.job.as_ref() else { return };
+        if j.done != Some(0) || j.db_port.is_empty() || self.dock.api.addrs.is_some() {
+            return;
+        }
+        if self.demo {
+            self.dock.api.addrs = Some("192.168.1.10\n".into());
+            return;
+        }
+        let Some(d) = self.api_docker() else { return };
+        if !self.dock.api.addrs_req {
+            d.shell_run(T_ADDR, crate::dbinst::ADDR_SCRIPT);
+            self.dock.api.addrs_req = true;
+        } else if let Some(r) = d.db_take(T_ADDR) {
+            self.dock.api.addrs = Some(r.unwrap_or_default());
+        }
+    }
+
     /// 页面前台时要不要重绘:后台任务到了该轮询的时间
     pub(crate) fn api_due(&self) -> bool {
         !self.demo && (self.dock.api.adopt == 1 || self.dock.api.job.as_ref().is_some_and(|j| j.done.is_none() && (j.starting || j.last.elapsed() >= POLL_EVERY) && !j.inflight))
@@ -585,6 +624,8 @@ impl Home {
             notes: post.notes,
             url: String::new(),
             close_on_ok: false,
+            db_port: String::new(),
+            db_local: false,
         });
         cx.notify();
     }
@@ -824,7 +865,7 @@ impl Home {
         let steps: Vec<String> = j.log.lines().filter(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string()).collect();
         let (headline, sub) = match j.done {
             None => (j.title.clone(), format!("{} · 已运行 {} 秒", steps.last().cloned().unwrap_or_else(|| "正在启动…".into()), j.started.elapsed().as_secs())),
-            Some(0) => (format!("{} 完成", j.title), "已在服务器上启动".to_string()),
+            Some(0) => (format!("{} 完成", j.title), String::new()),
             Some(-1) => (format!("{} 中断", j.title), "任务被中断(服务器重启或被结束)".into()),
             Some(c) => (format!("{} 失败", j.title), format!("退出码 {c}{}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default())),
         };
@@ -844,7 +885,7 @@ impl Home {
                     .flex_col()
                     .gap(px(2.0))
                     .child(div().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::BOLD).text_color(if failed { c::danger() } else { c::text() }).child(SharedString::from(headline)))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(sub))),
+                    .children((!sub.is_empty()).then(|| div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(sub)))),
             );
         let mut col = div().id("api-job-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(18.0)).p(px(20.0)).child(hero);
 
@@ -912,7 +953,7 @@ impl Home {
         }
 
         if j.done == Some(0) {
-            let row = |k: String, v: String, id: usize, first: bool, cx: &mut Context<Self>| {
+            let row = |k: String, v: String, id: usize, first: bool, extra: Option<AnyElement>, cx: &mut Context<Self>| {
                 let vc = v.clone();
                 div()
                     .h(px(40.0))
@@ -924,18 +965,52 @@ impl Home {
                     .when(!first, |d| d.border_t_1().border_color(c::border()))
                     .child(div().w(px(72.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(k)))
                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CONTROL)).child(SharedString::from(v)))
+                    .children(extra)
                     .child(super::syspages::tip(super::dockerpages::icon_btn(("api-copy", id), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(vc.clone())))), "复制"))
             };
             let mut card = div().flex_shrink_0().flex().flex_col().rounded(px(t::RADIUS_XL)).border_1().border_color(c::border()).overflow_hidden();
-            card = card.child(row("容器".into(), j.container.clone(), 0, true, cx));
+            card = card.child(row("容器".into(), j.container.clone(), 0, true, None, cx));
             if !j.url.is_empty() {
-                card = card.child(row("访问地址".into(), j.url.clone(), 1, false, cx));
+                card = card.child(row("访问地址".into(), j.url.clone(), 1, false, None, cx));
             }
-            for (i, (k, v)) in j.secrets.iter().enumerate() {
-                card = card.child(row(k.clone(), v.clone(), 2 + i, false, cx));
+            let mut next_id = 2;
+            // 数据库:和「连接信息」一样列出各个地址(各带复制连接串)、端口、用户名
+            if let Some(kind) = (!j.db_port.is_empty()).then(|| crate::dbinst::kind_of_image(&j.app_id)).flatten() {
+                let node_host = self.api_host();
+                let (private, public) = self.dock.api.addrs.as_deref().map(|o| crate::dbinst::classify_addrs(o, &node_host)).unwrap_or_default();
+                let mut addrs: Vec<(String, &'static str)> = vec![("127.0.0.1".into(), "本机")];
+                if !j.db_local {
+                    addrs.extend(private.into_iter().map(|a| (a, "内网")));
+                    addrs.extend(public.into_iter().map(|a| (a, "公网")));
+                    if !addrs.iter().any(|(a, _)| *a == node_host) {
+                        addrs.push((node_host.clone(), "主机"));
+                    }
+                }
+                let user = match kind {
+                    crate::dbinst::DbKind::Postgres => "postgres",
+                    crate::dbinst::DbKind::Mysql | crate::dbinst::DbKind::Mariadb => "root",
+                    crate::dbinst::DbKind::Redis => "",
+                };
+                let pw = j.secrets.first().map(|(_, v)| v.clone()).unwrap_or_default();
+                for (a, label) in addrs.iter().take(8) {
+                    let uri = crate::dbinst::conn_uri(kind, user, &pw, a, &j.db_port, "", false);
+                    let btn = super::syspages::tip(super::dockerpages::icon_btn(("api-uri", next_id), IconName::Link, c::muted()), "复制连接串").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(uri.clone())))).into_any_element();
+                    card = card.child(row(label.to_string(), a.clone(), next_id, false, Some(btn), cx));
+                    next_id += 1;
+                }
+                card = card.child(row("端口".into(), j.db_port.clone(), next_id, false, None, cx));
+                next_id += 1;
+                if !user.is_empty() {
+                    card = card.child(row("用户名".into(), user.into(), next_id, false, None, cx));
+                    next_id += 1;
+                }
+            }
+            for (k, v) in j.secrets.iter() {
+                card = card.child(row(k.clone(), v.clone(), next_id, false, None, cx));
+                next_id += 1;
             }
             col = col.child(card);
-            if !j.secrets.is_empty() {
+            if !j.secrets.is_empty() && j.kind.as_deref() != Some("database") {
                 col = col.child(
                     div()
                         .flex_shrink_0()
@@ -946,7 +1021,7 @@ impl Home {
                         .rounded(px(t::RADIUS_MD))
                         .bg(c::warn_soft())
                         .child(icon(IconName::TriangleAlert, 14.0, c::warn()))
-                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if j.kind.as_deref() == Some("database") { "密码也写在服务器该堆栈目录的 .env 里(仅 root 可读),之后可以在「数据库」页的「连接信息」里查看,这里不必急着抄。" } else { "密码只在这里显示这一次,Otter 不会保存。请现在复制;之后可以在服务器上该堆栈目录的 .env 里找到。" })),
+                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("密码只在这里显示这一次,Otter 不会保存。请现在复制;之后可以在服务器上该堆栈目录的 .env 里找到。")),
                 );
             }
             if !j.notes.is_empty() && !(!j.secrets.is_empty() && j.notes.contains("只显示这一次")) {

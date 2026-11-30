@@ -780,7 +780,7 @@ fn pct(s: &str) -> String {
 
 /// 连接串:`postgresql://用户:密码@主机:端口`、`mysql://…`、`redis://:密码@主机:端口`。`pw` 为空就不带密码;
 /// 主机是 IPv6 地址时加方括号。`mask` 为 true 时密码位置写成 `••••`(只用于界面显示,复制用 false)
-pub fn conn_uri(kind: DbKind, user: &str, pw: &str, host: &str, port: &str, mask: bool) -> String {
+pub fn conn_uri(kind: DbKind, user: &str, pw: &str, host: &str, port: &str, db: &str, mask: bool) -> String {
     let scheme = match kind {
         DbKind::Postgres => "postgresql",
         DbKind::Mysql | DbKind::Mariadb => "mysql",
@@ -794,7 +794,8 @@ pub fn conn_uri(kind: DbKind, user: &str, pw: &str, host: &str, port: &str, mask
         (false, false) => format!("{}:{pwd}@", pct(user)),
     };
     let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
-    format!("{scheme}://{auth}{host}:{port}")
+    let path = if db.is_empty() { String::new() } else { format!("/{}", pct(db)) };
+    format!("{scheme}://{auth}{host}:{port}{path}")
 }
 
 /// 服务器上列出本机 IPv4 地址的脚本(一行一个,跳过 docker/虚拟网卡)
@@ -1496,10 +1497,11 @@ mod tests {
 
     #[test]
     fn conn_uri_escapes_and_masks() {
-        assert_eq!(conn_uri(DbKind::Postgres, "postgres", "a/b:c@d", "10.0.0.1", "5432", false), "postgresql://postgres:a%2Fb%3Ac%40d@10.0.0.1:5432");
-        assert_eq!(conn_uri(DbKind::Mysql, "root", "pw", "h", "3306", true), "mysql://root:••••@h:3306");
-        assert_eq!(conn_uri(DbKind::Redis, "", "pw", "::1", "6379", false), "redis://:pw@[::1]:6379");
-        assert_eq!(conn_uri(DbKind::Redis, "", "", "h", "6379", false), "redis://h:6379");
+        assert_eq!(conn_uri(DbKind::Postgres, "postgres", "a/b:c@d", "10.0.0.1", "5432", "", false), "postgresql://postgres:a%2Fb%3Ac%40d@10.0.0.1:5432");
+        assert_eq!(conn_uri(DbKind::Postgres, "u", "p", "h", "5432", "my db", false), "postgresql://u:p@h:5432/my%20db");
+        assert_eq!(conn_uri(DbKind::Mysql, "root", "pw", "h", "3306", "", true), "mysql://root:••••@h:3306");
+        assert_eq!(conn_uri(DbKind::Redis, "", "pw", "::1", "6379", "", false), "redis://:pw@[::1]:6379");
+        assert_eq!(conn_uri(DbKind::Redis, "", "", "h", "6379", "", false), "redis://h:6379");
     }
 
     #[test]

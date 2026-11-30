@@ -77,6 +77,8 @@ pub(crate) struct DbMgr {
     done_save: DoneSave,
     /// 正在看的已保存密码 (用户, 主机, 读回结果)
     secret: Option<(String, String, Option<Result<zeroize::Zeroizing<String>, String>>)>,
+    /// 正在看的已保存密码是从哪个库那一行点开的(连接串要带库名)
+    secret_db: Option<String>,
     /// 当前页的数据要重读(旧数据继续显示,读回来再替换)
     stale: bool,
     /// 最近一次读回库/用户/信息的时间,自动重读以它为准
@@ -138,6 +140,8 @@ struct CredCard {
     close: CredClose,
     /// 取不到密码时的说明
     pw_missing: &'static str,
+    /// 连接串里的用户名(和显示的 `用户@主机` 不同时给)
+    uri_user: Option<String>,
 }
 
 enum CredStatus {
@@ -1690,8 +1694,9 @@ impl Home {
     }
 
     /// 查看服务器上已保存的用户密码(现读,只放内存)
-    fn dbm_secret_open(&mut self, user: String, host: String, cx: &mut Context<Self>) {
+    fn dbm_secret_open(&mut self, user: String, host: String, db: Option<String>, cx: &mut Context<Self>) {
         let Some(inst) = self.dbm_inst() else { return };
+        self.dock.dbm.secret_db = db;
         let Some(key) = dbsecret::key(&user, &host) else { return };
         if self.demo {
             self.dock.dbm.secret = Some((user, host, Some(Ok(zeroize::Zeroizing::new("Xk3-demo-password-9aQ".into())))));
@@ -1717,7 +1722,7 @@ impl Home {
             Some(Err(e)) => (CredStatus::Error(e.clone()), String::new(), None),
             Some(Ok((u, p))) => (CredStatus::Ready, u.clone(), (!p.is_empty()).then(|| p.to_string())),
         };
-        let card = CredCard { title: "连接信息", desc: Some("管理员账号取自容器的环境变量,只在这里显示,关闭后不保留。".into()), db: None, user, pw, status, one_time: false, close: CredClose::Conn, pw_missing: "容器环境变量里没有" };
+        let card = CredCard { title: "连接信息", desc: Some("管理员账号取自容器的环境变量,只在这里显示,关闭后不保留。".into()), db: None, user, pw, status, one_time: false, close: CredClose::Conn, pw_missing: "容器环境变量里没有", uri_user: None };
         self.dbm_cred_card(card, cx)
     }
 
@@ -1728,7 +1733,8 @@ impl Home {
         let host = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.node()).and_then(|id| self.groups.iter().flat_map(|g| g.nodes.iter()).find(|n| n.id == id)).map(|n| crate::ctl::split_user_host(&n.user_host).1).unwrap_or_default();
         let local_only = inst.container.ports.first().is_some_and(|p| p.starts_with("127.0.0.1:"));
         let show = self.dock.dbm.conn_show;
-        let CredCard { title, desc, db, user, pw, status, one_time, close, pw_missing } = card;
+        let CredCard { title, desc, db, user, pw, status, one_time, close, pw_missing, uri_user } = card;
+        let uri_db = db.clone().unwrap_or_default();
         let ready = matches!(status, CredStatus::Ready);
         let do_close = move |this: &mut Self, cx: &mut Context<Self>| {
             let m = &mut this.dock.dbm;
@@ -1805,9 +1811,9 @@ impl Home {
         const URI_IDS: [&str; 8] = ["dbm-cred-u0", "dbm-cred-u1", "dbm-cred-u2", "dbm-cred-u3", "dbm-cred-u4", "dbm-cred-u5", "dbm-cred-u6", "dbm-cred-u7"];
         for (i, (a, label)) in addrs.iter().take(8).enumerate() {
             let uri_btn = ready.then(|| {
-                let (kind, port, user, secret, a) = (inst.kind, port.clone(), user.clone(), secret.clone(), a.clone());
+                let (kind, port, user, secret, a, uri_db) = (inst.kind, port.clone(), uri_user.clone().unwrap_or_else(|| user.clone()), secret.clone(), a.clone(), uri_db.clone());
                 super::syspages::tip(super::dockerpages::icon_btn((URI_IDS[i], 0), IconName::Link, c::muted()), "复制连接串")
-                    .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dbinst::conn_uri(kind, &user, &secret, &a, &port, false)))))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dbinst::conn_uri(kind, &user, &secret, &a, &port, &uri_db, false)))))
                     .into_any_element()
             });
             fields = fields.child(row(ADDR_IDS[i], label, a.clone(), Some(a.clone()), uri_btn));
@@ -2073,6 +2079,7 @@ impl Home {
             one_time: true,
             close: CredClose::Done,
             pw_missing: "",
+            uri_user: None,
         };
         self.dbm_cred_card(card, cx)
     }
@@ -2085,8 +2092,9 @@ impl Home {
             Some(Err(e)) => (CredStatus::Error(e), None),
             Some(Ok(p)) => (CredStatus::Ready, Some(p.to_string())),
         };
+        let uri_user = Some(user.clone());
         let who = if host.is_empty() { user } else { format!("{user}@{host}") };
-        let card = CredCard { title: "已保存的密码", desc: Some("取自服务器上保存的文件(只有 root 能读),只在这里显示,关闭后不保留。".into()), db: None, user: who, pw, status, one_time: false, close: CredClose::Secret, pw_missing: "文件里没有密码" };
+        let card = CredCard { title: "已保存的密码", desc: Some("取自服务器上保存的文件(只有 root 能读),只在这里显示,关闭后不保留。".into()), db: self.dock.dbm.secret_db.clone(), user: who, pw, status, one_time: false, close: CredClose::Secret, pw_missing: "文件里没有密码", uri_user };
         self.dbm_cred_card(card, cx)
     }
 
@@ -2161,6 +2169,7 @@ impl Home {
                     d.owners.iter().find(|(u, h)| dbsecret::key(u, h).is_some_and(|k| saved.contains(&k))).cloned()
                 };
                 let has_pw = pw_user.is_some();
+                let dbn = d.name.clone();
                 let pw_user = pw_user.unwrap_or_default();
                 use super::dockerpages::icon_btn_c;
                 use super::syspages::tip;
@@ -2172,7 +2181,7 @@ impl Home {
                         .justify_end()
                         .items_center()
                         .gap(px(2.0))
-                        .children(has_pw.then(|| tip(icon_btn_c(("dbm-db-secret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(pw_user.0.clone(), pw_user.1.clone(), cx)))))
+                        .children(has_pw.then(|| tip(icon_btn_c(("dbm-db-secret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(pw_user.0.clone(), pw_user.1.clone(), Some(dbn.clone()), cx)))))
                         .child(tip(icon_btn_c(("dbm-db-bk", i), IconName::DatabaseBackup, c::muted()), "备份与恢复").on_click(cx.listener({
                             let n = name.clone();
                             move |this, _, _, cx| this.dbm_bk_open(n.clone(), cx)
@@ -2221,7 +2230,7 @@ impl Home {
                             .items_center()
                             .children(u.system.then(|| tag("系统")))
                             .children(has_pw.then(|| {
-                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-usecret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(n4.clone(), h4.clone(), cx)))
+                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-usecret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(n4.clone(), h4.clone(), None, cx)))
                             }))
                             .children((!u.system).then(|| {
                                 super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-uedit", i), IconName::Pencil, c::muted()), "编辑权限").on_click(cx.listener(move |this, _, window, cx| this.dbm_open_edit(n3.clone(), h3.clone(), window, cx)))

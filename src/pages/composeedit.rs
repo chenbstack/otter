@@ -91,6 +91,8 @@ pub(crate) struct CompUi {
     pull: bool,
     /// 「应用」正在执行(收到结果后关闭抽屉或恢复按钮)
     pub(super) applying: bool,
+    /// 「应用」开始的时间,底部状态条显示已用时
+    pub(super) applying_since: Option<std::time::Instant>,
     pub(super) create: CreateUi,
     /// 打开(或上次保存)时的内容,用来判断有没有改动
     orig: String,
@@ -633,6 +635,20 @@ impl Home {
                     this.comp_save(cx);
                 }
             }));
+        let status = applying.then(|| {
+            let secs = c.applying_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let what = if c.pull { "正在拉取最新镜像并重新创建服务" } else { "正在重新创建有变化的服务" };
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(16.0))
+                .pb(px(12.0))
+                .child(crate::ui::dot_spinner_scaled(("comp-applying", 0), c::accent(), 1.2))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("{what}… 已用 {secs} 秒")))
+        });
         let foot = div()
             .flex_shrink_0()
             .flex()
@@ -656,7 +672,7 @@ impl Home {
             )
             .child(save);
         Some(
-            crate::ui::drawer("comp-drawer", w, cx.listener(|this, _, _, cx| this.comp_close(cx)), [head.into_any_element(), info.into_any_element()].into_iter().chain(hint.map(|h| h.into_any_element())).chain([body, foot.into_any_element()])).on_key_down(
+            crate::ui::drawer("comp-drawer", w, cx.listener(|this, _, _, cx| this.comp_close(cx)), [head.into_any_element(), info.into_any_element()].into_iter().chain(hint.map(|h| h.into_any_element())).chain([body, foot.into_any_element()]).chain(status.map(|s| s.into_any_element()))).on_key_down(
                 cx.listener(|this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         this.comp_close(cx);

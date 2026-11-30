@@ -208,7 +208,7 @@ impl Home {
                 loop {
                     // 整窗每重绘一次约占 1% CPU:数值滑动时 20fps,平时只为呼吸灯 4fps
                     cx.background_executor().timer(Duration::from_millis(if super::monitorpage::tw_active() { 50 } else { 250 })).await;
-                    if this.update(cx, |this, cx| if this.page == Page::Overview && this.dock_visible() && this.dock.win_active && this.dock.mon.is_some() && (super::monitorpage::LIVE_BREATH || super::monitorpage::tw_active()) { cx.notify() }).is_err() {
+                    if this.update(cx, |this, cx| if (this.page == Page::Overview && this.dock_visible() && this.dock.win_active && this.dock.mon.is_some() && (super::monitorpage::LIVE_BREATH || super::monitorpage::tw_active())) || this.dock.comp.applying { cx.notify() }).is_err() {
                         break;
                     }
                 }
@@ -361,6 +361,7 @@ impl Home {
         } else if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             if matches!(a, Action::ComposeUp { .. }) {
                 self.dock.comp.applying = true;
+                self.dock.comp.applying_since = Some(Instant::now());
             }
             if matches!(a, Action::Start(_) | Action::Stop(_) | Action::Restart(_) | Action::Remove(_) | Action::RemoveImage(_) | Action::RemoveVolume(_) | Action::Logout(_) | Action::Pull(_) | Action::PruneImages | Action::PruneVolumes) {
                 self.dock.pending.retain(|p| p.0 != a.target());

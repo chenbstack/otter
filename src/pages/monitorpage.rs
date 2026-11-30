@@ -528,10 +528,12 @@ fn live_pulse() -> f32 {
 
 impl Home {
     /// 页头副标题行:LIVE 点、主机名 · 系统 · 架构、运行时长
-    pub(crate) fn overview_header_info(&self) -> Option<Div> {
+    pub(crate) fn overview_header_info(&self, cx: &mut Context<Self>) -> Option<Div> {
         let m = self.dock.mon.as_ref()?;
         let h = &m.now.host;
         let who = [h.name.as_str(), h.os.as_str(), h.arch.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let ip = self.api_host();
+        let ip_copy = ip.clone();
         Some(
             div()
                 .flex()
@@ -553,6 +555,15 @@ impl Home {
                         .child("LIVE"),
                 )
                 .child(div().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::secondary()).child(who))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::secondary()).child(ip))
+                        .child(super::syspages::tip(super::dockerpages::icon_btn(("ov-ip-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone())))), "复制 IP")),
+                )
                 .child(note(format!("运行 {}", monitor::fmt_uptime(m.now.uptime)))),
         )
     }
