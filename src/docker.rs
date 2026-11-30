@@ -716,6 +716,9 @@ struct Shared {
     want_stats: AtomicBool,
     /// 当前页是 Docker 的页(容器、堆栈、镜像、存储卷…):要完整刷新(镜像、存储卷、无容器的堆栈)。其他页只读 `docker ps`,少打扰 dockerd
     want_full: AtomicBool,
+    /// 登录用户就是 root(不用 sudo);`sudo_bad`:试过 sudo 且确认不可用(要密码没保存、不在 sudoers、没装),之后不再先试 sudo
+    login_root: AtomicBool,
+    sudo_bad: AtomicBool,
     closed: AtomicBool,
     /// 探测出的 docker 调用方式(容器终端照它拼命令);探测完成前是 None
     sudo: Mutex<Option<Sudo>>,
@@ -786,6 +789,8 @@ impl Docker {
             want_volume_sizes: AtomicBool::new(false),
             want_stats: AtomicBool::new(false),
             want_full: AtomicBool::new(false),
+            login_root: AtomicBool::new(false),
+            sudo_bad: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             sudo: Mutex::new(None),
             session: Mutex::new(None),
@@ -1449,6 +1454,26 @@ pub fn parse_registries(text: &str) -> Result<Vec<RegAuth>, String> {
 }
 
 /// 跑一段 shell:`root` 时走 sudo,否则以登录用户的身份(包一层 `sh -c`,不依赖用户的登录 shell)
+/// 带「身份偏好」的执行:`root_owned` 表示目标在 root 的地盘(`/opt/otter/…`),非 root 登录时直接用 sudo,
+/// 不先用登录用户白试一次;sudo 确认不可用(记在 `sudo_bad`)就退回登录用户。其他情况先用登录用户,权限不够再 sudo。
+/// 返回 (是不是以 root 跑的, 结果)。
+async fn sys_exec_pref(r: &Runner, sh: &Shared, script: &str, input: Option<&str>, t: Duration, root_owned: bool) -> (bool, Result<Output, String>) {
+    let login_root = sh.login_root.load(Ordering::Relaxed);
+    if root_owned && !login_root && !sh.sudo_bad.load(Ordering::Relaxed) {
+        let res = sys_exec(r, script, true, input, t).await;
+        match &res {
+            Ok(o) if o.code != 0 && crate::sftp::sudo_problem(&o.stderr).is_some() => sh.sudo_bad.store(true, Ordering::Relaxed),
+            _ => return (true, res),
+        }
+    }
+    let res = sys_exec(r, script, false, input, t).await;
+    let perm = matches!(&res, Ok(o) if o.code != 0 && { let e = o.stderr.to_lowercase(); e.contains("ermission") || e.contains("权限") || e.contains("not permitted") || e.contains("read-only") });
+    if perm && !sh.sudo_bad.load(Ordering::Relaxed) {
+        return (true, sys_exec(r, script, true, input, t).await);
+    }
+    (false, res)
+}
+
 async fn sys_exec(r: &Runner, script: &str, root: bool, input: Option<&str>, t: Duration) -> Result<Output, String> {
     if root { r.root(script, input, t).await } else { exec(&r.session, &format!("sh -c {}", shell_quote(script)), input.map(str::as_bytes), t).await }
 }
@@ -2289,8 +2314,24 @@ fn classify(stderr: &str) -> Problem {
 async fn probe(session: &Arc<SshHandle<Client>>, conn: &Conn) -> Result<Runner, Problem> {
     let ver: Vec<String> = ["version", "--format", "{{.Server.Version}}"].iter().map(|s| s.to_string()).collect();
     let t = Duration::from_secs(15);
-    let mut r = Runner { session: session.clone(), sudo: Sudo::No, password: None };
-    let first = r.docker(&ver, t).await.map_err(Problem::Other)?;
+    let r = Runner { session: session.clone(), sudo: Sudo::No, password: None };
+    let saved = conn.auth.password.is_some();
+    let r_nopw = Runner { session: session.clone(), sudo: Sudo::Passwordless, password: None };
+    let r_pw = conn.auth.password.as_ref().map(|pw| Runner { session: session.clone(), sudo: Sudo::WithPassword, password: Some(pw.clone()) });
+    // 非 root 登录:直接、免密 sudo、带密码 sudo 三路同时试(各一个来回),按这个优先级取第一个成功的,不用一路失败了再试下一路。
+    // root 登录基本不会用到 sudo,只试直接这一路
+    let par = conn.user != "root";
+    let (first, a, b) = tokio::join!(
+        r.docker(&ver, t),
+        async { if par { Some(r_nopw.docker(&ver, t).await) } else { None } },
+        async {
+            match (&r_pw, par) {
+                (Some(x), true) => x.docker(&ver, t).await.ok(),
+                _ => None,
+            }
+        }
+    );
+    let first = first.map_err(Problem::Other)?;
     if first.code == 0 {
         return Ok(r);
     }
@@ -2298,18 +2339,19 @@ async fn probe(session: &Arc<SshHandle<Client>>, conn: &Conn) -> Result<Runner, 
     if !matches!(p, Problem::NoPermission(_)) {
         return Err(p);
     }
-    // 免密 sudo 和带密码的 sudo 同时试(各一个来回),按免密优先取第一个成功的,省一次等待
-    let saved = conn.auth.password.is_some();
-    let r_nopw = Runner { session: session.clone(), sudo: Sudo::Passwordless, password: None };
-    let r_pw = conn.auth.password.as_ref().map(|pw| Runner { session: session.clone(), sudo: Sudo::WithPassword, password: Some(pw.clone()) });
-    let (a, b) = tokio::join!(r_nopw.docker(&ver, t), async {
-        match &r_pw {
-            Some(x) => x.docker(&ver, t).await.ok(),
-            None => None,
-        }
-    });
+    // root 登录却没权限(少见):这时才去试 sudo
+    let (a, b) = if par {
+        (a, b)
+    } else {
+        tokio::join!(async { Some(r_nopw.docker(&ver, t).await) }, async {
+            match &r_pw {
+                Some(x) => x.docker(&ver, t).await.ok(),
+                None => None,
+            }
+        })
+    };
     let mut last = String::new();
-    if let Ok(o) = a {
+    if let Some(Ok(o)) = a {
         if o.code == 0 {
             logs::push(logs::Level::Info, &conn.host, "Docker:当前用户没有权限,改用 sudo");
             return Ok(r_nopw);
@@ -2473,6 +2515,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
         }
     };
     *sh.session.lock().unwrap() = Some(session.clone());
+    sh.login_root.store(conn.user == "root", Ordering::Relaxed);
     // 资源监控和 Docker 互不依赖:没装 Docker 的服务器也能看到 CPU、内存、磁盘
     tokio::spawn(monitor_task(session.clone(), sh.clone()));
     // 运维页(进程、服务、存储、计划任务)和 Docker 也互不依赖;要 root 的操作走 sudo(免密,或用节点保存的密码)
@@ -2889,12 +2932,7 @@ async fn run_create(r: &Runner, sh: &Shared, project: &str, dir: &str, text: &st
     );
     sh.busy.lock().unwrap().insert(key.clone());
     sh.bump();
-    let mut root = false;
-    let mut res = sys_exec(r, &script, false, Some(text), Duration::from_secs(30)).await;
-    if matches!(&res, Ok(o) if o.code != 0 && { let e = o.stderr.to_lowercase(); e.contains("ermission") || e.contains("权限") || e.contains("not permitted") || e.contains("read-only") }) {
-        root = true;
-        res = sys_exec(r, &script, true, Some(text), Duration::from_secs(30)).await;
-    }
+    let (root, mut res) = sys_exec_pref(r, sh, &script, Some(text), Duration::from_secs(30), dir.starts_with(&format!("{}/", crate::srvdata::ROOT))).await;
     // 有 .env 内容就一起写(和 compose 文件同一个身份,这样两个文件属主一致)
     if !env.is_empty() && matches!(&res, Ok(o) if o.code == 0) {
         let envq = shell_quote(&format!("{dir}/.env"));
@@ -2935,10 +2973,7 @@ async fn run_drop(r: &Runner, sh: &Shared, name: &str) {
             shell_quote(&dir),
             t = crate::srvdata::ROOT.to_string() + "/trash"
         );
-        let mut res = sys_exec(r, &script, false, None, Duration::from_secs(30)).await;
-        if matches!(&res, Ok(o) if o.code != 0 && { let e = o.stderr.to_lowercase(); e.contains("ermission") || e.contains("not permitted") }) {
-            res = sys_exec(r, &script, true, None, Duration::from_secs(30)).await;
-        }
+        let (_, res) = sys_exec_pref(r, sh, &script, None, Duration::from_secs(30), true).await;
         match res {
             Ok(o) if o.code == 0 => format!("已删除堆栈:{name}(目录在服务器的 {}/trash 里)", crate::srvdata::ROOT),
             Ok(o) => format!("删除堆栈失败:{}", last_line(&o)),

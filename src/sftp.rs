@@ -476,7 +476,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
     *sh.status.lock().unwrap() = Status::Ready;
     logs::push(logs::Level::Debug, label, "SFTP 已就绪");
 
-    let root = Arc::new(Elevate { session: session.clone(), password: conn.auth.password.clone() });
+    let root = Arc::new(Elevate { session: session.clone(), password: conn.auth.password.clone(), login_root: conn.user == "root", bad: std::sync::atomic::AtomicBool::new(false) });
     while let Some(cmd) = rx.recv().await {
         let (sftp, sh, root) = (sftp.clone(), sh.clone(), root.clone());
         tokio::spawn(async move { handle(cmd, &sftp, &sh, &root).await });
@@ -535,6 +535,16 @@ async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared, root: &Elevate) {
     match cmd {
         Cmd::List(path) => relist(sftp, sh, &path).await,
         Cmd::Mkdir(path) => {
+            if root.prefer(&path) {
+                if let Some(r) = root.try_first(&mkdir_script(&path)).await {
+                    match r {
+                        Ok(()) => notice(sh, "已用 sudo 新建文件夹".into()),
+                        Err(why) => notice(sh, format!("新建文件夹失败{}", why.hint())),
+                    }
+                    relist(sftp, sh, &parent_of(&path)).await;
+                    return;
+                }
+            }
             if let Err(e) = sftp.create_dir(path.clone()).await {
                 // 登录用户没权限时,改用 sudo 在服务器上建
                 match root.run(&mkdir_script(&path)).await {
@@ -546,6 +556,16 @@ async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared, root: &Elevate) {
         }
         Cmd::Remove { path, is_dir } => {
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            if root.prefer(&path) {
+                if let Some(r) = root.try_first(&crate::sysops::remove_script(&path)).await {
+                    match r {
+                        Ok(()) => notice(sh, format!("已用 sudo 删除 {name}")),
+                        Err(why) => notice(sh, format!("删除 {name} 失败{}", why.hint())),
+                    }
+                    relist(sftp, sh, &parent_of(&path)).await;
+                    return;
+                }
+            }
             match remove_tree(sftp, path.clone(), is_dir).await {
                 Ok(()) => notice(sh, format!("已删除 {name}")),
                 Err(e) => match root.run(&crate::sysops::remove_script(&path)).await {
@@ -559,6 +579,8 @@ async fn handle(cmd: Cmd, sftp: &SftpSession, sh: &Shared, root: &Elevate) {
             let short = from.rsplit('/').next().unwrap_or(&from).to_string();
             if sftp.try_exists(to.clone()).await.unwrap_or(false) {
                 notice(sh, format!("重命名失败:{} 已存在", to.rsplit('/').next().unwrap_or(&to)));
+            } else if root.prefer(&from) && root.prefer(&to) && matches!(root.try_first(&rename_script(&from, &to)).await, Some(Ok(()))) {
+                notice(sh, format!("已用 sudo 重命名 {short}"));
             } else if let Err(e) = sftp.rename(from.clone(), to.clone()).await {
                 match root.run(&rename_script(&from, &to)).await {
                     Ok(()) => notice(sh, format!("已用 sudo 重命名 {short}")),
@@ -673,6 +695,10 @@ async fn edit_write(sftp: &SftpSession, sh: &Shared, root: &Elevate, path: Strin
 pub(crate) struct Elevate {
     session: Arc<SshHandle<Client>>,
     password: Option<zeroize::Zeroizing<String>>,
+    /// 以 root 登录:不需要 sudo,也没有先试 sudo 的说法
+    login_root: bool,
+    /// 这个连接上 sudo 已经确认不可用(没装、没权限、密码不对),别再先试
+    bad: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) enum ElevateErr {
@@ -694,7 +720,7 @@ impl ElevateErr {
 }
 
 /// 把 `sudo` 的失败原因归类成给人看的一句话;不是 sudo 自己的问题返回 None
-fn sudo_problem(stderr: &str) -> Option<String> {
+pub(crate) fn sudo_problem(stderr: &str) -> Option<String> {
     let low = stderr.to_lowercase();
     if low.contains("sudo: command not found") || low.contains("sudo: not found") {
         Some("服务器没有 sudo".into())
@@ -710,6 +736,23 @@ fn sudo_problem(stderr: &str) -> Option<String> {
 }
 
 impl Elevate {
+    /// 非 root 登录、sudo 没被判定不可用、路径在系统目录里:登录用户几乎必然没权限,直接 sudo,省掉一次白试
+    fn prefer(&self, path: &str) -> bool {
+        const SYS: [&str; 7] = ["/etc/", "/opt/otter/", "/root/", "/var/lib/", "/usr/", "/boot/", "/srv/"];
+        !self.login_root && !self.bad.load(Ordering::Relaxed) && SYS.iter().any(|d| path.starts_with(d))
+    }
+
+    /// 先 sudo 的尝试:sudo 不可用时记下来并返回 None,调用方回退到直接做
+    async fn try_first(&self, script: &str) -> Option<Result<(), ElevateErr>> {
+        match self.run(script).await {
+            Err(ElevateErr::NoSudo(_)) => {
+                self.bad.store(true, Ordering::Relaxed);
+                None
+            }
+            r => Some(r),
+        }
+    }
+
     /// 以 root 跑一段 shell 脚本(已经是 root 就直接跑)。脚本输出以 `OK` 结尾算成功,`ERR:原因` 算失败;
     /// 不带这两种标记的脚本(如 mkdir)按退出码判断。
     async fn run(&self, script: &str) -> Result<(), ElevateErr> {
