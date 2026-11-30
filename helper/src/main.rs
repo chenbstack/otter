@@ -10,13 +10,15 @@ mod dns;
 mod dns_more;
 mod http;
 mod keys;
+mod panel1;
+mod sqlite;
 mod util;
 
 use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 2;
+const API: u32 = 3;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -31,6 +33,8 @@ const USAGE: &str = "用法:
                           (--dns DNS账号 | --webroot 目录) [--staging] [--work 目录] [--dns-wait 秒]
   otter-helper cert renew --certs 目录 --webroot 目录 [--within 天数] [--only 名字] [--work 目录]
   otter-helper cert info  <fullchain.pem>
+  otter-helper panel1 scan [--db 文件]                      读 1Panel 的账号和证书元数据(JSON,不含密钥)
+  otter-helper panel1 dns-env --id N --out 文件 [--db 文件]  把 1Panel 的 DNS 账号写成 Otter 的密钥文件(0600)
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
@@ -168,6 +172,7 @@ fn run(args: &[String]) -> R {
         }
         "acme" => acme_cmd(rest),
         "cert" => cert_cmd(rest),
+        "panel1" => panel1_cmd(rest),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(())
@@ -192,6 +197,32 @@ fn known(extra: &[&'static str]) -> Vec<&'static str> {
 
 fn check_ca(ca: &str) -> R {
     acme::directory_url(ca, false).map(|_| ())
+}
+
+fn panel1_cmd(args: &[String]) -> R {
+    let sub = args.first().map(String::as_str);
+    let rest = args.get(1..).unwrap_or(&[]);
+    match sub {
+        Some("scan") => {
+            let (o, p) = split_args(rest, &["db"])?;
+            if !p.is_empty() {
+                return Err(usage("scan 不需要位置参数"));
+            }
+            println!("{}", panel1::scan(opt(&o, "db"))?);
+            Ok(())
+        }
+        Some("dns-env") => {
+            let (o, p) = split_args(rest, &["db", "id", "out"])?;
+            if !p.is_empty() {
+                return Err(usage("dns-env 不需要位置参数"));
+            }
+            let id: i64 = need(&o, "id")?.parse().map_err(|_| usage("--id 要是数字"))?;
+            panel1::dns_env_file(opt(&o, "db"), id, Path::new(need(&o, "out")?))?;
+            println!("OK");
+            Ok(())
+        }
+        _ => Err(usage("panel1 只有 scan、dns-env 子命令")),
+    }
 }
 
 fn acme_cmd(args: &[String]) -> R {
