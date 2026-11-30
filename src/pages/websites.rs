@@ -26,6 +26,8 @@ const DLG_W_LOG: f32 = 760.0;
 const DLG_W_MIGRATE: f32 = 820.0;
 const COL_MIG_KIND: f32 = 90.0;
 const COL_MIG_CERT: f32 = 80.0;
+const MIG_STATE_H: f32 = 160.0;
+const MIG_LOG_H: f32 = 200.0;
 const LOG_H: f32 = 360.0;
 const COL_SITE_DOMAIN: f32 = 250.0;
 const COL_SITE_KIND: f32 = 190.0;
@@ -155,6 +157,14 @@ pub(crate) struct WebUi {
     mig_c: String,
     /// 等用户确认的 1Panel 迁入方案
     mig: Option<Box<web::migrate::MigPlan>>,
+    /// 迁入窗口开着(扫描、确认、进度、结果都在这个窗口里)
+    mig_open: bool,
+    /// 预检不通过的原因
+    mig_why: Option<Vec<String>>,
+    /// 扫描本身失败(连不上、读不了)
+    mig_err: Option<String>,
+    /// 已在窗口里点了「开始迁入」
+    mig_started: bool,
     err: Option<String>,
     dlg: Option<Dlg>,
     ins: Vec<Entity<InputState>>,
@@ -407,9 +417,14 @@ impl Home {
         self.web_mut().busy = None;
         let parsed = res.and_then(|t| web::parse_op(&t));
         match parsed {
+            Err(e) if tag == OpTag::MigScan => {
+                crate::logs::push(crate::logs::Level::Warn, "网站", format!("读取 1Panel 配置失败:{e}"));
+                self.web_mut().mig_err = Some(e);
+            }
             Err(e) => {
                 if tag == OpTag::JobStart {
                     self.web_mut().job = None;
+                    self.web_mut().mig_started = false;
                 }
                 if self.web_ui().dlg.is_some() {
                     self.web_mut().err = Some(e);
@@ -493,7 +508,7 @@ impl Home {
     /// 自动重读状态:页面在前台、没在操作(没有抽屉、弹窗、任务、进行中的读取),距上次读取超过 `RELOAD_EVERY`
     pub(crate) fn web_reload_due(&self) -> bool {
         let w = self.web_ui();
-        w.active && w.sd.is_none() && w.dlg.is_none() && w.job.is_none() && w.busy.is_none() && !self.dock.sys.inflight.contains(&Kind::Web) && self.dock.sys.asked.get(&Kind::Web).is_some_and(|t| t.elapsed() >= Duration::from_secs(crate::prefs::page_secs()))
+        w.active && w.sd.is_none() && w.dlg.is_none() && w.job.is_none() && !w.mig_open && w.busy.is_none() && !self.dock.sys.inflight.contains(&Kind::Web) && self.dock.sys.asked.get(&Kind::Web).is_some_and(|t| t.elapsed() >= Duration::from_secs(crate::prefs::page_secs()))
     }
 
     /// 离开网站页:下次进来要重读一次
@@ -1085,7 +1100,8 @@ impl Home {
         match web::migrate::scan_script(&container) {
             Ok(script) => {
                 crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:扫描 1Panel 的 OpenResty(只读) 容器={container}"));
-                self.web_mut().mig_c = container;
+                let w = self.web_mut();
+                (w.mig_c, w.mig_open, w.mig, w.mig_why, w.mig_err, w.mig_started) = (container, true, None, None, None, false);
                 self.web_run("读取 1Panel 配置", script, OpTag::MigScan, cx);
             }
             Err(e) => self.web_notice(e, cx),
@@ -1099,9 +1115,8 @@ impl Home {
         match web::migrate::plan(&sc) {
             Err(why) => {
                 crate::logs::push(crate::logs::Level::Warn, "网站", format!("1Panel 迁入预检不通过:{}", why.join(";")));
-                let mut points: Vec<(IconName, Rgba, String)> = why.iter().take(12).map(|w| (IconName::TriangleAlert, c::warn(), w.clone())).collect();
-                points.push((IconName::Lock, c::online(), "什么都没改:1Panel 的容器、站点、证书原样在运行".to_string()));
-                self.web_ask(WebConfirm { title: "现在还不能迁入", name: container, detail: "迁入要把全部站点一次接过来,有下面这些情况时不会动手".into(), points, label: "知道了", danger: false, act: Pending::Dismiss }, cx);
+                self.web_mut().mig_why = Some(why);
+                cx.notify();
             }
             Ok(p) => {
                 for ps in &p.sites {
@@ -1117,7 +1132,11 @@ impl Home {
 
     /// 迁入确认窗点「迁入」
     fn web_migrate_go(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.web_mut().mig.take() else { return };
+        let Some(p) = self.web_ui().mig.clone() else { return };
+        if self.web_ui().busy.is_some() {
+            return;
+        }
+        self.web_mut().mig_started = true;
         match web::migrate::job_script(&p) {
             Ok(body) => {
                 crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:从 1Panel 迁入 容器={} 站点={}", p.container, p.sites.iter().map(|s| s.spec.name.as_str()).collect::<Vec<_>>().join(",")));
@@ -1128,80 +1147,177 @@ impl Home {
         cx.notify();
     }
 
-    /// 迁入确认窗:站点表 + 三步过程 + 不迁移的东西
+    fn web_migrate_close(&mut self, cx: &mut Context<Self>) {
+        let finished = self.web_ui().mig_started && self.web_ui().job.as_ref().is_some_and(|j| j.done.is_some());
+        let w = self.web_mut();
+        w.mig_open = false;
+        if !w.mig_started || finished {
+            w.mig = None;
+            w.mig_why = None;
+            w.mig_err = None;
+            w.mig_started = false;
+        }
+        if finished {
+            self.web_job_close(cx);
+        }
+        cx.notify();
+    }
+
+    /// 迁入窗口:点「迁入」就开,依次是 读取配置 → 确认方案 → 迁入进度 → 结果,都在这一个窗口里
     fn web_migrate_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let p = self.web_ui().mig.as_ref()?;
-        let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_MIG_KIND))).child(head("证书").w(px(COL_MIG_CERT))).child(head("不迁移的配置").flex_1().min_w_0());
-        let rows: Vec<_> = p
-            .sites
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
-                let skipped = if s.notes.is_empty() { "无".to_string() } else { format!("{} 项缓存/调优配置", s.notes.len()) };
-                row(("wmig-row", i))
-                    .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
-                    .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
-                    .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(if s.cert.is_some() { c::online() } else { c::ghost() }).child(if s.cert.is_some() { "复制" } else { "无" }))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if s.notes.is_empty() { c::ghost() } else { c::warn() }).child(SharedString::from(skipped)))
-            })
-            .collect();
-        let step = |ic: IconName, color: Rgba, title: &'static str, desc: String| {
+        let w = self.web_ui();
+        if !w.mig_open {
+            return None;
+        }
+        let job = w.job.as_ref().filter(|_| w.mig_started);
+        let close_btn = |label: &'static str| crate::node_form::ctl_btn("wmig-close", None, label, 34.0).on_click(cx.listener(|this, _, _, cx| this.web_migrate_close(cx)));
+        let center = |ic: IconName, color: Rgba, title: String, sub: String| {
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_shrink_0()
+                .h(px(MIG_STATE_H))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .p(px(12.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::line())
-                .child(div().flex().flex_row().items_center().gap(px(6.0)).child(icon(ic, 14.0, color)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).child(title)))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(desc)))
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(icon(ic, 28.0, color))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title)))
+                .child(div().max_w(px(DLG_W_MIGRATE - 120.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(sub)))
         };
-        let steps = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .gap(px(10.0))
-            .child(step(IconName::Copy, c::accent(), "1 复制", "站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件原样保留".into()))
-            .child(step(IconName::CirclePause, c::warn(), "2 切换", format!("停止 {} 并改成不自启,启动 Otter 的 OpenResty,约几秒中断", p.container)))
-            .child(step(IconName::ShieldCheck, c::online(), "3 校验 / 回滚", "逐站点复测;任何一步失败,自动停掉新的并恢复旧容器".into()));
-        let note = |ic: IconName, text: String| div().flex().flex_row().items_start().gap(px(8.0)).child(div().pt(px(2.0)).child(icon(ic, 12.0, c::muted()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text)));
-        let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note(IconName::Info, "不迁移:WAF 规则、访问统计、面板里的站点备注、缓存类配置(请求仍转发到后端,只是不缓存)".into()));
-        if p.sites.iter().any(|s| s.cert.is_some()) {
-            notes = notes.child(note(IconName::Info, "证书按上传证书迁入,不会自动续期;Let's Encrypt / ZeroSSL 签发的,迁入后到「证书」页用 Otter 重新申请即可自动续期".into()));
+        let mut foot_left = String::new();
+        let mut foot_btns: Vec<AnyElement> = Vec::new();
+        let sub: String;
+        let body: Div;
+        if let Some(j) = job {
+            // ---- 进度 / 结果 ----
+            let running = j.done.is_none();
+            let steps: Vec<String> = j.log.lines().filter(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string()).collect();
+            let rolled = j.log.contains("已回滚");
+            let (ic, color, head_text) = match j.done {
+                None => (IconName::Clock, c::accent(), format!("正在迁入,已运行 {} 秒", j.started.elapsed().as_secs())),
+                Some(0) => (IconName::Check, c::online(), "迁入完成:站点已由 Otter 的 OpenResty 接管,旧容器已停止,文件原样保留".to_string()),
+                Some(-1) => (IconName::TriangleAlert, c::danger(), "任务被中断(服务器重启或被结束),请检查两边容器的状态".to_string()),
+                Some(code) => (IconName::TriangleAlert, c::danger(), format!("迁入失败(退出码 {code}){}", if rolled { ",已自动回滚到 1Panel 的 OpenResty" } else { ",切换前失败,1Panel 的容器没有被动过" })),
+            };
+            let mut list = div().flex_shrink_0().flex().flex_col().gap(px(6.0));
+            for (i, st) in steps.iter().enumerate() {
+                let last = i + 1 == steps.len();
+                let (mark, col): (AnyElement, Rgba) = if last && running {
+                    (crate::ui::dot_spinner(("wmig-spin", i), c::accent()).into_any_element(), c::text())
+                } else if last && j.done.is_some_and(|c| c != 0) {
+                    (icon(IconName::TriangleAlert, 14.0, c::danger()).into_any_element(), c::danger())
+                } else {
+                    (icon(IconName::Check, 14.0, c::online()).into_any_element(), c::secondary())
+                };
+                list = list.child(div().flex().flex_row().items_center().gap(px(8.0)).child(div().w(px(16.0)).flex().justify_center().child(mark)).child(div().text_size(px(t::TYPE_CONTROL)).text_color(col).child(SharedString::from(st.clone()))));
+            }
+            if steps.is_empty() {
+                list = list.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在启动…"));
+            }
+            let lines: Vec<&str> = j.log.lines().filter(|l| !l.starts_with("==>")).collect();
+            let tail = lines[lines.len().saturating_sub(JOB_LINES)..].join("\n");
+            let status = div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).p(px(12.0)).rounded(px(t::RADIUS_MD)).bg(color.opacity(0.08)).border_1().border_color(color.opacity(0.3)).child(if running { crate::ui::dot_spinner(("wmig-head-spin", 0), color).into_any_element() } else { icon(ic, 15.0, color).into_any_element() }).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(head_text)));
+            let mut b = self.web_body().child(status).child(list);
+            if !tail.is_empty() {
+                b = b.child(div().id("wmig-log").flex_shrink_0().max_h(px(MIG_LOG_H)).overflow_y_scroll().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).p(px(10.0)).font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(tail)));
+            }
+            body = b;
+            sub = "迁入在服务器后台执行,关掉窗口或 Otter 都不会中断".into();
+            if running {
+                foot_btns.push(close_btn("隐藏窗口").into_any_element());
+            } else {
+                foot_btns.push(close_btn("完成").into_any_element());
+            }
+        } else if let Some(e) = &w.mig_err {
+            sub = "没能读到 1Panel 的配置".into();
+            body = self.web_body().child(center(IconName::TriangleAlert, c::danger(), "读取失败".into(), e.clone()));
+            foot_btns.push(close_btn("关闭").into_any_element());
+        } else if let Some(why) = &w.mig_why {
+            sub = "预检没通过,什么都没改".into();
+            let mut list = div().flex_shrink_0().flex().flex_col().gap(px(6.0));
+            for (i, x) in why.iter().take(20).enumerate() {
+                list = list.child(div().id(("wmig-why", i)).flex().flex_row().items_start().gap(px(8.0)).px(px(12.0)).py(px(8.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::line()).child(div().pt(px(2.0)).child(icon(IconName::TriangleAlert, 13.0, c::warn()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(x.clone()))));
+            }
+            body = self.web_body().child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("迁入要把全部站点一次接过来,下面这些 Otter 还原不了,所以不会动手。1Panel 的容器、站点、证书原样在运行。")).child(list);
+            foot_btns.push(close_btn("知道了").into_any_element());
+        } else if let Some(p) = &w.mig {
+            // ---- 确认方案 ----
+            sub = format!("{} · {} 个站点,预检通过", p.container, p.sites.len());
+            let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_MIG_KIND))).child(head("证书").w(px(COL_MIG_CERT))).child(head("不迁移的配置").flex_1().min_w_0());
+            let rows: Vec<_> = p
+                .sites
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
+                    let skipped = if s.notes.is_empty() { "无".to_string() } else { format!("{} 项缓存/调优配置", s.notes.len()) };
+                    row(("wmig-row", i))
+                        .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
+                        .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
+                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(if s.cert.is_some() { c::online() } else { c::ghost() }).child(if s.cert.is_some() { "复制" } else { "无" }))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if s.notes.is_empty() { c::ghost() } else { c::warn() }).child(SharedString::from(skipped)))
+                })
+                .collect();
+            let step = |ic: IconName, color: Rgba, title: &'static str, desc: String| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(12.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .border_1()
+                    .border_color(c::line())
+                    .child(div().flex().flex_row().items_center().gap(px(6.0)).child(icon(ic, 14.0, color)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).child(title)))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(desc)))
+            };
+            let steps = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(step(IconName::Copy, c::accent(), "1 复制", "站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件原样保留".into()))
+                .child(step(IconName::CirclePause, c::warn(), "2 切换", format!("停止 {} 并改成不自启,启动 Otter 的 OpenResty,约几秒中断", p.container)))
+                .child(step(IconName::ShieldCheck, c::online(), "3 校验 / 回滚", "逐站点复测;任何一步失败,自动停掉新的并恢复旧容器".into()));
+            let note = |text: String| div().flex().flex_row().items_start().gap(px(8.0)).child(div().pt(px(2.0)).child(icon(IconName::Info, 12.0, c::muted()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text)));
+            let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note("不迁移:WAF 规则、访问统计、面板里的站点备注、缓存类配置(请求仍转发到后端,只是不缓存)".into()));
+            if p.sites.iter().any(|s| s.cert.is_some()) {
+                notes = notes.child(note("证书按上传证书迁入,不会自动续期;Let's Encrypt / ZeroSSL 签发的,迁入后到「证书」页用 Otter 重新申请即可自动续期".into()));
+            }
+            body = self.web_body().child(table_flow(header, rows)).child(steps).child(notes);
+            let busy = w.busy.is_some();
+            let ok = div()
+                .id("wmig-ok")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(34.0))
+                .px(px(16.0))
+                .rounded(px(t::RADIUS_MD))
+                .text_size(px(t::TYPE_CONTROL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(!busy, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
+                .when(busy, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()).child(crate::ui::dot_spinner(("wmig-ok-spin", 0), c::muted())))
+                .child(if busy { "准备中" } else { "开始迁入" })
+                .on_click(cx.listener(|this, _, _, cx| this.web_migrate_go(cx)));
+            foot_left = "点「开始迁入」后,进度和结果在这个窗口里显示".into();
+            foot_btns.push(close_btn("取消").into_any_element());
+            foot_btns.push(ok.into_any_element());
+        } else {
+            sub = "只读扫描,不会改动 1Panel 的任何东西".into();
+            body = self.web_body().child(center(IconName::Search, c::accent(), "正在读取 1Panel 的 OpenResty 配置…".into(), "读取站点、证书和挂载,检查能不能完整迁入".into()));
+            foot_btns.push(close_btn("取消").into_any_element());
         }
-        let body = self.web_body().child(table_flow(header, rows)).child(steps).child(notes);
-        let ok = div()
-            .id("wmig-ok")
-            .flex()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .bg(c::accent())
-            .text_color(c::on_accent())
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.88))
-            .child("开始迁入")
-            .on_click(cx.listener(|this, _, _, cx| this.web_migrate_go(cx)));
-        let cancel = crate::node_form::ctl_btn("wmig-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
-            this.web_mut().mig = None;
-            cx.notify();
-        }));
-        let foot = div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("迁入在服务器后台执行,关掉 Otter 不会中断")).child(cancel).child(ok);
-        let title = div().flex().flex_col().gap(px(3.0)).px(px(24.0)).pt(px(24.0)).pb(px(14.0)).child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("从 1Panel 迁入")).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("{} · {} 个站点,全部预检通过", p.container, p.sites.len()))));
+        let title = div().flex().flex_col().gap(px(3.0)).px(px(24.0)).pt(px(24.0)).pb(px(14.0)).child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("从 1Panel 迁入")).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(sub)));
+        let foot = div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(foot_left))).children(foot_btns);
         Some(crate::ui::modal(
             "web-dlg-mig",
             DLG_W_MIGRATE,
             cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    this.web_mut().mig = None;
-                    cx.notify();
+                if e.keystroke.key == "escape" && !this.web_ui().mig_started {
+                    this.web_migrate_close(cx);
                     cx.stop_propagation();
                 }
             }),
@@ -1493,7 +1609,7 @@ impl Home {
             Some(Ok(s)) => s.clone(),
         };
         let mut col = div().flex_grow(1.0).flex_shrink_0().pb(px(14.0)).flex().flex_col().gap(px(14.0));
-        if let Some(j) = self.web_job_panel(cx) {
+        if let Some(j) = self.web_job_panel(cx).filter(|_| !(self.web_ui().mig_open && self.web_ui().mig_started)) {
             col = col.child(j);
         }
         if !st.installed() {
