@@ -13,6 +13,8 @@ pub enum Kind {
     Firewall,
     /// 空间透镜扫描前的访问检查
     Probe,
+    /// 同一个访问检查,以 root 跑(和 `Probe` 并行)
+    ProbeRoot,
     /// 空间透镜里删除一个文件/目录
     Remove,
     /// 网站页:读取全部状态(root)

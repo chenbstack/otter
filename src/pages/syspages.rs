@@ -89,10 +89,12 @@ pub(crate) struct SysUi {
     pub(super) lens_zoom: Vec<String>,
     /// 扫描前等确认的大存储:(挂载点, 已用 KiB, 是不是网络存储)
     pub(super) lens_ask: Option<(String, u64, bool)>,
-    /// 正在做访问检查的挂载点:(路径, 已用 KiB, 是不是网络存储, 这次是不是用 root 检查)
-    pub(super) lens_probe: Option<(String, u64, bool, bool)>,
-    /// 登录用户能读之后,顺带试 root(sudo)的那次检查:拿不到 root 不算错,退回按登录用户统计
-    pub(super) lens_try_root: bool,
+    /// 正在做访问检查的挂载点:(路径, 已用 KiB, 是不是网络存储)
+    pub(super) lens_probe: Option<(String, u64, bool)>,
+    /// 并行的两路访问检查结果:登录用户、root;`lens_pr_asked` 表示 root 那路已经发出
+    pub(super) lens_pl: Option<Result<String, String>>,
+    pub(super) lens_pr: Option<Result<String, String>>,
+    pub(super) lens_pr_asked: bool,
     /// 透镜画布的实际大小(像素,canvas 量出来的),色块按它排版
     pub(super) lens_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     /// 右键菜单:(块的完整路径, 点击位置)
@@ -270,7 +272,8 @@ impl Home {
             Kind::WebOp => self.web_op_done(res, cx),
             Kind::WebPoll => self.web_polled(res, cx),
             Kind::ComposeFile | Kind::ComposeEnv => {}
-            Kind::Probe => self.lens_probed(res, cx),
+            Kind::Probe => self.lens_probed(false, res, cx),
+            Kind::ProbeRoot => self.lens_probed(true, res, cx),
             Kind::Remove => self.lens_removed(res, cx),
         }
         let _ = (window, cx);
@@ -344,7 +347,7 @@ impl Home {
             return;
         }
         let got: Vec<(Kind, Result<String, String>)> = match self.sys_docker() {
-            Some(d) => [kind, Kind::Probe, Kind::Remove, Kind::WebOp, Kind::WebPoll].into_iter().filter_map(|k| d.sys_take(k).map(|r| (k, r))).collect(),
+            Some(d) => [kind, Kind::Probe, Kind::ProbeRoot, Kind::Remove, Kind::WebOp, Kind::WebPoll].into_iter().filter_map(|k| d.sys_take(k).map(|r| (k, r))).collect(),
             None => return,
         };
         self.lens_pump();

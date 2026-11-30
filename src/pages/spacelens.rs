@@ -519,7 +519,8 @@ impl Home {
         cx.notify();
     }
 
-    /// 点了一个挂载点:先在服务器上快速检查登录用户读不读得了(最多 5 秒);读不了就直接说原因,不扫。
+    /// 点了一个挂载点:先在服务器上快速检查读不读得了(最多 5 秒);读不了就直接说原因,不扫。
+    /// 本地存储同时查登录用户和 root(并行,省一个来回);网络存储只查登录用户,读不了再换 root。
     /// 读得了再看要不要确认(网络存储、已用量特别大),否则直接扫。
     pub(crate) fn lens_request(&mut self, path: &str, used_kb: u64, cx: &mut Context<Self>) {
         if self.demo {
@@ -529,62 +530,78 @@ impl Home {
         }
         let network = matches!(&self.dock.sys.storage, Some(Ok(l)) if l.iter().any(|m| m.mount == path && crate::sysops::is_network_fs(&m.fstype)));
         self.lens_close();
-        self.dock.sys.lens_try_root = false;
         let mut st = LensStore::new(path, used_kb).network(network);
         st.probing = true;
         self.dock.sys.lens = Some(st);
-        self.dock.sys.lens_probe = Some((path.to_string(), used_kb, network, false));
+        self.dock.sys.lens_probe = Some((path.to_string(), used_kb, network));
+        self.dock.sys.lens_pl = None;
+        self.dock.sys.lens_pr = None;
+        self.dock.sys.lens_pr_asked = !network;
         self.sys_ask(crate::sysops::Kind::Probe, &crate::sysops::probe_script(path), false);
+        if !network {
+            self.sys_ask(crate::sysops::Kind::ProbeRoot, &crate::sysops::probe_script(path), true);
+        }
         cx.notify();
     }
 
-    /// 访问检查的结果回来了。登录用户读不了就换 root(sudo)再查一次;登录用户读得了的本地存储也试 root(否则 /root、
-    /// /var/lib/docker 这类目录会被悄悄漏掉,结果远小于已用量),root 可用就以 root 统计,不可用退回登录用户
-    pub(crate) fn lens_probed(&mut self, res: Result<String, String>, cx: &mut Context<Self>) {
+    /// 一次访问检查的结果回来了(`by_root` 区分登录用户和 root 两路)。两路都到齐(或不需要另一路)才下结论:
+    /// 登录用户读得了的本地存储也要 root 的结果(否则 /root、/var/lib/docker 这类目录会被悄悄漏掉,结果远小于已用量),
+    /// root 可用就以 root 统计,不可用退回登录用户;登录用户读不了就只能靠 root,没有 root 权限就明说
+    pub(crate) fn lens_probed(&mut self, by_root: bool, res: Result<String, String>, cx: &mut Context<Self>) {
         use crate::sysops::{Probe, parse_probe};
-        let Some((path, used_kb, network, by_root)) = self.dock.sys.lens_probe.take() else { return };
+        let Some((path, used_kb, network)) = self.dock.sys.lens_probe.clone() else { return };
         // 检查期间用户已经关掉或换了别的
         if !self.dock.sys.lens.as_ref().is_some_and(|l| l.root == path && l.probing) {
             return;
         }
-        let probe = res.as_ref().ok().map(|t| parse_probe(t));
-        // 顺带试 root 的那次:能 root 就以 root 统计(整盘,不只登录用户读得到的部分);
-        // 提不了权就退回登录用户(之前已检查通过),结果会偏小
-        if by_root && std::mem::take(&mut self.dock.sys.lens_try_root) && probe != Some(Probe::Ok) {
-            self.lens_after_probe(path, used_kb, network, false, cx);
-            return;
+        if by_root {
+            self.dock.sys.lens_pr = Some(res);
+        } else {
+            self.dock.sys.lens_pl = Some(res);
         }
-        // 登录用户读不了:换 root 再查一次(没有 root 权限就明说)
-        if !by_root && probe == Some(Probe::Denied) {
-            self.dock.sys.lens_probe = Some((path.clone(), used_kb, network, true));
-            self.sys_ask(crate::sysops::Kind::Probe, &crate::sysops::probe_script(&path), true);
-            cx.notify();
-            return;
-        }
-        // 登录用户能读:再试一次 root,本地存储才试(网络存储常有 root squash,且 sudo 遍历更慢)
-        if !by_root && probe == Some(Probe::Ok) && !network {
-            self.dock.sys.lens_try_root = true;
-            self.dock.sys.lens_probe = Some((path.clone(), used_kb, network, true));
-            self.sys_ask(crate::sysops::Kind::Probe, &crate::sysops::probe_script(&path), true);
-            cx.notify();
-            return;
-        }
-        let msg = match (by_root, probe, &res) {
-            (true, _, Err(_)) => Some("登录用户没有读取权限,而且没法用 sudo 提权(需要免密 sudo,或在节点里保存了密码)"),
-            (true, Some(Probe::Denied), _) => Some("连 root 也读不了这个目录(网络存储常见:服务器端把 root 映射成了普通用户,即 root squash)"),
-            (_, Some(Probe::Missing), _) => Some("这个目录不存在,或者不是目录"),
-            (_, Some(Probe::Timeout), _) => Some("存储 5 秒内没有响应,可能已断开或网络不通"),
-            (false, Some(Probe::Denied), _) => Some("登录用户没有读取这个目录的权限"),
-            _ => None,
-        };
-        if let Some(m) = msg {
-            if let Some(st) = self.dock.sys.lens.take() {
-                self.dock.sys.lens = Some(st.blocked(m));
+        let Some(lres) = self.dock.sys.lens_pl.clone() else { return };
+        let lp = lres.as_ref().ok().map(|t| parse_probe(t));
+        let block = |this: &mut Self, m: &str, cx: &mut Context<Self>| {
+            this.dock.sys.lens_probe = None;
+            if let Some(st) = this.dock.sys.lens.take() {
+                this.dock.sys.lens = Some(st.blocked(m));
             }
             cx.notify();
+        };
+        // 登录用户这一路就能定论的
+        match lp {
+            Some(Probe::Missing) => return block(self, "这个目录不存在,或者不是目录", cx),
+            Some(Probe::Timeout) => return block(self, "存储 5 秒内没有响应,可能已断开或网络不通", cx),
+            _ => {}
+        }
+        // 网络存储:登录用户读得了就直接扫(网络存储常有 root squash,且 sudo 遍历更慢);读不了才去问 root
+        if network && lp != Some(Probe::Denied) {
+            self.dock.sys.lens_probe = None;
+            return self.lens_after_probe(path, used_kb, network, false, cx);
+        }
+        if !self.dock.sys.lens_pr_asked {
+            self.dock.sys.lens_pr_asked = true;
+            self.sys_ask(crate::sysops::Kind::ProbeRoot, &crate::sysops::probe_script(&path), true);
+            cx.notify();
             return;
         }
-        self.lens_after_probe(path, used_kb, network, by_root, cx);
+        let Some(rres) = self.dock.sys.lens_pr.clone() else { return };
+        let rp = rres.as_ref().ok().map(|t| parse_probe(t));
+        self.dock.sys.lens_probe = None;
+        if rp == Some(Probe::Ok) {
+            return self.lens_after_probe(path, used_kb, network, true, cx);
+        }
+        // root 不行:登录用户能读就退回登录用户(结果会偏小),否则说原因
+        if lp != Some(Probe::Denied) {
+            return self.lens_after_probe(path, used_kb, network, false, cx);
+        }
+        let msg = match (&rres, rp) {
+            (Err(_), _) => "登录用户没有读取权限,而且没法用 sudo 提权(需要免密 sudo,或在节点里保存了密码)",
+            (_, Some(Probe::Missing)) => "这个目录不存在,或者不是目录",
+            (_, Some(Probe::Timeout)) => "存储 5 秒内没有响应,可能已断开或网络不通",
+            _ => "连 root 也读不了这个目录(网络存储常见:服务器端把 root 映射成了普通用户,即 root squash)",
+        };
+        block(self, msg, cx);
     }
 
     /// 检查通过:大存储先确认,否则直接扫
