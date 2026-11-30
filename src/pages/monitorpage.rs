@@ -27,6 +27,7 @@ fn block_graph(vals: Vec<f32>, hover: (&'static str, &'static str, fn(f32) -> St
 }
 
 fn block_canvas(vals: Vec<f32>, max: Option<f32>, floor: f32, palette: Palette, mirror: bool) -> impl IntoElement {
+    let left = slide_left();
     gpui::canvas(
         |_, _, _| (),
         move |b, _, window, _| {
@@ -39,19 +40,22 @@ fn block_canvas(vals: Vec<f32>, max: Option<f32>, floor: f32, palette: Palette, 
             let row = 4.0;
             let rows = (hh / row).floor().max(1.0);
             let n = v.len();
+            let off = slot * left;
+            window.with_content_mask(Some(gpui::ContentMask { bounds: b }), |window| {
             for (i, val) in v.iter().enumerate() {
                 let f = (val / top).clamp(0.0, 1.0);
                 let ch = ((f * rows).ceil() * row).min(hh);
                 if ch <= 0.0 {
                     continue;
                 }
-                let x = x0 + w - (n - i) as f32 * slot + 1.0;
+                let x = x0 + w - (n - i) as f32 * slot + 1.0 + off;
                 let (y, angle, from, to) = if mirror { (y0, 180.0, palette.low, palette.at(f)) } else { (y0 + hh - ch, 0.0, palette.low, palette.at(f)) };
                 let g = gpui::linear_gradient(angle, gpui::linear_color_stop(from, 0.0), gpui::linear_color_stop(to, 1.0));
                 let mut q = gpui::fill(Bounds::new(pt(x, y), size(px(bw), px(ch))), g);
                 q.corner_radii = gpui::Corners::all(px(1.0));
                 window.paint_quad(q);
             }
+            });
         },
     )
     .absolute()
@@ -104,6 +108,7 @@ fn mem_graph(hist: Vec<[f32; 3]>, total: f32, h: f32, tone: Rgba) -> impl IntoEl
     let samples = hist[hist.len().saturating_sub(POINTS)..].to_vec();
     let cols = mem_colors(tone);
     let paint = samples.clone();
+    let left = slide_left();
     let canvas = gpui::canvas(
         |_, _, _| (),
         move |b, _, window, _| {
@@ -112,8 +117,10 @@ fn mem_graph(hist: Vec<[f32; 3]>, total: f32, h: f32, tone: Rgba) -> impl IntoEl
             let slot = w / POINTS as f32;
             let bw = (slot - 2.0).max(1.0);
             let n = paint.len();
+            let off = slot * left;
+            window.with_content_mask(Some(gpui::ContentMask { bounds: b }), |window| {
             for (i, p) in paint.iter().enumerate() {
-                let x = x0 + w - (n - i) as f32 * slot + 1.0;
+                let x = x0 + w - (n - i) as f32 * slot + 1.0 + off;
                 // 不含缓存:已用从底往上,剩下的整段就是可用(= 总量 - 已用,包含空闲和可回收的缓存)
                 let used_h = (p[0] / total * hh).round().clamp(0.0, hh);
                 let avail_h = hh - used_h;
@@ -128,6 +135,7 @@ fn mem_graph(hist: Vec<[f32; 3]>, total: f32, h: f32, tone: Rgba) -> impl IntoEl
                     window.paint_quad(q);
                 }
             }
+            });
         },
     )
     .absolute()
@@ -435,9 +443,9 @@ fn disks_tile(m: &MonSnapshot) -> Stateful<Div> {
     t0.child(body().child(big(format!("{p:.0}"), "%", col)).child(segbar(8.0, vec![(p, col), (100.0 - p, c::field_border())])).child(note(format!("已用 {} · 可用 {} · 共 {}", monitor::fmt_bytes(used as f64), monitor::fmt_bytes(total.saturating_sub(used) as f64), monitor::fmt_bytes(total as f64)))))
 }
 
-/// 数值缓动:采样每 0.5 秒来一次,数字和条不是跳变,而是在 `DATA_ANIM_MS` 内从旧值滑到新值(缓出)。
+/// 数值缓动:采样每 1 秒来一次,数字和条不是跳变,而是在 `DATA_ANIM_MS` 内匀速滑到新值;新值来时从此刻显示的值接着走,所以是连续的。
 /// 状态放在线程局部表里,按 key 记「起点、终点、开始时刻」;渲染时调 `tw` 取当前值,换服务器时 `tw_reset`。
-const DATA_ANIM_MS: u64 = 500;
+const DATA_ANIM_MS: u64 = 1000;
 
 struct Tween {
     from: f64,
@@ -451,7 +459,7 @@ thread_local! {
 
 fn tween_at(tw: &Tween) -> f64 {
     let t = (tw.at.elapsed().as_millis() as f64 / DATA_ANIM_MS as f64).min(1.0);
-    tw.from + (tw.to - tw.from) * (1.0 - (1.0 - t).powi(3))
+    tw.from + (tw.to - tw.from) * t
 }
 
 /// 目标值 `target` 的当前显示值;目标变了就从此刻显示的值重新出发
@@ -475,11 +483,34 @@ pub(crate) fn tw(key: &str, target: f64) -> f64 {
 
 /// 还有数值在滑动:定时器据此加快重绘
 pub(crate) fn tw_active() -> bool {
-    TWEENS.with(|m| m.borrow().values().any(|e| e.at.elapsed().as_millis() < DATA_ANIM_MS as u128))
+    TWEENS.with(|m| m.borrow().values().any(|e| e.at.elapsed().as_millis() < DATA_ANIM_MS as u128)) || SLIDE.with(|s| s.borrow().1.elapsed().as_millis() < SLIDE_MS as u128)
+}
+
+/// 历史图横向滑动:每来一个历史点,竖条整体从旧位置匀速滑到新位置,用时约等于两点间隔
+const SLIDE_MS: u64 = 2000;
+
+thread_local! {
+    static SLIDE: std::cell::RefCell<(u64, std::time::Instant)> = std::cell::RefCell::new((u64::MAX, std::time::Instant::now() - std::time::Duration::from_secs(60)));
+}
+
+/// 记下当前历史序号;变了就从头开始滑
+fn slide_note(seq: u64) {
+    SLIDE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.0 != seq {
+            *s = (seq, std::time::Instant::now());
+        }
+    });
+}
+
+/// 还剩多少没滑完(1 = 刚来,0 = 到位),单位是一个槽位
+fn slide_left() -> f32 {
+    SLIDE.with(|s| 1.0 - (s.borrow().1.elapsed().as_millis() as f32 / SLIDE_MS as f32).min(1.0))
 }
 
 pub(crate) fn tw_reset() {
     TWEENS.with(|m| m.borrow_mut().clear());
+    SLIDE.with(|s| *s.borrow_mut() = (u64::MAX, std::time::Instant::now() - std::time::Duration::from_secs(60)));
 }
 
 /// LIVE 点的不透明度:按墙上时钟 2.4 秒一个周期,0.35 ~ 1.0 平滑起伏
@@ -531,6 +562,7 @@ impl Home {
             let Some(msg) = self.dock.mon_err.clone() else { return crate::ui::loading("正在读取系统信息…").into_any_element() };
             return div().flex_1().flex().items_center().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(msg).into_any_element();
         };
+        slide_note(m.seq);
         // 卡片行:窄了自动换行,每张至少 260 宽
         let row = |kids: Vec<AnyElement>| div().flex().flex_row().flex_wrap().gap(px(10.0)).children(kids.into_iter().map(|k| div().flex_1().min_w(px(260.0)).flex().flex_col().child(k)));
         let cards = row(vec![cpu_card(&m).flex_1().into_any_element(), mem_card(&m).flex_1().into_any_element(), disk_card(&m).flex_1().into_any_element(), net_card(&m).flex_1().into_any_element()]);

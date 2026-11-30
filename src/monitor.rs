@@ -24,8 +24,8 @@ echo '##pinfo'; ps -eo pid=,user:20=,nlwp=,args= 2>/dev/null | cut -c1-260
 echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k=length($0);k>0;k--)if(substr($0,k,1)==")"){j=k;break};if(j==0)next;n=split(substr($0,j+2),a," ");print substr($0,1,i-2)"\t"substr($0,i+1,j-i-1)"\t"(a[12]+a[13])"\t"a[22]}'
 "#;
 
-/// 流式采样脚本:在服务器上循环,每 0.5 秒吐一帧(`##end` 结尾)。
-/// 快帧只读几个 /proc 文件(CPU、内存、网络、磁盘、负载);慢帧(开头两帧,之后每 4 帧)再加磁盘用量、温度、进程。
+/// 流式采样脚本:在服务器上循环,每 1 秒吐一帧(`##end` 结尾)。
+/// 快帧只读几个 /proc 文件(CPU、内存、网络、磁盘、负载);慢帧(第 1、2 帧,之后每 2 帧)再加磁盘用量、温度、进程。
 /// 进程跟着这条 SSH 通道走,断线或界面不看了就被关掉,服务器上不留任何东西。
 pub const STREAM_CMD: &str = r#"export LC_ALL=C
 [ -r /proc/stat ] || { echo '##unsupported'; exit 0; }
@@ -36,7 +36,7 @@ echo '##mem'; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|
 echo '##net'; cat /proc/net/dev
 echo '##disk'; cat /proc/diskstats
 echo '##load'; cat /proc/loadavg /proc/uptime
-if [ "$i" -lt 2 ] || [ $((i % 4)) -eq 0 ]; then
+if [ "$i" -eq 1 ] || [ $((i % 2)) -eq 0 ]; then
 [ "$i" -eq 0 ] && { echo '##host'; hostname 2>/dev/null; uname -sr 2>/dev/null; uname -m 2>/dev/null; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"); grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2; }
 echo '##df'; (df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null || df -P 2>/dev/null)
 echo '##temp'; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
@@ -45,7 +45,7 @@ echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k
 fi
 i=$((i+1))
 echo '##end'
-sleep 0.5 2>/dev/null || sleep 1
+sleep 1
 done
 "#;
 
@@ -163,6 +163,8 @@ const PROC_KEEP: usize = 60;
 /// 界面读的快照:当前读数 + 历史折线
 #[derive(Clone, Debug, Default)]
 pub struct MonSnapshot {
+    /// 历史曲线每多一点加 1:界面据此做横向滑动动画
+    pub seq: u64,
     pub now: Metrics,
     pub cpu_h: Vec<f32>,
     pub mem_h: Vec<f32>,
@@ -186,6 +188,7 @@ pub struct State {
     cache_procs: Vec<Proc>,
     cache_disks: Vec<DiskUse>,
     cache_temp: Option<f32>,
+    hist_seq: u64,
     /// 上一次平滑后的实时读数
     smooth: Option<Metrics>,
     cpu_h: VecDeque<f32>,
@@ -201,8 +204,8 @@ pub struct State {
 
 const PROC_HIST: usize = 32;
 
-/// 实时读数的平滑系数:新值占 40%,0.5 秒一帧时约 1 秒跟上阶跃
-const EMA_ALPHA: f32 = 0.4;
+/// 实时读数的平滑系数:新值占 50%,1 秒一帧时约 2 秒跟上阶跃
+const EMA_ALPHA: f32 = 0.5;
 
 fn push<T>(q: &mut VecDeque<T>, v: T) {
     q.push_back(v);
@@ -279,7 +282,7 @@ impl State {
         Some(self.snapshot(m))
     }
 
-    /// 实时读数做指数平滑(0.5 秒一帧,时间常数约 1 秒):数字和条不会因为一小段窗口里的零星波动来回跳。历史曲线和进程不走这里
+    /// 实时读数做指数平滑(1 秒一帧):数字和条不会因为一小段窗口里的零星波动来回跳。历史曲线和进程不走这里
     fn smooth_live(&mut self, m: &mut Metrics) {
         if let Some(p) = &self.smooth {
             let e = |old: f32, new: f32| old + EMA_ALPHA * (new - old);
@@ -304,6 +307,7 @@ impl State {
     }
 
     fn push_history(&mut self, m: &Metrics) {
+        self.hist_seq += 1;
         push(&mut self.cpu_h, m.cpu);
         if self.cores_h.len() != m.cores.len() {
             self.cores_h = vec![VecDeque::new(); m.cores.len()];
@@ -320,7 +324,7 @@ impl State {
     }
 
     fn snapshot(&self, m: Metrics) -> MonSnapshot {
-        MonSnapshot { now: m, cpu_h: self.cpu_h.iter().copied().collect(), mem_h: self.mem_h.iter().copied().collect(), cores_h: self.cores_h.iter().map(|q| q.iter().copied().collect()).collect(), mem_s: self.mem_s.iter().copied().collect(), rx_h: self.rx_h.iter().copied().collect(), tx_h: self.tx_h.iter().copied().collect(), rd_h: self.rd_h.iter().copied().collect(), wr_h: self.wr_h.iter().copied().collect() }
+        MonSnapshot { seq: self.hist_seq, now: m, cpu_h: self.cpu_h.iter().copied().collect(), mem_h: self.mem_h.iter().copied().collect(), cores_h: self.cores_h.iter().map(|q| q.iter().copied().collect()).collect(), mem_s: self.mem_s.iter().copied().collect(), rx_h: self.rx_h.iter().copied().collect(), tx_h: self.tx_h.iter().copied().collect(), rd_h: self.rd_h.iter().copied().collect(), wr_h: self.wr_h.iter().copied().collect() }
     }
 }
 
@@ -627,7 +631,7 @@ pub fn demo_snapshot() -> MonSnapshot {
             pr.hist = (0..12).map(|k| (pr.cpu * (0.6 + 0.4 * (((k as f32) * 0.9 + i as f32 + ph0).sin() * 0.5 + 0.5))).max(0.0)).collect();
         }
     }
-    MonSnapshot { now, cpu_h, mem_h, cores_h, mem_s, rx_h, tx_h, rd_h, wr_h }
+    MonSnapshot { seq: 0, now, cpu_h, mem_h, cores_h, mem_s, rx_h, tx_h, rd_h, wr_h }
 }
 
 #[cfg(test)]
@@ -717,9 +721,9 @@ mod smooth_tests {
         assert!((a.now.cpu - 100.0).abs() < 0.01, "第一帧没有历史,直接用原值");
         // 下一帧突然全闲:平滑后不是 0
         let b = st.feed(frame(50, 100, 2.0), t).unwrap();
-        assert!(b.now.cpu > 50.0 && b.now.cpu < 70.0, "{}", b.now.cpu);
+        assert!(b.now.cpu > 40.0 && b.now.cpu < 60.0, "{}", b.now.cpu);
         // 再来一帧全闲:继续向 0 靠近
         let c = st.feed(frame(100, 150, 2.5), t).unwrap();
-        assert!(c.now.cpu < b.now.cpu && c.now.cpu > 20.0, "{}", c.now.cpu);
+        assert!(c.now.cpu < b.now.cpu && c.now.cpu > 15.0, "{}", c.now.cpu);
     }
 }

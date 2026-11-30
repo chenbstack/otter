@@ -124,16 +124,16 @@ fn srvdata_lock(d: Distro) {
 }
 per_distro!(lock, srvdata_lock);
 
-/// 流式采样脚本:跑 3 秒,按 ##end 切帧喂给真实的解析和 State,检查帧数、慢帧节奏、读数
+/// 流式采样脚本:跑 5 秒,按 ##end 切帧喂给真实的解析和 State,检查帧数、慢帧节奏、读数
 fn monitor_stream(d: Distro) {
     use crate::monitor::{STREAM_CMD, State, parse_sample};
     let vm = vm(d);
-    let out = vm.sh(&format!("timeout 3 sh -c {}", format!("'{}'", STREAM_CMD.replace('\'', "'\\''"))));
+    let out = vm.sh(&format!("timeout 5 sh -c {}", format!("'{}'", STREAM_CMD.replace('\'', "'\\''"))));
     let frames: Vec<&str> = out.split("##end\n").filter(|f| f.contains("##stat")).collect();
-    assert!(frames.len() >= 4, "3 秒应有至少 4 帧,实际 {}:\n{out}", frames.len());
+    assert!(frames.len() >= 4, "5 秒应有至少 4 帧,实际 {}:\n{out}", frames.len());
     let slow: Vec<bool> = frames.iter().map(|f| f.contains("##ps")).collect();
-    assert_eq!(&slow[..2], &[true, true], "开头两帧应带进程:{slow:?}");
-    assert!(!slow[2] && !slow[3], "第 3、4 帧是快帧:{slow:?}");
+    assert_eq!(&slow[..3], &[true, true, true], "第 1、2、3 帧应带进程:{slow:?}");
+    assert!(!slow[3], "第 4 帧是快帧:{slow:?}");
     let mut st = State::default();
     let mut snap = None;
     for f in &frames {
