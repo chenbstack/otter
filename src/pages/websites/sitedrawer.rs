@@ -363,7 +363,7 @@ impl SiteDrawer {
         let tls_protocols = (self.tls != [false, false, true, true]).then(|| web::TLS_VERSIONS.iter().zip(self.tls).filter(|(_, on)| *on).map(|(v, _)| v.to_string()).collect::<Vec<_>>());
         let ciphers = if self.cipher_mode < 3 { Some(web::CIPHER_PRESETS[self.cipher_mode].1.to_string()) } else { Some(self.ciphers.read(cx).value().split_whitespace().collect::<String>()) }.filter(|v| !v.is_empty());
         let adv = web::Advanced { max_body: Some(val(&self.max_body, cx)).filter(|v| !v.is_empty()), read_timeout: opt_num(&self.timeout, "读取超时", cx)?, connect_timeout: opt_num(&self.connect_timeout, "连接超时", cx)?, send_timeout: opt_num(&self.send_timeout, "发送超时", cx)?, tls_protocols, ciphers, no_http2: !self.h2, http3: self.h3, ocsp: self.ocsp, hsts_age: (self.hsts_age != 31536000).then_some(self.hsts_age), hsts_sub: self.hsts_sub, hsts_preload: self.hsts_pre, ..Default::default() };
-        let adv = self.x.fill(adv, self.kind == 1, cx)?;
+        let adv = self.x.fill(adv, self.kind == 1, self.kind == 0, cx)?;
         let spec = SiteSpec { name: self.name.clone(), kind, hsts: self.hsts && self.https(), listeners, ipv6: self.ipv6, adv };
         spec.check()?;
         Ok(spec)
@@ -403,7 +403,9 @@ impl SiteDrawer {
 
 /// 出错时跳到相关菜单
 fn menu_for_error(e: &str) -> Option<Menu> {
-    if e.contains("后端组") || e.contains("成员") || e.contains("权重") || e.contains("摘除") {
+    if e.starts_with("代理缓存") {
+        Some(Menu::Advanced)
+    } else if e.contains("后端组") || e.contains("成员") || e.contains("权重") || e.contains("摘除") {
         Some(Menu::Balance)
     } else if e.contains("location") || e.contains("后端地址") || e.contains("路径") || e.contains("去掉前缀") {
         Some(Menu::Proxy)

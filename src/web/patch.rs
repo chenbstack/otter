@@ -406,6 +406,26 @@ mod tests {
         }
     }
 
+    /// 手改过的站点用表单加上/改掉/去掉代理缓存和客户端超时
+    #[test]
+    fn patches_proxy_cache_and_client_timeouts() {
+        let spec = base();
+        let t = Target::own();
+        let hand = render_site(&spec, &t).replace("    location / {\n        proxy_pass", "    # 我的注释\n    location / {\n        proxy_pass");
+        let mut new = spec.clone();
+        new.adv.client_body_timeout = Some(30);
+        new.adv.proxy_cache = Some(ProxyCache { exts: "js css".into(), valid: vec![("200 304".into(), "10m".into())], key: None, ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) });
+        let out = patch_text(&hand, &new, &t).unwrap();
+        assert!(out.contains("# 我的注释") && out.contains("proxy_cache_path /var/cache/otter_") && out.contains("location ~* \\.(js|css)$ {") && out.contains("client_body_timeout 30s;"), "{out}");
+        let (back, _) = parse_site(&out).unwrap();
+        assert_eq!(back.adv.proxy_cache, new.adv.proxy_cache);
+        let mut off = new.clone();
+        off.adv.proxy_cache = None;
+        off.adv.client_body_timeout = None;
+        let out2 = patch_text(&out, &off, &t).unwrap();
+        assert!(out2.contains("# 我的注释") && !out2.contains("proxy_cache") && !out2.contains("client_body_timeout"), "{out2}");
+    }
+
     /// 手改过:加了不支持的指令和注释,再用表单改别的字段,手改要原样留下
     #[test]
     fn keeps_hand_edits_and_applies_form_changes() {

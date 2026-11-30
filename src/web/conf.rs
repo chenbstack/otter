@@ -215,6 +215,9 @@ pub fn parse_conf(text: &str, site: &str, hint: Option<&SiteSpec>) -> Option<Par
 
     // 站点级(取 primary server)
     adv.max_body = arg0(pc, "client_max_body_size").map(str::to_string);
+    adv.client_body_timeout = arg0(pc, "client_body_timeout").and_then(secs);
+    adv.client_header_timeout = arg0(pc, "client_header_timeout").and_then(secs);
+    adv.keepalive = arg0(pc, "keepalive_timeout").and_then(secs);
     match arg0(pc, "gzip") {
         Some("on") => {
             adv.gzip = Some(true);
@@ -323,6 +326,32 @@ pub fn parse_conf(text: &str, site: &str, hint: Option<&SiteSpec>) -> Option<Par
             adv.connect_timeout = arg0(kids(first), "proxy_connect_timeout").and_then(secs);
             adv.send_timeout = arg0(kids(first), "proxy_send_timeout").and_then(secs);
         }
+        // 缓存 location:按扩展名匹配、带 proxy_cache 的正则
+        for l in locs.iter().filter(|l| arg0(kids(l), "proxy_pass").is_some() && args(l).first().map(String::as_str) == Some("~*")) {
+            let c = kids(l);
+            let Some(re) = args(l).get(1) else { continue };
+            let Some(exts) = re.strip_prefix("\\.(").and_then(|r| r.strip_suffix(")$")) else { continue };
+            if one(c, "proxy_cache").is_none() {
+                continue;
+            }
+            let valid = c
+                .iter()
+                .filter(|n| n.words.first().map(String::as_str) == Some("proxy_cache_valid"))
+                .filter_map(|n| {
+                    let w = &n.words[1..];
+                    let (t, codes) = w.split_last()?;
+                    Some((codes.join(" "), t.clone()))
+                })
+                .collect();
+            adv.proxy_cache = Some(ProxyCache {
+                exts: exts.replace('|', " "),
+                valid,
+                key: arg0(c, "proxy_cache_key").map(str::to_string).filter(|k| k != DEFAULT_CACHE_KEY),
+                ignore: one(c, "proxy_ignore_headers").map(|n| args(n).to_vec()).unwrap_or_default(),
+                expires: arg0(c, "expires").map(str::to_string),
+            });
+            break;
+        }
         SiteKind::Proxy { locations, upstreams }
     } else if one(pc, "root").is_some() {
         let main = locs.iter().find(|l| args(l) == ["/"]).copied()?;
@@ -419,7 +448,7 @@ mod tests {
             listeners: vec![ls(&["a.com", "www.a.com"], 80, None, true), ls(&["a.com", "www.a.com"], 443, Some("a.com"), false)],
             ipv6: true,
             hsts: true,
-            adv: Advanced { max_body: Some("50m".into()), read_timeout: Some(120), http3: true, ocsp: true, tls_protocols: Some(vec!["TLSv1.3".into()]), hsts_age: Some(63072000), hsts_sub: true, hsts_preload: true, ..Default::default() },
+            adv: Advanced { max_body: Some("50m".into()), read_timeout: Some(120), http3: true, ocsp: true, tls_protocols: Some(vec!["TLSv1.3".into()]), hsts_age: Some(63072000), hsts_sub: true, hsts_preload: true, client_body_timeout: Some(30), keepalive: Some(20), proxy_cache: Some(ProxyCache { exts: "js css".into(), valid: vec![("200 304".into(), "10m".into()), ("404".into(), "1m".into())], key: Some("$host$uri".into()), ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) }), ..Default::default() },
         }
     }
 

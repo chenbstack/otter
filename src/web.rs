@@ -399,24 +399,24 @@ pub fn valid_cache_time(v: &str) -> bool {
 impl ProxyCache {
     fn check(&self) -> Result<(), String> {
         if !word_list_ok(&self.exts, |x| x.chars().all(|c| c.is_ascii_alphanumeric())) {
-            return Err("缓存的扩展名只能写字母和数字,空格分隔".into());
+            return Err("代理缓存:扩展名只能写字母和数字,空格分隔".into());
         }
         if self.valid.is_empty() || self.valid.len() > 8 {
-            return Err("要写 1–8 条缓存时长".into());
+            return Err("代理缓存:要写 1–8 条缓存时长".into());
         }
         for (codes, t) in &self.valid {
             if !(codes == "any" || word_list_ok(codes, |c| c.len() == 3 && c.chars().all(|d| d.is_ascii_digit()))) || !valid_cache_time(t) {
-                return Err("缓存时长要写成「状态码 时长」,如 200 304 10m".into());
+                return Err("代理缓存:时长要写成「状态码 时长」,如 200 304 10m".into());
             }
         }
         if self.key.as_deref().is_some_and(|k| k.is_empty() || k.len() > 200 || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | ':' | '-' | '.' | '/' | '{' | '}'))) {
-            return Err("缓存键只能写变量和 : - . / 这些字符".into());
+            return Err("代理缓存:缓存键只能写变量和 : - . / 这些字符".into());
         }
         if self.ignore.len() > 8 || self.ignore.iter().any(|h| h.is_empty() || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
-            return Err("忽略的响应头只能写字母、数字和短横线".into());
+            return Err("代理缓存:忽略的响应头只能写字母、数字和短横线".into());
         }
         if self.expires.as_deref().is_some_and(|e| !valid_cache_time(e)) {
-            return Err("浏览器缓存时长写成 10m、7d 这样".into());
+            return Err("代理缓存:浏览器缓存时长写成 10m、7d 这样".into());
         }
         Ok(())
     }
@@ -589,7 +589,7 @@ impl SiteSpec {
         }
         if let Some(pc) = &self.adv.proxy_cache {
             if !matches!(self.kind, SiteKind::Proxy { .. }) {
-                return Err("缓存只用于反向代理站点".into());
+                return Err("代理缓存只用于反向代理站点".into());
             }
             pc.check()?;
         }

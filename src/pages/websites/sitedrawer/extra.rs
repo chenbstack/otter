@@ -13,6 +13,14 @@ pub(super) struct Extra {
     cache_exts: Entity<InputState>,
     cache_time: Entity<InputState>,
     hot_exts: Entity<InputState>,
+    pc_exts: Entity<InputState>,
+    pc_valid: Entity<InputState>,
+    pc_key: Entity<InputState>,
+    pc_ignore: Entity<InputState>,
+    pc_expires: Entity<InputState>,
+    cbt: Entity<InputState>,
+    cht: Entity<InputState>,
+    ka: Entity<InputState>,
     lim_rate: Entity<InputState>,
     lim_burst: Entity<InputState>,
     lim_conn: Entity<InputState>,
@@ -60,6 +68,14 @@ impl Extra {
             idx: mk_in("index.html index.htm", adv.index_files.as_deref().unwrap_or(""), window, cx),
             cache_exts: mk_in("js css png jpg", adv.cache_exts.as_deref().unwrap_or(""), window, cx),
             cache_time: mk_in("30d", adv.cache_time.as_deref().unwrap_or(""), window, cx),
+            pc_exts: mk_in("js css png jpg;留空不缓存", adv.proxy_cache.as_ref().map(|p| p.exts.as_str()).unwrap_or(""), window, cx),
+            pc_valid: mk_in("200 301 302 10m; 404 1m", &adv.proxy_cache.as_ref().map(|p| p.valid.iter().map(|(c, t)| format!("{c} {t}")).collect::<Vec<_>>().join("; ")).unwrap_or_default(), window, cx),
+            pc_key: mk_in(web::DEFAULT_CACHE_KEY, adv.proxy_cache.as_ref().and_then(|p| p.key.as_deref()).unwrap_or(""), window, cx),
+            pc_ignore: mk_in("如 Set-Cookie Cache-Control", &adv.proxy_cache.as_ref().map(|p| p.ignore.join(" ")).unwrap_or_default(), window, cx),
+            pc_expires: mk_in("如 10m、7d;留空不加", adv.proxy_cache.as_ref().and_then(|p| p.expires.as_deref()).unwrap_or(""), window, cx),
+            cbt: mk_in("沿用全局(60)", &num_text(adv.client_body_timeout), window, cx),
+            cht: mk_in("沿用全局(60)", &num_text(adv.client_header_timeout), window, cx),
+            ka: mk_in("沿用全局(65)", &num_text(adv.keepalive), window, cx),
             hot_exts: mk_in("jpg png gif webp", adv.hotlink_exts.as_deref().unwrap_or(""), window, cx),
             lim_rate: mk_in("不限制", &num_text(l.req_rate), window, cx),
             lim_burst: mk_in("0", &if l.req_rate.is_some() { l.burst.to_string() } else { String::new() }, window, cx),
@@ -74,7 +90,7 @@ impl Extra {
     }
 
     /// 把输入框里的值合并进 `adv`(其余字段已经在 `self.a`)
-    pub(super) fn fill(&self, base: web::Advanced, is_static: bool, cx: &App) -> Result<web::Advanced, String> {
+    pub(super) fn fill(&self, base: web::Advanced, is_static: bool, is_proxy: bool, cx: &App) -> Result<web::Advanced, String> {
         let mut a = web::Advanced { gzip: self.a.gzip, ip_mode: self.a.ip_mode, auth: self.a.auth.clone(), headers: self.a.headers.clone(), log_off: self.a.log_off, error_level: self.a.error_level.clone(), err_pages: self.a.err_pages.clone(), real_ip_header: self.a.real_ip_header.clone(), rewrites: self.a.rewrites.clone(), hotlink_none: self.a.hotlink_none, ..base };
         let some = |e: &Entity<InputState>| Some(val(e, cx)).filter(|v| !v.is_empty());
         a.gzip_level = opt_num(&self.gz_level, "压缩级别", cx)?.map(|v| v.min(255) as u8);
@@ -82,6 +98,22 @@ impl Extra {
         a.ip_list = if a.ip_mode != 0 { lines_of(&self.ip_list, cx) } else { Vec::new() };
         if let Some(au) = &mut a.auth {
             au.realm = val(&self.realm, cx);
+        }
+        a.client_body_timeout = opt_num(&self.cbt, "读请求体超时", cx)?;
+        a.client_header_timeout = opt_num(&self.cht, "读请求头超时", cx)?;
+        a.keepalive = opt_num(&self.ka, "keep-alive 超时", cx)?;
+        a.proxy_cache = None;
+        if is_proxy && !val(&self.pc_exts, cx).is_empty() {
+            let mut valid = Vec::new();
+            for part in val(&self.pc_valid, cx).split([';', ',', '\n']).map(str::trim).filter(|x| !x.is_empty()) {
+                let w: Vec<&str> = part.split_whitespace().collect();
+                let (time, codes) = w.split_last().map(|(t, c)| (t.to_string(), c.join(" "))).unwrap_or_default();
+                valid.push((if codes.is_empty() { "200 301 302".to_string() } else { codes }, time));
+            }
+            if valid.is_empty() {
+                valid.push(("200 301 302".into(), "10m".into()));
+            }
+            a.proxy_cache = Some(web::ProxyCache { exts: val(&self.pc_exts, cx).split_whitespace().collect::<Vec<_>>().join(" "), valid, key: some(&self.pc_key), ignore: val(&self.pc_ignore, cx).split_whitespace().map(str::to_string).collect(), expires: some(&self.pc_expires) });
         }
         a.real_ip = lines_of(&self.real_ip, cx);
         if a.real_ip.is_empty() {
@@ -309,6 +341,29 @@ impl Home {
         let x = &sd.x;
         let a = x.a.clone();
         let mut out: Vec<AnyElement> = Vec::new();
+
+        // 代理缓存(反向代理站)
+        if sd.kind == 0 {
+            out.push(
+                block()
+                    .child(section("代理缓存", "把后端返回的静态资源(图片、JS、CSS 等)缓存在服务器上,不用每次回源;缓存放在 /var/cache,最多 1g"))
+                    .child(field("缓存的扩展名", "空格分隔,不带点,如 js css png jpg;留空表示不缓存", &x.pc_exts))
+                    .child(field("缓存时长", "「状态码 时长」,多条用分号隔开,如 200 301 302 10m; 404 1m;只写时长时默认 200 301 302", &x.pc_valid))
+                    .child(field("缓存键", "留空用默认;同一个键的请求共用一份缓存", &x.pc_key))
+                    .child(field("忽略的响应头", "后端带了 Set-Cookie 等头时 nginx 默认不缓存,在这里列出要忽略的头,空格分隔", &x.pc_ignore))
+                    .child(field("浏览器缓存时长", "同时让浏览器缓存这么久(expires);留空不加", &x.pc_expires))
+                    .into_any_element(),
+            );
+        }
+        // 客户端超时
+        out.push(
+            block()
+                .child(section("客户端超时", "慢速或掉线的客户端占着连接时,多久后放弃(秒);留空沿用全局设置"))
+                .child(field("读请求头超时", "客户端发完请求头的最长时间", &x.cht))
+                .child(field("读请求体超时", "客户端上传请求体时两次读取之间的最长间隔;大文件上传慢的可以调大", &x.cbt))
+                .child(field("keep-alive 超时", "空闲连接保持多久;填 0 之外的整数", &x.ka))
+                .into_any_element(),
+        );
 
         // 压缩
         let gz = match a.gzip {
