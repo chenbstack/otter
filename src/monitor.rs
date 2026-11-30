@@ -176,6 +176,11 @@ fn push<T>(q: &mut VecDeque<T>, v: T) {
 }
 
 impl State {
+    /// 还没有基线(第一次采样)
+    pub fn needs_baseline(&self) -> bool {
+        self.prev.is_none()
+    }
+
     /// 喂入一次新采样;第一次只记基线,返回 None
     pub fn feed(&mut self, raw: Raw, at: std::time::Instant) -> Option<MonSnapshot> {
         let out = self.prev.as_ref().and_then(|(p, t)| {

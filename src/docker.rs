@@ -2280,26 +2280,30 @@ async fn probe(session: &Arc<SshHandle<Client>>, conn: &Conn) -> Result<Runner, 
     if !matches!(p, Problem::NoPermission(_)) {
         return Err(p);
     }
-    r.sudo = Sudo::Passwordless;
+    // 免密 sudo 和带密码的 sudo 同时试(各一个来回),按免密优先取第一个成功的,省一次等待
+    let saved = conn.auth.password.is_some();
+    let r_nopw = Runner { session: session.clone(), sudo: Sudo::Passwordless, password: None };
+    let r_pw = conn.auth.password.as_ref().map(|pw| Runner { session: session.clone(), sudo: Sudo::WithPassword, password: Some(pw.clone()) });
+    let (a, b) = tokio::join!(r_nopw.docker(&ver, t), async {
+        match &r_pw {
+            Some(x) => x.docker(&ver, t).await.ok(),
+            None => None,
+        }
+    });
     let mut last = String::new();
-    if let Ok(o) = r.docker(&ver, t).await {
+    if let Ok(o) = a {
         if o.code == 0 {
             logs::push(logs::Level::Info, &conn.host, "Docker:当前用户没有权限,改用 sudo");
-            return Ok(r);
+            return Ok(r_nopw);
         }
         last = o.stderr;
     }
-    let saved = conn.auth.password.is_some();
-    if let Some(pw) = &conn.auth.password {
-        r.sudo = Sudo::WithPassword;
-        r.password = Some(pw.clone());
-        if let Ok(o) = r.docker(&ver, t).await {
-            if o.code == 0 {
-                logs::push(logs::Level::Info, &conn.host, "Docker:当前用户没有权限,改用 sudo(密码)");
-                return Ok(r);
-            }
-            last = o.stderr;
+    if let (Some(o), Some(x)) = (b, r_pw) {
+        if o.code == 0 {
+            logs::push(logs::Level::Info, &conn.host, "Docker:当前用户没有权限,改用 sudo(密码)");
+            return Ok(x);
         }
+        last = o.stderr;
     }
     let msg = sudo_failure(&last, saved, &conn.user);
     logs::push(logs::Level::Info, &conn.host, format!("Docker:{msg}"));
@@ -2332,31 +2336,48 @@ struct Pollers {
     last_ps: Option<Instant>,
     last_stats: Option<Instant>,
     last_df: Option<Instant>,
+    stats_busy: Arc<AtomicBool>,
+    df_busy: Arc<AtomicBool>,
 }
 
 async fn refresh_ps(r: &Runner, sh: &Shared) -> Result<(), String> {
     let t = Duration::from_secs(20);
-    let ps = r.docker(&["ps".into(), "-a".into(), "--format".into(), PS_FORMAT.into()], t).await?;
+    // 五条命令互不依赖,同一条连接上并行发,总耗时≈最慢的一条而不是它们相加
+    let need_ver = {
+        let g = sh.snapshot.lock().unwrap();
+        g.as_deref().map(|s| s.arch.is_empty() || s.version.is_empty()).unwrap_or(true)
+    };
+    let scan = format!("for d in {}/*/; do [ -f \"${{d}}docker-compose.yml\" ] && basename \"$d\"; done; true", crate::srvdata::COMPOSE);
+    let scan_cmd = format!("sh -c {}", shell_quote(&scan));
+    let ver_args = ["version".to_string(), "--format".into(), "{{.Server.Version}}|{{.Server.Arch}}".into()];
+    let ps_args = ["ps".to_string(), "-a".into(), "--format".into(), PS_FORMAT.into()];
+    let img_args = ["images".to_string(), "--format".into(), IMAGES_FORMAT.into()];
+    let vol_args = ["volume".to_string(), "ls".into(), "--format".into(), VOLUMES_FORMAT.into()];
+    let (ps, imgs, vols, idle_out, ver) = tokio::join!(
+        r.docker(&ps_args, t),
+        r.docker(&img_args, t),
+        r.docker(&vol_args, t),
+        exec(&r.session, &scan_cmd, None, t),
+        async { if need_ver { r.docker(&ver_args, t).await.ok() } else { None } },
+    );
+    let ps = ps?;
     if ps.code != 0 {
         return Err(ps.stderr.trim().to_string());
     }
-    let imgs = r.docker(&["images".into(), "--format".into(), IMAGES_FORMAT.into()], t).await?;
-    let vols = r.docker(&["volume".into(), "ls".into(), "--format".into(), VOLUMES_FORMAT.into()], t).await?;
+    let (imgs, vols) = (imgs?, vols?);
+    // 以下没有 await:读出快照、改完、写回是一步,不会和统计刷新互相覆盖
     let mut snap = sh.snapshot.lock().unwrap().as_deref().cloned().unwrap_or_default();
     snap.containers = parse_ps(&ps.stdout);
     // 没有容器的堆栈:读不到(目录不存在、没权限)就当没有
-    let scan = format!("for d in {}/*/; do [ -f \"${{d}}docker-compose.yml\" ] && basename \"$d\"; done; true", crate::srvdata::COMPOSE);
-    snap.idle = match exec(&r.session, &format!("sh -c {}", shell_quote(&scan)), None, t).await {
+    snap.idle = match idle_out {
         Ok(o) => o.stdout.lines().map(str::trim).filter(|n| valid_project(n) && !snap.containers.iter().any(|c| c.project.as_deref() == Some(*n))).map(String::from).collect(),
         Err(_) => Vec::new(),
     };
-    if snap.arch.is_empty() || snap.version.is_empty() {
-        if let Ok(o) = r.docker(&["version".into(), "--format".into(), "{{.Server.Version}}|{{.Server.Arch}}".into()], t).await {
-            if o.code == 0 {
-                let (v, a) = o.stdout.trim().split_once('|').unwrap_or(("", ""));
-                snap.version = v.trim().to_string();
-                snap.arch = crate::appstore::norm_arch(a);
-            }
+    if let Some(o) = ver {
+        if o.code == 0 {
+            let (v, a) = o.stdout.trim().split_once('|').unwrap_or(("", ""));
+            snap.version = v.trim().to_string();
+            snap.arch = crate::appstore::norm_arch(a);
         }
     }
     if imgs.code == 0 {
@@ -2492,7 +2513,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
 
     *sh.sudo.lock().unwrap() = Some(runner.sudo);
     let runner = Arc::new(runner);
-    let mut pol = Pollers { last_ps: None, last_stats: None, last_df: None };
+    let mut pol = Pollers { last_ps: None, last_stats: None, last_df: None, stats_busy: Arc::new(AtomicBool::new(false)), df_busy: Arc::new(AtomicBool::new(false)) };
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
@@ -2637,17 +2658,28 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                 sh.bump();
             }
         }
-        if due(&pol.last_stats, POLL_STATS) {
+        // 资源统计(docker stats 自己要 2 秒多)和磁盘统计放后台跑,不挡住列表刷新和界面发来的命令
+        if due(&pol.last_stats, POLL_STATS) && !pol.stats_busy.swap(true, Ordering::AcqRel) {
             pol.last_stats = Some(Instant::now());
-            if let Err(e) = refresh_stats(&runner, &sh).await {
-                logs::push(logs::Level::Warn, label, format!("Docker 资源统计失败:{e}"));
-            }
+            let (r, sh2, busy) = (runner.clone(), sh.clone(), pol.stats_busy.clone());
+            let label = label.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = refresh_stats(&r, &sh2).await {
+                    logs::push(logs::Level::Warn, &label, format!("Docker 资源统计失败:{e}"));
+                }
+                busy.store(false, Ordering::Release);
+            });
         }
-        if sh.want_volume_sizes.load(Ordering::Relaxed) && due(&pol.last_df, POLL_DF) {
+        if sh.want_volume_sizes.load(Ordering::Relaxed) && due(&pol.last_df, POLL_DF) && !pol.df_busy.swap(true, Ordering::AcqRel) {
             pol.last_df = Some(Instant::now());
-            if let Err(e) = refresh_df(&runner, &sh).await {
-                logs::push(logs::Level::Warn, label, format!("Docker 磁盘统计失败:{e}"));
-            }
+            let (r, sh2, busy) = (runner.clone(), sh.clone(), pol.df_busy.clone());
+            let label = label.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = refresh_df(&r, &sh2).await {
+                    logs::push(logs::Level::Warn, &label, format!("Docker 磁盘统计失败:{e}"));
+                }
+                busy.store(false, Ordering::Release);
+            });
         }
     }
     drop(session);
@@ -2668,15 +2700,30 @@ async fn monitor_task(session: Arc<SshHandle<Client>>, sh: Arc<Shared>) {
         if now_ms().saturating_sub(sh.touched.load(Ordering::Relaxed)) >= WATCH_TTL_MS {
             continue;
         }
-        let out = match exec(&session, SAMPLE_CMD, None, Duration::from_secs(15)).await {
+        // 第一次:同一条命令里隔 0.4 秒采两遍,一个来回就能算出速率,系统页不用等第二次轮询
+        let first = st.needs_baseline();
+        let cmd = if first { format!("{SAMPLE_CMD}echo '##next'; sleep 0.4\n{SAMPLE_CMD}") } else { SAMPLE_CMD.to_string() };
+        let out = match exec(&session, &cmd, None, Duration::from_secs(15)).await {
             Ok(o) => o,
             Err(_) => continue,
         };
-        match parse_sample(&out.stdout) {
+        let (head, tail) = match out.stdout.split_once("##next\n") {
+            Some((h, t)) if first => (Some(h.to_string()), t.to_string()),
+            _ => (None, out.stdout.clone()),
+        };
+        let now = Instant::now();
+        if let Some(h) = head {
+            if let Ok(raw) = parse_sample(&h) {
+                let _ = st.feed(raw, now - Duration::from_millis(450));
+            }
+        }
+        match parse_sample(&tail) {
             Ok(raw) => {
-                if let Some(snap) = st.feed(raw, Instant::now()) {
+                if let Some(snap) = st.feed(raw, now) {
                     *sh.monitor.lock().unwrap() = Some(Arc::new(snap));
                     sh.bump();
+                } else {
+                    tick.reset_after(Duration::from_millis(600));
                 }
             }
             Err(e) => {

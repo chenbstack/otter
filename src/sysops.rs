@@ -93,7 +93,8 @@ done | awk -v hz="$hz" -v up="$up" -v mt="$mt" 'BEGIN { while ((getline l < "/et
   printf "%d %s %.1f %.1f %d %s %s\n", pid, usr, cpu, mem, rss, et, $0 }' | sort -k3,3nr | head -400"#;
 
 pub const SERVICES_SCRIPT: &str = r#"if command -v systemctl >/dev/null 2>&1; then
-systemctl list-units --type=service --all --no-pager --no-legend --plain 2>&1; echo '@@FILES'; systemctl list-unit-files --type=service --no-pager --no-legend --plain 2>/dev/null
+F=$(mktemp 2>/dev/null || echo /tmp/.otter-svc.$$); systemctl list-unit-files --type=service --no-pager --no-legend --plain >"$F" 2>/dev/null &
+systemctl list-units --type=service --all --no-pager --no-legend --plain 2>&1; wait; echo '@@FILES'; cat "$F"; rm -f "$F"
 elif [ -f /etc/rc.common ]; then
 # OpenWrt(procd):/etc/init.d/<名> running|enabled,输出成和 systemd 一样的行,复用同一个解析
 T=; command -v timeout >/dev/null 2>&1 && T='timeout 5'

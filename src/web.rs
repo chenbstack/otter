@@ -1653,7 +1653,7 @@ pub fn state_script() -> String {
     fill(
         r#"@PRE@
 echo '@@DOCKER'
-if command -v docker >/dev/null 2>&1; then if docker info >/dev/null 2>&1; then echo ok; else echo down; fi; else echo none; fi
+PS=; if command -v docker >/dev/null 2>&1; then if PS=$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null); then echo ok; else echo down; fi; else echo none; fi
 echo '@@LAYOUT'; cat @R@/otter.json 2>/dev/null
 echo '@@TARGET'; cat $W/target.env 2>/dev/null
 echo '@@PORTS'
@@ -1662,7 +1662,7 @@ for p in 80 443; do
   if [ -n "$l" ]; then pr=$(echo "$l" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p'); echo "$p ${pr:-?}"; fi
 done
 echo '@@PANEL'
-docker ps --format '{{.Names}}' 2>/dev/null | grep -qi 1panel && echo 1panel
+echo "$PS" | awk '{print $1}' | grep -qi 1panel && echo 1panel
 [ -d /opt/1panel ] && echo 1panel
 [ -d /www/server/panel ] && echo baota
 echo '@@CONTAINER'; docker inspect -f '{{.State.Status}} {{.Config.Image}}' $N 2>/dev/null
@@ -1678,15 +1678,15 @@ ext_one() {
   echo "@@EB $B"
   [ -n "$X" ] && docker inspect -f '{{range .Mounts}}@@EM {{.Source}}|{{.Destination}}{{"\n"}}{{end}}' $1 2>/dev/null
   if [ -n "$X" ]; then echo '@@EPK'; docker port $1 2>/dev/null | sed 's/^/@@EP /'; [ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' $1 2>/dev/null)" = host ] && echo '@@EP host'; fi
-  $X $B -T 2>&1 | head -c 200000
+  T=$($X $B -T 2>&1); echo "$T" | head -c 200000
   echo '@@EC-BEGIN'
-  for p in $($X $B -T 2>/dev/null | sed -n 's/^[[:space:]]*ssl_certificate[[:space:]][[:space:]]*\([^;]*\);.*/\1/p' | sort -u | head -n 30); do
+  for p in $(echo "$T" | sed -n 's/^[[:space:]]*ssl_certificate[[:space:]][[:space:]]*\([^;]*\);.*/\1/p' | sort -u | head -n 30); do
     echo "@@EC $p"
     c=$($X cat "$p" 2>/dev/null)
     [ -n "$c" ] && { echo "$c" | openssl x509 -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || echo "$c" | openssl x509 -noout -enddate -issuer -subject 2>/dev/null || true; }
   done
 }
-for n in $(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk -v me="$N" '$2 ~ /(openresty|nginx)/ && $1 != me {print $1}'); do
+for n in $(echo "$PS" | awk -v me="$N" '$2 ~ /(openresty|nginx)/ && $1 != me {print $1}'); do
   B=nginx; docker exec $n sh -c 'command -v nginx' >/dev/null 2>&1 || B=openresty
   X="docker exec $n" ext_one "$n" "$(docker inspect -f '{{.Config.Image}}' $n 2>/dev/null)"
 done
