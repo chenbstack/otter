@@ -63,6 +63,8 @@ enum OpTag {
     Logs,
     /// 启动后台任务
     JobStart,
+    /// 读取 1Panel 的 OpenResty 配置(只读),结果用来出迁入方案
+    MigScan,
 }
 
 /// 确认服务器上的 otter-helper 就绪之后要做的事
@@ -95,6 +97,10 @@ enum Pending {
     DeleteDns(String),
     DeleteAcme(String),
     Adopt(web::Target),
+    /// 从 1Panel 迁入(方案已核对过)
+    Migrate(Box<web::migrate::MigPlan>),
+    /// 只有提示,确认键什么都不做
+    Dismiss,
 }
 
 struct WebConfirm {
@@ -142,6 +148,8 @@ pub(crate) struct WebUi {
     blurred: bool,
     busy: Option<&'static str>,
     tag: OpTag,
+    /// 正在读取的 1Panel OpenResty 容器名
+    mig_c: String,
     err: Option<String>,
     dlg: Option<Dlg>,
     ins: Vec<Entity<InputState>>,
@@ -433,6 +441,7 @@ impl Home {
                 OpTag::Logs => {
                     self.web_mut().log_text = out;
                 }
+                OpTag::MigScan => self.web_migrate_review(&out, cx),
                 OpTag::JobStart => {
                     self.web_mut().dlg = None;
                     self.web_mut().job.get_or_insert_with(|| JobView { title: label.into(), offset: 0, log: String::new(), last: Instant::now() - POLL_EVERY, started: Instant::now(), done: None, cert: None });
@@ -1076,6 +1085,50 @@ impl Home {
         }
     }
 
+    /// 点「迁入」:先只读地扫描 1Panel 的 OpenResty
+    fn web_migrate_start(&mut self, container: String, cx: &mut Context<Self>) {
+        match web::migrate::scan_script(&container) {
+            Ok(script) => {
+                crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:扫描 1Panel 的 OpenResty(只读) 容器={container}"));
+                self.web_mut().mig_c = container;
+                self.web_run("读取 1Panel 配置", script, OpTag::MigScan, cx);
+            }
+            Err(e) => self.web_notice(e, cx),
+        }
+    }
+
+    /// 扫描结果出来:能迁就列出要做的事让用户确认,不能迁就说清楚原因
+    fn web_migrate_review(&mut self, out: &str, cx: &mut Context<Self>) {
+        let container = std::mem::take(&mut self.web_mut().mig_c);
+        let sc = web::migrate::parse_scan(&container, out);
+        match web::migrate::plan(&sc) {
+            Err(why) => {
+                crate::logs::push(crate::logs::Level::Warn, "网站", format!("1Panel 迁入预检不通过:{}", why.join(";")));
+                let mut points: Vec<(IconName, Rgba, String)> = why.iter().take(12).map(|w| (IconName::TriangleAlert, c::warn(), w.clone())).collect();
+                points.push((IconName::Lock, c::online(), "什么都没改:1Panel 的容器、站点、证书原样在运行".to_string()));
+                self.web_ask(WebConfirm { title: "现在还不能迁入", name: container, detail: "迁入要把全部站点一次接过来,有下面这些情况时不会动手".into(), points, label: "知道了", danger: false, act: Pending::Dismiss }, cx);
+            }
+            Ok(p) => {
+                let mut points: Vec<(IconName, Rgba, String)> = p
+                    .sites
+                    .iter()
+                    .map(|s| {
+                        let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
+                        let extra = if s.notes.is_empty() { String::new() } else { format!("(注意:{})", s.notes.join(";")) };
+                        (IconName::Globe, c::secondary(), format!("{domains} · {}{}{extra}", s.spec.kind.label(), if s.cert.is_some() { " · 带证书" } else { "" }))
+                    })
+                    .collect();
+                points.push((IconName::Copy, c::muted(), "把上面的站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件一个字节不改".to_string()));
+                points.push((IconName::CirclePause, c::warn(), format!("停止 {} 并改成不自启,然后启动 Otter 的 OpenResty;切换有几秒钟的中断", p.container)));
+                for w in &p.warnings {
+                    points.push((IconName::Info, c::muted(), w.clone()));
+                }
+                points.push((IconName::Check, c::online(), "切换后任何一步失败,会自动停掉新的并恢复旧容器".to_string()));
+                self.web_ask(WebConfirm { title: "从 1Panel 迁入", name: container, detail: format!("{} 个站点", p.sites.len()), points, label: "迁入", danger: true, act: Pending::Migrate(Box::new(p)) }, cx);
+            }
+        }
+    }
+
     fn web_ask(&mut self, c: WebConfirm, cx: &mut Context<Self>) {
         self.web_mut().confirm = Some(c);
         cx.notify();
@@ -1094,6 +1147,14 @@ impl Home {
             },
             Pending::DeleteCert(n) => match web::cert_delete_script(&n) {
                 Ok(s) => self.web_run("删除证书", s, OpTag::Plain, cx),
+                Err(e) => self.web_notice(e, cx),
+            },
+            Pending::Dismiss => {}
+            Pending::Migrate(p) => match web::migrate::job_script(&p) {
+                Ok(body) => {
+                    crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:从 1Panel 迁入 容器={} 站点={}", p.container, p.sites.iter().map(|s| s.spec.name.as_str()).collect::<Vec<_>>().join(",")));
+                    self.web_with_helper(Then::Job { title: "从 1Panel 迁入", body, cert: None }, cx);
+                }
                 Err(e) => self.web_notice(e, cx),
             },
             Pending::Adopt(t) => match web::adopt_script(&t) {
@@ -1374,7 +1435,9 @@ impl Home {
                 missing.push("静态站点目录");
             }
             if st.panel.is_some() {
-                col = col.child(self.web_banner(IconName::Info, c::warn(), "这台服务器由面板管理:这里只能直接改站点的配置原文,证书和申请续期请用面板。想用 Otter 完整管理(表单编辑、证书、自动续期),可以卸载面板的 OpenResty 后用 Otter 重新安装。"));
+                let name = st.target.container.clone();
+                let busy = self.web_ui().busy.is_some();
+                col = col.child(self.web_banner(IconName::Info, c::warn(), "这台服务器由面板管理:这里只能直接改站点的配置原文,证书和申请续期请用面板。想用 Otter 完整管理(表单编辑、证书、自动续期),点右边「从 1Panel 迁入」:站点和证书会复制到 Otter 自己的 OpenResty,旧容器停掉(文件保留),失败自动回滚。").child(button("web-migrate", IconName::Download, "从 1Panel 迁入").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx)))));
             } else if !missing.is_empty() {
                 col = col.child(self.web_banner(IconName::Info, c::warn(), &format!("这个容器没有挂载{}:对应功能不可用(要用得先重建容器加挂载)。", missing.join("、"))));
             }
@@ -1435,6 +1498,10 @@ impl Home {
                 .children((x.ports_known && !x.occupies()).then(|| div().px(px(8.0)).py(px(2.0)).rounded(px(t::RADIUS_SM)).bg(c::field()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("不占 80/443")))
                 .child(div().flex_1().min_w_0());
             let mut note: Option<(IconName, Rgba, String)> = None;
+            if st.panel.as_deref() == Some("1panel") && x.image.to_lowercase().contains("openresty") {
+                let name = x.name.clone();
+                head_row = head_row.child(button("web-migrate-ext", IconName::Download, "从 1Panel 迁入").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx))));
+            }
             match &x.adopt {
                 Ok(t) => {
                     let t = t.clone();
