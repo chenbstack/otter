@@ -199,7 +199,6 @@ pub(crate) struct WebUi {
     log_err: bool,
     job: Option<JobView>,
     job_checked: bool,
-    auto_adopt_tried: bool,
     confirm: Option<WebConfirm>,
     demo_filled: bool,
 }
@@ -369,15 +368,6 @@ impl Home {
         if !w.job_checked && matches!(w.st, Some(Ok(_))) {
             w.job_checked = true;
             self.sys_ask_poll(0);
-        }
-        // 已有的 nginx/OpenResty 容器:直接接管(只写一个 target.env,容器不动),不用用户点确认;每次打开只试一次
-        let auto = if self.web_ui().auto_adopt_tried || self.demo { None } else { self.web_state().and_then(WebState::auto_adopt_target) };
-        if let Some(t) = auto {
-            self.web_mut().auto_adopt_tried = true;
-            match web::adopt_script(&t) {
-                Ok(s) => self.web_run("接入 OpenResty", s, OpTag::Plain, cx),
-                Err(e) => self.web_notice(e, cx),
-            }
         }
         cx.notify();
     }
@@ -1504,7 +1494,12 @@ impl Home {
             }
             match &x.adopt {
                 Ok(t) => {
-                    let t = t.clone();
+                    let mut t = t.clone();
+                    if st.panel.is_some() {
+                        // 面板环境:只管站点配置,证书和 HTTP 验证目录不碰
+                        t.certs = None;
+                        t.acme = None;
+                    }
                     let mut notes: Vec<String> = vec![format!("站点配置写进 {}", t.conf)];
                     notes.push(match &t.certs { Some((h, _)) => format!("证书目录 {h}"), None => "没有证书目录挂载:不能管证书、配不了 HTTPS".into() });
                     notes.push(match &t.acme { Some((h, _)) => format!("HTTP 验证目录 {h}"), None => "没有验证目录挂载:申请证书只能用 DNS 验证".into() });

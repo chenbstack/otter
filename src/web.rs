@@ -1881,19 +1881,6 @@ impl WebState {
     pub fn cert_users(&self, cert: &str) -> Vec<String> {
         self.sites.iter().filter_map(|s| s.spec.as_ref()).filter(|s| s.uses_cert(cert)).map(|s| s.name.clone()).collect()
     }
-    /// 服务器上已有 nginx/OpenResty 容器、还没管理时,自动接管用的目标(不需要用户确认)。
-    /// 面板(1Panel/宝塔)环境:只管站点配置,证书和 HTTP 验证目录不碰
-    pub fn auto_adopt_target(&self) -> Option<Target> {
-        if self.installed() || self.too_new() || self.docker != "ok" {
-            return None;
-        }
-        let mut t = self.ext.iter().find(|e| e.occupies())?.adopt.clone().ok()?;
-        if self.panel.is_some() {
-            t.certs = None;
-            t.acme = None;
-        }
-        Some(t)
-    }
     /// 安装前的阻碍;None 是可以装
     pub fn install_blocker(&self) -> Option<String> {
         if self.docker == "none" {
