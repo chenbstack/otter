@@ -1187,7 +1187,7 @@ impl Home {
                     if up {
                         items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
                     }
-                    items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).color(0xFF5C6C));
+                    items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).danger());
                     let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
                     wrap = wrap.child(div().absolute().top(px(28.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
                         "ct-more-menu",
@@ -1247,8 +1247,10 @@ impl Home {
                             .gap(px(8.0))
                             .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(fg))
                             .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(ct.name.clone()))
+                            // 面板管理的容器只放一把锁,原因放悬停提示里
                             .children(ct.panel.map(|p| {
-                                div().flex_shrink_0().h(px(18.0)).px(px(6.0)).flex().flex_row().items_center().gap(px(3.0)).rounded(px(t::RADIUS_XS)).bg(c::idle_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(icon(IconName::Lock, 10.0, c::muted())).child(format!("{p} 只读"))
+                                let why = format!("由 {p} 管理,只读:Otter 不修改它,避免和面板互相覆盖");
+                                div().id(("ct-ro", i)).flex_shrink_0().size(px(18.0)).flex().items_center().justify_center().rounded(px(t::RADIUS_XS)).bg(c::idle_soft()).child(icon(IconName::Lock, 10.0, c::muted())).tooltip(move |_, cx| cx.new(|_| crate::files::Tip(why.clone())).into())
                             })),
                     )
                     .child(div().w(px(110.0)).truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(ct.project.clone().unwrap_or_else(|| "—".into())))
@@ -1369,7 +1371,7 @@ impl Home {
                     format!("im:{target}"),
                     "im-more",
                     i,
-                    vec![crate::ui::MenuItem::new("删除镜像").icon(IconName::Trash).color(0xFF5C6C)],
+                    vec![crate::ui::MenuItem::new("删除镜像").icon(IconName::Trash).danger()],
                     busy,
                     move |_, this, cx| {
                         this.ask(DockAsk { title: "删除镜像", tile: IconName::Image, name: nm.clone(), detail: "Docker 镜像", body: "只删除本地副本,需要时可以重新拉取", label: "删除镜像", action: Action::RemoveImage(tg.clone()), list: Vec::new() }, cx);
@@ -1424,7 +1426,7 @@ impl Home {
                     format!("vl:{}", v.name),
                     "vl-more",
                     i,
-                    vec![crate::ui::MenuItem::new("删除存储卷").icon(IconName::Trash).color(0xFF5C6C)],
+                    vec![crate::ui::MenuItem::new("删除存储卷").icon(IconName::Trash).danger()],
                     busy,
                     move |_, this, cx| {
                         this.ask(DockAsk { title: "删除存储卷", tile: IconName::HardDrive, name: n.clone(), detail: "Docker 存储卷", body: "卷里的数据会永久丢失", label: "删除存储卷", action: Action::RemoveVolume(n.clone()), list: Vec::new() }, cx);

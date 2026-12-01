@@ -1643,7 +1643,7 @@ impl Home {
             return col.child(self.web_install_card(&st, cx)).into_any_element();
         }
         if st.target.adopted {
-            col = col.child(self.web_banner(IconName::Link, c::accent(), &format!("正在管理已有的 {}:站点配置直接改它的 {}。原来创建它的面板如果会重写这个目录,可能覆盖这里的改动。", st.target.container, st.target.conf)));
+            // 接管的 OpenResty 只出一条提示:标题说是谁的,灰字说限制和配置目录;细节(迁入怎么做、失败回滚)在迁入窗口里讲
             let mut missing = Vec::new();
             if st.target.certs.is_none() {
                 missing.push("证书目录");
@@ -1657,9 +1657,17 @@ impl Home {
             if st.panel.is_some() {
                 let name = st.target.container.clone();
                 let busy = self.web_ui().busy.is_some();
-                col = col.child(self.web_banner(IconName::Info, c::warn(), "这台服务器由面板管理:这里只能直接改站点的配置原文,证书和申请续期请用面板。想用 Otter 完整管理(表单编辑、证书、自动续期),点右边「从 1Panel 迁入」:站点和证书会复制到 Otter 自己的 OpenResty,旧容器停掉(文件保留),失败自动回滚。").child(button("web-migrate", IconName::Download, "从 1Panel 迁入").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx)))));
-            } else if !missing.is_empty() {
-                col = col.child(self.web_banner(IconName::Info, c::warn(), &format!("这个容器没有挂载{}:对应功能不可用(要用得先重建容器加挂载)。", missing.join("、"))));
+                let sub = format!("只能改站点配置原文,证书和续期在 1Panel 里操作。配置目录 {},1Panel 重写它时会覆盖这里的改动", st.target.conf);
+                col = col.child(
+                    self.web_callout(IconName::Link, c::accent(), "这台服务器的网站由 1Panel 管理", &sub)
+                        .child(super::syspages::tip(button("web-migrate", IconName::Download, "迁入 Otter 管理"), "复制站点和证书到 Otter 的 OpenResty,停掉 1Panel 的容器(文件保留),失败自动回滚").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx)))),
+                );
+            } else {
+                let mut sub = format!("站点配置直接改 {};原来的程序重写这个目录时会覆盖这里的改动", st.target.conf);
+                if !missing.is_empty() {
+                    sub.push_str(&format!("。没有挂载{},对应功能不可用", missing.join("、")));
+                }
+                col = col.child(self.web_callout(IconName::Link, c::accent(), &format!("正在管理已有的 {}", st.target.container), &sub));
             }
         }
         if st.too_new() {
@@ -1695,6 +1703,32 @@ impl Home {
             .bg(color.opacity(0.08))
             .child(icon(ic, 14.0, color))
             .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(text.to_string())))
+    }
+
+    /// 两行提示:标题一行 + 灰色说明一行,颜色只在图标上;右侧可以再 `.child(按钮)`
+    fn web_callout(&self, ic: IconName, color: Rgba, title: &str, sub: &str) -> Div {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(t::RADIUS_LG))
+            .border_1()
+            .border_color(c::dialog_border())
+            .child(icon(ic, 16.0, color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(SharedString::from(title.to_string())))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(sub.to_string()))),
+            )
     }
 
     // ---- 已有的 nginx/OpenResty(只读) ----

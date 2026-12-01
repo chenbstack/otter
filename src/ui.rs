@@ -877,11 +877,13 @@ pub struct MenuItem {
     pub sub: Option<SharedString>,
     pub icon: Option<IconName>,
     pub color: Option<u32>,
+    /// 破坏性操作:图标和文字整行红色
+    pub danger: bool,
 }
 
 impl MenuItem {
     pub fn new(label: impl Into<SharedString>) -> Self {
-        Self { label: label.into(), sub: None, icon: None, color: None }
+        Self { label: label.into(), sub: None, icon: None, color: None, danger: false }
     }
     pub fn sub(mut self, s: impl Into<SharedString>) -> Self {
         self.sub = Some(s.into());
@@ -889,6 +891,10 @@ impl MenuItem {
     }
     pub fn icon(mut self, i: IconName) -> Self {
         self.icon = Some(i);
+        self
+    }
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
         self
     }
     pub fn color(mut self, c: u32) -> Self {
@@ -990,7 +996,7 @@ fn dropdown_menu_impl(
                 // 当前项:底色 + 强调色文字,一眼能找到
                 .when(selected == Some(i), |d| d.bg(c::field_hover()))
                 .when_some(it.color, |d, col| d.child(div().size(px(8.0)).flex_shrink_0().rounded(px(2.0)).bg(rgb(col))))
-                .when_some(it.icon, |d, ic| d.child(icon(ic, if compact { 14.0 } else { 18.0 }, c::muted())))
+                .when_some(it.icon, |d, ic| d.child(icon(ic, if compact { 14.0 } else { 18.0 }, if it.danger { c::danger() } else { c::muted() })))
                 .child(
                     div()
                         .flex_1()
@@ -998,7 +1004,7 @@ fn dropdown_menu_impl(
                         .flex()
                         .flex_col()
                         .gap(px(1.0))
-                        .child(div().text_size(px(if compact { t::TYPE_CONTROL } else { t::TYPE_BODY })).text_color(if selected == Some(i) { c::accent() } else { c::text() }).when(selected == Some(i), |d| d.font_weight(FontWeight::MEDIUM)).child(it.label))
+                        .child(div().text_size(px(if compact { t::TYPE_CONTROL } else { t::TYPE_BODY })).text_color(if selected == Some(i) { c::accent() } else if it.danger { c::danger() } else { c::text() }).when(selected == Some(i), |d| d.font_weight(FontWeight::MEDIUM)).child(it.label))
                         .when_some(it.sub, |d, sub| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(sub))),
                 )
                 .when(selected == Some(i), |d| d.child(icon(IconName::Check, 13.0, c::accent())))
@@ -1230,6 +1236,11 @@ pub const MENU_W: f32 = 200.0;
 pub const DROPDOWN_W: f32 = 260.0;
 /// 工具栏「更多」这类紧凑操作菜单的宽度
 pub const DROPDOWN_COMPACT_W: f32 = 148.0;
+/// 悬停提示的最大宽度,超出自动折行
+pub const TIP_MAX_W: f32 = 280.0;
+/// 悬停提示离鼠标的竖直距离。GPUI 把提示贴在鼠标右下 1px,不知道按钮在哪;
+/// 往下让出这么多,鼠标在按钮中部时提示框落在按钮下面,不盖住按钮
+pub const TIP_OFFSET_Y: f32 = 22.0;
 /// 窗口最小大小
 pub const WINDOW_MIN_W: f32 = 1100.0;
 pub const WINDOW_MIN_H: f32 = 700.0;

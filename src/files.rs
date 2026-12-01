@@ -2898,17 +2898,23 @@ impl Render for DragGhost {
 pub(crate) struct Tip(pub(crate) String);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(t::RADIUS_SM))
-            .bg(c::raised_hi())
-            .border_1()
-            .border_color(c::border_strong())
-            .text_size(px(t::TYPE_CAPTION))
-            .font_family(MONO)
-            .text_color(c::secondary())
-            .child(self.0.clone())
+        // 不透明浮层底(和菜单、弹窗同一套),界面字体,长文字在最大宽度处折行;
+        // 外面套一层透明留白把气泡推到鼠标下方 TIP_OFFSET_Y 处,不盖住按钮
+        div().pt(px(crate::ui::TIP_OFFSET_Y)).child(
+            div()
+                .max_w(px(crate::ui::TIP_MAX_W))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::dialog())
+                .border_1()
+                .border_color(c::dialog_border())
+                .shadow_lg()
+                .text_size(px(t::TYPE_CAPTION))
+                .line_height(relative(1.5))
+                .text_color(c::text())
+                .child(self.0.clone()),
+        )
     }
 }
 

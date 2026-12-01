@@ -9,7 +9,7 @@ use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use super::dockerpages::{icon_btn, loading, small};
-use super::syspages::{chip, tip};
+use super::syspages::tip;
 use crate::ctfiles::{self, CtKind, Level, LogLine};
 use crate::files::Target;
 
@@ -200,33 +200,75 @@ impl Home {
         }
         let tab = self.dock.ct.tab;
         let w = (f32::from(window.viewport_size().width) * 0.62).clamp(520.0, 820.0);
-        let header = div()
-            .h(px(52.0))
-            .flex_shrink_0()
+        // 抽屉头一行:容器名(下面一行小字 状态 · 镜像)+ 下划线页签(线贴着头部底边)+ 关闭
+        let ct = self.dock.snap.containers.iter().find(|x| x.name == name);
+        let (state, state_color) = match ct.map(|x| x.state.as_str()) {
+            Some("running") => ("运行中", c::muted()),
+            Some("exited") | Some("created") => ("已停止", c::muted()),
+            Some("paused") => ("已暂停", c::warn()),
+            Some("restarting") => ("重启中", c::warn()),
+            Some("dead") => ("异常", c::danger()),
+            _ => ("", c::muted()),
+        };
+        let image = ct.map(|x| x.image.clone()).unwrap_or_default();
+        let title = div()
+            .flex_shrink(1.0)
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .px(px(16.0))
-            .border_b_1()
-            .border_color(c::border())
             .child(icon(IconName::Container, 16.0, c::secondary()))
-            .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(name.clone()))
-            .child(div().w(px(8.0)))
-            .child(chip(("ct-tab", 0), "日志", tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(t::TYPE_CAPTION))
+                            .when(!state.is_empty(), |d| d.child(div().flex_shrink_0().text_color(state_color).child(state)))
+                            .when(!state.is_empty() && !image.is_empty(), |d| d.child(div().text_color(c::ghost()).child("·")))
+                            .child(div().min_w_0().truncate().font_family(MONO).text_color(c::ghost()).child(image)),
+                    ),
+            );
+        let tabs = div()
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .gap(px(20.0))
+            .child(crate::ui::page_tab(("ct-tab", 0usize), "日志", None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.ct.tab = CtTab::Logs;
                 cx.notify();
             })))
-            .child(chip(("ct-tab", 1), "文件", tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
+            .child(crate::ui::page_tab(("ct-tab", 1usize), "文件", None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Files, window, cx);
                 }
             })))
-            .child(chip(("ct-tab", 2), "终端", tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
+            .child(crate::ui::page_tab(("ct-tab", 2usize), "终端", None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Term, window, cx);
                 }
-            })))
+            })));
+        let header = div()
+            .h(px(48.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(28.0))
+            .px(px(20.0))
+            .border_b_1()
+            .border_color(c::border())
+            .child(title)
+            .child(tabs)
             .child(div().flex_1())
             .child(tip(icon_btn(("ct-close", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.ct_close(cx))), "关闭"));
         let body = match tab {
@@ -269,19 +311,22 @@ impl Home {
             _ => String::new(),
         };
         let toolbar = div()
-            .h(px(46.0))
+            .h(px(48.0))
             .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .px(px(16.0))
+            .px(px(20.0))
             .children(ct.search.clone().map(|s| crate::ui::text_field(&s).bar().flex_1().icon(IconName::Search)))
             .child(small(count, c::ghost()))
-            .child(chip(("ct-follow", 0), "跟随最新", follow).on_click(cx.listener(|this, _, _, cx| {
-                this.dock.ct.paused = !this.dock.ct.paused;
-                cx.notify();
-            })))
+            .child(tip(
+                icon_btn(("ct-follow", 0), IconName::ChevronsDown, if follow { c::accent() } else { c::muted() }).when(follow, |d| d.bg(c::accent_soft())).on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.ct.paused = !this.dock.ct.paused;
+                    cx.notify();
+                })),
+                if follow { "正在跟随最新,点一下暂停" } else { "跟随最新" },
+            ))
             .child(tip(
                 icon_btn(("ct-log-refresh", 0), IconName::RefreshCw, c::muted()).on_click(cx.listener(|this, _, _, cx| {
                     this.dock.ct.log_asked = None;
@@ -307,35 +352,41 @@ impl Home {
                         .overflow_y_scroll()
                         .track_scroll(&ct.scroll)
                         // 用户自己滚动就停止跟随,否则每次重绘都会被拉回底部
-                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        // 滚回到最底下就自动恢复跟随(等这次滚动生效后再看位置)
+                        .on_scroll_wheel(cx.listener(|this, _, window, cx| {
                             this.dock.ct.paused = true;
+                            cx.defer_in(window, |this, _, cx| {
+                                let h = &this.dock.ct.scroll;
+                                let (off, max) = (-f32::from(h.offset().y), f32::from(h.max_offset().y));
+                                if off >= max - 2.0 {
+                                    this.dock.ct.paused = false;
+                                }
+                                cx.notify();
+                            });
                             cx.notify();
                         }))
-                        .px(px(16.0))
-                        .py(px(6.0))
+                        .px(px(20.0))
+                        .py(px(10.0))
                         .flex()
                         .flex_col()
+                        // 不显示时间列:很多程序自己的日志里已经带时间
                         .children(shown.into_iter().map(|l| {
                             let color = match l.level {
                                 Level::Error => c::danger(),
                                 Level::Warn => c::warn(),
                                 Level::Info => c::secondary(),
                             };
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(10.0))
-                                .py(px(1.0))
-                                .text_size(px(t::TYPE_CAPTION))
-                                .font_family(MONO)
-                                .child(div().w(px(100.0)).flex_shrink_0().text_color(c::ghost()).child(l.ts.clone()))
-                                .child(div().flex_1().min_w_0().text_color(color).child(l.msg.clone()))
+                            div().py(px(1.0)).text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(color).child(l.msg.clone())
                         }));
                     // 滚动条叠在列表上面,和列表一样大(放在列表里面会跟着内容一起滚走)
+                    // 日志区是一块下沉的「控制台」,和上面的工具栏分开
                     div()
                         .relative()
                         .flex_1()
                         .min_h_0()
+                        .bg(c::sunken().opacity(0.5))
+                        .border_t_1()
+                        .border_color(c::border())
                         .child(list)
                         .child(div().absolute().inset_0().child(Scrollbar::new(&ct.scroll).id("ct-log-bar").axis(ScrollbarAxis::Vertical).viewport_from_layout()))
                         .into_any_element()

@@ -262,7 +262,7 @@ impl Home {
                 format!("reg:{}", r.host),
                 "reg-more",
                 i,
-                vec![crate::ui::MenuItem::new("退出登录").icon(IconName::LogOut).color(0xFF5C6C)],
+                vec![crate::ui::MenuItem::new("退出登录").icon(IconName::LogOut).danger()],
                 busy,
                 move |_, this, cx| {
                     this.ask(

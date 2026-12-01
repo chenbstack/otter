@@ -576,7 +576,7 @@ impl Home {
                 })));
             } else {
                 let (pid, n1) = (p.pid, name.clone());
-                act = act.child(self.row_more(format!("ps:{pid}"), "ps-more", i, vec![crate::ui::MenuItem::new("结束进程").icon(IconName::Square).color(0xFF5C6C)], false, move |_, this, cx| {
+                act = act.child(self.row_more(format!("ps:{pid}"), "ps-more", i, vec![crate::ui::MenuItem::new("结束进程").icon(IconName::Square).danger()], false, move |_, this, cx| {
                     let j = job("结束进程", &pid.to_string(), format!("kill -TERM {pid}"), (Kind::Procs, sysops::PROCS_SCRIPT));
                     this.ask(DockAsk { title: "结束进程", tile: IconName::Cpu, name: format!("{n1} · PID {pid}"), detail: "进程", body: "向进程发送 SIGTERM,让它正常退出", label: "结束进程", action: Action::Sys(j), list: Vec::new() }, cx);
                 }, cx));
@@ -705,7 +705,7 @@ impl Home {
                     _ => {}
                 }
                 if live {
-                    items.push(crate::ui::MenuItem::new("停止服务").icon(IconName::Square).color(0xFF5C6C));
+                    items.push(crate::ui::MenuItem::new("停止服务").icon(IconName::Square).danger());
                     kinds.push("stop");
                 }
                 if !items.is_empty() {
@@ -836,7 +836,7 @@ impl Home {
                         let (sc, cm) = (j.schedule.clone(), j.cmd.clone());
                         act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open(Some(line), &sc, &cm, window, cx))));
                         let cm = j.cmd.clone();
-                        act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).color(0xFF5C6C)], false, move |_, this, cx| {
+                        act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger()], false, move |_, this, cx| {
                             let Some(Ok(info)) = &this.dock.sys.cron else { return };
                             this.dock.sys.cron_row = Some(line);
                             let text = sysops::crontab_replace(&info.user_text, Some(line), None);
@@ -861,7 +861,7 @@ impl Home {
                     } else {
                         (None, "删除证书续期", "证书续期".to_string(), "删除后已签发的证书不再自动续期,到期前要手动续期;网站里再申请证书时会重新装上")
                     };
-                    act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).color(0xFF5C6C)], false, move |_, this, cx| {
+                    act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger()], false, move |_, this, cx| {
                         let rm = match &script {
                             Some(sc) if sc.starts_with(crate::crontasks::BIN) || sc.starts_with(crate::srvdata::DB) => {
                                 if sc.contains(['\'', '\n']) || file.contains(['\'', '\n']) {
