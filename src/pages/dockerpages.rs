@@ -800,12 +800,43 @@ impl Home {
     }
 
     /// Docker 相关页面固定的副标题:引擎版本、架构、容器数
-    fn docker_info_line(&self) -> String {
+    /// 副标题:镜像页说镜像数量和有几个没被容器用
+    fn images_info_line(&self) -> String {
+        let s = &self.dock.snap;
+        let unused = s.images.iter().filter(|i| s.image_users(i) == 0).count();
+        let mut parts = self.docker_ver_arch();
+        parts.push(format!("{} 个镜像", s.images.len()));
+        if unused > 0 {
+            parts.push(format!("{unused} 个未使用"));
+        }
+        parts.join(" · ")
+    }
+
+    /// 副标题:存储卷页说卷的数量和有几个没被容器挂载
+    fn volumes_info_line(&self) -> String {
+        let s = &self.dock.snap;
+        let unused = s.volumes.iter().filter(|v| s.volume_users(v).is_empty()).count();
+        let mut parts = self.docker_ver_arch();
+        parts.push(format!("{} 个存储卷", s.volumes.len()));
+        if unused > 0 {
+            parts.push(format!("{unused} 个未挂载"));
+        }
+        parts.join(" · ")
+    }
+
+    /// 副标题开头:Docker 版本和架构(容器相关各页共用)
+    pub(super) fn docker_ver_arch(&self) -> Vec<String> {
         let s = &self.dock.snap;
         let mut parts = vec![if s.version.is_empty() { "版本未知".to_string() } else { s.version.clone() }];
         if !s.arch.is_empty() {
             parts.push(s.arch.clone());
         }
+        parts
+    }
+
+    fn docker_info_line(&self) -> String {
+        let s = &self.dock.snap;
+        let mut parts = self.docker_ver_arch();
         parts.push(format!("{} 个容器,{} 个运行中", s.containers.len(), s.running()));
         let sick = s.containers.iter().filter(|c| c.status.contains("(unhealthy)")).count();
         if sick > 0 {
@@ -822,9 +853,9 @@ impl Home {
             Page::Database => format!("{n} 上的数据库容器"),
             Page::Store => "一键安装常用应用;列表来自 GitHub 上的应用目录".to_string(),
             Page::Stacks => self.docker_info_line(),
-            Page::Images => self.docker_info_line(),
-            Page::Volumes => self.docker_info_line(),
-            Page::Registry => self.docker_info_line(),
+            Page::Images => self.images_info_line(),
+            Page::Volumes => self.volumes_info_line(),
+            Page::Registry => self.reg_info_line(),
             Page::Config => self.docker_info_line(),
             Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Toolbox => self.sys_subtitle().unwrap_or_default(),
         }
@@ -1033,7 +1064,11 @@ impl Home {
     pub(crate) fn list_header(&self, cx: &mut Context<Self>) -> Option<Div> {
         let snap = &self.dock.snap;
         match self.page {
-            Page::Containers if !snap.containers.is_empty() => Some(self.ct_header(cx)),
+            Page::Containers if !snap.containers.is_empty() => {
+                let q = self.dock.search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default();
+                let any = q.is_empty() || snap.containers.iter().any(|c| c.name.to_lowercase().contains(&q) || c.image.to_lowercase().contains(&q) || c.project.as_deref().is_some_and(|p| p.to_lowercase().contains(&q)));
+                any.then(|| self.ct_header(cx))
+            }
             Page::Images if !snap.images.is_empty() => Some(Self::img_header()),
             Page::Volumes if !snap.volumes.is_empty() => Some(Self::vol_header()),
             Page::Registry => self.reg_header(),

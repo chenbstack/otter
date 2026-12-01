@@ -35,6 +35,17 @@ impl Home {
         div().child(head("仓库").flex_1().min_w_0()).child(head("用户").w(px(220.0))).child(div().w(px(40.0)))
     }
 
+    /// 副标题:登录了几个仓库
+    pub(super) fn reg_info_line(&self) -> String {
+        let mut parts = self.docker_ver_arch();
+        match &self.dock.reg.list {
+            Some(Ok(l)) if !l.is_empty() => parts.push(format!("已登录 {} 个镜像仓库", l.len())),
+            Some(Ok(_)) => parts.push("还没有登录任何镜像仓库".to_string()),
+            _ => {}
+        }
+        parts.join(" · ")
+    }
+
     /// 吸顶用的表头:有已登录的仓库才有表格
     pub(super) fn reg_header(&self) -> Option<Div> {
         matches!(&self.dock.reg.list, Some(Ok(l)) if !l.is_empty()).then(Self::reg_header_div)
