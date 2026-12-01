@@ -4,7 +4,7 @@
 //! 要改服务器的操作都先弹确认框(`DockAsk` + `Action::Sys`),完成后重读该工具的状态。设计见 `docs/modules/toolbox.md`。
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 
 use super::super::*;
 use super::daemonpage::{labeled, switch};
@@ -84,8 +84,8 @@ fn srow(title: &'static str, desc: impl Into<SharedString>, ctl: impl IntoElemen
         .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(6.0)).child(ctl))
 }
 
-fn input_box(e: &Entity<InputState>) -> Div {
-    div().h(px(32.0)).flex_1().min_w_0().flex().flex_row().items_center().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_CONTROL)).child(div().flex_1().min_w_0().child(Input::new(e).appearance(false).with_size(px(12.0 / 0.875))))
+fn input_box(e: &Entity<InputState>) -> crate::ui::TextField {
+    crate::ui::text_field(e).bar().flex_1().min_w_0()
 }
 
 fn area_box(e: &Entity<TextareaState>, h: f32) -> Div {
@@ -320,7 +320,7 @@ impl Home {
         col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section("hosts 记录")).child(small(format!("{} 条", info.entries.len()), c::ghost())));
         let header = div().child(head("IP").w(px(150.0))).child(head("域名").flex_1().min_w_0()).child(head("备注").w(px(200.0))).child(div().w(px(130.0)));
         let rows: Vec<Stateful<Div>> = info.entries.iter().enumerate().map(|(i, e)| self.host_entry_row(i, e, cx)).collect();
-        col = col.child(table_flow(header, rows));
+        col = col.child(table_flow(header, rows, true));
         let form = div()
             .flex()
             .flex_row()
@@ -543,7 +543,7 @@ impl Home {
         } else {
             let header = div().child(head("类型").w(px(90.0))).child(head("备注").w(px(180.0))).child(head("指纹").flex_1().min_w_0()).child(div().w(px(70.0)));
             let rows: Vec<Stateful<Div>> = user.keys.iter().enumerate().map(|(i, k)| self.key_row(i, k, cx)).collect();
-            col = col.child(table_flow(header, rows));
+            col = col.child(table_flow(header, rows, true));
         }
         if !info.password {
             col = col.child(small("密码登录已关闭:删除当前登录用户的最后一把公钥会被拒绝", c::ghost()));
@@ -656,7 +656,7 @@ impl Home {
         );
         let header = div().child(head("用户名").w(px(130.0))).child(head("UID").w(px(60.0))).child(head("家目录").w(px(150.0))).child(head("状态").flex_1().min_w_0()).child(div().w(px(300.0)));
         let rows: Vec<Stateful<Div>> = info.users.iter().enumerate().map(|(i, u)| self.user_row(i, u, &info, &login, cx)).collect();
-        col = col.child(table_flow(header, rows));
+        col = col.child(table_flow(header, rows, true));
 
         // 改密码
         if let Some(target) = self.dock.sys.tool.more.pw_target.clone() {
@@ -819,7 +819,7 @@ impl Home {
                         })))
                     })
                     .collect();
-                col = col.child(table_flow(div().child(head("IP")), rows));
+                col = col.child(table_flow(div().child(head("IP")), rows, true));
             }
         }
 

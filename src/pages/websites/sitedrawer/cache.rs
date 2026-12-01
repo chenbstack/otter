@@ -178,7 +178,7 @@ impl Home {
                 set(p, k as u8);
             }
         }, cx);
-        div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(70.0)).child(ibox(num).h(px(28.0)))).child(units)
+        div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(70.0)).child(crate::ui::text_field(num))).child(units)
     }
 
     /// 「缓存」标签的内容:服务器缓存、浏览器缓存,两块分开控制

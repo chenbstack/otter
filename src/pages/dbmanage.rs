@@ -2,8 +2,8 @@
 //! 所有读取都在容器里执行(见 `dbinst`),结果按 tag 从执行层取;密码不经过 Otter。
 
 use super::super::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use super::dockerpages::{head, loading, row, small, state_color, table_flow};
 use crate::dbinst::{self, DbInstance, DbKind, DbRow, RedisInfo, UserRow};
 use crate::dbsecret;
@@ -1315,8 +1315,8 @@ impl Home {
                 .child(if ips_loading { div().py(px(8.0)).child(loading("正在读取现有授权 IP…")).into_any_element() } else { area.into_any_element() })
                 .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(hint))
         };
-        let input = |i: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))).into_any_element();
-        let col = |label: &'static str, inner: AnyElement| div().w_full().flex_none().child(super::composeedit::field_col_with(label, None, inner, false, false, None));
+        let input = |i: &Entity<InputState>| crate::ui::text_field(i).into_any_element();
+        let col = |label: &'static str, inner: AnyElement| div().w_full().flex_none().child(super::composeedit::field_col(label, None, inner));
         let eye = super::syspages::tip(
             super::dockerpages::icon_btn(("dbm-uf-eye", 0), if f.show_pw { IconName::EyeOff } else { IconName::Eye }, c::muted()).on_click(cx.listener(|this, _, window, cx| {
                 if let Some(f) = this.dock.dbm.uform.as_mut() {
@@ -1336,7 +1336,7 @@ impl Home {
             })),
             "重新生成",
         );
-        let pw_inner = div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(4.0)).child(input(&f.password)).child(eye).child(regen).into_any_element();
+        let pw_inner = crate::ui::text_field(&f.password).suffix(eye).suffix(regen).into_any_element();
 
         // 授权:每个库一行(库名 + 四档权限),自定义档展开勾选项;下面「添加数据库」选还没加的库
         let pg = !mysql;
@@ -1908,8 +1908,8 @@ impl Home {
         let f = self.dock.dbm.form.clone()?;
         let busy = self.dock.dbm.busy;
         let pg = self.dbm_inst().is_some_and(|i| i.kind == DbKind::Postgres);
-        let input = |i: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))).into_any_element();
-        let col = |label: &'static str, inner: AnyElement| div().w_full().flex_none().child(super::composeedit::field_col_with(label, None, inner, false, false, None));
+        let input = |i: &Entity<InputState>| crate::ui::text_field(i).into_any_element();
+        let col = |label: &'static str, inner: AnyElement| div().w_full().flex_none().child(super::composeedit::field_col(label, None, inner));
         let eye = super::syspages::tip(
             super::dockerpages::icon_btn(("dbm-form-eye", 0), if f.show_pw { IconName::EyeOff } else { IconName::Eye }, c::muted()).on_click(cx.listener(|this, _, window, cx| {
                 if let Some(f) = this.dock.dbm.form.as_mut() {
@@ -1929,7 +1929,7 @@ impl Home {
             })),
             "重新生成",
         );
-        let pw_inner = div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(4.0)).child(input(&f.password)).child(eye).child(regen).into_any_element();
+        let pw_inner = crate::ui::text_field(&f.password).suffix(eye).suffix(regen).into_any_element();
         let su = f.superuser;
         let su_card = div()
             .flex_shrink_0()
@@ -2199,7 +2199,7 @@ impl Home {
                 )
             })
             .collect();
-        table_flow(header, body).into_any_element()
+        table_flow(header, body, true).into_any_element()
     }
 
     fn dbm_user_table(&self, kind: DbKind, cx: &mut Context<Self>) -> AnyElement {
@@ -2250,7 +2250,7 @@ impl Home {
                     })
             })
             .collect();
-        table_flow(header, body).into_any_element()
+        table_flow(header, body, true).into_any_element()
     }
 
     fn dbm_redis(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -6,8 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use super::dockerpages::{DockAsk, head, icon_btn, icon_btn_busy, row, small, table_flow};
@@ -408,23 +407,7 @@ impl Home {
 
     pub(crate) fn sys_header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = Vec::new();
-        let search = |s: Entity<InputState>| {
-            div()
-                .w(px(220.0))
-                .h(px(30.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .pl(px(10.0))
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .text_size(px(t::TYPE_CONTROL))
-                .child(icon(IconName::Search, 13.0, c::ghost()))
-                .child(div().flex_1().min_w_0().ml(px(-4.0)).child(Input::new(&s).appearance(false).with_size(px(12.0 / 0.875))))
-                .into_any_element()
-        };
+        let search = |s: Entity<InputState>| crate::ui::text_field(&s).bar().w(px(220.0)).icon(IconName::Search).into_any_element();
         match self.page {
             Page::Processes => {
                 let mut row = div().flex().flex_row().items_center().gap(px(2.0));
@@ -565,7 +548,7 @@ impl Home {
             return empty_state(IconName::Search, "没有匹配的进程", "换个关键字试试").into_any_element();
         }
         let _ = total;
-        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows)).into_any_element()
+        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, false)).into_any_element()
     }
 
     // ---- 服务 ----
@@ -674,7 +657,7 @@ impl Home {
             r = if narrow { r.child(div().flex_1()) } else { r.child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(s.desc.clone())) };
             rows.push(r.child(act));
         }
-        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows)).into_any_element()
+        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, false)).into_any_element()
     }
 
     // ---- 存储 ----
@@ -733,7 +716,7 @@ impl Home {
                     })),
             );
         }
-        let mut col = div().flex_grow(1.0).flex_shrink_0().pb(px(14.0)).flex().flex_col().gap(px(12.0)).child(table_flow(header, rows));
+        let mut col = div().flex_grow(1.0).flex_shrink_0().pb(px(14.0)).flex().flex_col().gap(px(12.0)).child(table_flow(header, rows, true));
         if self.dock.sys.lens.is_some() {
             col = col.child(self.lens_panel(cx));
         }

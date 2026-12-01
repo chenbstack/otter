@@ -3,8 +3,7 @@
 //! 文件位置从容器标签里读(`docker inspect`),内容用 SSH 读写;保存只写文件,
 //! 「重新部署」另外一个按钮(`docker compose up -d`),确认后才会影响正在运行的服务。
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputState};
 
 use super::super::*;
 use super::dockerpages::DockAsk;
@@ -522,8 +521,8 @@ impl Home {
             .gap(px(12.0))
             .mx(px(16.0))
             .mt(px(14.0))
-            .child(field_col("堆栈名称", Some(190.0), div().truncate().child(stack.clone()).into_any_element(), false, true))
-            .child(field_col("文件路径", None, div().min_w_0().truncate().child(sub).into_any_element(), true, true));
+            .child(field_col("堆栈名称", Some(190.0), crate::ui::field_static(stack.clone(), false)))
+            .child(field_col("文件路径", None, crate::ui::field_static(sub, true)));
         let head = div()
             .h(px(52.0))
             .flex_shrink_0()
@@ -687,13 +686,8 @@ impl Home {
     }
 }
 
-/// 表单里「标签 + 一个框」的一列;`w` 为空时占满剩余宽度
-pub(super) fn field_col(label: impl Into<SharedString>, w: Option<f32>, inner: AnyElement, mono: bool, dim: bool) -> Div {
-    field_col_with(label, w, inner, mono, dim, None)
-}
-
-/// 同 `field_col`,框内右侧可以再放一个后缀(单位、小按钮等),不占框外的宽度
-pub(super) fn field_col_with(label: impl Into<SharedString>, w: Option<f32>, inner: AnyElement, mono: bool, dim: bool, suffix: Option<AnyElement>) -> Div {
+/// 上方小标签 + 下方控件(输入框用 `ui::text_field`,只读值用 `ui::field_static`);`w` 为 None 时撑满
+pub(super) fn field_col(label: impl Into<SharedString>, w: Option<f32>, inner: impl IntoElement) -> Div {
     div()
         .flex_shrink_0()
         .when(w.is_none(), |d| d.flex_1().min_w_0())
@@ -702,25 +696,7 @@ pub(super) fn field_col_with(label: impl Into<SharedString>, w: Option<f32>, inn
         .flex_col()
         .gap(px(6.0))
         .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(label.into()))
-        .child(
-            div()
-                .h(px(34.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                // 输入组件自带左右各约 8px 的内边距,这里只补足到 12px,不再叠加
-                .pl(px(4.0))
-                .pr(px(6.0))
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .text_size(px(t::TYPE_CONTROL))
-                .when(mono, |d| d.font_family(MONO))
-                .when(dim, |d| d.text_color(c::muted()).opacity(0.8))
-                .child(inner)
-                .children(suffix.map(|x| div().flex_shrink_0().child(x))),
-        )
+        .child(inner)
 }
 
 /// 文件看起来由其他程序管理,或堆栈由多个文件组成时的提示
@@ -950,7 +926,7 @@ impl Home {
             .child(icon(IconName::Layers, 16.0, c::secondary()))
             .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child("创建堆栈"))
             .child(super::syspages::tip(super::dockerpages::icon_btn(("create-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.create_close(cx))), "关闭"));
-        let input = |i: Option<Entity<InputState>>| i.map(|i| div().flex_1().min_w_0().child(Input::new(&i).appearance(false).with_size(px(12.0 / 0.875))).into_any_element()).unwrap_or_else(|| div().into_any_element());
+        let input = |i: Option<Entity<InputState>>, mono: bool| i.map(|i| crate::ui::text_field(&i).mono(mono).into_any_element()).unwrap_or_else(|| div().into_any_element());
         let tab = c.tab;
         let tabs = div()
             .flex_shrink_0()
@@ -975,8 +951,8 @@ impl Home {
             .flex()
             .flex_row()
             .gap(px(12.0))
-            .child(field_col("堆栈名称", Some(190.0), input(c.name.clone()), false, false))
-            .child(field_col("存储地址", None, input(c.path.clone()), true, false));
+            .child(field_col("堆栈名称", Some(190.0), input(c.name.clone(), false)))
+            .child(field_col("存储地址", None, input(c.path.clone(), true)));
         let body = div().flex_1().min_h_0().flex().flex_col().gap(px(14.0)).p(px(16.0)).child(row).child(editor);
         let hint = if name.is_empty() { String::new() } else { format!("将创建 {}/docker-compose.yml 并启动", dir.trim_end_matches('/')) };
         let create = div()

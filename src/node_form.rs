@@ -5,8 +5,7 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -572,18 +571,6 @@ impl Home {
 // 布局:分组圆角容器(iOS 设置式),每行「左标签 + 右输入」,输入框不再各自带边框;
 // 焦点用整行淡紫底表示,错误用整行淡红底 + 红标签。
 
-/// 一行里的输入:无边框,撑满剩余宽度
-pub(crate) fn input_cell(state: &Entity<InputState>, mono: bool) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .text_color(c::text())
-        .text_size(px(t::TYPE_BODY))
-        .when(mono, |d| d.font_family(MONO))
-        // 组件按 size*0.875 算字号:换算成 13px 正文
-        .child(Input::new(state).appearance(false).with_size(px(13.0 / 0.875)))
-}
-
 /// 小节:粗体标题 + 一组字段(节与节之间由调用方画分隔线)
 pub(crate) fn section(title: &'static str, rows: Vec<Div>) -> Div {
     div()
@@ -629,11 +616,10 @@ pub(crate) fn ctl_btn(id: &'static str, ic: Option<IconName>, text: &'static str
 }
 
 impl Home {
-    pub fn node_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub fn node_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let f = self.form.as_ref()?;
         let name_err = f.tried && NodeForm::val(&f.name, cx).is_empty();
         let host_err = f.tried && NodeForm::val(&f.host, cx).is_empty();
-        let focus = |s: &Entity<InputState>, cx: &Context<Self>| s.focus_handle(cx).is_focused(window);
 
         // 分组:下拉选择
         let this = cx.entity();
@@ -653,8 +639,8 @@ impl Home {
         let conn = section(
             "连接",
             vec![
-                field(IconName::Globe, focus(&f.host, cx), host_err, input_cell(&f.host, true)),
-                field(IconName::Server, focus(&f.name, cx), name_err, input_cell(&f.name, false)),
+                div().child(crate::ui::text_field(&f.host).icon(IconName::Globe).error(host_err).mono(true)),
+                div().child(crate::ui::text_field(&f.name).icon(IconName::Server).error(name_err)),
             ],
         );
 
@@ -672,14 +658,9 @@ impl Home {
             .child(icon(if f.show_pwd { IconName::EyeOff } else { IconName::Eye }, 15.0, c::muted()))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_pwd(window, cx)));
         let mut cred_rows: Vec<Div> = vec![
-            field(IconName::Hash, focus(&f.port, cx), false, div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(8.0)).child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("SSH 端口")).child(input_cell(&f.port, true))),
-            field(IconName::User, focus(&f.user, cx), false, input_cell(&f.user, true)),
-            field(
-                IconName::LockKeyhole,
-                focus(&f.password, cx),
-                false,
-                div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(4.0)).child(input_cell(&f.password, false)).child(eye),
-            ),
+            div().child(crate::ui::text_field(&f.port).icon(IconName::Hash).mono(true).prefix(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("SSH 端口"))),
+            div().child(crate::ui::text_field(&f.user).icon(IconName::User).mono(true)),
+            div().child(crate::ui::text_field(&f.password).icon(IconName::LockKeyhole).suffix(eye)),
         ];
         if f.use_key && !f.key_path_mode {
             // 只从钥匙串里选;钥匙串为空时给一个提示项,选它什么也不做
@@ -719,27 +700,21 @@ impl Home {
             );
             cred_rows.push(sel_el);
         } else if f.use_key {
-            cred_rows.push(field(
-                IconName::KeyRound,
-                focus(&f.key_path, cx),
-                false,
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(input_cell(&f.key_path, true))
-                    .child(ctl_btn("browse-key", Some(IconName::FolderOpen), "浏览", 28.0).on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))))
-                    .child(x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(f) = &mut this.form {
-                            f.use_key = false;
-                            cx.notify();
-                        }
-                    }))),
-            ));
-            cred_rows.push(field(IconName::Lock, focus(&f.passphrase, cx), false, input_cell(&f.passphrase, false)));
+            cred_rows.push(
+                div().child(
+                    crate::ui::text_field(&f.key_path)
+                        .icon(IconName::KeyRound)
+                        .mono(true)
+                        .suffix(ctl_btn("browse-key", Some(IconName::FolderOpen), "浏览", 28.0).on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))))
+                        .suffix(x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(f) = &mut this.form {
+                                f.use_key = false;
+                                cx.notify();
+                            }
+                        }))),
+                ),
+            );
+            cred_rows.push(div().child(crate::ui::text_field(&f.passphrase).icon(IconName::Lock)));
         }
         if f.use_agent {
             cred_rows.push(field(
@@ -846,8 +821,8 @@ impl Home {
             "通用",
             vec![
                 group_select,
-                field(IconName::Tag, focus(&f.tags, cx), false, input_cell(&f.tags, false)),
-                field(IconName::FileText, focus(&f.note, cx), false, input_cell(&f.note, false)),
+                div().child(crate::ui::text_field(&f.tags).icon(IconName::Tag)),
+                div().child(crate::ui::text_field(&f.note).icon(IconName::FileText)),
             ],
         );
 

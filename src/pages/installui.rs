@@ -1,13 +1,12 @@
 //! 统一的应用安装抽屉:数据库、OpenResty 和商店里的其他应用共用。表单由目录里的参数定义生成(`crate::appstore`)。
 //! 提交后在抽屉里显示安装进度(服务器上的后台任务,关掉 Otter 也不会中断),装完展示一次性信息(密码等)。
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputState};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use super::super::*;
-use super::composeedit::{field_col, field_col_with};
+use super::composeedit::field_col;
 use crate::appstore::{self, App as AppDef, PType, Param, Plan, Record, Values};
 use crate::web;
 
@@ -1100,11 +1099,12 @@ impl Home {
 
     fn api_form_body(&self, app: &AppDef, cx: &mut Context<Self>) -> Stateful<Div> {
         let u = &self.dock.api;
-        let input = |i: Option<Entity<InputState>>| i.map(|i| div().flex_1().min_w_0().child(Input::new(&i).appearance(false).with_size(px(12.0 / 0.875))).into_any_element()).unwrap_or_else(|| div().into_any_element());
+        let input = |i: Option<Entity<InputState>>| i.map(|i| crate::ui::text_field(&i).mono(true).into_any_element()).unwrap_or_else(|| div().into_any_element());
+        let input_unit = |i: Option<Entity<InputState>>, unit: AnyElement| i.map(|i| crate::ui::text_field(&i).mono(true).suffix(unit).into_any_element()).unwrap_or_else(|| div().into_any_element());
         let label = |s: &'static str| div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(s);
         let row2 = |a: Div, b: Div| div().flex_shrink_0().flex().flex_row().gap(px(12.0)).child(a).child(b);
         let full = |d: Div| div().flex_shrink_0().flex().flex_row().child(d);
-        let half = |l: &str, inner: AnyElement, mono: bool| field_col(SharedString::from(l.to_string()), None, inner, mono, false);
+        let half = |l: &str, inner: AnyElement, _mono: bool| field_col(SharedString::from(l.to_string()), None, inner);
 
         // 版本
         let none_ver = matches!(app.versions, appstore::Versions::None { .. });
@@ -1274,10 +1274,10 @@ impl Home {
         }
         body = body.child(row2(half("堆栈名称", input(u.project.clone()), true), half("容器名称", input(u.container.clone()), true)));
         if app.limits {
-            body = body.child(row2(field_col_with("CPU 限制", None, input(u.cpus.clone()), true, false, Some(core_unit)), field_col_with("内存限制", None, input(u.memory.clone()), true, false, Some(mem_unit))));
+            body = body.child(row2(field_col("CPU 限制", None, input_unit(u.cpus.clone(), core_unit)), field_col("内存限制", None, input_unit(u.memory.clone(), mem_unit))));
         }
         let dir = appstore::stack_dir(app, &u.project.as_ref().map(|p| p.read(cx).value().trim().to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| format!("otter-{}", app.id)));
-        body = body.child(full(field_col("存储地址", None, div().flex_1().min_w_0().px(px(8.0)).truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(dir)).into_any_element(), true, true)));
+        body = body.child(full(field_col("存储地址", None, crate::ui::field_static(dir, true))));
 
         // compose 预览
         let shown = u.show_compose;
@@ -1353,24 +1353,17 @@ impl Home {
                         "重新生成",
                     )
                 });
-                let inner = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(u.inputs.get(&p.id).map(|i| div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))).into_any_element()).unwrap_or_else(|| div().into_any_element()))
-                    .child(eye)
-                    .children(regen)
-                    .into_any_element();
+                let inner = match u.inputs.get(&p.id) {
+                    Some(i) => crate::ui::text_field(i).mono(true).suffix(eye).suffix(div().flex().flex_row().children(regen)).into_any_element(),
+                    None => div().into_any_element(),
+                };
                 let l = SharedString::from(p.label.clone());
                 div()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(div().flex().flex_row().child(field_col(l, None, inner, true, false)))
+                    .child(div().flex().flex_row().child(field_col(l, None, inner)))
                     .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if p.secret { "密码已打码,只写进同目录的 .env" } else { "" }))
                     .into_any_element()
             }

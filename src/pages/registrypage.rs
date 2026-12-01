@@ -279,6 +279,6 @@ impl Home {
                     .child(act),
             );
         }
-        col.child(table_flow(header, rows)).into_any_element()
+        col.child(table_flow(header, rows, false)).into_any_element()
     }
 }

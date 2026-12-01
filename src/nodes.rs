@@ -1,7 +1,6 @@
 //! 节点页:分组文件夹卡片 + 节点卡片,带搜索和新建节点入口。点节点卡片打开该节点的标签。
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 
 use super::*;
 use crate::node_form::NodeForm;
@@ -123,23 +122,7 @@ impl Home {
         let searching = !query.is_empty();
 
         // 通栏搜索条 + 主按钮
-        let search = self.node_search.clone().map(|s| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h(px(NODE_BAR_H))
-                .flex()
-                .flex_row()
-                .items_center()
-                .pl(px(10.0))
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .text_size(px(t::TYPE_CONTROL))
-                .child(icon(IconName::Search, 13.0, c::ghost()))
-                .child(div().flex_1().min_w_0().ml(px(-4.0)).child(Input::new(&s).appearance(false).with_size(px(12.0 / 0.875))))
-        });
+        let search = self.node_search.clone().map(|s| crate::ui::text_field(&s).bar().flex_1().min_w_0().icon(IconName::Search));
         let split_h = NODE_BAR_H;
         let add_main = div()
             .id("add-node")

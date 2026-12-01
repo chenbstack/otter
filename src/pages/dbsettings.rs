@@ -6,8 +6,7 @@ use crate::dbinst::{DbInstance, DbKind};
 use crate::dbparams as dp;
 use crate::docker::Action;
 use std::time::Instant;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Editor, EditorState, InputState};
 
 /// 配置修改抽屉的状态
 pub(crate) struct ConfDlg {
@@ -214,19 +213,7 @@ impl Home {
                 .child(head)
                 .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(p.desc))
                 .child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(format!("{}  ·  默认 {}", p.name, p.default)))
-                .child(
-                    div()
-                        .h(px(30.0))
-                        .px(px(10.0))
-                        .flex()
-                        .items_center()
-                        .rounded(px(t::RADIUS_MD))
-                        .bg(c::field())
-                        .border_1()
-                        .border_color(if bad { c::danger() } else if changed { c::accent() } else { c::field_border() })
-                        .text_size(px(t::TYPE_CONTROL))
-                        .child(div().flex_1().min_w_0().child(Input::new(pin).appearance(false).with_size(px(12.0 / 0.875)))),
-                );
+                .child(crate::ui::text_field(pin).bar().mono(true).error(bad).changed(changed));
             items.push(row);
         }
         // 两列各占一半,窄了整列换行

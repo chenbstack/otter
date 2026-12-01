@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, InputState, Textarea, TextareaState};
 use serde_json::Value;
 
 use super::super::*;
@@ -436,17 +436,7 @@ pub(super) fn field(label: &'static str, hint: &'static str, input: &Entity<Inpu
     labeled(
         label,
         hint,
-        div()
-            .h(px(32.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .rounded(px(t::RADIUS_MD))
-            .bg(c::field())
-            .border_1()
-            .border_color(c::field_border())
-            .text_size(px(t::TYPE_CONTROL))
-            .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false).with_size(px(12.0 / 0.875)))),
+        crate::ui::text_field(input),
     )
 }
 

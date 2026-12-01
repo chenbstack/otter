@@ -450,7 +450,7 @@ pub fn drawer(
 
 /// 独立的描边输入框:左侧图标 + 内容(只靠占位符说明字段,不写标签);聚焦描边变强调色,出错变红。
 pub fn field(ic: IconName, focused: bool, error: bool, content: impl IntoElement) -> Div {
-    field_h(42.0, ic, focused, error, content)
+    field_h(FIELD_H, ic, focused, error, content)
 }
 
 /// 同 `field`,高度可调(设置页等行内控件用 `control.h.md` = 30)
@@ -490,6 +490,8 @@ pub fn field_h_opt(h: f32, ic: Option<IconName>, focused: bool, error: bool, con
 pub const FIELD_H: f32 = 36.0;
 /// 选项卡片的最小高度(`control.h.option`)
 pub const OPTION_H: f32 = 56.0;
+/// 页签行里的搜索框高度(`control.h.search`):外观同弹窗输入框,高度收到页签行放得下
+pub const SEARCH_H: f32 = 32.0;
 
 /// 弹窗头部:标题 + 副标题,右上角关闭按钮,下面一条分隔线
 pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
@@ -611,19 +613,120 @@ pub fn form_pair(a: impl IntoElement, b: impl IntoElement) -> Div {
     div().flex().flex_row().gap(px(12.0)).child(div().flex_1().min_w_0().child(a)).child(div().flex_1().min_w_0().child(b))
 }
 
-/// 输入框:`field` 外观,42 高;聚焦描边变强调色,出错变红
-pub fn form_input(state: &Entity<gpui_kit::component::input::InputState>, focused: bool, error: bool, mono: bool) -> Div {
-    use gpui_kit::component::Sizable as _;
-    use gpui_kit::component::input::Input;
-    field_h_opt(
-        FIELD_H,
-        None,
-        focused,
-        error,
-        div().flex_1().min_w_0().text_color(c::text()).text_size(px(t::TYPE_BODY)).when(mono, |d| d.font_family(MONO)).child(Input::new(state).appearance(false).with_size(px(t::TYPE_BODY / 0.875))),
-    )
-    // Input 自己左右各带约 8px 内边距:外框少留一些,文字和下拉框里的文字对齐在 14px
-    .pl(px(6.0))
+/// 只读值:和 `text_field` 同尺寸同底色,文字次要色(放在表单里展示不能改的值,如自动生成的路径)
+pub fn field_static(text: impl Into<SharedString>, mono: bool) -> Div {
+    field_h_opt(FIELD_H, None, false, false, div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_BODY)).text_color(c::muted()).when(mono, |d| d.font_family(MONO)).child(text.into()))
+}
+
+// ---- 统一输入框 -------------------------------------------------------------------
+// 全项目唯一的单行输入框外观(弹窗输入框):`overlay.field` 底、1px 描边、`radius.md`、文字 13、
+// 文字左边距 14;聚焦描边强调色,出错描边红色。两档高度:表单 `FIELD_H` 36,工具栏 `.bar()` `SEARCH_H` 32。
+// 见 docs/design/guidelines.md#输入框。
+
+/// 单行输入框,见上。宽度等外框样式直接在它上面写(`.w(..)`、`.flex_1()`)
+pub fn text_field(state: &Entity<gpui_kit::component::input::InputState>) -> TextField {
+    TextField { state: state.clone(), base: div(), h: FIELD_H, icon: None, mono: false, error: false, changed: false, prefix: vec![], suffix: vec![] }
+}
+
+#[derive(IntoElement)]
+pub struct TextField {
+    state: Entity<gpui_kit::component::input::InputState>,
+    base: Div,
+    h: f32,
+    icon: Option<IconName>,
+    mono: bool,
+    error: bool,
+    changed: bool,
+    prefix: Vec<AnyElement>,
+    suffix: Vec<AnyElement>,
+}
+
+impl TextField {
+    /// 工具栏档(页签行、工具栏、表格上方的搜索和筛选):32 高
+    pub fn bar(mut self) -> Self {
+        self.h = SEARCH_H;
+        self
+    }
+    /// 左侧图标(搜索框用 `Search`)
+    pub fn icon(mut self, ic: IconName) -> Self {
+        self.icon = Some(ic);
+        self
+    }
+    /// 等宽字体(路径、端口、地址、命令)
+    pub fn mono(mut self, on: bool) -> Self {
+        self.mono = on;
+        self
+    }
+    pub fn error(mut self, on: bool) -> Self {
+        self.error = on;
+        self
+    }
+    /// 值和保存的不一样:没聚焦时也用强调色描边(设置项改动未应用)
+    pub fn changed(mut self, on: bool) -> Self {
+        self.changed = on;
+        self
+    }
+    /// 输入区左边的固定内容(如协议前缀)
+    pub fn prefix(mut self, el: impl IntoElement) -> Self {
+        self.prefix.push(el.into_any_element());
+        self
+    }
+    /// 输入区右边的固定内容(单位、清除按钮、显示密码等)
+    pub fn suffix(mut self, el: impl IntoElement) -> Self {
+        self.suffix.push(el.into_any_element());
+        self
+    }
+}
+
+impl Styled for TextField {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl RenderOnce for TextField {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::component::Sizable as _;
+        use gpui_kit::component::input::Input;
+        let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
+        let lead = self.icon.is_some() || !self.prefix.is_empty();
+        // Input 自己左右各带约 8px 内边距:没有前导内容时外框左边只留 6,文字落在 14;有图标时把 Input 往左拉 8
+        let input = div()
+            .flex_1()
+            .min_w_0()
+            .when(lead, |d| d.ml(px(-8.0)))
+            .text_color(c::text())
+            .text_size(px(t::TYPE_BODY))
+            .when(self.mono, |d| d.font_family(MONO))
+            .child(Input::new(&self.state).appearance(false).with_size(px(t::TYPE_BODY / 0.875)));
+        let pl = if lead { 14.0 } else { 6.0 };
+        let pr = if self.suffix.is_empty() { 6.0 } else { 8.0 };
+        self.base
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(self.h))
+            .pl(px(pl))
+            .pr(px(pr))
+            .rounded(px(t::RADIUS_MD))
+            .bg(c::field())
+            .border_1()
+            .border_color(if self.error {
+                c::danger().opacity(0.7)
+            } else if focused || self.changed {
+                c::accent().opacity(0.65)
+            } else {
+                c::field_border()
+            })
+            .text_size(px(t::TYPE_BODY))
+            .text_color(c::text())
+            .children(self.icon.map(|ic| icon(ic, 16.0, if focused { c::accent() } else { c::ghost() })))
+            .children(self.prefix)
+            .child(input)
+            .children(self.suffix)
+    }
 }
 
 /// 选项卡片:图标 + 名称 + 一句说明;选中是强调色描边 + 淡紫底。2–3 个有含义差别的互斥选项用它
@@ -1147,7 +1250,7 @@ pub const NODE_CARD_H: f32 = 56.0;
 pub const NODE_ICON: f32 = 32.0;
 /// 新建分组时可选的颜色(`group.*` token),第一个是蓝、第二个是玫红、第三个是石板灰,和 mock 分组一致
 pub const GROUP_COLORS: [u32; 8] = [0x5DBBFF, 0xFF5C93, 0x7D8EA6, 0x46D9A0, 0xFFB24A, 0xB07CE0, 0xFF8A5B, 0x8B80FF];
-pub const NODE_BAR_H: f32 = 30.0;
+pub const NODE_BAR_H: f32 = SEARCH_H;
 /// 终端字号、终端画布内边距
 pub const TERM_FONT: f32 = 13.0;
 pub const TERM_PAD: f32 = 8.0;
@@ -1159,10 +1262,48 @@ pub const CONTENT_PAD: f32 = 20.0;
 pub const STACK_HEADER_H: f32 = 50.0;
 pub const STACK_BODY_PAD: f32 = 14.0;
 /// 堆栈页虚拟列表第 0 项(页头 + 页签)的高度
-pub const STACK_HEAD_H: f32 = 124.0;
-/// 容器页页头(图标 + 标题,不含页签)的高度 = 上边距 18 + 图标 36 + 下边距 14;页签行 = 30 + 下边距 10。页头滚出这么多后页签吸顶
+pub const STACK_HEAD_H: f32 = 118.0;
+/// 容器页页头(图标 + 标题,不含页签)的高度 = 上边距 18 + 图标 36 + 下边距 14;页签行见 `DOCK_TABS_H`(34 + 和表格的间距 `TABS_GAP`)。页头滚出这么多后页签吸顶
 pub const DOCK_HEAD_H: f32 = 68.0;
-pub const DOCK_TABS_H: f32 = 40.0;
+/// 下面紧跟页签行时,页头的下边距收到 6(`space.1.5`)
+pub const DOCK_HEAD_PB_TABS: f32 = 6.0;
+pub const DOCK_TABS_H: f32 = 42.0;
+/// 无边框表格和页签线向两侧多伸出的距离。2026-11-30 用户要求不外伸:线条和内容区同宽,表格行不留左右内边距,文字和标题、页签对齐
+pub const LIST_BLEED: f32 = 0.0;
+
+/// 页签行和下面内容(表格表头等)之间的距离(`space.2`)
+pub const TABS_GAP: f32 = 8.0;
+
+/// 页签行(页头下面的二级导航):页签之间 20,不画底线,只有选中的页签有下划线;右侧可以接搜索框、按钮。总高 `DOCK_TABS_H`
+pub fn page_tabs_row(tabs: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+    div()
+        .h(px(DOCK_TABS_H - TABS_GAP))
+        .mb(px(TABS_GAP))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(div().h_full().flex_shrink_0().flex().flex_row().gap(px(20.0)).children(tabs))
+}
+
+/// 一个页签:文字 + 可选计数;选中是亮字半粗 + 底下 2px 强调色下划线;没选中的平时不画线,悬停时出灰色下划线(`border.strong`)
+pub fn page_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, count: Option<usize>, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(2.0))
+        .cursor_pointer()
+        .text_size(px(t::TYPE_BODY))
+        .border_b_2()
+        .when(active, |d| d.border_color(c::accent()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+        .when(!active, |d| d.border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.text_color(c::secondary()).border_color(c::border_strong())))
+        .child(label.into())
+        .when_some(count, |d, n| d.child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).font_weight(FontWeight::NORMAL).text_color(if active { c::accent() } else { c::ghost() }).child(n.to_string())))
+}
 pub const STACK_GAP: f32 = 10.0;
 pub const SVC_GAP: f32 = 12.0;
 pub const SVC_H_CHART: f32 = 180.0;

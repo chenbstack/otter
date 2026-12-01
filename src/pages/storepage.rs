@@ -1,8 +1,7 @@
 //! 应用商店页:应用目录的卡片列表、搜索和分类;已安装实例的升级、卸载。
 //! 安装走统一的抽屉(`installui.rs`),升级和卸载的任务也在那个抽屉里显示进度。
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use super::composeedit::field_col;
@@ -345,9 +344,7 @@ impl Home {
         let cur = u.cat.min(chips.len() - 1);
         let sel = chips[cur].0.clone();
         // 第一行:搜索 + 目录状态;第二行:分类
-        let search = u.q.clone().map(|q| {
-            div().flex_1().min_w_0().h(px(34.0)).flex().items_center().px(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).bg(c::field()).child(icon(IconName::Search, 14.0, c::ghost())).child(div().flex_1().min_w_0().ml(px(6.0)).child(Input::new(&q).appearance(false).with_size(px(12.0 / 0.875))))
-        });
+        let search = u.q.as_ref().map(|q| crate::ui::text_field(q).bar().flex_1().min_w_0().icon(IconName::Search));
         let row1 = div().flex_shrink_0().flex().flex_row().items_center().gap(px(12.0)).children(search);
         let row2 = div().flex_shrink_0().flex().flex_row().items_center().gap(px(4.0)).children(chips.iter().enumerate().map(|(i, (_, n))| {
             super::syspages::chip(("st-cat", i), n.clone(), i == cur).on_click(cx.listener(move |this, _, _, cx| {
@@ -742,7 +739,7 @@ impl Home {
                             .flex_col()
                             .gap(px(10.0))
                             .child(div().flex().flex_col().gap(px(6.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("目标版本")).child(div().h(px(34.0)).child(ver_select)))
-                            .children(u.custom.then(|| field_col("自定义版本号", None, div().flex_1().min_w_0().child(Input::new(&u.ver).appearance(false).with_size(px(12.0 / 0.875))).into_any_element(), true, false)))
+                            .children(u.custom.then(|| field_col("自定义版本号", None, crate::ui::text_field(&u.ver).mono(true))))
                             .child(if empty {
                                 div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if target == rec.version { "和当前版本相同,配置没有变化" } else { "配置没有变化" }).into_any_element()
                             } else {
@@ -803,7 +800,7 @@ impl Home {
                             cx.notify();
                         })),
                 )
-                .children(delete.then(|| field_col(format!("输入 {name} 确认"), None, div().flex_1().min_w_0().child(Input::new(&u.confirm).appearance(false).with_size(px(12.0 / 0.875))).into_any_element(), true, false)))
+                .children(delete.then(|| field_col(format!("输入 {name} 确认"), None, crate::ui::text_field(&u.confirm).mono(true))))
                 .children(u.err.clone().map(|e| div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(SharedString::from(e))))
                 .child(
                     div()

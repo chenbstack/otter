@@ -2732,20 +2732,12 @@ impl Home {
                 .w(px(full))
                 .overflow_hidden()
                 .flex_shrink_0()
-                .h(px(30.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .pl(px(9.0))
-                .pr(px(3.0))
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::sunken())
-                .border_1()
-                .border_color(c::border())
-                .text_size(px(t::TYPE_CONTROL))
-                .child(icon(IconName::Search, 13.0, c::ghost()))
-                .child(div().flex_1().min_w_0().child(Input::new(&state).appearance(false).with_size(px(12.0 / 0.875))))
                 .child(
+                    crate::ui::text_field(&state)
+                        .bar()
+                        .w_full()
+                        .icon(IconName::Search)
+                        .suffix(
                     div()
                         .id(if which == 1 { "l-search-close" } else { "r-search-close" })
                         .size(px(22.0))
@@ -2781,7 +2773,7 @@ impl Home {
                             })
                             .detach();
                         })),
-                )
+                ))
                 // 展开:从图标宽度长到完整宽度并淡入;收起:反过来
                 .with_animation(
                     (if which == 1 { "l-search-anim" } else { "r-search-anim" }, closing as usize),

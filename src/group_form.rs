@@ -7,8 +7,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::mock::Group;
-use crate::node_form::{ctl_btn, input_cell};
-use crate::ui::{GROUP_COLORS, field, modal};
+use crate::node_form::ctl_btn;
+use crate::ui::{GROUP_COLORS, modal};
 use crate::{Home, c, icon, t};
 
 pub struct GroupForm {
@@ -104,9 +104,8 @@ impl Home {
         cx.notify();
     }
 
-    pub(crate) fn group_form_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn group_form_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let f = self.group_form.as_ref()?;
-        let focused = f.name.focus_handle(cx).is_focused(window);
         let editing = f.editing.is_some();
         let can = !val(&f.name, cx).is_empty();
 
@@ -147,7 +146,7 @@ impl Home {
             .gap(px(14.0))
             .px(px(24.0))
             .pb(px(20.0))
-            .child(field(IconName::Folder, focused, f.error.is_some(), input_cell(&f.name, false)))
+            .child(crate::ui::text_field(&f.name).icon(IconName::Folder).error(f.error.is_some()))
             .child(div().flex().flex_row().items_center().justify_between().children(swatches));
 
         let cancel = ctl_btn("gf-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.close_group_form(cx)));

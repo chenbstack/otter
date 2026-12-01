@@ -6,8 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use crate::docker::{self, Action, Container, Docker, Problem, Snapshot};
@@ -65,6 +64,8 @@ pub(crate) struct DockUi {
     pub sys: super::syspages::SysUi,
     pub ct: super::ctpanel::CtUi,
     sort: (SortKey, bool),
+    /// 容器行「⋯」菜单开着的容器名
+    ct_menu: Option<String>,
     confirm: Option<DockAsk>,
     pub(super) comp: super::composeedit::CompUi,
     pub(super) api: super::installui::AppUi,
@@ -85,12 +86,14 @@ pub(crate) struct DockUi {
     pub view_w: f32,
 }
 
+/// 容器表操作列宽:5 个 24 的按钮 + 间距
+const ACTS_W: f32 = 132.0;
 const PENDING_MIN_MS: u64 = 600;
 const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, inst_log_open: false, conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, inst_log_open: false, conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -126,8 +129,15 @@ pub(crate) fn table(id: &'static str, header: Div, rows: Vec<Stateful<Div>>) -> 
         .child(div().id(id).flex_1().min_h_0().overflow_y_scroll().children(round_last(rows)))
 }
 
-/// 整页一起滚动时的表格:自己不滚,有多少行就多高(外层页面负责滚动)
-pub(crate) fn table_flow(header: Div, rows: Vec<Stateful<Div>>) -> Div {
+/// 整页一起滚动时的表格:自己不滚,有多少行就多高(外层页面负责滚动)。
+/// `bordered`:是否画外框。页面里只有这一张主列表时传 false(表头直接接在页签线下面,行之间只留分隔线);
+/// 表格只是页面或抽屉里的一块、要和其它内容分开时传 true
+pub(crate) fn table_flow(header: Div, rows: Vec<Stateful<Div>>, bordered: bool) -> Div {
+    let header = header.h(px(34.0)).flex_shrink_0().flex().flex_row().items_center().gap(px(12.0)).px(px(16.0)).border_b_1().border_color(c::border());
+    if !bordered {
+        // 分隔线和悬停底色向两侧各伸出 LIST_BLEED,行内边距同值:文字和标题、页签对齐,两边仍留一点空
+        return div().mx(px(-LIST_BLEED)).flex_shrink_0().flex().flex_col().child(header.px(px(LIST_BLEED))).children(rows.into_iter().map(|r| r.px(px(LIST_BLEED))));
+    }
     div()
         .flex_shrink_0()
         .flex()
@@ -136,7 +146,7 @@ pub(crate) fn table_flow(header: Div, rows: Vec<Stateful<Div>>) -> Div {
         .border_1()
         .border_color(c::dialog_border())
         .overflow_hidden()
-        .child(header.h(px(34.0)).flex_shrink_0().flex().flex_row().items_center().gap(px(12.0)).px(px(16.0)).border_b_1().border_color(c::border()))
+        .child(header)
         .children(round_last(rows))
 }
 
@@ -160,6 +170,20 @@ pub(crate) fn icon_btn_busy(id: (&'static str, usize), ic: IconName, color: Rgba
 
 pub(crate) fn icon_btn(id: (&'static str, usize), ic: IconName, color: Rgba) -> Stateful<Div> {
     div().id(id).size(px(26.0)).flex().items_center().justify_center().rounded(px(t::RADIUS_XS)).cursor_pointer().hover(|s| s.bg(c::raised())).child(icon(ic, 14.0, color))
+}
+
+/// 列表里显示的镜像名:去掉仓库域名(含 `.`、`:` 或 localhost 的第一段)和 `library/`,tag 单独返回
+pub(super) fn short_image(img: &str) -> (String, String) {
+    let img = img.split('@').next().unwrap_or(img);
+    let (repo, tag) = match img.rsplit_once(':') {
+        Some((r, t)) if !t.contains('/') => (r, t),
+        _ => (img, ""),
+    };
+    let repo = match repo.split_once('/') {
+        Some((h, rest)) if h.contains('.') || h.contains(':') || h == "localhost" => rest,
+        _ => repo,
+    };
+    (repo.strip_prefix("library/").unwrap_or(repo).to_string(), tag.to_string())
 }
 
 pub(super) fn state_color(c0: &Container) -> (Rgba, Rgba) {
@@ -653,29 +677,14 @@ impl Home {
     }
 
     /// 页头右侧的按钮(各页不同)
+    /// 容器页的搜索框:放在页签行右侧,工具栏档输入框
+    pub(crate) fn dock_search(&self) -> Option<crate::ui::TextField> {
+        let s = self.dock.search.as_ref()?;
+        Some(crate::ui::text_field(s).bar().w(px(240.0)).icon(IconName::Search))
+    }
+
     pub(crate) fn dock_header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = self.sys_header_actions(cx);
-        if self.page == Page::Containers {
-            if let Some(s) = self.dock.search.clone() {
-                v.push(
-                    div()
-                        .w(px(220.0))
-                        .h(px(30.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .pl(px(10.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .bg(c::field())
-                        .border_1()
-                        .border_color(c::field_border())
-                        .text_size(px(t::TYPE_CONTROL))
-                        .child(icon(IconName::Search, 13.0, c::ghost()))
-                        .child(div().flex_1().min_w_0().ml(px(-4.0)).child(Input::new(&s).appearance(false).with_size(px(12.0 / 0.875))))
-                        .into_any_element(),
-                );
-            }
-        }
         if self.page == Page::Database {
             match self.dbm_current() {
                 // 已经装过:换成卸载(面板管理的只读,不给卸载)
@@ -786,11 +795,15 @@ impl Home {
     /// Docker 相关页面固定的副标题:引擎版本、架构、容器数
     fn docker_info_line(&self) -> String {
         let s = &self.dock.snap;
-        let mut parts = vec![if s.version.is_empty() { "Docker".to_string() } else { format!("Docker {}", s.version) }];
+        let mut parts = vec![if s.version.is_empty() { "版本未知".to_string() } else { s.version.clone() }];
         if !s.arch.is_empty() {
             parts.push(s.arch.clone());
         }
         parts.push(format!("{} 个容器,{} 个运行中", s.containers.len(), s.running()));
+        let sick = s.containers.iter().filter(|c| c.status.contains("(unhealthy)")).count();
+        if sick > 0 {
+            parts.push(format!("{sick} 个不健康"));
+        }
         parts.join(" · ")
     }
 
@@ -1012,29 +1025,28 @@ impl Home {
             .child(sorter("h-name", "名称", SortKey::Name, cx).flex_1().min_w_0())
             .child(head("堆栈").w(px(110.0)))
             .child(head("镜像").flex_1().min_w_0())
-            .child(sorter("h-state", "状态", SortKey::State, cx).w(px(104.0)))
-            .child(sorter("h-cpu", "CPU", SortKey::Cpu, cx).w(px(58.0)))
-            .child(sorter("h-mem", "内存", SortKey::Mem, cx).w(px(74.0)))
+            .child(sorter("h-state", "状态", SortKey::State, cx).w(px(128.0)))
+            .child(sorter("h-cpu", "CPU", SortKey::Cpu, cx).w(px(58.0)).justify_end())
+            .child(sorter("h-mem", "内存", SortKey::Mem, cx).w(px(74.0)).justify_end())
             .child(head("端口").w(px(150.0)))
-            .child(div().w(px(172.0)));
+            .child(div().w(px(ACTS_W)));
 
         let mut rows: Vec<Stateful<Div>> = Vec::new();
         for (i, ct) in list.iter().enumerate() {
             let st = stat(ct);
             let up = ct.running();
-            let (fg, bg) = state_color(ct);
+            let (fg, _) = state_color(ct);
             let busy = self.ct_busy_name(&ct.name);
             let name = ct.name.clone();
-            let mut acts = div().w(px(172.0)).flex().flex_row().justify_end().items_center().gap(px(2.0));
-            if let Some(p) = ct.panel {
-                acts = acts.child(tag(format!("{p} · 只读")));
-            } else {
-                let (n, run) = (name.clone(), up);
-                acts = acts.child(icon_btn_c(("ct-logs", i), IconName::ScrollText, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), run, super::ctpanel::CtTab::Logs, window, cx))));
+            // 常驻:日志、终端、⋯;悬停这一行才出现:文件、停止/启动;重启和删除在 ⋯ 菜单里
+            let mut acts = div().w(px(ACTS_W)).flex().flex_row().justify_end().items_center().gap(px(2.0));
+            if ct.panel.is_none() {
+                let hov = |b: Stateful<Div>, keep: bool| if keep { b } else { b.opacity(0.0).group_hover("ct-row", |s| s.opacity(1.0)) };
                 let n = name.clone();
-                acts = acts.child(icon_btn_c(("ct-term", i), IconName::SquareTerminal, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), run, super::ctpanel::CtTab::Term, window, cx))));
-                let n = name.clone();
-                acts = acts.child(icon_btn_c(("ct-files", i), IconName::FolderOpen, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), run, super::ctpanel::CtTab::Files, window, cx))));
+                acts = acts.child(hov(
+                    icon_btn_c(("ct-files", i), IconName::FolderOpen, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Files, window, cx))),
+                    false,
+                ));
                 // 正在执行的那个按钮换成加载动画,其余照常
                 let slot = |id: &'static str, ic: IconName, color: Rgba, verb: &'static str| {
                     if busy == Some(verb) {
@@ -1043,32 +1055,81 @@ impl Home {
                         icon_btn_c((id, i), ic, color)
                     }
                 };
-                if up {
-                    let n = name.clone();
-                    let b = slot("stop", IconName::Square, c::muted(), "停止");
-                    acts = acts.child(if busy == Some("停止") { b } else { b.on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Stop(n.clone()), cx))) });
-                    let n = name.clone();
-                    let b = slot("restart", IconName::RotateCw, c::muted(), "重启");
-                    acts = acts.child(if busy == Some("重启") { b } else { b.on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Restart(n.clone()), cx))) });
-                } else {
-                    let n = name.clone();
-                    let b = slot("start", IconName::Play, c::online(), "启动");
-                    acts = acts.child(if busy == Some("启动") { b } else { b.on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n.clone()), cx))) });
-                }
                 let n = name.clone();
-                let b = slot("rm", IconName::Trash, c::danger(), "删除");
-                acts = acts.child(if busy == Some("删除") {
-                    b
+                let power = if up {
+                    let b = slot("stop", IconName::Square, c::muted(), "停止");
+                    if busy == Some("停止") { b } else { b.on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Stop(n.clone()), cx))) }
                 } else {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
-                        this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n.clone()), list: Vec::new() }, cx);
+                    let b = slot("start", IconName::Play, c::online(), "启动");
+                    if busy == Some("启动") { b } else { b.on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n.clone()), cx))) }
+                };
+                acts = acts.child(hov(power, busy.is_some()));
+                let n = name.clone();
+                acts = acts.child(icon_btn_c(("ct-logs", i), IconName::ScrollText, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Logs, window, cx))));
+                let n = name.clone();
+                acts = acts.child(icon_btn_c(("ct-term", i), IconName::SquareTerminal, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Term, window, cx))));
+                // ⋯ 菜单:重启(运行中才有)、删除
+                let open = self.dock.ct_menu.as_deref() == Some(name.as_str());
+                let n = name.clone();
+                let more = if matches!(busy, Some("重启") | Some("删除")) {
+                    div().id(("ct-more", i)).size(px(24.0)).flex().items_center().justify_center().child(dot_spinner(("ct-more", i), c::muted()))
+                } else {
+                    icon_btn_c(("ct-more", i), IconName::Ellipsis, c::muted()).when(open, |d| d.bg(c::raised())).on_click(cx.listener(move |this, _, _, cx| {
+                        this.dock.ct_menu = if this.dock.ct_menu.as_deref() == Some(n.as_str()) { None } else { Some(n.clone()) };
+                        cx.notify();
                     }))
-                });
+                };
+                let mut wrap = div().relative().child(more);
+                if open {
+                    let mut items = Vec::new();
+                    if up {
+                        items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
+                    }
+                    items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).color(0xFF5C6C));
+                    let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
+                    wrap = wrap.child(div().absolute().top(px(28.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
+                        "ct-more-menu",
+                        items,
+                        None,
+                        crate::ui::MenuSide::Below,
+                        0.0,
+                        move |k, _, cx| {
+                            let n = n.clone();
+                            t1.update(cx, |this, cx| {
+                                this.dock.ct_menu = None;
+                                if up && k == 0 {
+                                    this.dock_act(Action::Restart(n), cx);
+                                } else {
+                                    this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
+                                }
+                                cx.notify();
+                            })
+                        },
+                        move |_, cx| {
+                            t2.update(cx, |this, cx| {
+                                this.dock.ct_menu = None;
+                                cx.notify();
+                            })
+                        },
+                    )));
+                }
+                acts = acts.child(wrap);
             }
+            // 状态:正常运行只写时长(普通文字),异常才上色
+            let unhealthy = ct.status.contains("(unhealthy)");
+            let (st_text, st_color) = if up && !unhealthy {
+                (format!("运行 {}", docker::uptime_text(ct)), c::muted())
+            } else if unhealthy {
+                (format!("不健康 · {}", docker::uptime_text(ct)), c::warn())
+            } else {
+                (docker::uptime_text(ct), if fg == c::muted() { c::ghost() } else { fg })
+            };
+            let (img_name, img_tag) = short_image(&ct.image);
             let ports = ct.ports.iter().take(2).map(|p| tag(p.clone())).collect::<Vec<_>>();
             let more = ct.ports.len().saturating_sub(2);
             rows.push(
                 row(("ct", i))
+                    .group("ct-row")
                     .child(
                         div()
                             .flex_1()
@@ -1078,13 +1139,27 @@ impl Home {
                             .items_center()
                             .gap(px(8.0))
                             .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(fg))
-                            .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(ct.name.clone())),
+                            .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(ct.name.clone()))
+                            .children(ct.panel.map(|p| {
+                                div().flex_shrink_0().h(px(18.0)).px(px(6.0)).flex().flex_row().items_center().gap(px(3.0)).rounded(px(t::RADIUS_XS)).bg(c::idle_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(icon(IconName::Lock, 10.0, c::muted())).child(format!("{p} 只读"))
+                            })),
                     )
                     .child(div().w(px(110.0)).truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(ct.project.clone().unwrap_or_else(|| "—".into())))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(ct.image.clone()))
-                    .child(div().w(px(104.0)).flex().flex_row().child(pill(docker::uptime_text(ct), fg, bg)))
-                    .child(div().w(px(58.0)).text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { format!("{:.1}%", st.cpu) } else { "—".into() }))
-                    .child(div().w(px(74.0)).text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { docker::fmt_bytes(st.mem) } else { "—".into() }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .text_size(px(t::TYPE_CONTROL))
+                            .font_family(MONO)
+                            .child(div().min_w_0().truncate().text_color(c::secondary()).child(img_name))
+                            .when(!img_tag.is_empty(), |d| d.child(div().flex_shrink_0().text_color(c::ghost()).child(format!(":{img_tag}")))),
+                    )
+                    .child(div().w(px(128.0)).truncate().text_size(px(t::TYPE_CONTROL)).text_color(st_color).child(st_text))
+                    .child(div().w(px(58.0)).flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { format!("{:.1}%", st.cpu) } else { "—".into() }))
+                    .child(div().w(px(74.0)).flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { docker::fmt_bytes(st.mem) } else { "—".into() }))
                     .child(div().w(px(150.0)).flex().flex_row().gap(px(4.0)).overflow_hidden().children(ports).children((more > 0).then(|| small(format!("+{more}"), c::ghost()))))
                     .child(acts),
             );
@@ -1092,7 +1167,7 @@ impl Home {
         if rows.is_empty() {
             return empty_state(IconName::Search, "没有匹配的容器", "换个关键字试试").into_any_element();
         }
-        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows)).into_any_element()
+        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, false)).into_any_element()
     }
 
     // ---- 镜像 ----
@@ -1117,7 +1192,7 @@ impl Home {
                             let selected = self.dock.pull_reg.as_ref().and_then(|r| hosts.iter().position(|h| h == r)).map_or(0, |i| i + 1);
                             let hs = hosts.clone();
                             div().w(px(220.0)).flex_shrink_0().child(crate::ui::select_sized(
-                                34.0,
+                                crate::ui::SEARCH_H,
                                 "pull-reg",
                                 IconName::Package,
                                 items,
@@ -1139,22 +1214,7 @@ impl Home {
                                 None,
                             ))
                         }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(34.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .pl(px(12.0))
-                                .rounded(px(t::RADIUS_MD))
-                                .bg(c::field())
-                                .border_1()
-                                .border_color(c::field_border())
-                                .text_size(px(t::TYPE_CONTROL))
-                                .child(icon(IconName::Download, 13.0, c::ghost()))
-                                .child(div().flex_1().min_w_0().ml(px(-4.0)).child(Input::new(&p).appearance(false).with_size(px(12.0 / 0.875)))),
-                        )
+                        .child(crate::ui::text_field(&p).bar().flex_1().icon(IconName::Download).mono(true))
                         .child(button("do-pull", IconName::Download, "拉取").on_click(cx.listener(|this, _, window, cx| {
                             let Some(p) = this.dock.pull.clone() else { return };
                             let mut name = p.read(cx).value().trim().to_string();
@@ -1209,7 +1269,7 @@ impl Home {
                     .child(act),
             );
         }
-        col.child(table_flow(header, rows)).into_any_element()
+        col.child(table_flow(header, rows, false)).into_any_element()
     }
 
     // ---- 存储卷 ----
@@ -1253,7 +1313,7 @@ impl Home {
                     .child(act),
             );
         }
-        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows)).into_any_element()
+        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, false)).into_any_element()
     }
 
     // ---- 概览 ----
@@ -1271,4 +1331,19 @@ pub(super) fn problem_text(p: &Problem) -> (IconName, &'static str, String) {
 
 pub(super) fn loading(msg: &'static str) -> Div {
     crate::ui::loading(msg)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::short_image;
+
+    #[test]
+    fn short_image_drops_registry() {
+        assert_eq!(short_image("stash.chenz.cc:5080/velum/velum:latest"), ("velum/velum".into(), "latest".into()));
+        assert_eq!(short_image("postgres:18.7-alpine"), ("postgres".into(), "18.7-alpine".into()));
+        assert_eq!(short_image("localhost:5000/app"), ("app".into(), "".into()));
+        assert_eq!(short_image("docker.io/library/nginx:alpine"), ("nginx".into(), "alpine".into()));
+        assert_eq!(short_image("1panel/openresty:1.31.1.1"), ("1panel/openresty".into(), "1.31.1.1".into()));
+        assert_eq!(short_image("redis@sha256:abc"), ("redis".into(), "".into()));
+    }
 }

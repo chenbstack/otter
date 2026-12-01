@@ -36,33 +36,14 @@ impl Home {
     pub(crate) fn db_tabs(&self, cx: &mut Context<Self>) -> Div {
         let all = dbinst::detect(&self.dock.snap.containers);
         let cur = self.db_tab.min(DB_TABS.len() - 1);
-        let mut row = div().flex().flex_row().items_center().gap(px(4.0)).pb(px(10.0)).flex_shrink_0();
-        for (i, (name, kinds)) in DB_TABS.iter().enumerate() {
-            let active = cur == i;
+        let tabs = DB_TABS.iter().enumerate().map(|(i, (name, kinds))| {
             let n = all.iter().filter(|d| kinds.contains(&d.kind)).count();
-            row = row.child(
-                div()
-                    .id(("dbtab", i))
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .text_size(px(t::TYPE_CONTROL))
-                    .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()))
-                    .when(!active, |d| d.rounded(px(t::RADIUS_MD)).border_1().border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-                    .child(icon(IconName::Database, 14.0, if active { c::accent() } else { c::ghost() }))
-                    .child(*name)
-                    .when(n > 0, |d| d.child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(if active { c::accent() } else { c::ghost() }).child(n.to_string())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.db_tab = i;
-                        cx.notify();
-                    })),
-            );
-        }
-        row
+            crate::ui::page_tab(("dbtab", i), *name, (n > 0).then_some(n), cur == i).on_click(cx.listener(move |this, _, _, cx| {
+                this.db_tab = i;
+                cx.notify();
+            }))
+        });
+        crate::ui::page_tabs_row(tabs.collect::<Vec<_>>())
     }
 
     /// 数据库页:当前类型下选中一个实例(按端口区分),直接显示这个实例里的库/用户管理

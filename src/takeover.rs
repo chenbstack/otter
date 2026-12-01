@@ -1324,7 +1324,7 @@ impl Home {
     }
 
     /// 提权请求的确认框:拒绝 / 仅这一次(默认) / 10 分钟 / 30 分钟。节点没保存密码时多一个密码输入框。
-    pub(crate) fn sudo_prompt_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn sudo_prompt_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let p = self.sudo_prompt.as_ref()?;
         let ix = self.tab_ix_by_id(p.tab_id)?;
         let node_id = self.workspace.tabs[ix].node()?;
@@ -1349,8 +1349,7 @@ impl Home {
         let empty = p.input.as_ref().is_some_and(|i| i.read(cx).value().is_empty());
         let off = needs_pw && empty;
         let pw_field = p.input.as_ref().map(|i| {
-            let focused = i.focus_handle(cx).is_focused(window);
-            div().w_full().child(crate::ui::field(IconName::Lock, focused, false, crate::node_form::input_cell(i, false)))
+            div().w_full().child(crate::ui::text_field(i).icon(IconName::Lock))
         });
         let btn_w = crate::ui::alert_btn_w(3);
         let choice = |id: &'static str, label: &'static str, s: SudoScope, cx: &mut Context<Self>| {

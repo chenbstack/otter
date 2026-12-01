@@ -158,14 +158,14 @@ pub(super) fn open_draft(sd: &SiteDrawer, kind: EdKind, slot: Option<usize>, win
 }
 
 /// 窗口里的表单(方案 B:标签在上)
-pub(super) fn dialog_body(kind: EdKind, f: &KvForm, window: &Window, cx: &mut Context<Home>) -> Div {
+pub(super) fn dialog_body(kind: EdKind, f: &KvForm, _window: &Window, cx: &mut Context<Home>) -> Div {
     use crate::ui::form_field as ff;
     let body = div().flex().flex_col().gap(px(20.0));
     match kind {
-        EdKind::Header => body.child(ff("名称").required().hint("字母、数字和 -").child(fin(&f.a, true, window, cx))).child(ff("值").required().hint("不能含引号和 $").child(fin(&f.b, false, window, cx))),
+        EdKind::Header => body.child(ff("名称").required().hint("字母、数字和 -").child(crate::ui::text_field(&f.a).mono(true))).child(ff("值").required().hint("不能含引号和 $").child(crate::ui::text_field(&f.b))),
         EdKind::ErrPage => body
-            .child(ff("状态码").required().hint("400–599").child(div().w(px(160.0)).child(fin(&f.a, false, window, cx))))
-            .child(ff("页面").required().hint("站内路径(以 / 开头,站点能访问到)或完整 URL(302 跳转)").child(fin(&f.b, true, window, cx))),
+            .child(ff("状态码").required().hint("400–599").child(div().w(px(160.0)).child(crate::ui::text_field(&f.a))))
+            .child(ff("页面").required().hint("站内路径(以 / 开头,站点能访问到)或完整 URL(302 跳转)").child(crate::ui::text_field(&f.b).mono(true))),
         EdKind::Rewrite => {
             let sel = f.sel;
             let info = [(IconName::Route, "改写后重新匹配路径"), (IconName::CornerDownRight, "改写后在当前路径里处理"), (IconName::Redo, "让浏览器临时跳到新地址"), (IconName::ArrowBigRight, "让浏览器永久跳到新地址")];
@@ -178,11 +178,11 @@ pub(super) fn dialog_body(kind: EdKind, f: &KvForm, window: &Window, cx: &mut Co
                 }))
             };
             let flags = div().flex().flex_col().gap(px(10.0)).child(crate::ui::option_cards([card(0, cx), card(1, cx)])).child(crate::ui::option_cards([card(2, cx), card(3, cx)]));
-            body.child(ff("匹配").note("正则").required().hint("对请求路径匹配").child(fin(&f.a, true, window, cx)))
-                .child(ff("改写成").required().hint("可用 $1 引用括号里匹配到的内容").child(fin(&f.b, true, window, cx)))
+            body.child(ff("匹配").note("正则").required().hint("对请求路径匹配").child(crate::ui::text_field(&f.a).mono(true)))
+                .child(ff("改写成").required().hint("可用 $1 引用括号里匹配到的内容").child(crate::ui::text_field(&f.b).mono(true)))
                 .child(ff("处理方式").child(flags))
         }
-        _ => body.child(ff("用户名").required().hint("字母、数字和 . _ @ -").child(fin(&f.a, false, window, cx))).child(ff("密码").child(fin(&f.b, false, window, cx))),
+        _ => body.child(ff("用户名").required().hint("字母、数字和 . _ @ -").child(crate::ui::text_field(&f.a))).child(ff("密码").child(crate::ui::text_field(&f.b))),
     }
 }
 
@@ -304,7 +304,7 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(table_flow(header, out))
+            .child(table_flow(header, out, true))
             .child(add_btn(id, add).on_click(cx.listener(move |this, _, window, cx| this.web_sd_edit(kind, None, window, cx))))
     }
 

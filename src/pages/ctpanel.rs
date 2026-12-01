@@ -4,9 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use super::dockerpages::{icon_btn, loading, small};
@@ -277,22 +276,7 @@ impl Home {
             .items_center()
             .gap(px(8.0))
             .px(px(16.0))
-            .children(ct.search.clone().map(|s| {
-                div()
-                    .flex_1()
-                    .h(px(30.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .pl(px(10.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .bg(c::field())
-                    .border_1()
-                    .border_color(c::field_border())
-                    .text_size(px(t::TYPE_CONTROL))
-                    .child(icon(IconName::Search, 13.0, c::ghost()))
-                    .child(div().flex_1().min_w_0().ml(px(-4.0)).child(Input::new(&s).appearance(false).with_size(px(12.0 / 0.875))))
-            }))
+            .children(ct.search.clone().map(|s| crate::ui::text_field(&s).bar().flex_1().icon(IconName::Search)))
             .child(small(count, c::ghost()))
             .child(chip(("ct-follow", 0), "跟随最新", follow).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.ct.paused = !this.dock.ct.paused;

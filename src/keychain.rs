@@ -57,8 +57,8 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::node_form::{ctl_btn, input_cell};
-use crate::ui::{Glass as _, GlassStyle, empty_state, field, tag};
+use crate::node_form::ctl_btn;
+use crate::ui::{Glass as _, GlassStyle, empty_state, tag};
 use crate::{Home, MONO, c, icon, store, t};
 
 /// 钥匙串密钥的加密绑定:密文搬到别的密钥或节点上解不开
@@ -398,7 +398,6 @@ impl Home {
 
     pub(crate) fn key_modal_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let m = self.key_modal.as_ref()?;
-        let focus = |s: &Entity<InputState>, cx: &Context<Self>| s.focus_handle(cx).is_focused(window);
         let primary = |id: &'static str, label: &'static str, enabled: bool| {
             div()
                 .id(id)
@@ -481,7 +480,7 @@ impl Home {
                         .font_family(MONO)
                         .child(Textarea::new(ts).appearance(false).h_full())
                 };
-                let mut rows: Vec<AnyElement> = vec![field(IconName::Tag, focus(&d.name, cx), name_err, input_cell(&d.name, false)).into_any_element()];
+                let mut rows: Vec<AnyElement> = vec![crate::ui::text_field(&d.name).icon(IconName::Tag).error(name_err).into_any_element()];
                 if !d.generate {
                     rows.push(area(&d.private, priv_err, KEY_AREA_H, cx).into_any_element());
                     rows.push(area(&d.public, false, KEY_AREA_H, cx).into_any_element());
@@ -533,7 +532,7 @@ impl Home {
                 ("key-add-dialog", vec![title("添加密钥", "钥匙串里的密钥可以被多个节点共用").into_any_element(), body.into_any_element(), footer(d.error.clone(), vec![cancel.into_any_element(), submit.into_any_element()]).into_any_element()])
             }
             KeyModal::Rename { input, .. } => {
-                let body = div().px(px(24.0)).pb(px(20.0)).child(field(IconName::Tag, focus(input, cx), false, input_cell(input, false)));
+                let body = div().px(px(24.0)).pb(px(20.0)).child(crate::ui::text_field(input).icon(IconName::Tag));
                 let submit = primary("key-rename-ok", "保存", !val(input, cx).is_empty()).on_click(cx.listener(|this, _, _, cx| this.submit_rename(cx)));
                 ("key-rename-dialog", vec![title("重命名密钥", "只改名称,不影响已经使用它的节点").into_any_element(), body.into_any_element(), footer(None, vec![cancel.into_any_element(), submit.into_any_element()]).into_any_element()])
             }

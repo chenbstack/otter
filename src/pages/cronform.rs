@@ -6,8 +6,7 @@
 
 use std::time::Instant;
 
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use super::daemonpage::{field, labeled};
@@ -544,7 +543,7 @@ impl Home {
         // ---- 运行时间 ----
         let time_input = |label: &'static str| {
             div().flex().flex_row().items_center().gap(px(8.0)).child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label)).child(
-                div().w(px(88.0)).h(px(32.0)).flex().items_center().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_CONTROL)).child(div().flex_1().min_w_0().child(Input::new(&ins[2]).appearance(false).with_size(px(12.0 / 0.875)))),
+                crate::ui::text_field(&ins[2]).w(px(88.0)).mono(true),
             )
         };
         let row = || div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
@@ -605,7 +604,7 @@ impl Home {
                 FreqKind::Monthly => Some(
                     row()
                         .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("每月"))
-                        .child(div().w(px(56.0)).h(px(32.0)).flex().items_center().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_CONTROL)).child(div().flex_1().min_w_0().child(Input::new(&ins[3]).appearance(false).with_size(px(12.0 / 0.875)))))
+                        .child(crate::ui::text_field(&ins[3]).w(px(56.0)).mono(true))
                         .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("号"))
                         .child(div().w(px(8.0)))
                         .child(time_input("时间"))

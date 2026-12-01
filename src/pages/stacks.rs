@@ -181,7 +181,7 @@ impl Home {
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
                 .child(div().absolute().inset_0().child(
                     v_virtual_list(view, "stacks", sizes, |this, range, _w, cx| {
-                        range.map(|ix| if ix == 0 { this.dock_head_block(cx) } else { this.stack_card(ix - 1, cx) }).collect::<Vec<_>>()
+                        range.map(|ix| if ix == 0 { this.dock_head_block(_w, cx) } else { this.stack_card(ix - 1, cx) }).collect::<Vec<_>>()
                     })
                     .track_scroll(&self.scroll),
                 ))
@@ -193,14 +193,14 @@ impl Home {
         let head_in_list = self.page == Page::Stacks && !gated && !self.node().stacks.is_empty();
         let scroll_header = !gated && (self.page == Page::Overview || self.page.scrolls_whole() || self.conf_scrolls_whole());
 
-        let tabs = (self.has_page_tabs() && !gated).then(|| self.docker_tabs_slot(cx).into_any_element());
+        let tabs = (self.has_page_tabs() && !gated).then(|| self.docker_tabs_slot(window, cx).into_any_element());
         let sticky = (!gated && self.dock_stuck()).then(|| self.dock_sticky_bar(window, cx));
         let inner: Vec<AnyElement> = if head_in_list {
             vec![body]
         } else if scroll_header {
             // 配置页表单模式:保存栏钉在滚动区下面
             let pinned = if self.page == Page::Config { self.dock.conf.bar.take() } else { None };
-            let mut v = vec![div().id("overview-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.page_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify())).flex().flex_col().child(header).children(tabs).child(body).into_any_element()];
+            let mut v = vec![div().id("overview-scroll").flex_1().min_h_0().mx(px(-CONTENT_PAD)).px(px(CONTENT_PAD)).overflow_y_scroll().track_scroll(&self.page_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify())).flex().flex_col().child(header).children(tabs).child(body).into_any_element()];
             v.extend(pinned);
             v
         } else {
@@ -229,23 +229,14 @@ impl Home {
             .items_center()
             .gap(px(12.0))
             .pt(px(18.0))
-            .pb(px(14.0))
+            .pb(px(if self.has_page_tabs() { DOCK_HEAD_PB_TABS } else { 14.0 }))
             .flex_shrink_0()
-            .child(
-                div()
-                    .size(px(36.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .glass(t::RADIUS_LG, GlassStyle::CONTROL)
-                    .child(icon(self.page.icon(), 18.0, c::secondary())),
-            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(self.page.label()))
+                    .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(if self.page.is_docker() { "Docker" } else { self.page.label() }))
                     // 副标题行定高:数据库页这里是带标签的实例信息,比纯文字高,不定高的话切页签时页头会跳
                     .child(
                         div().h(px(24.0)).flex().items_center().child(match (self.page == Page::Database && !gated).then(|| self.dbm_header_info()).flatten().or_else(|| (self.page == Page::Websites && !gated).then(|| self.web_header_info()).flatten()).or_else(|| (self.page == Page::Overview && !gated).then(|| self.overview_header_info(cx)).flatten()) {
@@ -262,13 +253,14 @@ impl Home {
     }
 
     /// 页头和页签一起,堆栈页放在虚拟列表的第一项里跟着滚动
-    fn dock_head_block(&self, cx: &mut Context<Self>) -> Div {
-        div().w_full().h(px(STACK_HEAD_H)).flex().flex_col().child(self.dock_head(false, cx)).child(self.docker_tabs_slot(cx))
+    fn dock_head_block(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        div().w_full().h(px(STACK_HEAD_H)).flex().flex_col().child(self.dock_head(false, cx)).child(self.docker_tabs_slot(window, cx))
     }
 
     /// 页签在页头下面的位置:吸顶时真正的页签画在顶部,这里留一个同样高的空位,内容不跳
-    fn docker_tabs_slot(&self, cx: &mut Context<Self>) -> Div {
-        if self.dock_stuck() { div().h(px(DOCK_TABS_H)).flex_shrink_0() } else { self.docker_tabs(cx) }
+    fn docker_tabs_slot(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // 页签线和无边框表格的分隔线一样,向两侧各伸出 LIST_BLEED
+        if self.dock_stuck() { div().h(px(DOCK_TABS_H)).flex_shrink_0() } else { self.docker_tabs(window, cx).mx(px(-LIST_BLEED)).px(px(LIST_BLEED)) }
     }
 
     /// 页头(图标、标题、副标题)已经滚出去、页签/按钮该吸在顶部了吗。整页滚动的容器、镜像、存储卷、仓库、进程、服务、存储、定时任务页和堆栈页有
@@ -279,7 +271,7 @@ impl Home {
         let h = if self.page == Page::Stacks { self.scroll.base_handle() } else { &self.page_scroll };
         // 内容没超出高度时滚轮也会把偏移改成负数,实际没有滚动;偏移不能超过可滚动的最大值
         let off = (-f32::from(h.offset().y)).min(f32::from(h.max_offset().y));
-        off > DOCK_HEAD_H
+        off > if self.has_page_tabs() { DOCK_HEAD_H - (14.0 - DOCK_HEAD_PB_TABS) } else { DOCK_HEAD_H }
     }
 
     /// 吸顶条:页签 + 页头右侧的按钮/搜索,底是窗口底(底色 + 光晕)按窗口坐标对齐画的一份
@@ -304,7 +296,7 @@ impl Home {
                     .px(px(CONTENT_PAD))
                     .pt(px(10.0))
                     .child(if self.has_page_tabs() {
-                        self.docker_tabs(cx)
+                        div().flex_1().min_w_0().child(self.docker_tabs(window, cx))
                     } else {
                         // 没有页签的页面(进程、服务等):吸顶条左边放页面图标和名字
                         div().h(px(30.0)).mb(px(10.0)).flex().flex_row().items_center().gap(px(8.0)).child(icon(self.page.icon(), 16.0, c::secondary())).child(div().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::BOLD).child(self.page.label()))
@@ -320,7 +312,7 @@ impl Home {
         self.page.is_docker() || self.page == Page::Database || (self.page == Page::Websites && self.web_installed())
     }
 
-    fn docker_tabs(&self, cx: &mut Context<Self>) -> Div {
+    fn docker_tabs(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         if self.page == Page::Database {
             return self.db_tabs(cx);
         }
@@ -328,31 +320,16 @@ impl Home {
             return self.web_tabs(cx);
         }
         let node = self.node();
-        let mut row = div().flex().flex_row().items_center().gap(px(4.0)).pb(px(10.0)).flex_shrink_0();
-        for (i, p) in [Page::Containers, Page::Stacks, Page::Images, Page::Volumes, Page::Registry, Page::Config].into_iter().enumerate() {
-            let active = self.page == p;
+        let tabs = [Page::Containers, Page::Stacks, Page::Images, Page::Volumes, Page::Registry, Page::Config].into_iter().enumerate().map(|(i, p)| {
             let count = menu_count(node, &self.dock.snap, p).filter(|n| *n > 0);
-            row = row.child(
-                div()
-                    .id(("dtab", i))
-                    .h(px(30.0))
-                    .px(px(12.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .text_size(px(t::TYPE_CONTROL))
-                    .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
-                    .when(!active, |d| d.rounded(px(t::RADIUS_MD)).border_1().border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-                    .child(icon(p.icon(), 14.0, if active { c::accent() } else { c::ghost() }))
-                    .child(p.label())
-                    .when_some(count, |d, n| d.child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(if active { c::accent() } else { c::ghost() }).child(n.to_string())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = p;
-                        cx.notify();
-                    })),
-            );
+            crate::ui::page_tab(("dtab", i), p.label(), count, self.page == p).on_click(cx.listener(move |this, _, _, cx| {
+                this.page = p;
+                cx.notify();
+            }))
+        });
+        let mut row = crate::ui::page_tabs_row(tabs.collect::<Vec<_>>());
+        if self.page == Page::Containers {
+            row = row.child(div().flex_1()).children(self.dock_search());
         }
         row
     }

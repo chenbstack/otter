@@ -5,7 +5,6 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
@@ -416,21 +415,11 @@ impl Home {
         div().flex_grow(1.0).flex_shrink_0().pb(px(14.0)).flex().flex_col().gap(px(12.0)).children(rows).into_any_element()
     }
 
-    fn tool_input_box(&self, which: u8) -> Div {
-        let e = self.tool_input(which).cloned();
-        div()
-            .h(px(32.0))
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .rounded(px(t::RADIUS_MD))
-            .bg(c::field())
-            .border_1()
-            .border_color(c::field_border())
-            .text_size(px(t::TYPE_CONTROL))
-            .children(e.map(|e| div().flex_1().min_w_0().child(gpui_kit::component::input::Input::new(&e).appearance(false).with_size(px(12.0 / 0.875)))))
+    fn tool_input_box(&self, which: u8) -> AnyElement {
+        match self.tool_input(which) {
+            Some(e) => crate::ui::text_field(e).bar().flex_1().min_w_0().into_any_element(),
+            None => div().flex_1().into_any_element(),
+        }
     }
 
     fn findings(list: &[Finding]) -> Div {
@@ -518,7 +507,7 @@ impl Home {
                         }))
                 })
                 .collect();
-            col = col.child(table_flow(header, rows));
+            col = col.child(table_flow(header, rows, true));
         }
         col.into_any_element()
     }
@@ -927,7 +916,7 @@ impl Home {
         } else {
             let header = div().child(head("位置").flex_1().min_w_0()).child(head("类型").w(px(80.0))).child(head("大小").w(px(100.0))).child(head("已用").w(px(150.0))).child(head("持久化").w(px(90.0))).child(div().w(px(210.0)));
             let rows: Vec<Stateful<Div>> = info.devs.iter().enumerate().map(|(i, d)| self.swap_dev_row(i, d, cx)).collect();
-            col = col.child(table_flow(header, rows));
+            col = col.child(table_flow(header, rows, true));
         }
         if info.devs.iter().any(|d| d.kind == SwapKind::Zram) {
             col = col.child(small("zram 是内存压缩 swap,由系统服务(zram-generator 等)管理:这里的「停用」只到下次重启", c::ghost()));
@@ -950,7 +939,7 @@ impl Home {
                         }))))
                 })
                 .collect();
-            col = col.child(section("没有启用的")).child(table_flow(div().child(head("设备或文件")), rows));
+            col = col.child(section("没有启用的")).child(table_flow(div().child(head("设备或文件")), rows, true));
         }
 
         // 创建 / 调整:路径、大小、常用大小、按钮在同一行,说明放下面

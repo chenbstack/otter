@@ -277,21 +277,7 @@ impl Home {
                         this.files.left.search = None;
                         cx.notify();
                     }))
-                    .children(search.map(|st| {
-                        div()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded(px(t::RADIUS_SM))
-                            .bg(c::sunken())
-                            .border_1()
-                            .border_color(c::border())
-                            .child(icon(IconName::Search, 12.0, c::muted()))
-                            .child(div().flex_1().min_w_0().child(Input::new(&st).appearance(false).with_size(px(12.0 / 0.875))))
-                    }))
+                    .children(search.map(|st| crate::ui::text_field(&st).bar().icon(IconName::Search)))
                     .child(
                         div()
                             .id("left-src-list")

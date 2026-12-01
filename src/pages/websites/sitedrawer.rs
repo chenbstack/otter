@@ -471,27 +471,6 @@ fn menu_for_error(e: &str) -> Option<Menu> {
     }
 }
 
-pub(super) fn ibox(i: &Entity<InputState>) -> Div {
-    div()
-        .h(px(34.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .pl(px(4.0))
-        .pr(px(6.0))
-        .rounded(px(t::RADIUS_MD))
-        .bg(c::field())
-        .border_1()
-        .border_color(c::field_border())
-        .text_size(px(t::TYPE_CONTROL))
-        .child(div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))))
-}
-
-/// 编辑窗口里的输入框(方案 B,42 高,聚焦描边 accent)
-pub(super) fn fin(e: &Entity<InputState>, mono: bool, window: &Window, cx: &App) -> Div {
-    crate::ui::form_input(e, e.focus_handle(cx).is_focused(window), false, mono)
-}
-
 pub(super) fn caption(s: impl Into<SharedString>) -> Div {
     div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(s.into())
 }
@@ -915,8 +894,8 @@ impl Home {
                     cx.notify();
                 }));
                 body = body
-                    .child(crate::ui::form_field("域名").required().hint("多个用空格分隔").child(fin(&f.domains, false, window, cx)))
-                    .child(crate::ui::form_field("HTTP 端口").hint("明文访问的端口").child(div().w(px(160.0)).child(fin(&f.port, false, window, cx))))
+                    .child(crate::ui::form_field("域名").required().hint("多个用空格分隔").child(crate::ui::text_field(&f.domains)))
+                    .child(crate::ui::form_field("HTTP 端口").hint("明文访问的端口").child(div().w(px(160.0)).child(crate::ui::text_field(&f.port))))
                     .child(https);
             }
             Draft::Loc(l) => {
@@ -986,9 +965,9 @@ impl Home {
                         ("前缀:这个路径下的所有请求,最长的前缀优先", "以 / 开头,如 /、/api/")
                     };
                     let row = || div().flex().flex_row().items_center().gap(px(8.0));
-                    body = body.child(crate::ui::form_field("匹配").required().hint(format!("{mode_hint};路径{path_hint}")).child(row().child(modes).child(div().flex_1().min_w_0().child(fin(&l.path, true, window, cx)))));
+                    body = body.child(crate::ui::form_field("匹配").required().hint(format!("{mode_hint};路径{path_hint}")).child(row().child(modes).child(div().flex_1().min_w_0().child(crate::ui::text_field(&l.path).mono(true)))));
                     let fwd = if l.group.is_none() {
-                        crate::ui::form_field("转发到").required().hint("不写协议时用左边选的;也可以直接写 http://主机:端口").child(row().child(be).child(proto).child(div().flex_1().min_w_0().child(fin(&l.addr, false, window, cx))))
+                        crate::ui::form_field("转发到").required().hint("不写协议时用左边选的;也可以直接写 http://主机:端口").child(row().child(be).child(proto).child(div().flex_1().min_w_0().child(crate::ui::text_field(&l.addr))))
                     } else {
                         crate::ui::form_field("转发到").required().hint("转发给后端组成员用的协议;成员在「负载均衡」里设置").child(row().child(be).child(proto))
                     };
@@ -1017,7 +996,7 @@ impl Home {
                                 }).when(!prefix, |d| d.opacity(0.5))),
                         ),
                     );
-                    body = body.child(crate::ui::form_field("读取超时").note("秒").hint("留空沿用站点默认").child(div().w(px(160.0)).child(fin(&l.timeout, false, window, cx))));
+                    body = body.child(crate::ui::form_field("读取超时").note("秒").hint("留空沿用站点默认").child(div().w(px(160.0)).child(crate::ui::text_field(&l.timeout))));
                 } else {
                     // 缓存标签:服务器缓存、浏览器缓存各一个「启用 / 停用」
                     for el in self.loc_cache_fields(cx) {
@@ -1051,8 +1030,8 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().flex_1().min_w_0().child(fin(&s.addr, false, window, cx)))
-                            .child(div().w(px(72.0)).flex_none().child(fin(&s.weight, false, window, cx)))
+                            .child(div().flex_1().min_w_0().child(crate::ui::text_field(&s.addr)))
+                            .child(div().w(px(72.0)).flex_none().child(crate::ui::text_field(&s.weight)))
                             .child(bk)
                             .when(many, |d| {
                                 d.child(tip(
@@ -1077,12 +1056,12 @@ impl Home {
                     cx.notify();
                 }));
                 body = body
-                    .child(crate::ui::form_field("名称").required().hint("字母、数字、- 和 _,在「反向代理」里按这个名字选").child(fin(&u.name, false, window, cx)))
+                    .child(crate::ui::form_field("名称").required().hint("字母、数字、- 和 _,在「反向代理」里按这个名字选").child(crate::ui::text_field(&u.name)))
                     .child(crate::ui::form_field("负载策略").child(policy))
                     .child(crate::ui::form_field("成员").required().action(add).hint("权重越大分到的请求越多;备用成员只在其它成员都不可用时才用").child(srvs))
                     .child(crate::ui::form_pair(
-                        crate::ui::form_field("失败几次后摘除").note("被动健康检查").hint("留空为 1 次").child(fin(&u.max_fails, false, window, cx)),
-                        crate::ui::form_field("摘除多久").note("秒").hint("留空为 10 秒").child(fin(&u.fail_timeout, false, window, cx)),
+                        crate::ui::form_field("失败几次后摘除").note("被动健康检查").hint("留空为 1 次").child(crate::ui::text_field(&u.max_fails)),
+                        crate::ui::form_field("摘除多久").note("秒").hint("留空为 10 秒").child(crate::ui::text_field(&u.fail_timeout)),
                     ));
             }
             Draft::Kv(f) => body = extra::dialog_body(ed.kind, f, window, cx),
@@ -1169,7 +1148,7 @@ impl Home {
             .flex_col()
             .gap(px(14.0))
             .child(section("域名设置", "每组监听 = 一组域名 + 一个端口;HTTPS 在「HTTPS」里按监听开启"))
-            .child(table_flow(header, rows))
+            .child(table_flow(header, rows, true))
             .child(add_btn("web-sd-l-add", "添加监听").on_click(cx.listener(|this, _, window, cx| this.web_sd_edit(EdKind::Listener, None, window, cx))))
             .into_any_element()
     }
@@ -1261,7 +1240,7 @@ impl Home {
                     .child(section("反向代理", "按路径把请求转发到不同的后端;最长的路径优先匹配"))
                     .child(crate::ui::button("web-sd-cache-clear", IconName::Eraser, "清理缓存").on_click(cx.listener(|this, _, _, cx| this.web_sd_clear_cache(cx)))),
             )
-            .child(table_flow(header, rows))
+            .child(table_flow(header, rows, true))
             .child(add_btn("web-sd-loc-add", "添加路径").on_click(cx.listener(|this, _, window, cx| this.web_sd_edit(EdKind::Loc, None, window, cx))))
             .into_any_element()
     }
@@ -1317,7 +1296,7 @@ impl Home {
             .flex_col()
             .gap(px(14.0))
             .child(section("负载均衡", "把一组后端定义成 upstream,多条路径可以共用;在「反向代理」里让某条路径选它"))
-            .children((!empty).then(|| table_flow(header, rows)))
+            .children((!empty).then(|| table_flow(header, rows, true)))
             .children(empty.then(|| caption("还没有后端组")))
             .child(add_btn("web-sd-up-add", "添加后端组").on_click(cx.listener(|this, _, window, cx| this.web_sd_edit(EdKind::Up, None, window, cx))))
             .into_any_element()
@@ -1374,7 +1353,7 @@ impl Home {
             .flex_col()
             .gap(px(14.0))
             .child(section("跳转", "把所有请求跳转到另一个地址,保留原来的路径和参数"))
-            .child(labeled("目标地址", "", div().flex().flex_row().items_center().gap(px(6.0)).child(proto).child(div().flex_1().min_w_0().child(ibox(&sd.to)))))
+            .child(labeled("目标地址", "", div().flex().flex_row().items_center().gap(px(6.0)).child(proto).child(div().flex_1().min_w_0().child(crate::ui::text_field(&sd.to)))))
             .child(labeled("状态码", "301/308 永久跳转,302/307 临时跳转", codes))
             .into_any_element()
     }
@@ -1415,7 +1394,7 @@ impl Home {
         if !sd.https() {
             return v.into_any_element();
         }
-        v = v.child(labeled("HTTPS 端口", "默认 443;改成别的端口时,HTTP 跳转也会带上这个端口", div().w(px(140.0)).child(ibox(&sd.https_port))));
+        v = v.child(labeled("HTTPS 端口", "默认 443;改成别的端口时,HTTP 跳转也会带上这个端口", div().w(px(140.0)).child(crate::ui::text_field(&sd.https_port))));
         // 证书:能用的做成选项,不能用的说明缺哪些域名;下面显示选中证书的到期情况
         let now = now_secs();
         let mut chips = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));

@@ -8,9 +8,9 @@ use gpui_kit::*;
 use zeroize::Zeroizing;
 
 use crate::backupstore as bs;
-use crate::node_form::{ctl_btn, input_cell};
+use crate::node_form::ctl_btn;
 use crate::store::BackupStoreRow;
-use crate::ui::{empty_state, field, tag};
+use crate::ui::{empty_state, tag};
 use crate::{Home, MONO, c, icon, t};
 
 pub fn store_aad(id: i64) -> Vec<u8> {
@@ -426,7 +426,7 @@ impl Home {
         Self::side_view("备份存储", "管理对象存储账号。密钥加密后保存在本机,用到时才会写到对应服务器", Some(add), body)
     }
 
-    pub(crate) fn bs_modal_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn bs_modal_view(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let m = self.bs_modal.as_ref()?;
         if let BsModal::Delete { id } = m {
             let b = self.bstores.iter().find(|b| b.id == *id);
@@ -448,7 +448,6 @@ impl Home {
             return Some(self.delete_confirm("bs-del-dialog", spec, |this| this.bs_modal = None, |this, cx| this.confirm_delete_bs(cx), cx));
         }
         let BsModal::Edit(d) = m else { return None };
-        let focus = |s: &Entity<InputState>| s.focus_handle(cx).is_focused(window);
         let miss = |s: &Entity<InputState>, need: bool| d.tried && need && val(s, cx).is_empty();
         let pv = bs::provider(&d.provider);
         let custom = pv.endpoint.is_empty();
@@ -467,13 +466,13 @@ impl Home {
                 cx.notify();
             }))
         }));
-        let mut rows: Vec<AnyElement> = vec![providers.into_any_element(), field(IconName::Tag, focus(&d.name), miss(&d.name, true), input_cell(&d.name, false)).into_any_element()];
+        let mut rows: Vec<AnyElement> = vec![providers.into_any_element(), crate::ui::text_field(&d.name).icon(IconName::Tag).error(miss(&d.name, true)).into_any_element()];
         if custom {
-            rows.push(field(IconName::Globe, focus(&d.endpoint), miss(&d.endpoint, true), input_cell(&d.endpoint, true)).into_any_element());
-            rows.push(field(IconName::MapPin, focus(&d.region), false, input_cell(&d.region, true)).into_any_element());
+            rows.push(crate::ui::text_field(&d.endpoint).icon(IconName::Globe).error(miss(&d.endpoint, true)).mono(true).into_any_element());
+            rows.push(crate::ui::text_field(&d.region).icon(IconName::MapPin).mono(true).into_any_element());
         } else {
             if pv.account {
-                rows.push(field(IconName::User, focus(&d.account), d.tried && val(&d.account, cx).is_empty(), input_cell(&d.account, true)).into_any_element());
+                rows.push(crate::ui::text_field(&d.account).icon(IconName::User).error(d.tried && val(&d.account, cx).is_empty()).mono(true).into_any_element());
             }
             if pv.regions.len() > 1 {
                 let items: Vec<crate::ui::MenuItem> = pv.regions.iter().map(|(id, label)| crate::ui::MenuItem::new(format!("{label}  ·  {id}"))).collect();
@@ -524,19 +523,11 @@ impl Home {
             rows.push(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).truncate().child(if ep.is_empty() { "Endpoint 会在填完账号 ID 后生成".to_string() } else { format!("Endpoint  {ep}") }).into_any_element());
         }
         rows.extend(vec![
-            field(
-                IconName::Database,
-                focus(&d.bucket),
-                miss(&d.bucket, true),
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(input_cell(&d.bucket, true))
-                    .child(
+            crate::ui::text_field(&d.bucket)
+                    .icon(IconName::Database)
+                    .error(miss(&d.bucket, true))
+                    .mono(true)
+                    .suffix(
                         div()
                             .id("bs-load")
                             .flex_none()
@@ -554,8 +545,7 @@ impl Home {
                             .child(icon(IconName::RefreshCw, 13.0, if d.loading { c::ghost() } else { c::accent() }))
                             .child(if d.loading { "加载中…" } else { "加载" })
                             .on_click(cx.listener(|this, _, _, cx| this.load_buckets(cx))),
-                    ),
-            )
+                    )
             .into_any_element(),
         ]);
         if let Some(note) = match &d.buckets {
@@ -583,9 +573,9 @@ impl Home {
             rows.push(note);
         }
         rows.extend(vec![
-            field(IconName::Folder, focus(&d.prefix), false, input_cell(&d.prefix, true)).into_any_element(),
-            field(IconName::User, focus(&d.ak), miss(&d.ak, true), input_cell(&d.ak, true)).into_any_element(),
-            field(IconName::KeyRound, focus(&d.sk), miss(&d.sk, d.id.is_none()), input_cell(&d.sk, true)).into_any_element(),
+            crate::ui::text_field(&d.prefix).icon(IconName::Folder).mono(true).into_any_element(),
+            crate::ui::text_field(&d.ak).icon(IconName::User).error(miss(&d.ak, true)).mono(true).into_any_element(),
+            crate::ui::text_field(&d.sk).icon(IconName::KeyRound).error(miss(&d.sk, d.id.is_none())).mono(true).into_any_element(),
             div()
                 .id("bs-pathstyle")
                 .when(!custom, |x| x.hidden())

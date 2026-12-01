@@ -5,7 +5,6 @@
 
 use std::time::Instant;
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
@@ -436,7 +435,7 @@ impl Home {
                 .gap(px(8.0))
                 .child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child("容器暴露端口")).child(small_n(items.len())))
                 .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(hint))
-                .child(super::dockerpages::table_flow(header, rows))
+                .child(super::dockerpages::table_flow(header, rows, true))
                 .into_any_element(),
         )
     }
@@ -747,7 +746,7 @@ impl Home {
                 let msg = if info.active().is_some() || matches!(front, Some(Front::Iptables | Front::Nftables)) { "还没有规则" } else { "防火墙没启用时读不到规则,启用后这里会列出" };
                 col = col.child(div().flex_shrink_0().py(px(28.0)).flex().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(msg));
             } else {
-                col = col.child(super::dockerpages::table_flow(header, rows));
+                col = col.child(super::dockerpages::table_flow(header, rows, true));
             }
         }
 
@@ -793,7 +792,7 @@ impl Home {
                 .child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child("服务器上已有的规则(只读)")).child(small_n(shown)))
                 .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("别的程序(如面板)写在 iptables 里的规则,Otter 不修改;它们和上面 Otter 的规则同时生效"));
             if !rows.is_empty() {
-                col = col.child(super::dockerpages::table_flow(header, rows));
+                col = col.child(super::dockerpages::table_flow(header, rows, true));
             }
             if info.ext_other > 0 {
                 col = col.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("另有 {} 条不含端口的放行/丢弃规则(已建立连接、本机回环等),这里不列出", info.ext_other))));
@@ -897,19 +896,7 @@ impl Home {
             .pb(px(14.0))
             .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("新增防火墙规则"))
             .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("保存后立即生效"));
-        let ibox = |i: &Entity<InputState>| {
-            div()
-                .h(px(28.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .text_size(px(t::TYPE_CONTROL))
-                .child(div().flex_1().min_w_0().child(gpui_kit::component::input::Input::new(i).appearance(false).with_size(px(12.0 / 0.875))))
-        };
+        let ibox = |i: &Entity<InputState>| crate::ui::text_field(i).mono(true);
         let lrow = |label: &'static str, content: Div| div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(48.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label)).child(content);
         let body = div()
             .flex()

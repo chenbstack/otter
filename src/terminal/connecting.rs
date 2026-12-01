@@ -393,7 +393,7 @@ impl Home {
                     ),
             )
             .children(sp.error.clone().map(|e| div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e)))
-            .child(div().w_full().child(crate::ui::field(IconName::Lock, false, false, crate::node_form::input_cell(input, false))))
+            .child(div().w_full().child(crate::ui::text_field(input).icon(IconName::Lock)))
             .when(sp.offer_save, |d| {
                 d.child(
                     div()
