@@ -2009,7 +2009,7 @@ impl Home {
             rows.push(r.child(act));
         }
         let _ = busy;
-        div().flex_shrink_0().child(table_flow(header, rows, false)).into_any_element()
+        div().flex_shrink_0().child(table_flow(header, rows, true)).into_any_element()
     }
 
     // ---- 证书 ----
@@ -2067,7 +2067,7 @@ impl Home {
                     .child(act),
             );
         }
-        div().flex_shrink_0().child(table_flow(header, rows, false)).into_any_element()
+        div().flex_shrink_0().child(table_flow(header, rows, true)).into_any_element()
     }
 
     // ---- 设置 ----

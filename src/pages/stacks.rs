@@ -304,6 +304,7 @@ impl Home {
                     .child(div().flex_1())
                     .children(self.dock_header_actions(cx)),
             )
+            .children(self.list_header(cx).map(|h| div().relative().mt(px(crate::ui::TABS_GAP)).child(crate::pages::dockerpages::sticky_table_head(h))))
     }
 
     /// 容器相关四个页面的页签:容器 / 堆栈 / 镜像 / 存储卷

@@ -31,6 +31,15 @@ fn host_name(host: &str) -> (String, bool) {
 }
 
 impl Home {
+    fn reg_header_div() -> Div {
+        div().child(head("仓库").flex_1().min_w_0()).child(head("用户").w(px(220.0))).child(div().w(px(40.0)))
+    }
+
+    /// 吸顶用的表头:有已登录的仓库才有表格
+    pub(super) fn reg_header(&self) -> Option<Div> {
+        matches!(&self.dock.reg.list, Some(Ok(l)) if !l.is_empty()).then(Self::reg_header_div)
+    }
+
     /// 每次渲染前调用(仓库页在前台时):建输入框、请求并接收已登录的仓库
     pub(crate) fn reg_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // HTTP 仓库要加进 daemon.json 并重启 Docker:不管用户这时在哪一页,都弹确认框
@@ -232,17 +241,19 @@ impl Home {
         if list.is_empty() {
             return col.child(empty_state(IconName::KeyRound, "还没有登录任何仓库", "点右上角「添加仓库」,登录后才能拉取私有镜像")).into_any_element();
         }
-        let header = div().child(head("仓库").flex_1().min_w_0()).child(head("用户").w(px(220.0))).child(div().w(px(40.0)));
+        let header = Self::reg_header_div();
         let mut rows = Vec::new();
         for (i, r) in list.iter().enumerate() {
             let (name, hub) = host_name(&r.host);
             let busy = self.op_busy(&r.host).is_some();
-            let mut act = div().w(px(40.0)).flex().justify_end();
-            if busy {
-                act = act.child(super::dockerpages::icon_btn_busy(("reg-out", i), IconName::Trash, c::danger(), true));
-            } else {
-                let (host, nm) = (r.host.clone(), name.clone());
-                act = act.child(icon_btn(("reg-out", i), IconName::Trash, c::danger()).on_click(cx.listener(move |this, _, _, cx| {
+            let (host, nm) = (r.host.clone(), name.clone());
+            let act = div().w(px(40.0)).flex().justify_end().child(self.row_more(
+                format!("reg:{}", r.host),
+                "reg-more",
+                i,
+                vec![crate::ui::MenuItem::new("退出登录").icon(IconName::LogOut).color(0xFF5C6C)],
+                busy,
+                move |_, this, cx| {
                     this.ask(
                         DockAsk {
                             title: "退出仓库登录",
@@ -256,8 +267,9 @@ impl Home {
                         },
                         cx,
                     );
-                })));
-            }
+                },
+                cx,
+            ));
             rows.push(
                 row(("reg", i))
                     .child(
@@ -279,6 +291,6 @@ impl Home {
                     .child(act),
             );
         }
-        col.child(table_flow(header, rows, false)).into_any_element()
+        col.child(table_flow(header, rows, true)).into_any_element()
     }
 }

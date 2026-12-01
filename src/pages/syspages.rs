@@ -548,7 +548,7 @@ impl Home {
             return empty_state(IconName::Search, "没有匹配的进程", "换个关键字试试").into_any_element();
         }
         let _ = total;
-        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, false)).into_any_element()
+        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, true)).into_any_element()
     }
 
     // ---- 服务 ----
@@ -657,7 +657,7 @@ impl Home {
             r = if narrow { r.child(div().flex_1()) } else { r.child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(s.desc.clone())) };
             rows.push(r.child(act));
         }
-        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, false)).into_any_element()
+        div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, true)).into_any_element()
     }
 
     // ---- 存储 ----
