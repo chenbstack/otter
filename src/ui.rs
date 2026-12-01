@@ -504,18 +504,18 @@ pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, o
         .gap(px(12.0))
         .pl(px(24.0))
         .pr(px(16.0))
-        .pt(px(20.0))
-        .pb(px(16.0))
+        .pt(px(14.0))
+        .pb(px(12.0))
         .border_b_1()
         .border_color(c::line())
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .pt(px(4.0))
+                .pt(px(2.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(3.0))
                 .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).text_color(c::text()).child(title.into()))
                 .when(!sub.is_empty(), |d| d.child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(sub))),
         )
@@ -630,6 +630,21 @@ pub fn field_static(text: impl Into<SharedString>, mono: bool) -> Div {
 // 全项目唯一的单行输入框外观(弹窗输入框):`overlay.field` 底、1px 描边、`radius.md`、文字 13、
 // 文字左边距 14;聚焦描边强调色,出错描边红色。两档高度:表单 `FIELD_H` 36,工具栏 `.bar()` `SEARCH_H` 32。
 // 见 docs/design/guidelines.md#输入框。
+
+/// 输入框尾部的小眼睛按钮(密码类字段显示/隐藏)
+pub fn pri_eye(id: impl Into<ElementId>, shown: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(28.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(t::RADIUS_SM))
+        .cursor_pointer()
+        .hover(|s| s.bg(c::hover()))
+        .child(icon(if shown { IconName::EyeOff } else { IconName::Eye }, 15.0, c::muted()))
+}
 
 /// 单行输入框,见上。宽度等外框样式直接在它上面写(`.w(..)`、`.flex_1()`)
 pub fn text_field(state: &Entity<gpui_kit::component::input::InputState>) -> TextField {

@@ -52,6 +52,8 @@ pub(crate) enum Dlg {
     Issue,
     Dns,
     Acme,
+    /// 账号列表(true = DNS 账号,false = 证书账号)
+    Accounts(bool),
     Logs,
     /// 站点管理抽屉(编辑已有站点),状态在 `WebUi.sd`
     Drawer,
@@ -71,6 +73,8 @@ enum OpTag {
     JobStart,
     /// 读取 1Panel 的 OpenResty 配置(只读),结果用来出迁入方案
     MigScan,
+    /// 编辑 DNS 账号:读回服务器上保存的密钥填进输入框
+    DnsSecret,
 }
 
 /// 确认服务器上的 otter-helper 就绪之后要做的事
@@ -215,6 +219,14 @@ pub(crate) struct WebUi {
     // DNS 账号表单
     d_prov: usize,
     d_prov_open: bool,
+    /// 正在编辑的 DNS 账号 id(None = 添加)
+    d_edit: Option<String>,
+    /// 密钥输入框是否明文显示(眼睛按钮)
+    d_show: bool,
+    /// 刚从服务器读回的密钥(`KEY=值` 文本),下次渲染时填进输入框
+    d_secret: Option<String>,
+    /// 正在从服务器读取密钥(眼睛转圈)
+    d_loading: bool,
     // 日志窗口
     log_text: String,
     log_site: Option<String>,
@@ -423,6 +435,9 @@ impl Home {
         let label = self.web_ui().busy.unwrap_or("操作");
         let tag = self.web_ui().tag;
         self.web_mut().busy = None;
+        if tag == OpTag::DnsSecret {
+            self.web_mut().d_loading = false;
+        }
         let parsed = res.and_then(|t| web::parse_op(&t));
         match parsed {
             Err(e) if tag == OpTag::MigScan => {
@@ -460,6 +475,7 @@ impl Home {
                     self.web_mut().log_text = out;
                 }
                 OpTag::MigScan => self.web_migrate_review(&out, cx),
+                OpTag::DnsSecret => self.web_mut().d_secret = Some(out),
                 OpTag::JobStart => {
                     self.web_mut().dlg = None;
                     self.web_mut().job.get_or_insert_with(|| JobView { title: label.into(), offset: 0, log: String::new(), last: Instant::now() - POLL_EVERY, started: Instant::now(), done: None, cert: None });
@@ -868,7 +884,40 @@ impl Home {
         self.web_push();
         self.web_inputs(&["如 主域名", "", ""], &[1, 2], window, cx);
         self.web_mut().d_prov = 0;
+        self.web_mut().d_edit = None;
+        self.web_mut().d_show = false;
         self.web_mut().dlg = Some(Dlg::Dns);
+        cx.notify();
+    }
+
+    /// 编辑已有 DNS 账号:服务商不能改,账号名可改,密钥留空 = 保持原来的
+    fn web_open_dns_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.web_state().and_then(|s| s.dns.iter().find(|d| d.id == id).cloned()) else { return };
+        self.web_push();
+        self.web_inputs(&["如 主域名", "", ""], &[1, 2], window, cx);
+        let name = a.name.clone();
+        if let Some(e) = self.web_ui().ins.first().cloned() {
+            e.update(cx, |s, cx| s.set_value(name.as_str(), window, cx));
+        }
+        let w = self.web_mut();
+        w.d_prov = web::dns_providers().iter().position(|p| p.0 == a.provider).unwrap_or(0);
+        w.d_edit = Some(a.id.clone());
+        w.d_show = false;
+        w.dlg = Some(Dlg::Dns);
+        crate::logs::push(crate::logs::Level::Info, "网站", format!("编辑 DNS 账号 {},读取已保存的密钥", a.id));
+        // 先显示窗口,密钥在后台读;读完前眼睛转圈
+        if self.web_ui().busy.is_none() && !self.demo {
+            self.web_mut().d_loading = true;
+            self.web_run("读取密钥", web::dns_secret_script(&a.id), OpTag::DnsSecret, cx);
+        }
+        cx.notify();
+    }
+
+    fn web_open_accounts(&mut self, dns: bool, cx: &mut Context<Self>) {
+        self.web_push();
+        let w = self.web_mut();
+        w.err = None;
+        w.dlg = Some(Dlg::Accounts(dns));
         cx.notify();
     }
 
@@ -1012,12 +1061,19 @@ impl Home {
             }
             Dlg::Dns => {
                 let (name, k1, k2) = (self.web_val(0, cx), self.web_val(1, cx), self.web_val(2, cx));
-                let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
+                let all = self.web_state().map(|s| s.dns.clone()).unwrap_or_default();
                 if name.is_empty() {
                     Err("给账号起个名字".into())
+                } else if let Some(id) = self.web_ui().d_edit.clone() {
+                    let Some(cur) = all.iter().find(|a| a.id == id) else { return };
+                    if k1.is_empty() && k2.is_empty() {
+                        web::dns_account_rename_script(&id, &name, &all).map(|s| ("保存 DNS 账号", s))
+                    } else {
+                        web::dns_account_script(&id, &cur.provider.clone(), &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", s))
+                    }
                 } else {
+                    let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
                     let id = crate::srvdata::name_of_domain(&format!("{}-{}", prov.0, name));
-                    let all = self.web_state().map(|s| s.dns.clone()).unwrap_or_default();
                     self.web_mut().i_acct = Some(id.clone());
                     web::dns_account_script(&id, prov.0, &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", s))
                 }
@@ -1030,7 +1086,7 @@ impl Home {
                 web::acme_account_script(ca, &email, &all).map(|s| ("注册证书账号", s))
             }
             Dlg::Issue => return self.web_issue(cx),
-            Dlg::Logs => return,
+            Dlg::Accounts(_) | Dlg::Logs => return,
         };
         match res {
             // 注册 ACME 账号要用服务器上的 otter-helper:先确认装好、版本对得上
@@ -1539,6 +1595,8 @@ impl Home {
         match self.web_ui().tab {
             0 => v.push(button("web-site-add", IconName::Plus, "新建站点").on_click(cx.listener(|this, _, window, cx| this.web_open_site(None, window, cx))).into_any_element()),
             1 => {
+                v.push(button("web-acct-dns", IconName::Cloud, "DNS 账号").on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(true, cx))).into_any_element());
+                v.push(button("web-acct-acme", IconName::Mail, "证书账号").on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(false, cx))).into_any_element());
                 v.push(button("web-cert-up", IconName::Upload, "上传").on_click(cx.listener(|this, _, window, cx| this.web_open_upload(window, cx))).into_any_element());
                 v.push(button("web-cert-issue", IconName::ShieldCheck, "申请证书").on_click(cx.listener(|this, _, window, cx| this.web_open_issue(window, cx))).into_any_element());
             }
@@ -2489,7 +2547,7 @@ impl Home {
                     this.web_close(cx);
                     cx.stop_propagation();
                 }
-                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::Logs)) => {
+                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::Logs) | Some(Dlg::Accounts(_))) => {
                     this.web_submit(cx);
                     cx.stop_propagation();
                 }
@@ -2508,6 +2566,15 @@ impl Home {
         if self.demo {
             self.web_demo_dialog(window, cx);
         }
+        if let Some(txt) = self.web_mut().d_secret.take() {
+            let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
+            for (slot, key) in prov.2.iter().enumerate() {
+                let val = txt.lines().find_map(|l| l.strip_prefix(&format!("{key}="))).filter(|_| !key.is_empty());
+                if let (Some(val), Some(e)) = (val, self.web_ui().ins.get(1 + slot).cloned()) {
+                    e.update(cx, |s, cx| s.set_value(val.trim(), window, cx));
+                }
+            }
+        }
         // 从抽屉里打开的弹窗(申请证书等)盖在抽屉上
         let over_drawer = self.web_ui().stack.iter().any(|(d, _, _)| matches!(d, Dlg::Drawer));
         if matches!(self.web_ui().dlg, Some(Dlg::Drawer)) || over_drawer {
@@ -2525,6 +2592,7 @@ impl Home {
                 Dlg::Issue => self.web_dlg_issue(window, cx),
                 Dlg::Dns => self.web_dlg_dns(window, cx),
                 Dlg::Acme => self.web_dlg_acme(window, cx),
+                Dlg::Accounts(dns) => self.web_dlg_accounts(dns, cx),
                 Dlg::Logs => self.web_dlg_logs(cx),
             };
             v.push(m.into_any_element());
@@ -3071,6 +3139,7 @@ impl Home {
         let provs = web::dns_providers();
         let cur = w.d_prov.min(provs.len() - 1);
         let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+        let editing = w.d_edit.is_some();
         let prov = crate::ui::select_sized(
             crate::ui::FIELD_H,
             "wn-p",
@@ -3102,17 +3171,128 @@ impl Home {
             None,
         );
         let (keys, hints) = (provs[cur].2, provs[cur].3);
+        // 密钥输入框:默认隐藏,尾部小眼睛切换明文
+        let show = w.d_show;
+        let loading = w.d_loading;
+        let ent = cx.entity();
+        let secret_in = |i: usize| -> AnyElement {
+            let Some(e) = w.ins.get(i) else { return div().into_any_element() };
+            let ent = ent.clone();
+            if loading {
+                let spin = div().size(px(28.0)).flex_shrink_0().flex().items_center().justify_center().child(crate::ui::dot_spinner(("wd-eye-spin", i), c::muted()));
+                return crate::ui::text_field(e).mono(true).suffix(spin).into_any_element();
+            }
+            let eye = crate::ui::pri_eye(("wd-eye", i), show).on_click(move |_, window, cx| {
+                ent.update(cx, |h, cx| {
+                    let masked = h.web_ui().d_show;
+                    h.web_mut().d_show = !masked;
+                    for e in h.web_ui().ins.iter().skip(1).cloned().collect::<Vec<_>>() {
+                        e.update(cx, |s, cx| s.set_masked(masked, window, cx));
+                    }
+                    cx.notify();
+                })
+            });
+            crate::ui::text_field(e).mono(true).suffix(eye).into_any_element()
+        };
         let mut body = self
             .web_body()
-            .child(crate::ui::form_field("服务商").child(prov))
+            .child(crate::ui::form_field("服务商").child(if editing { div().h(px(crate::ui::FIELD_H)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(provs[cur].1).into_any_element() } else { prov.into_any_element() }))
             .child(crate::ui::form_field("账号名").required().hint("申请证书时用它区分账号").child(self.web_in(0, false, false)))
-            .child(crate::ui::form_field(keys[0]).required().hint(hints[0]).child(self.web_in(1, false, true)));
+            .child(crate::ui::form_field(keys[0]).required().hint(hints[0]).child(secret_in(1)));
         if !keys[1].is_empty() {
-            body = body.child(crate::ui::form_field(keys[1]).required().hint(hints[1]).child(self.web_in(2, false, true)));
+            body = body.child(crate::ui::form_field(keys[1]).required().hint(hints[1]).child(secret_in(2)));
         }
         let err = w.err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err.or(Some(("密钥存在服务器上(权限 600),之后不再显示".into(), c::ghost()))), "保存", !self.web_val(0, cx).is_empty() && !self.web_val(1, cx).is_empty(), cx);
-        self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title("添加 DNS 账号", "用于 DNS 验证和泛域名证书。密钥保存在服务器 /opt/otter/websites/secrets/dns/,Otter 不开着服务器也能自动续期", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let hint = if editing { "密钥默认隐藏,点右侧的眼睛查看;改了就会整体重写" } else { "密钥存在服务器上(权限 600),之后不再显示" };
+        let foot = self.web_footer(err.or(Some((hint.into(), c::ghost()))), "保存", !self.web_val(0, cx).is_empty() && (editing || !self.web_val(1, cx).is_empty()), cx);
+        self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title(if editing { "编辑 DNS 账号" } else { "添加 DNS 账号" }, "用于 DNS 验证和泛域名证书。密钥保存在服务器 /opt/otter/websites/secrets/dns/,Otter 不开着服务器也能自动续期", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+    }
+
+    /// 账号列表窗口(只读内容版式:只换头尾):DNS 账号可编辑、删除,证书账号可删除;标签行右侧「添加账号」
+    fn web_dlg_accounts(&self, dns: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let st = self.web_state();
+        // 表格:名称列撑满,说明列和操作列定宽(规范 5.7)
+        let cell = |name: String, meta: String, i: usize| {
+            row(("wa-row", i))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(SharedString::from(name)))
+                .child(div().w(px(110.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(meta)))
+        };
+        let act_w = if dns { 54.0 } else { 28.0 };
+        let act = || div().w(px(act_w)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
+        let header = |first: &'static str, second: &'static str| div().child(head(first).flex_1().min_w_0()).child(head(second).w(px(110.0))).child(div().w(px(act_w)));
+        let mut rows = Vec::new();
+        let mut empty: Option<Div> = None;
+        let count;
+        if dns {
+            let items = st.map(|s| s.dns.clone()).unwrap_or_default();
+            count = items.len();
+            if items.is_empty() {
+                empty = Some(Self::web_empty_pick(IconName::Cloud, "还没有 DNS 账号"));
+            }
+            for (i, d) in items.iter().enumerate() {
+                let (id, id2, nm) = (d.id.clone(), d.id.clone(), d.name.clone());
+                let prov = web::dns_providers().into_iter().find(|p| p.0 == d.provider).map(|p| p.1).unwrap_or("未知");
+                rows.push(
+                    cell(d.name.clone(), prov.to_string(), i).child(
+                        act()
+                        .child(tip(icon_btn(("wad-ed", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.web_open_dns_edit(&id2, window, cx))))
+                        .child(tip(icon_btn(("wad-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                            this.web_ask(
+                                WebConfirm {
+                                    title: "删除 DNS 账号",
+                                    name: nm.clone(),
+                                    detail: "DNS 账号".into(),
+                                    points: vec![(IconName::Trash, c::danger(), "从服务器删除保存的 API 密钥".into()), (IconName::TriangleAlert, c::warn(), "用到它的泛域名证书之后无法自动续期".into())],
+                                    label: "删除账号",
+                                    danger: true,
+                                    act: Pending::DeleteDns(id.clone()),
+                                },
+                                cx,
+                            );
+                        }))),
+                    ),
+                );
+            }
+        } else {
+            let items = st.map(|s| s.acme.clone()).unwrap_or_default();
+            count = items.len();
+            if items.is_empty() {
+                empty = Some(Self::web_empty_pick(IconName::Mail, "还没有证书账号"));
+            }
+            for (i, a) in items.iter().enumerate() {
+                let (id, em) = (a.id.clone(), a.email.clone());
+                rows.push(
+                    cell(a.email.clone(), (if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" }).to_string(), i).child(act().child(tip(icon_btn(("waa-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                        this.web_ask(
+                            WebConfirm {
+                                title: "删除证书账号",
+                                name: em.clone(),
+                                detail: "证书账号".into(),
+                                points: vec![(IconName::Trash, c::danger(), "从服务器删除账号私钥".into()), (IconName::TriangleAlert, c::warn(), "还有证书在用它时不能删除;删除后再申请要重新注册".into())],
+                                label: "删除账号",
+                                danger: true,
+                                act: Pending::DeleteAcme(id.clone()),
+                            },
+                            cx,
+                        );
+                    })))),
+                );
+            }
+        }
+        let list = match empty {
+            Some(e) => e,
+            None => table_flow(header(if dns { "账号名" } else { "邮箱" }, if dns { "服务商" } else { "颁发机构" }), rows, true),
+        };
+        let add = crate::ui::form_link("wa-add", Some(IconName::Plus), "添加账号").on_click(cx.listener(move |this, _, window, cx| if dns { this.web_open_dns(window, cx) } else { this.web_open_acme(window, cx) }));
+        let body = self.web_body().child(crate::ui::form_field("已有账号").note(format!("{count} 个")).action(add).child(list));
+        let close = crate::node_form::ctl_btn("wa-close", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
+        let (title, sub, hint) = if dns {
+            ("DNS 账号", "DNS 验证和泛域名证书用的服务商账号", "密钥保存在服务器上,不回显;编辑时留空就保持原密钥")
+        } else {
+            ("证书账号", "向证书颁发机构注册的 ACME 账号", "邮箱和颁发机构注册后不能改,要换就删掉重新添加")
+        };
+        let foot = crate::ui::form_foot(Some((hint.into(), c::ghost())), [close.into_any_element()]);
+        self.web_modal("web-dlg-accounts", DLG_W_DNS, [self.web_title(title, sub, cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     fn web_dlg_acme(&self, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {

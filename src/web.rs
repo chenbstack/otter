@@ -2819,6 +2819,27 @@ pub fn dns_account_script(id: &str, provider: &str, name: &str, values: [&str; 2
     ))
 }
 
+/// 读回 DNS 账号保存的密钥(`KEY=值` 行),编辑窗口里填进输入框;输出不进日志
+pub fn dns_secret_script(id: &str) -> String {
+    if !valid_name(id) {
+        return "echo 'ERR:账号 id 不合法'\n".into();
+    }
+    format!("cat {}/secrets/dns/{id}.env 2>/dev/null\necho OK\n", srvdata::WEB)
+}
+
+/// 只改 DNS 账号的名字(密钥不动):只重写索引
+pub fn dns_account_rename_script(id: &str, name: &str, all: &[DnsAcct]) -> Result<String, String> {
+    if !valid_name(id) {
+        return Err("账号 id 不合法".into());
+    }
+    if !all.iter().any(|a| a.id == id) {
+        return Err("账号不存在".into());
+    }
+    let list: Vec<Value> = all.iter().map(|a| json!({"id": a.id, "name": if a.id == id { name.trim() } else { a.name.as_str() }, "provider": a.provider})).collect();
+    let idx = serde_json::to_string_pretty(&list).unwrap_or_default() + "\n";
+    Ok(format!("{}\n{}\necho OK\n", srvdata::lock_prelude(), write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "644")))
+}
+
 pub fn dns_account_delete_script(id: &str, all: &[DnsAcct]) -> Result<String, String> {
     if !valid_name(id) {
         return Err("账号 id 不合法".into());
