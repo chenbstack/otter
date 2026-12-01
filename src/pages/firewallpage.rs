@@ -9,7 +9,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
-use super::daemonpage::{field, labeled};
+use super::daemonpage::field;
 use super::dockerpages::{DockAsk, head, icon_btn, row};
 use super::syspages::{chip, message, reading, tip};
 use crate::docker::Action as DockAction;
@@ -896,38 +896,30 @@ impl Home {
             .pt(px(24.0))
             .pb(px(14.0))
             .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("新增防火墙规则"))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("保存后立即生效;「丢弃」直接不回应,「拒绝」会回复对方端口不可用"));
+            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("保存后立即生效"));
+        let ibox = |i: &Entity<InputState>| {
+            div()
+                .h(px(28.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .text_size(px(t::TYPE_CONTROL))
+                .child(div().flex_1().min_w_0().child(gpui_kit::component::input::Input::new(i).appearance(false).with_size(px(12.0 / 0.875))))
+        };
+        let lrow = |label: &'static str, content: Div| div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(48.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label)).child(content);
         let body = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(12.0))
             .px(px(24.0))
             .pb(px(20.0))
-            .child(labeled("动作", "", acts))
-            .child(labeled("协议", "", protos))
-            .child(labeled(
-                "端口",
-                "单个端口或一段,如 80、8000-8100;多个用逗号隔开,如 22,80,443",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .h(px(32.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .rounded(px(t::RADIUS_MD))
-                            .bg(c::field())
-                            .border_1()
-                            .border_color(c::field_border())
-                            .text_size(px(t::TYPE_CONTROL))
-                            .child(div().flex_1().min_w_0().child(gpui_kit::component::input::Input::new(&ins[0]).appearance(false).with_size(px(12.0 / 0.875)))),
-                    )
-                    .child(presets),
-            ))
-            .child(field("来源", "只对这个 IP 或网段生效;留空表示任意地址", &ins[1]));
+            .child(crate::ui::dlg_card("动作和协议", "「丢弃」直接不回应,「拒绝」会回复对方端口不可用", div().flex().flex_col().gap(px(8.0)).child(lrow("动作", acts)).child(lrow("协议", protos))))
+            .child(crate::ui::dlg_card("端口", "单个端口或一段,如 80、8000-8100;多个用逗号隔开,如 22,80,443", div().flex().flex_col().gap(px(8.0)).child(ibox(&ins[0])).child(presets)))
+            .child(crate::ui::dlg_card("来源", "只对这个 IP 或网段生效;留空表示任意地址", ibox(&ins[1])));
         let cancel = crate::node_form::ctl_btn("fw-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.dock.sys.fwf.open = false;
             cx.notify();

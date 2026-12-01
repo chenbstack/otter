@@ -476,7 +476,7 @@ fn menu_for_error(e: &str) -> Option<Menu> {
     }
 }
 
-fn ibox(i: &Entity<InputState>) -> Div {
+pub(super) fn ibox(i: &Entity<InputState>) -> Div {
     div()
         .h(px(34.0))
         .flex()
@@ -492,7 +492,7 @@ fn ibox(i: &Entity<InputState>) -> Div {
         .child(div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))))
 }
 
-fn caption(s: impl Into<SharedString>) -> Div {
+pub(super) fn caption(s: impl Into<SharedString>) -> Div {
     div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(s.into())
 }
 

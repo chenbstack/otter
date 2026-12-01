@@ -338,6 +338,8 @@ fn days_color(d: i64) -> Rgba {
     }
 }
 
+use crate::ui::dlg_card;
+
 fn fmt_days(d: i64) -> String {
     if d < 0 { format!("已过期 {} 天", -d) } else if d == 0 { "今天到期".into() } else { format!("{d} 天后到期") }
 }
@@ -1916,9 +1918,9 @@ impl Home {
                         }
                     }
                     let certs = sp.certs();
-                    let label = if certs.len() == 1 { certs[0].to_string() } else { format!("{} 张证书", certs.len()) };
+                    let label = if certs.len() == 1 { crate::srvdata::display_name(certs[0]) } else { format!("{} 张证书", certs.len()) };
                     match (missing, min_days) {
-                        (Some(m), _) => (format!("证书「{m}」不存在"), c::danger()),
+                        (Some(m), _) => (format!("证书「{}」不存在", crate::srvdata::display_name(m)), c::danger()),
                         (None, Some(d)) if uncovered => (format!("证书不覆盖全部域名 · {}", fmt_days(d)), c::warn()),
                         (None, Some(d)) => (format!("{label} · {}", fmt_days(d)), days_color(d)),
                         (None, None) => (label, c::muted()),
@@ -2781,7 +2783,7 @@ impl Home {
                 .flex_col()
                 .gap(px(5.0))
                 .child(caption(label))
-                .child(div().flex().flex_row().gap(px(6.0)).child(div().relative().w(px(96.0)).flex_none().child(scheme_btn).children(scheme_menu)).child(div().flex_1().min_w_0().child(ibox(&ins[1]))))
+                .child(div().flex().flex_row().gap(px(6.0)).child(div().relative().w(px(96.0)).flex_none().child(scheme_btn).children(scheme_menu)).child(div().flex_1().min_w_0().child(sitedrawer::ibox(&ins[1]))))
                 .child(caption(hint))
         };
 
@@ -2789,7 +2791,7 @@ impl Home {
         let mut form = div().flex().flex_col().gap(px(14.0));
         form = form.child(div().flex().flex_col().gap(px(6.0)).child(caption("监听:域名和端口,同一组里的域名共用一张证书")).child(lcards).child(add_ls));
         if !editing {
-            form = form.child(div().w_full().flex_none().flex().flex_col().gap(px(5.0)).child(caption("站点名(可选)")).child(ibox(&ins[0])).child(caption("只用于配置文件名")));
+            form = form.child(div().w_full().flex_none().flex().flex_col().gap(px(5.0)).child(caption("站点名(可选)")).child(sitedrawer::ibox(&ins[0])).child(caption("只用于配置文件名")));
         }
         form = form.child(div().flex().flex_col().gap(px(6.0)).child(caption("类型")).child(types));
         match kind {
@@ -2955,7 +2957,15 @@ impl Home {
                 cx.notify();
             })));
         }
-        let mut body = self.web_body().child(field("域名", "多个用空格分隔;泛域名写 *.example.com(只能用 DNS 验证)", &ins[0])).child(field("证书名", "留空则用第一个域名", &ins[1])).child(labeled("证书账号", if acme_list.is_empty() { "还没有证书账号,先添加一个(邮箱用于接收到期通知)" } else { "在哪个颁发机构、用哪个邮箱申请" }, ca)).child(labeled("验证方式", if w.i_dns { "在 DNS 里添加一条临时记录,可申请泛域名" } else { "域名需已解析到这台服务器,且 80 端口能从外网访问" }, method));
+        let ca_hint = if acme_list.is_empty() { "还没有证书账号,先添加一个(邮箱用于接收到期通知)" } else { "在哪个颁发机构、用哪个邮箱申请" };
+        let method_hint = if w.i_dns { "在 DNS 里添加一条临时记录,可申请泛域名" } else { "域名需已解析到这台服务器,且 80 端口能从外网访问" };
+        let lrow = |label: &'static str, input: Div| div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(48.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label)).child(div().flex_1().min_w_0().child(input));
+        let names = div().flex().flex_col().gap(px(8.0)).child(lrow("域名", sitedrawer::ibox(&ins[0]).h(px(28.0)))).child(lrow("证书名", sitedrawer::ibox(&ins[1]).h(px(28.0))));
+        let mut body = self
+            .web_body()
+            .child(dlg_card("域名", "多个域名用空格分隔,泛域名写 *.example.com(只能用 DNS 验证);证书名可不填", names))
+            .child(dlg_card("证书账号", ca_hint, ca))
+            .child(dlg_card("验证方式", method_hint, method));
         if w.i_dns {
             let mut chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
             for (i, d) in dns_list.iter().enumerate() {
@@ -2966,7 +2976,7 @@ impl Home {
                 })));
             }
             chips = chips.child(opt_chip(("wi-d", 999), "+ 添加账号", false).on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx))));
-            body = body.child(labeled("DNS 账号", if dns_list.is_empty() { "还没有 DNS 账号,先添加一个" } else { "" }, chips));
+            body = body.child(dlg_card("DNS 账号", if dns_list.is_empty() { "还没有 DNS 账号,先添加一个" } else { "在哪个 DNS 服务商里添加验证记录" }, chips));
         }
         if let Some(ws) = w.i_warn.as_ref().filter(|v| !v.is_empty()) {
             let mut b = div().flex().flex_col().gap(px(4.0)).p(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::warn().opacity(0.35)).bg(c::warn().opacity(0.08));

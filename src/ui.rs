@@ -1187,3 +1187,19 @@ pub fn editor_highlight_theme() -> Option<std::sync::Arc<gpui_kit::component::hi
     });
     serde_json::from_value(v).ok().map(std::sync::Arc::new)
 }
+
+/// 弹窗里一块带边框的设置:标题 + 说明在上,内容在下
+pub fn dlg_card(title: &'static str, hint: &'static str, body: impl IntoElement) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .rounded(px(t::RADIUS_MD))
+        .border_1()
+        .border_color(c::field_border())
+        .px(px(14.0))
+        .py(px(12.0))
+        .child(div().flex().flex_col().child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(title)).child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(hint)))
+        .child(body)
+}
