@@ -158,11 +158,6 @@ fn opt_num(e: &Entity<InputState>, what: &str, cx: &App) -> Result<Option<u32>, 
     if v.is_empty() { Ok(None) } else { v.parse::<u32>().map(Some).map_err(|_| format!("{what}要填整数")) }
 }
 
-/// 编辑窗口里一块带边框的设置(和缓存页的卡片同一风格)
-fn bpanel(title: &'static str, body: Div) -> Div {
-    div().flex_shrink_0().flex().flex_col().gap(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).px(px(14.0)).py(px(12.0)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(title)).child(body)
-}
-
 fn new_loc(path: &str, group: Option<usize>, https: bool, addr: &str, window: &mut Window, cx: &mut Context<Home>) -> LocForm {
     LocForm {
         path: mk_in("/ 或 /api/;正则如 \\.(js|css)$", path, window, cx),
@@ -492,6 +487,11 @@ pub(super) fn ibox(i: &Entity<InputState>) -> Div {
         .child(div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))))
 }
 
+/// 编辑窗口里的输入框(方案 B,42 高,聚焦描边 accent)
+pub(super) fn fin(e: &Entity<InputState>, mono: bool, window: &Window, cx: &App) -> Div {
+    crate::ui::form_input(e, e.focus_handle(cx).is_focused(window), false, mono)
+}
+
 pub(super) fn caption(s: impl Into<SharedString>) -> Div {
     div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(s.into())
 }
@@ -611,7 +611,7 @@ impl Home {
         cx.notify();
     }
 
-    pub(super) fn web_sd_overlay(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn web_sd_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(sd) = self.sd() else { return Vec::new() };
         let menu = sd.menu;
         let kind_label = if sd.raw.is_some() { "外部配置" } else { ["反向代理", "静态站点", "跳转"][sd.kind.min(2) as usize] };
@@ -690,7 +690,7 @@ impl Home {
         let err = self.web_ui().err.clone().map(|e| (e, c::danger())).or(warn);
         let foot = self.web_footer(err, "保存", true, cx);
         let mut v = vec![crate::ui::drawer("web-sd", 860.0, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element()];
-        v.extend(self.sd_edit_dialog(cx));
+        v.extend(self.sd_edit_dialog(window, cx));
         v
     }
 
@@ -831,8 +831,8 @@ impl Home {
         let mut d = div().relative().flex_shrink_0().child(
             div()
                 .id(id)
-                .h(px(28.0))
-                .px(px(12.0))
+                .h(px(crate::ui::FIELD_H))
+                .px(px(14.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -841,7 +841,7 @@ impl Home {
                 .border_1()
                 .border_color(if on { c::accent().opacity(0.65) } else { c::field_border() })
                 .bg(c::field())
-                .text_size(px(t::TYPE_CONTROL))
+                .text_size(px(t::TYPE_BODY))
                 .text_color(c::text())
                 .cursor_pointer()
                 .hover(|s| s.bg(c::field_hover()))
@@ -857,7 +857,7 @@ impl Home {
                 }),
         );
         if on {
-            d = d.child(div().absolute().top(px(32.0)).left_0().w(px(menu_w)).h(px(0.0)).child(crate::ui::dropdown_menu(
+            d = d.child(div().absolute().top(px(crate::ui::FIELD_H + 4.0)).left_0().w(px(menu_w)).h(px(0.0)).child(crate::ui::dropdown_menu(
                 id,
                 items,
                 Some(cur),
@@ -885,26 +885,8 @@ impl Home {
         d
     }
 
-    fn chip_loc(&self, id: (&'static str, usize), text: impl Into<SharedString>, on: bool, f: impl Fn(&mut LocForm) + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
-        opt_chip(id, text, on).on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(l) = this.ed_loc() {
-                f(l);
-            }
-            cx.notify();
-        }))
-    }
-
-    fn chip_up(&self, id: (&'static str, usize), text: impl Into<SharedString>, on: bool, f: impl Fn(&mut UpForm) + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
-        opt_chip(id, text, on).on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(u) = this.ed_up() {
-                f(u);
-            }
-            cx.notify();
-        }))
-    }
-
     /// 编辑窗口(盖在抽屉上):内容按 `SdEdit.kind` 不同
-    fn sd_edit_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn sd_edit_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sd = self.sd()?;
         let ed = sd.ed.as_ref()?;
         let new = ed.slot.is_none();
@@ -914,7 +896,7 @@ impl Home {
             EdKind::Up => (if new { "添加后端组" } else { "编辑后端组" }, "把一组后端定义成 upstream,多条路径可以共用"),
             k => extra::dialog_title(k, new),
         };
-        let mut body = div().flex().flex_col().gap(px(14.0));
+        let mut body = div().flex().flex_col().gap(px(20.0));
         match &ed.draft {
             Draft::L(f) => {
                 let sp = val(&sd.https_port, cx);
@@ -924,33 +906,18 @@ impl Home {
                 } else {
                     "关闭:只提供 HTTP 访问".to_string()
                 };
-                let line = |label: &'static str, sub: SharedString, right: AnyElement| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .h(px(56.0))
-                        .px(px(14.0))
-                        .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(label)).child(div().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(sub)))
-                        .child(right)
-                };
-                let https_sw = div().id("web-sd-ed-ssl").cursor_pointer().child(switch("web-sd-ed-ssl-sw", f.ssl)).on_click(cx.listener(|this, _, _, cx| {
+                let ssl = f.ssl;
+                let ssl_desc: SharedString = if ssl { summary.into() } else { "证书、HTTP 访问方式、TLS 版本在「HTTPS」菜单里设置,对整个站点生效".into() };
+                let https = crate::ui::form_check("web-sd-ed-ssl", ssl, "同时开启 HTTPS", ssl_desc).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(m) = this.ed_l() {
                         m.ssl = !m.ssl;
                     }
                     cx.notify();
                 }));
-                let card = div()
-                    .flex()
-                    .flex_col()
-                    .rounded(px(t::RADIUS_MD))
-                    .border_1()
-                    .border_color(c::field_border())
-                    .child(line("HTTP", "明文访问的端口".into(), div().w(px(110.0)).child(ibox(&f.port)).into_any_element()))
-                    .child(div().h(px(1.0)).bg(c::line()))
-                    .child(line("HTTPS", summary.into(), https_sw.into_any_element()));
-                body = body.child(field("域名", "多个用空格分隔", &f.domains)).child(labeled("监听端口", "证书、HTTP 访问方式、TLS 版本等对整个站点生效,在「HTTPS」菜单里设置", card));
+                body = body
+                    .child(crate::ui::form_field("域名").required().hint("多个用空格分隔").child(fin(&f.domains, false, window, cx)))
+                    .child(crate::ui::form_field("HTTP 端口").hint("明文访问的端口").child(div().w(px(160.0)).child(fin(&f.port, false, window, cx))))
+                    .child(https);
             }
             Draft::Loc(l) => {
                 let groups: Vec<String> = sd.ups.iter().map(|u| val(&u.name, cx)).collect();
@@ -984,7 +951,7 @@ impl Home {
                             })),
                     );
                 }
-                body = body.gap(px(16.0)).child(tabs);
+                body = body.child(tabs);
                 if tab == 0 {
                     let open = l.open;
                     let https = l.https;
@@ -1018,45 +985,39 @@ impl Home {
                     } else {
                         ("前缀:这个路径下的所有请求,最长的前缀优先", "以 / 开头,如 /、/api/")
                     };
-                    // 匹配:方式和路径放在同一块
-                    body = body.child(bpanel(
-                        "匹配",
-                        div().flex().flex_col().gap(px(8.0)).child(div().flex().flex_row().items_center().gap(px(10.0)).child(modes).child(div().flex_1().min_w_0().child(ibox(&l.path).h(px(28.0))))).child(caption(format!("{mode_hint};路径{path_hint}"))),
-                    ));
-                    // 转发到:后端(地址或后端组)
+                    let row = || div().flex().flex_row().items_center().gap(px(8.0));
+                    body = body.child(crate::ui::form_field("匹配").required().hint(format!("{mode_hint};路径{path_hint}")).child(row().child(modes).child(div().flex_1().min_w_0().child(fin(&l.path, true, window, cx)))));
                     let fwd = if l.group.is_none() {
-                        div().flex().flex_col().gap(px(8.0)).child(div().flex().flex_row().items_center().gap(px(6.0)).child(be).child(proto).child(div().flex_1().min_w_0().child(ibox(&l.addr).h(px(28.0))))).child(caption("不写协议时用左边选的;也可以直接写 http://主机:端口"))
+                        crate::ui::form_field("转发到").required().hint("不写协议时用左边选的;也可以直接写 http://主机:端口").child(row().child(be).child(proto).child(div().flex_1().min_w_0().child(fin(&l.addr, false, window, cx))))
                     } else {
-                        div().flex().flex_col().gap(px(8.0)).child(div().flex().flex_row().items_center().gap(px(6.0)).child(be).child(proto)).child(caption("转发给后端组成员用的协议;成员在「负载均衡」里设置"))
+                        crate::ui::form_field("转发到").required().hint("转发给后端组成员用的协议;成员在「负载均衡」里设置").child(row().child(be).child(proto))
                     };
-                    body = body.child(bpanel("转发到", fwd));
-                    // 转发选项:开关和读取超时放一行
-                    body = body.child(bpanel(
-                        "转发选项",
-                        div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(self.chip_loc(("web-sd-ed-f", 0), "WebSocket", ws, |l| l.ws = !l.ws, cx))
-                                    .child(self.chip_loc(("web-sd-ed-f", 1), "透传 Host", host, |l| l.host = !l.host, cx))
-                                    .child(self.chip_loc(
-                                        ("web-sd-ed-f", 2),
-                                        "去掉路径前缀",
-                                        strip,
-                                        |l| {
-                                            if !l.exact && !l.regex {
-                                                l.strip = !l.strip
-                                            }
-                                        },
-                                        cx,
-                                    ))
-                                    .child(div().flex_1())
-                                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("读取超时"))
-                                    .child(div().w(px(110.0)).child(ibox(&l.timeout).h(px(28.0))))
-                                    .child(caption("秒,留空沿用站点默认")),
-                    ));
+                    body = body.child(fwd);
+                    let chk = |k: usize, on: bool, title: &'static str, desc: &'static str, f: fn(&mut LocForm)| {
+                        crate::ui::form_check(("web-sd-ed-f", k), on, title, desc).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(l) = this.ed_loc() {
+                                f(l);
+                            }
+                            cx.notify();
+                        }))
+                    };
+                    let prefix = !exact && !regex;
+                    body = body.child(
+                        crate::ui::form_field("转发选项").child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                .child(chk(0, ws, "WebSocket", "转发 Upgrade 头,实时推送、聊天等长连接需要", |l| l.ws = !l.ws))
+                                .child(chk(1, host, "透传 Host", "把访客请求的域名原样传给后端", |l| l.host = !l.host))
+                                .child(chk(2, strip, "去掉路径前缀", if prefix { "如 /api/users 转发成 /users" } else { "只对前缀匹配有效" }, |l| {
+                                    if !l.exact && !l.regex {
+                                        l.strip = !l.strip
+                                    }
+                                }).when(!prefix, |d| d.opacity(0.5))),
+                        ),
+                    );
+                    body = body.child(crate::ui::form_field("读取超时").note("秒").hint("留空沿用站点默认").child(div().w(px(160.0)).child(fin(&l.timeout, false, window, cx))));
                 } else {
                     // 缓存标签:服务器缓存、浏览器缓存各一个「启用 / 停用」
                     for el in self.loc_cache_fields(cx) {
@@ -1066,33 +1027,33 @@ impl Home {
             }
             Draft::Up(u) => {
                 let pol = u.policy;
-                let mut policy = div().flex().flex_row().gap(px(4.0));
-                for (k, p) in [web::Policy::RoundRobin, web::Policy::LeastConn, web::Policy::IpHash].into_iter().enumerate() {
-                    policy = policy.child(self.chip_up(("web-sd-ed-pol", k), p.label(), pol == p, move |u| u.policy = p, cx));
-                }
+                let policy = crate::ui::option_cards([(web::Policy::RoundRobin, IconName::Repeat, "按权重轮流分配"), (web::Policy::LeastConn, IconName::Gauge, "优先给连接少的成员"), (web::Policy::IpHash, IconName::Hash, "同一访客固定到同一成员")].into_iter().enumerate().map(|(k, (p, ic, d))| {
+                    crate::ui::option_card(("web-sd-ed-pol", k), ic, p.label(), d, pol == p).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(u) = this.ed_up() {
+                            u.policy = p;
+                        }
+                        cx.notify();
+                    }))
+                }));
                 let many = u.servers.len() > 1;
-                let mut srvs = div().flex().flex_col().gap(px(6.0));
-                srvs = srvs.child(div().flex().flex_row().gap(px(6.0)).child(caption("主机:端口").flex_1()).child(caption("权重").w(px(56.0))).child(div().w(px(if many { 30.0 + 52.0 } else { 52.0 }))));
+                let mut srvs = div().flex().flex_col().gap(px(8.0));
+                srvs = srvs.child(div().flex().flex_row().gap(px(8.0)).child(caption("主机:端口").flex_1()).child(caption("权重").w(px(72.0))).child(div().w(px(if many { 64.0 + 36.0 } else { 64.0 }))));
                 for (si, s) in u.servers.iter().enumerate() {
+                    let bk = crate::ui::form_check(("web-sd-ed-bk", si), s.backup, "备用", "").w(px(64.0)).flex_none().on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = this.ed_up().and_then(|u| u.servers.get_mut(si)) {
+                            s.backup = !s.backup;
+                        }
+                        cx.notify();
+                    }));
                     srvs = srvs.child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().min_w_0().child(ibox(&s.addr)))
-                            .child(div().w(px(56.0)).flex_none().child(ibox(&s.weight)))
-                            .child(self.chip_up(
-                                ("web-sd-ed-bk", si),
-                                "备用",
-                                s.backup,
-                                move |u| {
-                                    if let Some(s) = u.servers.get_mut(si) {
-                                        s.backup = !s.backup;
-                                    }
-                                },
-                                cx,
-                            ))
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w_0().child(fin(&s.addr, false, window, cx)))
+                            .child(div().w(px(72.0)).flex_none().child(fin(&s.weight, false, window, cx)))
+                            .child(bk)
                             .when(many, |d| {
                                 d.child(tip(
                                     icon_btn(("web-sd-ed-srv-rm", si), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
@@ -1108,29 +1069,23 @@ impl Home {
                             }),
                     );
                 }
-                let add = div().id("web-sd-ed-srv-add").h(px(28.0)).flex().flex_row().items_center().gap(px(6.0)).cursor_pointer().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).hover(|s| s.text_color(c::text())).child(icon(IconName::Plus, 13.0, c::secondary())).child("添加成员").on_click(cx.listener(|this, _, window, cx| {
+                let add = crate::ui::form_link("web-sd-ed-srv-add", Some(IconName::Plus), "添加成员").on_click(cx.listener(|this, _, window, cx| {
                     let s = new_srv("", 1, false, window, cx);
                     if let Some(u) = this.ed_up() {
                         u.servers.push(s);
                     }
                     cx.notify();
                 }));
-                let health = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().w(px(80.0)).child(ibox(&u.max_fails)))
-                    .child(caption("次失败后,摘除"))
-                    .child(div().w(px(80.0)).child(ibox(&u.fail_timeout)))
-                    .child(caption("秒"));
                 body = body
-                    .child(field("名称", "字母、数字、- 和 _,在「反向代理」里按这个名字选", &u.name))
-                    .child(labeled("负载策略", "轮询按权重轮流;最少连接优先给连接少的;IP 哈希让同一访客固定到同一成员", policy))
-                    .child(labeled("成员", "权重越大分到的请求越多;备用成员只在其它成员都不可用时才用", div().flex().flex_col().gap(px(4.0)).child(srvs).child(add)))
-                    .child(labeled("被动健康检查", "留空为默认(1 次失败、摘除 10 秒)", health));
+                    .child(crate::ui::form_field("名称").required().hint("字母、数字、- 和 _,在「反向代理」里按这个名字选").child(fin(&u.name, false, window, cx)))
+                    .child(crate::ui::form_field("负载策略").child(policy))
+                    .child(crate::ui::form_field("成员").required().action(add).hint("权重越大分到的请求越多;备用成员只在其它成员都不可用时才用").child(srvs))
+                    .child(crate::ui::form_pair(
+                        crate::ui::form_field("失败几次后摘除").note("被动健康检查").hint("留空为 1 次").child(fin(&u.max_fails, false, window, cx)),
+                        crate::ui::form_field("摘除多久").note("秒").hint("留空为 10 秒").child(fin(&u.fail_timeout, false, window, cx)),
+                    ));
             }
-            Draft::Kv(f) => body = extra::dialog_body(ed.kind, f, cx),
+            Draft::Kv(f) => body = extra::dialog_body(ed.kind, f, window, cx),
         }
         let err = ed.err.clone();
         let cancel = crate::node_form::ctl_btn("web-sd-ed-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
@@ -1139,33 +1094,15 @@ impl Home {
             }
             cx.notify();
         }));
-        let ok = div()
-            .id("web-sd-ed-ok")
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(c::accent())
-            .text_color(c::on_accent())
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.88))
-            .child(if new { "添加" } else { "确定" })
-            .on_click(cx.listener(|this, _, _, cx| this.web_sd_edit_ok(cx)));
-        let foot = div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(SharedString::from(err.unwrap_or_default())))
-                .child(cancel)
-                .child(ok),
-        );
-        let scroll = div().id("web-sd-ed-body").max_h(px(560.0)).overflow_y_scroll().px(px(24.0)).pb(px(20.0)).child(body);
+        let ok = crate::ui::pri_btn("web-sd-ed-ok", if new { "添加" } else { "确定" }, true, None).on_click(cx.listener(|this, _, _, cx| this.web_sd_edit_ok(cx)));
+        let foot = crate::ui::form_foot(err.map(|e| (SharedString::from(e), c::danger())), [cancel.into_any_element(), ok.into_any_element()]);
+        let scroll = div().id("web-sd-ed-body").max_h(px(560.0)).overflow_y_scroll().px(px(24.0)).pt(px(20.0)).pb(px(24.0)).child(body);
+        let head = crate::ui::form_head(title, sub, cx.listener(|this, _, _, cx| {
+            if let Some(sd) = this.sdm() {
+                sd.ed = None;
+            }
+            cx.notify();
+        }));
         let m = crate::ui::modal(
             "web-sd-edit",
             if matches!(ed.kind, EdKind::Loc) { DLG_W_LOC } else { DLG_W_SITE },
@@ -1183,7 +1120,7 @@ impl Home {
                 }
                 _ => {}
             }),
-            [self.web_title(title, sub).into_any_element(), scroll.into_any_element(), foot.into_any_element()],
+            [head.into_any_element(), scroll.into_any_element(), foot.into_any_element()],
         );
         Some(m.into_any_element())
     }

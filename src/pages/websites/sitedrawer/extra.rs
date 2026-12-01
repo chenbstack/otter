@@ -157,27 +157,33 @@ pub(super) fn open_draft(sd: &SiteDrawer, kind: EdKind, slot: Option<usize>, win
     Some(Draft::Kv(KvForm { a: mk_in(pa, &x, window, cx), b: mk_in(pb, &y, window, cx), sel }))
 }
 
-/// 窗口里的表单
-pub(super) fn dialog_body(kind: EdKind, f: &KvForm, cx: &mut Context<Home>) -> Div {
-    let mut body = div().flex().flex_col().gap(px(14.0));
+/// 窗口里的表单(方案 B:标签在上)
+pub(super) fn dialog_body(kind: EdKind, f: &KvForm, window: &Window, cx: &mut Context<Home>) -> Div {
+    use crate::ui::form_field as ff;
+    let body = div().flex().flex_col().gap(px(20.0));
     match kind {
-        EdKind::Header => body = body.child(field("名称", "字母、数字和 -", &f.a)).child(field("值", "不能含引号和 $", &f.b)),
-        EdKind::ErrPage => body = body.child(field("状态码", "400–599", &f.a)).child(field("页面", "站内路径(以 / 开头,站点能访问到)或完整 URL(302 跳转)", &f.b)),
+        EdKind::Header => body.child(ff("名称").required().hint("字母、数字和 -").child(fin(&f.a, true, window, cx))).child(ff("值").required().hint("不能含引号和 $").child(fin(&f.b, false, window, cx))),
+        EdKind::ErrPage => body
+            .child(ff("状态码").required().hint("400–599").child(div().w(px(160.0)).child(fin(&f.a, false, window, cx))))
+            .child(ff("页面").required().hint("站内路径(以 / 开头,站点能访问到)或完整 URL(302 跳转)").child(fin(&f.b, true, window, cx))),
         EdKind::Rewrite => {
             let sel = f.sel;
-            let chips = div().flex().flex_row().flex_wrap().gap(px(4.0)).children(web::REWRITE_FLAGS.iter().enumerate().map(|(k, (_, label))| {
-                opt_chip(("web-sd-ed-rwf", k), *label, sel == k).on_click(cx.listener(move |this, _, _, cx| {
+            let info = [(IconName::Route, "改写后重新匹配路径"), (IconName::CornerDownRight, "改写后在当前路径里处理"), (IconName::Redo, "让浏览器临时跳到新地址"), (IconName::ArrowBigRight, "让浏览器永久跳到新地址")];
+            let card = |k: usize, cx: &mut Context<Home>| {
+                crate::ui::option_card(("web-sd-ed-rwf", k), info[k].0, web::REWRITE_FLAGS[k].1, info[k].1, sel == k).on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(f) = this.ed_kv() {
                         f.sel = k;
                     }
                     cx.notify();
                 }))
-            }));
-            body = body.child(field("匹配(正则)", "对请求路径匹配", &f.a)).child(field("改写成", "可用 $1 引用括号里匹配到的内容", &f.b)).child(labeled("处理方式", "继续匹配:改写后重新找 location;跳转:直接 301/302 让浏览器去新地址", chips));
+            };
+            let flags = div().flex().flex_col().gap(px(10.0)).child(crate::ui::option_cards([card(0, cx), card(1, cx)])).child(crate::ui::option_cards([card(2, cx), card(3, cx)]));
+            body.child(ff("匹配").note("正则").required().hint("对请求路径匹配").child(fin(&f.a, true, window, cx)))
+                .child(ff("改写成").required().hint("可用 $1 引用括号里匹配到的内容").child(fin(&f.b, true, window, cx)))
+                .child(ff("处理方式").child(flags))
         }
-        _ => body = body.child(field("用户名", "字母、数字和 . _ @ -", &f.a)).child(field("密码", "", &f.b)),
+        _ => body.child(ff("用户名").required().hint("字母、数字和 . _ @ -").child(fin(&f.a, false, window, cx))).child(ff("密码").child(fin(&f.b, false, window, cx))),
     }
-    body
 }
 
 /// 检查草稿;通过就写回列表

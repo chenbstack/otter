@@ -482,6 +482,291 @@ pub fn field_h_opt(h: f32, ic: Option<IconName>, focused: bool, error: bool, con
         .child(content)
 }
 
+// ---- 表单弹窗部件(方案 B:标签在上)----------------------------------------------
+// 头部(标题 + 副标题 + 关闭,下分隔线)→ 主体(字段:标签 → 控件 → 说明)→ 底栏(上分隔线,左提示,右按钮)。
+// 输入框、下拉、按钮沿用 `field` / `select_sized` / `ctl_btn` 的外观。见 docs/design/guidelines.md#弹窗。
+
+/// 表单里输入框、下拉的高度(`control.h.field`)
+pub const FIELD_H: f32 = 36.0;
+/// 选项卡片的最小高度(`control.h.option`)
+pub const OPTION_H: f32 = 56.0;
+
+/// 弹窗头部:标题 + 副标题,右上角关闭按钮,下面一条分隔线
+pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
+    let sub: SharedString = sub.into();
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(12.0))
+        .pl(px(24.0))
+        .pr(px(16.0))
+        .pt(px(20.0))
+        .pb(px(16.0))
+        .border_b_1()
+        .border_color(c::line())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pt(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).text_color(c::text()).child(title.into()))
+                .when(!sub.is_empty(), |d| d.child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(sub))),
+        )
+        .child(
+            div()
+                .id("form-close")
+                .size(px(28.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(t::RADIUS_SM))
+                .cursor_pointer()
+                .hover(|s| s.bg(c::hover()))
+                .child(icon(IconName::X, 15.0, c::muted()))
+                .on_click(on_close),
+        )
+}
+
+/// 弹窗主体:字段竖排,字段之间 20
+pub fn form_body() -> Div {
+    div().flex().flex_col().gap(px(20.0)).px(px(24.0)).pt(px(20.0)).pb(px(24.0))
+}
+
+/// 一个字段:标签(可带必填星号、灰字备注、右侧文字链接)→ 控件 → 说明(出错时换成红字)
+#[derive(IntoElement)]
+pub struct FormField {
+    label: SharedString,
+    note: Option<SharedString>,
+    required: bool,
+    action: Option<AnyElement>,
+    hint: Option<SharedString>,
+    err: Option<SharedString>,
+    body: Vec<AnyElement>,
+}
+
+pub fn form_field(label: impl Into<SharedString>) -> FormField {
+    FormField { label: label.into(), note: None, required: false, action: None, hint: None, err: None, body: Vec::new() }
+}
+
+impl FormField {
+    /// 标签后的灰字备注,如「可不填」
+    pub fn note(mut self, s: impl Into<SharedString>) -> Self {
+        self.note = Some(s.into());
+        self
+    }
+    pub fn required(mut self) -> Self {
+        self.required = true;
+        self
+    }
+    /// 标签行右侧的操作(`form_link`)
+    pub fn action(mut self, a: impl IntoElement) -> Self {
+        self.action = Some(a.into_any_element());
+        self
+    }
+    pub fn hint(mut self, s: impl Into<SharedString>) -> Self {
+        let s: SharedString = s.into();
+        self.hint = (!s.is_empty()).then_some(s);
+        self
+    }
+    /// 有错误时说明换成红字
+    pub fn err(mut self, e: Option<impl Into<SharedString>>) -> Self {
+        self.err = e.map(Into::into);
+        self
+    }
+    pub fn child(mut self, e: impl IntoElement) -> Self {
+        self.body.push(e.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for FormField {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child(self.label))
+            .when(self.required, |d| d.child(div().ml(px(-4.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child("*")))
+            .children(self.note.map(|n| div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(n)))
+            .child(div().flex_1())
+            .children(self.action);
+        let foot = match (self.err, self.hint) {
+            (Some(e), _) => Some(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e)),
+            (None, Some(h)) => Some(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(h)),
+            _ => None,
+        };
+        div().flex().flex_col().gap(px(8.0)).child(head).children(self.body).children(foot)
+    }
+}
+
+/// 两个字段并排(各占一半)
+pub fn form_pair(a: impl IntoElement, b: impl IntoElement) -> Div {
+    div().flex().flex_row().gap(px(12.0)).child(div().flex_1().min_w_0().child(a)).child(div().flex_1().min_w_0().child(b))
+}
+
+/// 输入框:`field` 外观,42 高;聚焦描边变强调色,出错变红
+pub fn form_input(state: &Entity<gpui_kit::component::input::InputState>, focused: bool, error: bool, mono: bool) -> Div {
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::component::input::Input;
+    field_h_opt(
+        FIELD_H,
+        None,
+        focused,
+        error,
+        div().flex_1().min_w_0().text_color(c::text()).text_size(px(t::TYPE_BODY)).when(mono, |d| d.font_family(MONO)).child(Input::new(state).appearance(false).with_size(px(t::TYPE_BODY / 0.875))),
+    )
+    // Input 自己左右各带约 8px 内边距:外框少留一些,文字和下拉框里的文字对齐在 14px
+    .pl(px(6.0))
+}
+
+/// 选项卡片:图标 + 名称 + 一句说明;选中是强调色描边 + 淡紫底。2–3 个有含义差别的互斥选项用它
+pub fn option_card(id: impl Into<ElementId>, ic: IconName, title: impl Into<SharedString>, desc: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    let desc: SharedString = desc.into();
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .min_h(px(OPTION_H))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(3.0))
+        .px(px(14.0))
+        .py(px(9.0))
+        .rounded(px(t::RADIUS_MD))
+        .border_1()
+        .cursor_pointer()
+        .when(on, |d| d.border_color(c::accent()).bg(c::accent().opacity(0.1)))
+        .when(!on, |d| d.border_color(c::field_border()).bg(c::field()).hover(|s| s.bg(c::field_hover()).border_color(c::border_strong())))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(ic, 15.0, if on { c::accent() } else { c::muted() }))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(title.into())),
+        )
+        .when(!desc.is_empty(), |d| d.child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(desc)))
+}
+
+/// 一排选项卡片,等宽
+pub fn option_cards(cards: impl IntoIterator<Item = Stateful<Div>>) -> Div {
+    div().flex().flex_row().gap(px(10.0)).children(cards)
+}
+
+/// 复选框行:框 + 标题 + 说明,整行可点
+pub fn form_check(id: impl Into<ElementId>, on: bool, title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Stateful<Div> {
+    let desc: SharedString = desc.into();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .child(
+            div()
+                .mt(px(1.0))
+                .size(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(t::RADIUS_XS))
+                .border_1()
+                .when(on, |d| d.bg(c::accent()).border_color(c::accent()).child(icon(IconName::Check, 12.0, c::on_accent())))
+                .when(!on, |d| d.bg(c::field()).border_color(c::border_strong())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(title.into()))
+                .when(!desc.is_empty(), |d| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(desc))),
+        )
+}
+
+/// 文字链接按钮(强调色),如字段标签右侧的「+ 添加账号」
+pub fn form_link(id: impl Into<ElementId>, ic: Option<IconName>, text: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .text_size(px(t::TYPE_CONTROL))
+        .text_color(c::accent())
+        .hover(|s| s.text_color(c::text()))
+        .children(ic.map(|ic| icon(ic, 12.0, c::accent())))
+        .child(text.into())
+}
+
+/// 「显示高级选项 ⌄」:点开后内容在原处展开
+pub fn form_more(id: impl Into<ElementId>, open: bool, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .text_size(px(t::TYPE_CONTROL))
+        .text_color(c::accent())
+        .hover(|s| s.text_color(c::text()))
+        .child(if open { SharedString::from(format!("收起{text}")) } else { SharedString::from(format!("显示{text}")) })
+        .child(icon(if open { IconName::ChevronUp } else { IconName::ChevronDown }, 13.0, c::accent()))
+}
+
+/// 主按钮:实心强调色;不可用时淡底灰字;`busy` 时前面加转圈并显示 `busy` 文字
+pub fn pri_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool, busy: Option<SharedString>) -> Stateful<Div> {
+    let on = enabled && busy.is_none();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(34.0))
+        .px(px(16.0))
+        .rounded(px(t::RADIUS_MD))
+        .text_size(px(t::TYPE_CONTROL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(on, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
+        .when(!on, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
+        .when(busy.is_some(), |d| d.child(dot_spinner(("pri-btn-spin", 0), c::muted())))
+        .child(busy.unwrap_or_else(|| label.into()))
+}
+
+/// 弹窗底栏:上分隔线;左边提示或错误(`(文字, 颜色)`),右边按钮
+pub fn form_foot(left: Option<(SharedString, Rgba)>, buttons: impl IntoIterator<Item = AnyElement>) -> Div {
+    let (text, color) = left.unwrap_or_else(|| (SharedString::default(), c::ghost()));
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(24.0))
+        .py(px(16.0))
+        .border_t_1()
+        .border_color(c::line())
+        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(color).child(text))
+        .children(buttons)
+}
+
 /// 下拉里的一项:可选色块 / 图标、标题、可选说明。
 #[derive(Clone)]
 pub struct MenuItem {

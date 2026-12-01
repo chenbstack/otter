@@ -185,6 +185,8 @@ pub(crate) struct WebUi {
     /// 后端地址/跳转地址的协议:0 http,1 https
     s_scheme: u8,
     s_scheme_open: bool,
+    /// 新建站点:第几组监听的 HTTP/HTTPS 下拉展开着
+    s_ssl_open: Option<usize>,
     /// 高级区是否展开
     s_adv: bool,
     s_enabled: bool,
@@ -197,6 +199,9 @@ pub(crate) struct WebUi {
     i_dns: bool,
     i_acct: Option<String>,
     i_staging: bool,
+    /// 申请证书里证书账号 / DNS 账号下拉是否展开
+    i_ca_open: bool,
+    i_acct_open: bool,
     /// 全局设置里「压缩」:None 不写(沿用 nginx 默认),Some(开/关)
     g_gzip: Option<bool>,
     /// 性能页的输入框(和 `web::global::ITEMS` 一一对应)
@@ -209,6 +214,7 @@ pub(crate) struct WebUi {
     renew_checked: bool,
     // DNS 账号表单
     d_prov: usize,
+    d_prov_open: bool,
     // 日志窗口
     log_text: String,
     log_site: Option<String>,
@@ -338,7 +344,6 @@ fn days_color(d: i64) -> Rgba {
     }
 }
 
-use crate::ui::dlg_card;
 
 fn fmt_days(d: i64) -> String {
     if d < 0 { format!("已过期 {} 天", -d) } else if d == 0 { "今天到期".into() } else { format!("{d} 天后到期") }
@@ -722,6 +727,7 @@ impl Home {
         self.web_inputs(&["留空则用第一个域名", "127.0.0.1:8080", "如 100m,留空沿用全局设置", "默认 300"], &[], window, cx);
         let w = self.web_mut();
         (w.s_kind, w.s_ws, w.s_host, w.s_spa, w.s_index, w.s_code, w.s_ipv6, w.s_hsts, w.s_enabled, w.s_scheme, w.s_scheme_open, w.s_adv) = (0, true, true, true, false, 301, false, false, true, 0, false, false);
+        w.s_ssl_open = None;
         let mut forms: Vec<LForm> = Vec::new();
         if let Some(e) = &edit {
             if let Some(s) = &e.spec {
@@ -811,7 +817,7 @@ impl Home {
     }
 
     fn web_open_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.web_inputs(&["example.com *.example.com", "证书名,留空则用第一个域名"], &[], window, cx);
+        self.web_inputs(&["example.com *.example.com", "example.com"], &[], window, cx);
         let w = self.web_mut();
         w.stack.clear();
         (w.i_zero, w.i_dns, w.i_acct, w.i_staging, w.i_warn) = (false, true, None, false, None);
@@ -827,7 +833,7 @@ impl Home {
     /// 在抽屉之上打开「申请证书」(预填域名),关掉后回到抽屉
     pub(super) fn web_open_issue_over(&mut self, domains: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.web_push();
-        self.web_inputs(&["example.com *.example.com", "证书名,留空则用第一个域名"], &[], window, cx);
+        self.web_inputs(&["example.com *.example.com", "example.com"], &[], window, cx);
         let w = self.web_mut();
         (w.i_zero, w.i_dns, w.i_acct, w.i_staging, w.i_warn) = (false, true, None, false, None);
         let first = self.web_state().and_then(|s| s.dns.first().map(|d| d.id.clone()));
@@ -860,7 +866,7 @@ impl Home {
 
     fn web_open_dns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.web_push();
-        self.web_inputs(&["账号名,如 主域名", "", ""], &[1, 2], window, cx);
+        self.web_inputs(&["如 主域名", "", ""], &[1, 2], window, cx);
         self.web_mut().d_prov = 0;
         self.web_mut().dlg = Some(Dlg::Dns);
         cx.notify();
@@ -905,7 +911,7 @@ impl Home {
 
     fn web_open_acme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.web_push();
-        self.web_inputs(&["you@example.com,用于接收到期通知"], &[], window, cx);
+        self.web_inputs(&["you@example.com"], &[], window, cx);
         self.web_mut().i_zero = false;
         self.web_mut().dlg = Some(Dlg::Acme);
         cx.notify();
@@ -1340,8 +1346,13 @@ impl Home {
             body = self.web_body().child(center(IconName::Search, c::accent(), "正在读取 1Panel 的 OpenResty 配置…".into(), "读取站点、证书和挂载,检查能不能完整迁入".into()));
             foot_btns.push(close_btn("取消").into_any_element());
         }
-        let title = div().flex().flex_col().gap(px(3.0)).px(px(24.0)).pt(px(24.0)).pb(px(14.0)).child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("从 1Panel 迁入")).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(sub)));
-        let foot = div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(foot_left))).children(foot_btns);
+        let started = w.mig_started;
+        let title = crate::ui::form_head("从 1Panel 迁入", SharedString::from(sub), cx.listener(move |this, _, _, cx| {
+            if !started || this.web_ui().job.as_ref().is_some_and(|j| j.done.is_some()) {
+                this.web_migrate_close(cx);
+            }
+        }));
+        let foot = crate::ui::form_foot(Some((SharedString::from(foot_left), c::ghost())), foot_btns);
         Some(crate::ui::modal(
             "web-dlg-mig",
             DLG_W_MIGRATE,
@@ -2429,55 +2440,27 @@ impl Home {
 
     // ---------------------------------------------------------------- 弹窗
 
-    /// 弹窗底部的一行:左边提示/错误,右边取消和主按钮(无外框,数据库弹窗版式用;分栏底栏见 `web_footer`)
-    fn web_actions(&self, left: Option<(String, Rgba)>, ok_label: &'static str, can: bool, cx: &mut Context<Self>) -> Div {
+    /// 取消 + 主按钮(忙时主按钮转圈)
+    fn web_btns(&self, ok_label: &'static str, can: bool, cx: &mut Context<Self>) -> (Stateful<Div>, Stateful<Div>) {
         let busy = self.web_ui().busy;
         let cancel = crate::node_form::ctl_btn("wd-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
-        let ok = div()
-            .id("wd-ok")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(can && busy.is_none(), |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
-            .when(!(can && busy.is_none()), |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .when(busy.is_some(), |d| d.child(crate::ui::dot_spinner(("wd-spin", 0), c::muted())))
-            .child(if busy.is_some() { busy.unwrap_or(ok_label) } else { ok_label })
-            .on_click(cx.listener(|this, _, _, cx| this.web_submit(cx)));
-        let (text, color) = left.unwrap_or_default();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(color).child(SharedString::from(text)))
-            .child(cancel)
-            .child(ok)
+        let ok = crate::ui::pri_btn("wd-ok", ok_label, can, busy.map(SharedString::from)).on_click(cx.listener(|this, _, _, cx| this.web_submit(cx)));
+        (cancel, ok)
     }
 
+    /// 弹窗底栏(方案 B):上分隔线,左提示/错误,右取消和主按钮
     fn web_footer(&self, left: Option<(String, Rgba)>, ok_label: &'static str, can: bool, cx: &mut Context<Self>) -> Div {
-        div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).child(self.web_actions(left, ok_label, can, cx))
+        let (cancel, ok) = self.web_btns(ok_label, can, cx);
+        crate::ui::form_foot(left.map(|(t, c)| (SharedString::from(t), c)), [cancel.into_any_element(), ok.into_any_element()])
     }
 
-    fn web_title(&self, title: &'static str, sub: &'static str) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(title))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(sub))
+    /// 弹窗头部(方案 B):标题 + 副标题 + 关闭(关掉当前这层弹窗)
+    fn web_title(&self, title: &'static str, sub: impl Into<SharedString>, cx: &mut Context<Self>) -> Div {
+        crate::ui::form_head(title, sub, cx.listener(|this, _, _, cx| this.web_close(cx)))
     }
 
     fn web_body(&self) -> Div {
-        div().flex().flex_col().gap(px(14.0)).px(px(24.0)).pb(px(20.0))
+        crate::ui::form_body()
     }
 
     fn web_modal(&self, id: &'static str, w: f32, parts: [AnyElement; 3], cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2511,7 +2494,7 @@ impl Home {
         // 从抽屉里打开的弹窗(申请证书等)盖在抽屉上
         let over_drawer = self.web_ui().stack.iter().any(|(d, _, _)| matches!(d, Dlg::Drawer));
         if matches!(self.web_ui().dlg, Some(Dlg::Drawer)) || over_drawer {
-            v.extend(self.web_sd_overlay(cx));
+            v.extend(self.web_sd_overlay(window, cx));
         }
         if matches!(self.web_ui().dlg, Some(Dlg::Drawer)) {
         } else if matches!(self.web_ui().dlg, Some(Dlg::Conf)) {
@@ -2520,11 +2503,11 @@ impl Home {
             let m = match d {
                 Dlg::Drawer => unreachable!(),
                 Dlg::Conf => unreachable!(),
-                Dlg::Site(edit) => self.web_dlg_site(edit.is_some(), cx),
-                Dlg::CertUpload => self.web_dlg_upload(cx),
-                Dlg::Issue => self.web_dlg_issue(cx),
-                Dlg::Dns => self.web_dlg_dns(cx),
-                Dlg::Acme => self.web_dlg_acme(cx),
+                Dlg::Site(edit) => self.web_dlg_site(edit.is_some(), window, cx),
+                Dlg::CertUpload => self.web_dlg_upload(window, cx),
+                Dlg::Issue => self.web_dlg_issue(window, cx),
+                Dlg::Dns => self.web_dlg_dns(window, cx),
+                Dlg::Acme => self.web_dlg_acme(window, cx),
                 Dlg::Logs => self.web_dlg_logs(cx),
             };
             v.push(m.into_any_element());
@@ -2561,55 +2544,40 @@ impl Home {
     }
 
     /// 新建/编辑站点:版式跟数据库页的弹窗一致(窄、粗标题、小字段标题 + 34 高输入框、分段选择、右下角按钮)
-    fn web_dlg_site(&self, editing: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// 新建站点:第 i 组监听切换 HTTP/HTTPS
+    fn web_set_ls_ssl(&mut self, i: usize, ssl: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.web_mut().s_ssl_open = None;
+        let certs: Vec<CertEntry> = self.web_state().map(|s| s.certs.clone()).unwrap_or_default();
+        let Some(f) = self.web_ui().s_ls.get(i).cloned() else { return };
+        let doms = web::split_domains(&f.domains.read(cx).value());
+        let port = f.port.read(cx).value().trim().to_string();
+        // 开 HTTPS:自动选第一张覆盖这些域名的证书;端口还是默认的 80 就顺手改成 443,关掉时反过来
+        let pick = if ssl { certs.iter().find(|c| !doms.is_empty() && doms.iter().all(|d| c.covers(d))).map(|c| c.name.clone()) } else { None };
+        let (hp, sp) = self.web_target().ports;
+        if ssl && port == hp.to_string() {
+            f.port.update(cx, |s, cx| s.set_value(&sp.to_string(), window, cx));
+        } else if !ssl && port == sp.to_string() {
+            f.port.update(cx, |s, cx| s.set_value(&hp.to_string(), window, cx));
+        }
+        if let Some(m) = self.web_mut().s_ls.get_mut(i) {
+            m.ssl = ssl;
+            m.cert = pick;
+            if ssl {
+                m.force = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn web_dlg_site(&self, editing: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
         let Some(ins) = (w.ins.len() >= 2).then(|| w.ins.clone()) else { return div().id("web-dlg-empty") };
         let kind = w.s_kind;
-        let input = |i: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(i).appearance(false).with_size(px(12.0 / 0.875))).into_any_element();
-        let ibox = |i: &Entity<InputState>| {
-            div().h(px(34.0)).flex().flex_row().items_center().pl(px(4.0)).pr(px(6.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_CONTROL)).child(input(i))
-        };
-        let caption = |label: &'static str| div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(label);
-        // 分段选择:一条轨道,选中块用强调色淡底
-        let seg = |id: (&'static str, usize), text: &'static str, on: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(t::RADIUS_SM))
-                .cursor_pointer()
-                .text_size(px(t::TYPE_CONTROL))
-                .when(on, |d| d.bg(c::accent().opacity(0.22)).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::text())))
-                .child(text)
-        };
-        let track = || div().flex().flex_row().items_center().gap(px(2.0)).p(px(2.0)).rounded(px(t::RADIUS_MD)).bg(c::field_hover());
-        // 开关卡片:描边小框,开关 + 名称 + 一句说明
-        let card_toggle = |id: &'static str, label: &'static str, hint: &'static str, on: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .p(px(10.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .bg(c::field())
-                .cursor_pointer()
-                .child(switch(id, on))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(label)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(hint)))
-        };
-
-        let mut types = track();
-        for (i, l) in ["反向代理", "静态站点", "跳转"].into_iter().enumerate() {
-            types = types.child(seg(("ws-kind", i), l, kind == i as u8).on_click(cx.listener(move |this, _, _, cx| {
+        let ibox = |i: &Entity<InputState>| sitedrawer::fin(i, false, window, cx);
+        // 类型:三张选项卡片
+        let mut types: Vec<Stateful<Div>> = Vec::new();
+        for (i, (ic, l, d)) in [(IconName::ArrowRightLeft, "反向代理", "把请求转发到后端服务"), (IconName::FileText, "静态站点", "托管服务器上的网站文件"), (IconName::CornerUpRight, "跳转", "把访问跳到另一个地址")].into_iter().enumerate() {
+            types.push(crate::ui::option_card(("ws-kind", i), ic, l, d, kind == i as u8).on_click(cx.listener(move |this, _, _, cx| {
                 this.web_mut().s_kind = i as u8;
                 cx.notify();
             })));
@@ -2627,34 +2595,48 @@ impl Home {
         for (i, f) in w.s_ls.iter().enumerate() {
             let doms = web::split_domains(&f.domains.read(cx).value());
             all_ok &= !doms.is_empty() && port_of(f).is_some();
-            let mut ssl_seg = track().w(px(112.0)).flex_none();
-            for (k, l) in ["HTTP", "HTTPS"].into_iter().enumerate() {
-                let on = f.ssl == (k == 1);
-                ssl_seg = ssl_seg.child(seg(("ws-l-ssl", i * 2 + k), l, on).on_click(cx.listener(move |this, _, window, cx| {
-                    let certs: Vec<CertEntry> = this.web_state().map(|s| s.certs.clone()).unwrap_or_default();
-                    let Some(f) = this.web_ui().s_ls.get(i).cloned() else { return };
-                    let doms = web::split_domains(&f.domains.read(cx).value());
-                    let ssl = k == 1;
-                    let port = f.port.read(cx).value().trim().to_string();
-                    // 开 HTTPS:自动选第一张覆盖这些域名的证书;端口还是默认的 80 就顺手改成 443,关掉时反过来
-                    let pick = if ssl { certs.iter().find(|c| !doms.is_empty() && doms.iter().all(|d| c.covers(d))).map(|c| c.name.clone()) } else { None };
-                    let (hp, sp) = this.web_target().ports;
-                    if ssl && port == hp.to_string() {
-                        f.port.update(cx, |s, cx| s.set_value(&sp.to_string(), window, cx));
-                    } else if !ssl && port == sp.to_string() {
-                        f.port.update(cx, |s, cx| s.set_value(&hp.to_string(), window, cx));
-                    }
-                    if let Some(m) = this.web_mut().s_ls.get_mut(i) {
-                        m.ssl = ssl;
-                        m.cert = pick;
-                        if ssl {
-                            m.force = false;
-                        }
-                    }
+            let open = w.s_ssl_open == Some(i);
+            let (e1, e2) = (cx.entity(), cx.entity());
+            let menu = open.then(|| {
+                crate::ui::dropdown_menu(
+                    "ws-l-ssl-menu",
+                    vec![crate::ui::MenuItem::new("HTTP"), crate::ui::MenuItem::new("HTTPS")],
+                    Some(f.ssl as usize),
+                    crate::ui::MenuSide::Below,
+                    crate::ui::FIELD_H + 4.0,
+                    move |k, window, cx| e1.update(cx, |h, cx| h.web_set_ls_ssl(i, k == 1, window, cx)),
+                    move |_, cx| {
+                        e2.update(cx, |h, cx| {
+                            h.web_mut().s_ssl_open = None;
+                            cx.notify();
+                        })
+                    },
+                )
+            });
+            let ssl_btn = div()
+                .id(("ws-l-ssl", i))
+                .h(px(crate::ui::FIELD_H))
+                .w_full()
+                .px(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(if open { c::accent() } else { c::field_border() })
+                .cursor_pointer()
+                .text_size(px(t::TYPE_BODY))
+                .child(if f.ssl { "HTTPS" } else { "HTTP" })
+                .child(icon(IconName::ChevronDown, 14.0, c::ghost()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let w = this.web_mut();
+                    w.s_ssl_open = if w.s_ssl_open == Some(i) { None } else { Some(i) };
                     cx.notify();
-                })));
-            }
-            let mut line1 = div().flex().flex_row().items_center().gap(px(6.0)).child(div().flex_1().min_w_0().child(ibox(&f.domains))).child(div().w(px(72.0)).flex_none().child(ibox(&f.port)));
+                }));
+            let ssl_seg = div().relative().w(px(112.0)).flex_none().child(ssl_btn).children(menu);
+            let mut line1 = div().flex().flex_row().items_center().gap(px(8.0)).child(div().flex_1().min_w_0().child(ibox(&f.domains))).child(div().w(px(84.0)).flex_none().child(ibox(&f.port)));
             line1 = line1.child(ssl_seg);
             if many {
                 line1 = line1.child(tip(icon_btn(("ws-l-rm", i), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
@@ -2699,27 +2681,9 @@ impl Home {
                     })),
                 );
             }
-            lcards = lcards.child(div().flex().flex_col().gap(px(8.0)).p(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).child(line1).when(has2, |d| d.child(line2)));
+            lcards = lcards.child(div().flex().flex_col().gap(px(8.0)).child(line1).when(has2, |d| d.child(line2)));
         }
-        let add_ls = div()
-            .id("ws-l-add")
-            .w_full()
-            .h(px(34.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_dashed()
-            .border_color(c::field_border())
-            .text_size(px(t::TYPE_CONTROL))
-            .text_color(c::secondary())
-            .cursor_pointer()
-            .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
-            .child(icon(IconName::Plus, 13.0, c::secondary()))
-            .child("添加监听")
+        let add_ls = crate::ui::form_link("ws-l-add", Some(IconName::Plus), "添加监听")
             .on_click(cx.listener(|this, _, window, cx| {
                 let used: Vec<u16> = this.web_ui().s_ls.iter().filter_map(|f| f.port.read(cx).value().trim().parse().ok()).collect();
                 let (hp, sp) = this.web_target().ports;
@@ -2737,7 +2701,7 @@ impl Home {
                 vec![crate::ui::MenuItem::new("http"), crate::ui::MenuItem::new("https")],
                 Some(w.s_scheme as usize),
                 crate::ui::MenuSide::Below,
-                36.0,
+                crate::ui::FIELD_H + 4.0,
                 move |i, _, cx| {
                     t1.update(cx, |h, cx| {
                         h.web_mut().s_scheme = i as u8;
@@ -2755,9 +2719,9 @@ impl Home {
         });
         let scheme_btn = div()
             .id("ws-scheme")
-            .h(px(34.0))
+            .h(px(crate::ui::FIELD_H))
             .w_full()
-            .px(px(10.0))
+            .px(px(14.0))
             .flex()
             .flex_row()
             .items_center()
@@ -2767,7 +2731,7 @@ impl Home {
             .border_1()
             .border_color(c::field_border())
             .cursor_pointer()
-            .text_size(px(t::TYPE_CONTROL))
+            .text_size(px(t::TYPE_BODY))
             .child(if w.s_scheme == 1 { "https" } else { "http" })
             .child(icon(IconName::ChevronDown, 14.0, c::ghost()))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2776,113 +2740,93 @@ impl Home {
                 cx.notify();
             }));
         let url_row = |label: &'static str, hint: &'static str| {
-            div()
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(caption(label))
-                .child(div().flex().flex_row().gap(px(6.0)).child(div().relative().w(px(96.0)).flex_none().child(scheme_btn).children(scheme_menu)).child(div().flex_1().min_w_0().child(sitedrawer::ibox(&ins[1]))))
-                .child(caption(hint))
+            crate::ui::form_field(label).required().hint(hint).child(div().flex().flex_row().gap(px(8.0)).child(div().relative().w(px(96.0)).flex_none().child(scheme_btn).children(scheme_menu)).child(div().flex_1().min_w_0().child(ibox(&ins[1]))))
         };
+        let check = |id: &'static str, on: bool, title: &'static str, desc: &'static str| crate::ui::form_check(id, on, title, desc);
 
-        let mut body = div().p(px(20.0)).flex().flex_col().gap(px(14.0)).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(if editing { "编辑站点" } else { "新建站点" }));
-        let mut form = div().flex().flex_col().gap(px(14.0));
-        form = form.child(div().flex().flex_col().gap(px(6.0)).child(caption("监听:域名和端口,同一组里的域名共用一张证书")).child(lcards).child(add_ls));
+        let mut form = crate::ui::form_body();
+        form = form.child(crate::ui::form_field("类型").child(crate::ui::option_cards(types)));
+        form = form.child(crate::ui::form_field("监听").required().action(add_ls).hint("域名和端口;同一组里的域名共用一张证书").child(lcards));
         if !editing {
-            form = form.child(div().w_full().flex_none().flex().flex_col().gap(px(5.0)).child(caption("站点名(可选)")).child(sitedrawer::ibox(&ins[0])).child(caption("只用于配置文件名")));
+            form = form.child(crate::ui::form_field("站点名").note("可不填").hint("只用于配置文件名,默认用第一个域名").child(ibox(&ins[0])));
         }
-        form = form.child(div().flex().flex_col().gap(px(6.0)).child(caption("类型")).child(types));
         match kind {
             0 => {
                 form = form.child(url_row("后端地址", "例:127.0.0.1:8080 或内网地址"));
             }
             1 => {
                 form = form.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .child(card_toggle("ws-spa", "单页应用", "找不到的路径回到首页", w.s_spa).on_click(cx.listener(|this, _, _, cx| {
-                            let v = &mut this.web_mut().s_spa;
-                            *v = !*v;
-                            cx.notify();
-                        })))
-                        .child(card_toggle("ws-idx", "目录列表", "没有首页时列出文件", w.s_index).on_click(cx.listener(|this, _, _, cx| {
-                            let v = &mut this.web_mut().s_index;
-                            *v = !*v;
-                            cx.notify();
-                        }))),
+                    crate::ui::form_field("网站文件")
+                        .hint("放在服务器的 /opt/otter/websites/sites/<站点名>/,新建时会放一个占位首页")
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(check("ws-spa", w.s_spa, "单页应用", "找不到的路径回到首页").on_click(cx.listener(|this, _, _, cx| {
+                                    let v = &mut this.web_mut().s_spa;
+                                    *v = !*v;
+                                    cx.notify();
+                                })))
+                                .child(check("ws-idx", w.s_index, "目录列表", "没有首页时列出文件").on_click(cx.listener(|this, _, _, cx| {
+                                    let v = &mut this.web_mut().s_index;
+                                    *v = !*v;
+                                    cx.notify();
+                                }))),
+                        ),
                 );
-                form = form.child(caption("网站文件放在服务器的 /opt/otter/websites/sites/<站点名>/,新建时会放一个占位首页"));
             }
             _ => {
                 form = form.child(url_row("跳转到", "例:new.example.com(保留原路径)"));
-                let mut codes = track();
-                for (i, (code, l)) in [(301u16, "301 永久"), (302, "302 临时")].into_iter().enumerate() {
-                    codes = codes.child(seg(("ws-code", i), l, w.s_code == code).on_click(cx.listener(move |this, _, _, cx| {
+                let mut codes: Vec<Stateful<Div>> = Vec::new();
+                for (i, (code, l, d)) in [(301u16, "301 永久", "浏览器和搜索引擎会记住新地址"), (302, "302 临时", "以后可能换回来,不会被缓存")].into_iter().enumerate() {
+                    codes.push(crate::ui::option_card(("ws-code", i), IconName::CornerUpRight, l, d, w.s_code == code).on_click(cx.listener(move |this, _, _, cx| {
                         this.web_mut().s_code = code;
                         cx.notify();
                     })));
                 }
-                form = form.child(div().flex().flex_col().gap(px(6.0)).child(caption("跳转方式")).child(codes));
+                form = form.child(crate::ui::form_field("跳转方式").child(crate::ui::option_cards(codes)));
             }
         }
         // ---- 高级(默认收起)
-        let adv_head = div()
-            .id("ws-adv")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .text_size(px(t::TYPE_CONTROL))
-            .text_color(c::secondary())
-            .hover(|s| s.text_color(c::text()))
-            .child(icon(if w.s_adv { IconName::ChevronDown } else { IconName::ChevronRight }, 14.0, c::ghost()))
-            .child("高级")
-            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("WebSocket、IPv6、上传大小、超时…"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                let v = &mut this.web_mut().s_adv;
-                *v = !*v;
-                cx.notify();
-            }));
-        form = form.child(adv_head);
+        form = form.child(crate::ui::form_more("ws-adv", w.s_adv, "高级选项").on_click(cx.listener(|this, _, _, cx| {
+            let v = &mut this.web_mut().s_adv;
+            *v = !*v;
+            cx.notify();
+        })));
         if w.s_adv {
-            let mut adv = div().flex().flex_col().gap(px(12.0)).pl(px(2.0));
-            let mut toggles = div().flex().flex_row().gap(px(8.0));
+            let mut checks = div().flex().flex_col().gap(px(12.0));
             if kind == 0 {
-                toggles = toggles.child(card_toggle("ws-ws", "WebSocket", "转发升级请求", w.s_ws).on_click(cx.listener(|this, _, _, cx| {
+                checks = checks.child(check("ws-ws", w.s_ws, "WebSocket", "转发升级请求").on_click(cx.listener(|this, _, _, cx| {
                     let v = &mut this.web_mut().s_ws;
                     *v = !*v;
                     cx.notify();
                 })));
             }
-            toggles = toggles.child(card_toggle("ws-ipv6", "监听 IPv6", "每个端口同时监听 [::]", w.s_ipv6).on_click(cx.listener(|this, _, _, cx| {
+            checks = checks.child(check("ws-ipv6", w.s_ipv6, "监听 IPv6", "每个端口同时监听 [::]").on_click(cx.listener(|this, _, _, cx| {
                 let v = &mut this.web_mut().s_ipv6;
                 *v = !*v;
                 cx.notify();
             })));
-            adv = adv.child(toggles);
             if any_ssl {
-                adv = adv.child(div().flex().flex_row().gap(px(8.0)).child(card_toggle("ws-hsts", "HSTS", "浏览器长期只走 HTTPS", w.s_hsts).on_click(cx.listener(|this, _, _, cx| {
+                checks = checks.child(check("ws-hsts", w.s_hsts, "HSTS", "浏览器长期只走 HTTPS").on_click(cx.listener(|this, _, _, cx| {
                     let v = &mut this.web_mut().s_hsts;
                     *v = !*v;
                     cx.notify();
-                }))).child(div().flex_1().min_w_0()));
+                })));
             }
-            let lab = |label: &'static str, e: &Entity<InputState>| div().flex_1().min_w_0().flex().flex_col().gap(px(5.0)).child(caption(label)).child(ibox(e));
-            let mut sizes = div().flex().flex_row().gap(px(8.0)).child(lab("上传大小上限", &ins[2]));
+            form = form.child(checks);
+            let size = crate::ui::form_field("上传大小上限").hint("如 100m,留空沿用全局").child(ibox(&ins[2]));
             if kind == 0 {
-                sizes = sizes.child(lab("读取超时(秒)", &ins[3]));
+                form = form.child(crate::ui::form_pair(size, crate::ui::form_field("读取超时(秒)").hint("留空沿用全局").child(ibox(&ins[3]))));
+            } else {
+                form = form.child(size);
             }
-            adv = adv.child(sizes);
-            form = form.child(adv);
         }
-        body = body.child(div().id("ws-site-scroll").max_h(px(560.0)).overflow_y_scroll().child(form));
+        let scroll = div().id("ws-site-scroll").flex_1().min_h_0().max_h(px(600.0)).overflow_y_scroll().child(form);
         let err = w.err.clone().map(|e| (e, c::danger()));
-        body = body.child(self.web_actions(err.or(Some(("保存前会用 nginx -t 检查,不通过自动还原".into(), c::ghost()))), "保存", all_ok, cx));
+        let foot = self.web_footer(err.or(Some(("保存前会用 nginx -t 检查,不通过自动还原".into(), c::ghost()))), "保存", all_ok, cx);
+        let head = self.web_title(if editing { "编辑站点" } else { "新建站点" }, "反向代理、静态站点或跳转;更多设置在站点管理里", cx);
         crate::ui::modal(
             "web-dlg-site",
             DLG_W_SITE_FORM,
@@ -2897,13 +2841,46 @@ impl Home {
                 }
                 _ => {}
             }),
-            [body.into_any_element()],
+            [head.into_any_element(), scroll.into_any_element(), foot.into_any_element()],
         )
     }
 
-    fn web_dlg_upload(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// 第 i 个输入框是否有焦点
+    fn web_foc(&self, i: usize, window: &Window, cx: &App) -> bool {
+        self.web_ui().ins.get(i).is_some_and(|e| e.focus_handle(cx).is_focused(window))
+    }
+
+    /// 表单输入框(方案 B):第 i 个输入框,带聚焦/出错描边
+    fn web_in(&self, i: usize, err: bool, mono: bool, window: &Window, cx: &App) -> Div {
+        match self.web_ui().ins.get(i) {
+            Some(e) => crate::ui::form_input(e, self.web_foc(i, window, cx), err, mono),
+            None => div(),
+        }
+    }
+
+    /// 还没有可选对象时代替下拉框的灰框
+    fn web_empty_pick(ic: IconName, text: &'static str) -> Div {
+        crate::ui::field_h_opt(crate::ui::FIELD_H, Some(ic), false, false, div().flex_1().text_size(px(t::TYPE_BODY)).text_color(c::ghost()).child(text))
+    }
+
+    fn web_dlg_upload(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
-        let Some(ins) = (!w.ins.is_empty()).then(|| w.ins.clone()) else { return div().id("web-dlg-empty") };
+        if w.ins.is_empty() {
+            return div().id("web-dlg-empty");
+        }
+        let area = |e: Option<&Entity<TextareaState>>, h: f32| {
+            div()
+                .h(px(h))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .px(px(4.0))
+                .py(px(4.0))
+                .font_family(MONO)
+                .text_size(px(t::TYPE_CONTROL))
+                .children(e.map(|e| Textarea::new(e).appearance(false).with_size(px(12.0 / 0.875)).h_full()))
+        };
         let body = self
             .web_body()
             .child(
@@ -2926,112 +2903,228 @@ impl Home {
                     .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("把证书和私钥文件拖到这里"))
                     .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(".pem / .crt / .cer / .key,会按内容自动分辨;也可以直接粘贴到下面")),
             )
-            .child(field("证书名", "小写字母、数字、点和短横线", &ins[0]))
-            .child(area_field("证书(含中间证书链)", "fullchain.pem 的内容", w.area.first(), 120.0))
-            .child(area_field("私钥", "privkey.pem 的内容,上传后不再显示", w.area.get(1), 120.0));
+            .child(crate::ui::form_field("证书名").required().hint("小写字母、数字、点和短横线").child(self.web_in(0, false, true, window, cx)))
+            .child(crate::ui::form_field("证书").note("含中间证书链").child(area(w.area.first(), 120.0)))
+            .child(crate::ui::form_field("私钥").hint("上传后不再显示").child(area(w.area.get(1), 120.0)));
         let err = w.err.clone().map(|e| (e, c::danger()));
         let foot = self.web_footer(err.or(Some(("会检查证书格式、私钥是否匹配、是否过期".into(), c::ghost()))), "上传", !self.web_val(0, cx).is_empty(), cx);
-        self.web_modal("web-dlg-up", DLG_W_SITE, [self.web_title("上传证书", "已有的证书文件").into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        self.web_modal("web-dlg-up", DLG_W_SITE, [self.web_title("上传证书", "已有的证书文件", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
-    fn web_dlg_issue(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn web_dlg_issue(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
-        let Some(ins) = (w.ins.len() >= 2).then(|| w.ins.clone()) else { return div().id("web-dlg-empty") };
+        if w.ins.len() < 2 {
+            return div().id("web-dlg-empty");
+        }
         let dns_list: Vec<DnsAcct> = self.web_state().map(|s| s.dns.clone()).unwrap_or_default();
         let acme_list: Vec<web::AcmeAcct> = self.web_state().map(|s| s.acme.clone()).unwrap_or_default();
-        let mut ca = div().flex().flex_row().flex_wrap().gap(px(4.0));
-        for (i, a) in acme_list.iter().enumerate() {
-            let id = a.id.clone();
-            let label = format!("{} · {}", a.email, if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" });
-            ca = ca.child(opt_chip(("wi-ca", i), label, w.i_ca.as_deref() == Some(&a.id)).on_click(cx.listener(move |this, _, _, cx| {
-                this.web_mut().i_ca = Some(id.clone());
+        let wild = self.web_val(0, cx).contains('*');
+        let wild_err = wild && !w.i_dns;
+
+        // ---- 验证方式:两张选项卡片
+        let mut methods: Vec<Stateful<Div>> = Vec::new();
+        for (i, (d, ic, title, desc)) in [(false, IconName::Globe, "HTTP 验证", "域名已解析到这台服务器,80 端口能从外网访问"), (true, IconName::Server, "DNS 验证", "在 DNS 里加一条临时记录,可申请泛域名")].into_iter().enumerate() {
+            methods.push(crate::ui::option_card(("wi-m", i), ic, title, desc, w.i_dns == d).on_click(cx.listener(move |this, _, _, cx| {
+                let w = this.web_mut();
+                w.i_dns = d;
+                w.i_warn = None;
                 cx.notify();
             })));
         }
-        ca = ca.child(opt_chip(("wi-ca", 999), "+ 添加账号", false).on_click(cx.listener(|this, _, window, cx| this.web_open_acme(window, cx))));
-        let mut method = div().flex().flex_row().gap(px(4.0));
-        for (i, (d, l)) in [(false, "HTTP 验证"), (true, "DNS 验证")].into_iter().enumerate() {
-            method = method.child(opt_chip(("wi-m", i), l, w.i_dns == d).on_click(cx.listener(move |this, _, _, cx| {
-                this.web_mut().i_dns = d;
-                this.web_mut().i_warn = None;
-                cx.notify();
-            })));
-        }
-        let ca_hint = if acme_list.is_empty() { "还没有证书账号,先添加一个(邮箱用于接收到期通知)" } else { "在哪个颁发机构、用哪个邮箱申请" };
-        let method_hint = if w.i_dns { "在 DNS 里添加一条临时记录,可申请泛域名" } else { "域名需已解析到这台服务器,且 80 端口能从外网访问" };
-        let lrow = |label: &'static str, input: Div| div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(48.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label)).child(div().flex_1().min_w_0().child(input));
-        let names = div().flex().flex_col().gap(px(8.0)).child(lrow("域名", sitedrawer::ibox(&ins[0]).h(px(28.0)))).child(lrow("证书名", sitedrawer::ibox(&ins[1]).h(px(28.0))));
+
+        // ---- 证书账号:下拉
+        let add_ca = crate::ui::form_link("wi-ca-add", Some(IconName::Plus), "添加账号").on_click(cx.listener(|this, _, window, cx| this.web_open_acme(window, cx)));
+        let ca_pick: AnyElement = if acme_list.is_empty() {
+            Self::web_empty_pick(IconName::Mail, "还没有证书账号,先添加一个").into_any_element()
+        } else {
+            let items: Vec<crate::ui::MenuItem> = acme_list.iter().map(|a| crate::ui::MenuItem::new(a.email.clone()).sub(if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })).collect();
+            let sel = w.i_ca.as_ref().and_then(|id| acme_list.iter().position(|a| &a.id == id)).unwrap_or(0);
+            let ids: Vec<String> = acme_list.iter().map(|a| a.id.clone()).collect();
+            let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+            crate::ui::select_sized(
+                crate::ui::FIELD_H,
+                "wi-ca",
+                IconName::Mail,
+                items,
+                sel,
+                w.i_ca_open,
+                move |_, cx| {
+                    e1.update(cx, |h, cx| {
+                        let v = &mut h.web_mut().i_ca_open;
+                        *v = !*v;
+                        cx.notify();
+                    })
+                },
+                move |i, _, cx| {
+                    e2.update(cx, |h, cx| {
+                        let w = h.web_mut();
+                        w.i_ca = ids.get(i).cloned();
+                        w.i_ca_open = false;
+                        cx.notify();
+                    })
+                },
+                move |_, cx| {
+                    e3.update(cx, |h, cx| {
+                        h.web_mut().i_ca_open = false;
+                        cx.notify();
+                    })
+                },
+                None,
+            )
+            .into_any_element()
+        };
+
         let mut body = self
             .web_body()
-            .child(dlg_card("域名", "多个域名用空格分隔,泛域名写 *.example.com(只能用 DNS 验证);证书名可不填", names))
-            .child(dlg_card("证书账号", ca_hint, ca))
-            .child(dlg_card("验证方式", method_hint, method));
+            .child(
+                crate::ui::form_field("域名")
+                    .required()
+                    .hint("多个域名用空格分隔;泛域名写 *.example.com,只能用 DNS 验证")
+                    .err(wild_err.then_some("泛域名只能用 DNS 验证,请把验证方式换成 DNS"))
+                    .child(self.web_in(0, wild_err, true, window, cx)),
+            )
+            .child(crate::ui::form_field("证书名").note("可不填,默认用第一个域名").child(self.web_in(1, false, true, window, cx)))
+            .child(crate::ui::form_field("验证方式").child(crate::ui::option_cards(methods)))
+            .child(crate::ui::form_field("证书账号").action(add_ca).hint("在哪个颁发机构、用哪个邮箱申请;邮箱用于接收到期通知").child(ca_pick));
+
+        // ---- DNS 账号(DNS 验证时)
         if w.i_dns {
-            let mut chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-            for (i, d) in dns_list.iter().enumerate() {
-                let id = d.id.clone();
-                chips = chips.child(opt_chip(("wi-d", i), d.name.clone(), w.i_acct.as_deref() == Some(&d.id)).on_click(cx.listener(move |this, _, _, cx| {
-                    this.web_mut().i_acct = Some(id.clone());
-                    cx.notify();
-                })));
-            }
-            chips = chips.child(opt_chip(("wi-d", 999), "+ 添加账号", false).on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx))));
-            body = body.child(dlg_card("DNS 账号", if dns_list.is_empty() { "还没有 DNS 账号,先添加一个" } else { "在哪个 DNS 服务商里添加验证记录" }, chips));
+            let add_dns = crate::ui::form_link("wi-d-add", Some(IconName::Plus), "添加账号").on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx)));
+            let pick: AnyElement = if dns_list.is_empty() {
+                Self::web_empty_pick(IconName::Cloud, "还没有 DNS 账号,先添加一个").into_any_element()
+            } else {
+                let provs = web::dns_providers();
+                let items: Vec<crate::ui::MenuItem> = dns_list.iter().map(|d| crate::ui::MenuItem::new(d.name.clone()).sub(provs.iter().find(|p| p.0 == d.provider).map_or(d.provider.clone(), |p| p.1.to_string()))).collect();
+                let sel = w.i_acct.as_ref().and_then(|id| dns_list.iter().position(|d| &d.id == id)).unwrap_or(0);
+                let ids: Vec<String> = dns_list.iter().map(|d| d.id.clone()).collect();
+                let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+                crate::ui::select_sized(
+                    crate::ui::FIELD_H,
+                    "wi-d",
+                    IconName::Cloud,
+                    items,
+                    sel,
+                    w.i_acct_open,
+                    move |_, cx| {
+                        e1.update(cx, |h, cx| {
+                            let v = &mut h.web_mut().i_acct_open;
+                            *v = !*v;
+                            cx.notify();
+                        })
+                    },
+                    move |i, _, cx| {
+                        e2.update(cx, |h, cx| {
+                            let w = h.web_mut();
+                            w.i_acct = ids.get(i).cloned();
+                            w.i_acct_open = false;
+                            cx.notify();
+                        })
+                    },
+                    move |_, cx| {
+                        e3.update(cx, |h, cx| {
+                            h.web_mut().i_acct_open = false;
+                            cx.notify();
+                        })
+                    },
+                    None,
+                )
+                .into_any_element()
+            };
+            body = body.child(crate::ui::form_field("DNS 账号").action(add_dns).hint("在哪个 DNS 服务商里添加验证记录").child(pick));
         }
+
+        // ---- 预检提醒(HTTP 验证)
         if let Some(ws) = w.i_warn.as_ref().filter(|v| !v.is_empty()) {
-            let mut b = div().flex().flex_col().gap(px(4.0)).p(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::warn().opacity(0.35)).bg(c::warn().opacity(0.08));
+            let mut b = div().flex().flex_col().gap(px(6.0)).px(px(14.0)).py(px(12.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::warn().opacity(0.35)).bg(c::warn().opacity(0.08));
             for m in ws {
-                b = b.child(div().flex().flex_row().gap(px(6.0)).child(icon(IconName::TriangleAlert, 13.0, c::warn())).child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(SharedString::from(m.clone()))));
+                b = b.child(div().flex().flex_row().gap(px(8.0)).child(div().pt(px(1.0)).child(icon(IconName::TriangleAlert, 13.0, c::warn()))).child(div().flex_1().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(m.clone()))));
             }
             body = body.child(b);
         }
         let warned = w.i_warn.as_ref().is_some_and(|v| !v.is_empty());
-        let err = w.err.clone().map(|e| (e, c::danger()));
-        let can = !self.web_val(0, cx).is_empty() && w.i_ca.is_some();
-        let foot = self.web_footer(err, if warned { "仍然申请" } else { "申请" }, can, cx);
-        self.web_modal("web-dlg-issue", DLG_W_ISSUE, [self.web_title("申请证书", "免费证书,由服务器上的 otter-helper 直接向证书颁发机构申请").into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let can = !self.web_val(0, cx).is_empty() && w.i_ca.is_some() && !wild_err;
+        let left = match &w.err {
+            Some(e) => Some((e.clone(), c::danger())),
+            None if self.web_val(0, cx).is_empty() => Some(("填好域名就可以申请".to_string(), c::ghost())),
+            None => Some(("成功后自动装上续期任务".to_string(), c::ghost())),
+        };
+        let foot = self.web_footer(left, if warned { "仍然申请" } else { "申请" }, can, cx);
+        self.web_modal("web-dlg-issue", DLG_W_ISSUE, [self.web_title("申请证书", "免费证书,由服务器上的 otter-helper 直接向证书颁发机构申请", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
-    fn web_dlg_dns(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn web_dlg_dns(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
-        let Some(ins) = (w.ins.len() >= 3).then(|| w.ins.clone()) else { return div().id("web-dlg-empty") };
+        if w.ins.len() < 3 {
+            return div().id("web-dlg-empty");
+        }
         let provs = web::dns_providers();
-        let mut chips = div().flex().flex_row().flex_wrap().gap(px(4.0));
-        for (i, p) in provs.iter().enumerate() {
-            chips = chips.child(opt_chip(("wn-p", i), p.1, w.d_prov == i).on_click(cx.listener(move |this, _, _, cx| {
-                this.web_mut().d_prov = i;
-                cx.notify();
-            })));
-        }
-        let (keys, hints) = (provs[w.d_prov.min(9)].2, provs[w.d_prov.min(9)].3);
-        let mut body = self.web_body().child(labeled("服务商", "", chips)).child(field("账号名", "用来在申请证书时区分", &ins[0])).child(field(keys[0], hints[0], &ins[1]));
+        let cur = w.d_prov.min(provs.len() - 1);
+        let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+        let prov = crate::ui::select_sized(
+            crate::ui::FIELD_H,
+            "wn-p",
+            IconName::Cloud,
+            provs.iter().map(|p| crate::ui::MenuItem::new(p.1)).collect(),
+            cur,
+            w.d_prov_open,
+            move |_, cx| {
+                e1.update(cx, |h, cx| {
+                    let v = &mut h.web_mut().d_prov_open;
+                    *v = !*v;
+                    cx.notify();
+                })
+            },
+            move |i, _, cx| {
+                e2.update(cx, |h, cx| {
+                    let w = h.web_mut();
+                    w.d_prov = i;
+                    w.d_prov_open = false;
+                    cx.notify();
+                })
+            },
+            move |_, cx| {
+                e3.update(cx, |h, cx| {
+                    h.web_mut().d_prov_open = false;
+                    cx.notify();
+                })
+            },
+            None,
+        );
+        let (keys, hints) = (provs[cur].2, provs[cur].3);
+        let mut body = self
+            .web_body()
+            .child(crate::ui::form_field("服务商").child(prov))
+            .child(crate::ui::form_field("账号名").required().hint("申请证书时用它区分账号").child(self.web_in(0, false, false, window, cx)))
+            .child(crate::ui::form_field(keys[0]).required().hint(hints[0]).child(self.web_in(1, false, true, window, cx)));
         if !keys[1].is_empty() {
-            body = body.child(field(keys[1], hints[1], &ins[2]));
+            body = body.child(crate::ui::form_field(keys[1]).required().hint(hints[1]).child(self.web_in(2, false, true, window, cx)));
         }
-        body = body.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("密钥保存在服务器 /opt/otter/websites/secrets/dns/,权限 600,只有 root 能读。这样 Otter 不开着,服务器也能自动续期;之后界面不会再显示它,要改就重新添加。"));
         let err = w.err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err, "保存", !self.web_val(0, cx).is_empty() && !self.web_val(1, cx).is_empty(), cx);
-        self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title("添加 DNS 账号", "用于 DNS 验证和泛域名证书").into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let foot = self.web_footer(err.or(Some(("密钥存在服务器上(权限 600),之后不再显示".into(), c::ghost()))), "保存", !self.web_val(0, cx).is_empty() && !self.web_val(1, cx).is_empty(), cx);
+        self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title("添加 DNS 账号", "用于 DNS 验证和泛域名证书。密钥保存在服务器 /opt/otter/websites/secrets/dns/,Otter 不开着服务器也能自动续期", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
-    fn web_dlg_acme(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn web_dlg_acme(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
-        let Some(ins) = (!w.ins.is_empty()).then(|| w.ins.clone()) else { return div().id("web-dlg-empty") };
-        let mut ca = div().flex().flex_row().gap(px(4.0));
-        for (i, (z, l)) in [(false, "Let's Encrypt"), (true, "ZeroSSL")].into_iter().enumerate() {
-            ca = ca.child(opt_chip(("wa-ca", i), l, w.i_zero == z).on_click(cx.listener(move |this, _, _, cx| {
+        if w.ins.is_empty() {
+            return div().id("web-dlg-empty");
+        }
+        let mut cas: Vec<Stateful<Div>> = Vec::new();
+        for (i, (z, l, d)) in [(false, "Let's Encrypt", "免费,最常用"), (true, "ZeroSSL", "免费,备选的颁发机构")].into_iter().enumerate() {
+            cas.push(crate::ui::option_card(("wa-ca", i), IconName::ShieldCheck, l, d, w.i_zero == z).on_click(cx.listener(move |this, _, _, cx| {
                 this.web_mut().i_zero = z;
                 cx.notify();
             })));
         }
+        let email = self.web_val(0, cx);
+        let bad = !email.is_empty() && !email.contains('@');
         let body = self
             .web_body()
-            .child(labeled("颁发机构", "", ca))
-            .child(field("邮箱", "颁发机构用它发送到期提醒", &ins[0]))
-            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("会在服务器上向颁发机构注册账号,私钥保存在 /opt/otter/websites/secrets/acme/,只有 root 能读。申请证书时选同一个邮箱就复用它。"));
+            .child(crate::ui::form_field("颁发机构").child(crate::ui::option_cards(cas)))
+            .child(crate::ui::form_field("邮箱").required().hint("颁发机构用它发送到期提醒;申请证书时选同一个邮箱就复用这个账号").err(bad.then_some("邮箱格式不对")).child(self.web_in(0, bad, true, window, cx)));
         let err = w.err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err, "注册", self.web_val(0, cx).contains('@'), cx);
-        self.web_modal("web-dlg-acme", DLG_W_DNS, [self.web_title("添加证书账号", "ACME 账号,申请证书时使用").into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let foot = self.web_footer(err.or(Some(("账号私钥保存在服务器上,只有 root 能读".into(), c::ghost()))), "注册", email.contains('@'), cx);
+        self.web_modal("web-dlg-acme", DLG_W_DNS, [self.web_title("添加证书账号", "在服务器上向颁发机构注册 ACME 账号,申请证书时使用", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     /// 整体配置抽屉:直接编辑 nginx.conf,保存走「原地写入 → nginx -t → reload,失败还原」
@@ -3098,10 +3191,10 @@ impl Home {
             let err = !this.web_ui().log_err;
             this.web_open_logs(site.clone(), err, cx);
         }));
-        let foot = div().flex().flex_row().justify_end().gap(px(10.0)).px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).child(toggle_btn).child(crate::node_form::ctl_btn("wd-cancel", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))));
+        let foot = crate::ui::form_foot(None, [toggle_btn.into_any_element(), crate::node_form::ctl_btn("wd-cancel", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))).into_any_element()]);
         // 日志窗口只有一个「关闭」,不走带保存按钮的页脚
         let _ = &self;
-        self.web_modal("web-dlg-log", DLG_W_LOG, [self.web_title("日志", "最近 300 行").child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(title))).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        self.web_modal("web-dlg-log", DLG_W_LOG, [self.web_title("日志", SharedString::from(format!("{title} · 最近 300 行")), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 }
 
