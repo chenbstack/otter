@@ -13,11 +13,11 @@ pub(super) struct Extra {
     cache_exts: Entity<InputState>,
     cache_time: Entity<InputState>,
     hot_exts: Entity<InputState>,
-    pc_exts: Entity<InputState>,
-    pc_valid: Entity<InputState>,
-    pc_key: Entity<InputState>,
-    pc_ignore: Entity<InputState>,
-    pc_expires: Entity<InputState>,
+    pub(super) pc_exts: Entity<InputState>,
+    pub(super) pc_valid: Entity<InputState>,
+    pub(super) pc_key: Entity<InputState>,
+    pub(super) pc_ignore: Entity<InputState>,
+    pub(super) pc_expires: Entity<InputState>,
     cbt: Entity<InputState>,
     cht: Entity<InputState>,
     ka: Entity<InputState>,
@@ -342,19 +342,6 @@ impl Home {
         let a = x.a.clone();
         let mut out: Vec<AnyElement> = Vec::new();
 
-        // 代理缓存(反向代理站)
-        if sd.kind == 0 {
-            out.push(
-                block()
-                    .child(section("代理缓存", "把后端返回的静态资源(图片、JS、CSS 等)缓存在服务器上,不用每次回源;缓存放在 /var/cache,最多 1g"))
-                    .child(field("缓存的扩展名", "空格分隔,不带点,如 js css png jpg;留空表示不缓存", &x.pc_exts))
-                    .child(field("缓存时长", "「状态码 时长」,多条用分号隔开,如 200 301 302 10m; 404 1m;只写时长时默认 200 301 302", &x.pc_valid))
-                    .child(field("缓存键", "留空用默认;同一个键的请求共用一份缓存", &x.pc_key))
-                    .child(field("忽略的响应头", "后端带了 Set-Cookie 等头时 nginx 默认不缓存,在这里列出要忽略的头,空格分隔", &x.pc_ignore))
-                    .child(field("浏览器缓存时长", "同时让浏览器缓存这么久(expires);留空不加", &x.pc_expires))
-                    .into_any_element(),
-            );
-        }
         // 客户端超时
         out.push(
             block()

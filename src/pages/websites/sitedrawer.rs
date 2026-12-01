@@ -404,7 +404,7 @@ impl SiteDrawer {
 /// 出错时跳到相关菜单
 fn menu_for_error(e: &str) -> Option<Menu> {
     if e.starts_with("代理缓存") {
-        Some(Menu::Advanced)
+        Some(Menu::Proxy)
     } else if e.contains("后端组") || e.contains("成员") || e.contains("权重") || e.contains("摘除") {
         Some(Menu::Balance)
     } else if e.contains("location") || e.contains("后端地址") || e.contains("路径") || e.contains("去掉前缀") {
@@ -896,6 +896,17 @@ impl Home {
                             )),
                     ))
                     .child(field("读取超时(秒)", "留空沿用站点的默认值", &l.timeout));
+                // 代理缓存挂在「/」这条路径上:后端沿用它,按扩展名缓存
+                if !exact && val(&l.path, cx).trim() == "/" {
+                    let x = &sd.x;
+                    body = body
+                        .child(section("静态资源缓存", "把后端返回的静态资源(图片、JS、CSS 等)缓存在服务器上,不用每次回源;缓存放在 /var/cache,最多 1g"))
+                        .child(field("缓存的扩展名", "空格分隔,不带点,如 js css png jpg;留空表示不缓存", &x.pc_exts))
+                        .child(field("缓存时长", "「状态码 时长」,多条用分号隔开,如 200 301 302 10m; 404 1m;只写时长时默认 200 301 302", &x.pc_valid))
+                        .child(field("缓存键", "留空用默认;同一个键的请求共用一份缓存", &x.pc_key))
+                        .child(field("忽略的响应头", "后端带了 Set-Cookie 等头时 nginx 默认不缓存,在这里列出要忽略的头,空格分隔", &x.pc_ignore))
+                        .child(field("浏览器缓存时长", "同时让浏览器缓存这么久(expires);留空不加", &x.pc_expires));
+                }
             }
             Draft::Up(u) => {
                 let pol = u.policy;
@@ -1072,9 +1083,22 @@ impl Home {
 
     // ---------------------------------------------------------------- 反向代理
 
+    /// 清空这个站点在服务器上的代理缓存
+    fn web_sd_clear_cache(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.sd().map(|sd| sd.name.clone()) else { return };
+        match web::cache_clear_script(&name) {
+            Ok(script) => {
+                crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:清理站点 {name} 的代理缓存"));
+                self.web_run("清理缓存", script, OpTag::Plain, cx);
+            }
+            Err(e) => self.web_notice(e, cx),
+        }
+    }
+
     fn sd_proxy(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(sd) = self.sd() else { return div().into_any_element() };
         let many = sd.locs.len() > 1;
+        let (exts, valid) = (val(&sd.x.pc_exts, cx), val(&sd.x.pc_valid, cx));
         let header = div().child(head("路径").w(px(170.0))).child(head("后端").flex_1().min_w_0()).child(head("选项").w(px(170.0))).child(div().w(px(COL_ACT)));
         let mut rows = Vec::new();
         for (i, l) in sd.locs.iter().enumerate() {
@@ -1128,12 +1152,34 @@ impl Home {
                     .child(div().w(px(170.0)).flex_none().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(if opts.is_empty() { "—".to_string() } else { opts.join(" · ") })))
                     .child(act),
             );
+            // 代理缓存是「/」下面按扩展名匹配的一条规则(后端同「/」),点它打开「/」的编辑窗修改
+            if !l.exact && val(&l.path, cx).trim() == "/" && !exts.trim().is_empty() {
+                rows.push(
+                    row(("web-sd-pc-row", i))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| this.web_sd_edit(EdKind::Loc, Some(i), window, cx)))
+                        .child(div().w(px(170.0)).flex_none().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(SharedString::from("└ ~* 静态资源缓存")))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(SharedString::from(format!("{} (后端同「/」)", exts.split_whitespace().collect::<Vec<_>>().join(" ")))))
+                        .child(div().w(px(170.0)).flex_none().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(if valid.trim().is_empty() { "代理缓存".to_string() } else { format!("代理缓存 · {valid}") })))
+                        .child(div().w(px(COL_ACT)).flex_none()),
+                );
+            }
         }
         div()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(section("反向代理", "按路径把请求转发到不同的后端;最长的路径优先匹配"))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(section("反向代理", "按路径把请求转发到不同的后端;最长的路径优先匹配"))
+                    .child(crate::ui::button("web-sd-cache-clear", IconName::Eraser, "清理缓存").on_click(cx.listener(|this, _, _, cx| this.web_sd_clear_cache(cx)))),
+            )
             .child(table_flow(header, rows))
             .child(add_btn("web-sd-loc-add", "添加路径").on_click(cx.listener(|this, _, window, cx| this.web_sd_edit(EdKind::Loc, None, window, cx))))
             .into_any_element()

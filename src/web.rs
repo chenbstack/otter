@@ -1207,7 +1207,20 @@ fn locations(s: &SiteSpec, t: &Target) -> String {
 
 /// 配置里用的名字后缀:站点名的哈希,避免 zone/变量在不同站点间重名
 fn zone_id(s: &SiteSpec) -> String {
-    format!("otter_{}", &fnv(&s.name)[..8])
+    zone_of(&s.name)
+}
+
+fn zone_of(name: &str) -> String {
+    format!("otter_{}", &fnv(name)[..8])
+}
+
+/// 清空这个站点的代理缓存(缓存目录在 OpenResty 容器里,nginx 会在下次请求时重新建缓存)
+pub fn cache_clear_script(name: &str) -> Result<String, String> {
+    if !srvdata::valid_name(name) {
+        return Err("站点名不合法".into());
+    }
+    let z = zone_of(name);
+    Ok(fill(&format!("@PRE@\no=$(docker exec $N sh -c 'rm -rf /var/cache/{z}/*' 2>&1) && echo OK || echo \"ERR:$o\"")))
 }
 
 /// 反向代理缓存区(站点文件在 http 块里,`proxy_cache_path` 可以直接写在这里;目录 nginx 自己建)
@@ -3227,6 +3240,13 @@ mod tests {
         ws.exact = true;
         let ups = vec![Upstream { name: "api".into(), policy: Policy::LeastConn, servers: vec![UServer { addr: "10.0.0.1:8080".into(), weight: 3, backup: false }, UServer { addr: "10.0.0.2:8080".into(), weight: 1, backup: true }], max_fails: Some(3), fail_timeout: Some(20) }];
         SiteSpec { name: "multi-loc".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("http://127.0.0.1:3000".into())), api, ws], upstreams: ups }, listeners: vec![ls(&d, 80, None, false)], ipv6: false, hsts: false, adv: Advanced::default() }
+    }
+
+    #[test]
+    fn cache_clear_targets_only_the_site_zone() {
+        let sc = cache_clear_script("a.com").unwrap();
+        assert!(sc.contains(&format!("rm -rf /var/cache/{}/*", zone_of("a.com"))), "{sc}");
+        assert!(cache_clear_script("../x").is_err());
     }
 
     #[test]

@@ -465,6 +465,13 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_https_backend_with_wide_cache() {
+        let mut s = SiteSpec { name: "z".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("https://127.0.0.1:1443".into()))], upstreams: vec![] }, listeners: vec![ls(&["z.com"], 80, None, false)], ipv6: false, hsts: false, adv: Advanced::default() };
+        s.adv.proxy_cache = Some(ProxyCache { exts: "jpg jpeg gif png svg webp ico xml woff woff2 ttf otf eot js css txt".into(), valid: vec![("200 304 301 302".into(), "3d".into())], key: None, ignore: vec!["Set-Cookie".into(), "Cache-Control".into(), "expires".into()], expires: None });
+        assert_roundtrip(&s);
+    }
+
+    #[test]
     fn roundtrip_static_redirect_and_plain() {
         let mut s = SiteSpec { name: "st".into(), kind: SiteKind::Static { spa: true, index: true }, listeners: vec![ls(&["s.com"], 80, None, false)], ipv6: false, hsts: false, adv: Advanced { index_files: Some("home.html".into()), cache_exts: Some("js css".into()), cache_time: Some("7d".into()), hotlink_exts: Some("jpg png".into()), hotlink_allow: vec!["*.ok.com".into()], hotlink_none: true, ..Default::default() } };
         assert_roundtrip(&s);

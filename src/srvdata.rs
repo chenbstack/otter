@@ -34,6 +34,11 @@ pub fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && !s.starts_with(['.', '-']) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
+/// 名字显示给人看:`_wildcard_` 还原成 `*`(磁盘上的名字不变)
+pub fn display_name(n: &str) -> String {
+    n.replace("_wildcard_", "*")
+}
+
 /// 域名变成名字:转小写,`*` 写成 `_wildcard_`,其余不合规的字符换成 `-`
 pub fn name_of_domain(d: &str) -> String {
     let d = d.trim().to_lowercase().replace('*', "_wildcard_");
@@ -118,6 +123,7 @@ mod tests {
         assert!(valid_name("a.com") && valid_name("my-site_1") && valid_name("_wildcard_.a.com"));
         assert!(!valid_name("") && !valid_name("../x") && !valid_name("-x") && !valid_name(".x") && !valid_name("A.com") && !valid_name("a b") && !valid_name("a/b"));
         assert_eq!(name_of_domain("*.Example.com"), "_wildcard_.example.com");
+        assert_eq!(display_name("_wildcard_.s.a.cn"), "*.s.a.cn");
         assert_eq!(name_of_domain(" a b.com"), "a-b.com");
         assert!(valid_name(&name_of_domain("*.a.com")));
     }

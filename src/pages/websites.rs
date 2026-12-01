@@ -2062,7 +2062,7 @@ impl Home {
             let _ = name;
             rows.push(
                 row(("wc-row", i))
-                    .child(div().w(px(COL_CERT_NAME)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(ce.name.clone())))
+                    .child(div().w(px(COL_CERT_NAME)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(crate::srvdata::display_name(&ce.name))))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(SharedString::from(ce.domains.join("  "))))
                     .child(div().w(px(COL_CERT_SRC)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(src)))
                     .child(div().w(px(COL_CERT_EXP)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(color).child(SharedString::from(exp)))
@@ -2674,7 +2674,7 @@ impl Home {
                     }
                     any = true;
                     let n = ce.name.clone();
-                    line2 = line2.child(opt_chip(("ws-l-cert", i * 100 + ci), ce.name.clone(), f.cert.as_deref() == Some(&ce.name)).on_click(cx.listener(move |this, _, _, cx| {
+                    line2 = line2.child(opt_chip(("ws-l-cert", i * 100 + ci), crate::srvdata::display_name(&ce.name), f.cert.as_deref() == Some(&ce.name)).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(m) = this.web_mut().s_ls.get_mut(i) {
                             m.cert = Some(n.clone());
                         }
