@@ -191,11 +191,42 @@ pub struct Location {
     pub strip: bool,
     /// 这条路径自己的响应缓存(`proxy_cache`);各条路径独立配置,缓存区是站点共用的一块
     pub cache: Option<ProxyCache>,
+    /// 浏览器缓存(响应头 `expires`):和服务器缓存分开控制,默认不修改后端的响应头
+    pub browser: BrowserCache,
+}
+
+/// 浏览器缓存:不修改(默认)、启用(缓存这么久)、停用(`expires -1`,让浏览器不缓存)
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum BrowserCache {
+    #[default]
+    Keep,
+    Off,
+    For(String),
+}
+
+impl BrowserCache {
+    /// `expires` 指令的值;不修改返回 None
+    pub fn directive(&self) -> Option<&str> {
+        match self {
+            BrowserCache::Keep => None,
+            BrowserCache::Off => Some("-1"),
+            BrowserCache::For(t) => Some(t),
+        }
+    }
+
+    /// 读 `expires` 的值:`off` 本来就是不改响应头,算不修改
+    pub fn from_directive(v: Option<&str>) -> BrowserCache {
+        match v {
+            None | Some("off") => BrowserCache::Keep,
+            Some("-1") => BrowserCache::Off,
+            Some(t) => BrowserCache::For(t.to_string()),
+        }
+    }
 }
 
 impl Location {
     pub fn new(path: &str, backend: Backend) -> Location {
-        Location { path: path.into(), exact: false, regex: false, backend, ws: true, host: true, timeout: None, strip: false, cache: None }
+        Location { path: path.into(), exact: false, regex: false, backend, ws: true, host: true, timeout: None, strip: false, cache: None, browser: BrowserCache::Keep }
     }
 }
 
@@ -392,8 +423,6 @@ pub struct ProxyCache {
     pub key: Option<String>,
     /// `proxy_ignore_headers`
     pub ignore: Vec<String>,
-    /// 给浏览器的 `expires`
-    pub expires: Option<String>,
 }
 
 pub const DEFAULT_CACHE_KEY: &str = "$scheme$proxy_host$request_uri";
@@ -417,9 +446,6 @@ impl ProxyCache {
         }
         if self.ignore.len() > 8 || self.ignore.iter().any(|h| h.is_empty() || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) {
             return Err("代理缓存:忽略的响应头只能写字母、数字和短横线".into());
-        }
-        if self.expires.as_deref().is_some_and(|e| !valid_cache_time(e)) {
-            return Err("代理缓存:浏览器缓存时长写成 10m、7d 这样".into());
         }
         Ok(())
     }
@@ -774,6 +800,11 @@ fn check_proxy(locations: &[Location], upstreams: &[Upstream]) -> Result<(), Str
         if let Some(pc) = &l.cache {
             pc.check().map_err(|e| format!("{}:{e}", l.path))?;
         }
+        if let BrowserCache::For(t) = &l.browser
+            && !valid_cache_time(t)
+        {
+            return Err(format!("{}:浏览器缓存时长写成 10m、7d 这样", l.path));
+        }
         if l.timeout.is_some_and(|t| t == 0 || t > 86400) {
             return Err(format!("{} 的读取超时要在 1–86400 秒之间", l.path));
         }
@@ -851,28 +882,43 @@ fn encode_locs(ls: &[Location]) -> String {
                 Backend::Group { https, name } => format!("g~{}~{}", if *https { "https" } else { "http" }, fesc(name)),
             };
             let cache = l.cache.as_ref().map(enc_cache).unwrap_or_default();
-            format!("{}|{}|{}|{}|{}|{}|{}|{}|{}", fesc(&l.path), b(l.exact), be, b(l.ws), b(l.host), l.timeout.map(|t| t.to_string()).unwrap_or_default(), b(l.strip), b(l.regex), cache)
+            format!("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", fesc(&l.path), b(l.exact), be, b(l.ws), b(l.host), l.timeout.map(|t| t.to_string()).unwrap_or_default(), b(l.strip), b(l.regex), cache, enc_browser(&l.browser))
         })
         .collect::<Vec<_>>()
         .join(";")
 }
 
-/// 路径缓存的头部编码:`状态码@时长,…~键~头,…~expires`(各项已转义,空缓存是空串)
+/// 路径缓存的头部编码:`状态码@时长,…~键~头,…`(各项已转义,空缓存是空串);老格式末尾还有 `~expires`
 fn enc_cache(c: &ProxyCache) -> String {
     let valid = c.valid.iter().map(|(codes, t)| format!("{}@{}", fesc(codes), fesc(t))).collect::<Vec<_>>().join(",");
-    format!("{valid}~{}~{}~{}", fesc(c.key.as_deref().unwrap_or("")), enc_list(&c.ignore), fesc(c.expires.as_deref().unwrap_or("")))
+    format!("{valid}~{}~{}", fesc(c.key.as_deref().unwrap_or("")), enc_list(&c.ignore))
 }
 
-fn dec_cache(v: &str) -> Option<ProxyCache> {
+/// 返回缓存和(老格式带的)expires
+fn dec_cache(v: &str) -> Option<(ProxyCache, Option<String>)> {
     let f: Vec<&str> = v.split('~').collect();
-    let [valid, key, ignore, expires] = f[..] else { return None };
+    let (valid, key, ignore, expires) = match f[..] {
+        [a, b, c] => (a, b, c, ""),
+        [a, b, c, d] => (a, b, c, d),
+        _ => return None,
+    };
     let some = |x: &str| Some(funesc(x)).filter(|x| !x.is_empty());
-    Some(ProxyCache {
-        valid: valid.split(',').filter_map(|x| x.split_once('@')).map(|(c, t)| (funesc(c), funesc(t))).collect(),
-        key: some(key),
-        ignore: dec_list(ignore),
-        expires: some(expires),
-    })
+    Some((ProxyCache { valid: valid.split(',').filter_map(|x| x.split_once('@')).map(|(c, t)| (funesc(c), funesc(t))).collect(), key: some(key), ignore: dec_list(ignore) }, some(expires)))
+}
+
+fn enc_browser(b: &BrowserCache) -> String {
+    match b {
+        BrowserCache::Keep => String::new(),
+        BrowserCache::Off => "off".into(),
+        BrowserCache::For(t) => format!("for:{}", fesc(t)),
+    }
+}
+
+fn dec_browser(v: &str) -> BrowserCache {
+    match v {
+        "off" => BrowserCache::Off,
+        t => t.strip_prefix("for:").map(|t| BrowserCache::For(funesc(t))).unwrap_or_default(),
+    }
 }
 
 fn decode_locs(v: &str) -> Vec<Location> {
@@ -881,18 +927,23 @@ fn decode_locs(v: &str) -> Vec<Location> {
         .filter_map(|x| {
             let f: Vec<&str> = x.split('|').collect();
             // 老格式只有前 7 项
-            let (path, exact, be, ws, host, timeout, strip) = match f[..] {
-                [a, b, c, d, e, g, h] | [a, b, c, d, e, g, h, _, _] => (a, b, c, d, e, g, h),
-                _ => return None,
+            if !matches!(f.len(), 7 | 9 | 10) {
+                return None;
+            }
+            let (path, exact, be, ws, host, timeout, strip) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
+            let (regex, dec) = if f.len() >= 9 { (f[7] == "1", dec_cache(f[8])) } else { (false, None) };
+            let (cache, old_expires) = match dec {
+                Some((c, e)) => (Some(c), e),
+                None => (None, None),
             };
-            let (regex, cache) = if f.len() == 9 { (f[7] == "1", dec_cache(f[8])) } else { (false, None) };
+            let browser = if f.len() == 10 { dec_browser(f[9]) } else { BrowserCache::from_directive(old_expires.as_deref()) };
             let parts: Vec<&str> = be.split('~').collect();
             let backend = match parts[..] {
                 ["u", u] => Backend::Url(funesc(u)),
                 ["g", scheme, name] => Backend::Group { https: scheme == "https", name: funesc(name) },
                 _ => return None,
             };
-            Some(Location { path: funesc(path), exact: exact == "1", regex, backend, ws: ws == "1", host: host == "1", timeout: timeout.parse().ok(), strip: strip == "1", cache })
+            Some(Location { path: funesc(path), exact: exact == "1", regex, backend, ws: ws == "1", host: host == "1", timeout: timeout.parse().ok(), strip: strip == "1", cache, browser })
         })
         .collect()
 }
@@ -1176,9 +1227,9 @@ fn proxy_location(s: &SiteSpec, l: &Location, tg: &Target) -> String {
         if !pc.ignore.is_empty() {
             t += &format!("        proxy_ignore_headers {};\n", pc.ignore.join(" "));
         }
-        if let Some(e) = &pc.expires {
-            t += &format!("        expires {e};\n");
-        }
+    }
+    if let Some(e) = l.browser.directive() {
+        t += &format!("        expires {e};\n");
     }
     t += "    }\n";
     t
@@ -1480,9 +1531,9 @@ pub fn parse_site(text: &str) -> Option<(SiteSpec, bool)> {
                 valid: g("pcv").split(';').filter_map(|x| x.split_once('|')).map(|(c, t)| (funesc(c), funesc(t))).collect(),
                 key: kv.get("pck").cloned().filter(|v| !v.is_empty()),
                 ignore: dec_list(&g("pci")),
-                expires: kv.get("pce").cloned().filter(|v| !v.is_empty()),
             };
-            locations.push(Location { path: format!("\\.({})$", exts.split_whitespace().collect::<Vec<_>>().join("|")), regex: true, strip: false, cache: Some(cache), ..root });
+            let browser = BrowserCache::from_directive(kv.get("pce").map(String::as_str).filter(|v| !v.is_empty()));
+            locations.push(Location { path: format!("\\.({})$", exts.split_whitespace().collect::<Vec<_>>().join("|")), regex: true, strip: false, cache: Some(cache), browser, ..root });
         }
     }
     let listeners: Vec<Listener> = if v2 {

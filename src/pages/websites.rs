@@ -21,6 +21,7 @@ use crate::web::{self, CertEntry, DnsAcct, IssueReq, SiteEntry, SiteKind, SiteSp
 const DLG_W_DNS: f32 = 540.0;
 const DLG_W_SITE: f32 = 560.0;
 const DLG_W_SITE_FORM: f32 = 540.0;
+const DLG_W_LOC: f32 = 700.0;
 const DLG_W_ISSUE: f32 = 580.0;
 const DLG_W_LOG: f32 = 760.0;
 const DLG_W_MIGRATE: f32 = 820.0;

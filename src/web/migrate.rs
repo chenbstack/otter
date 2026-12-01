@@ -427,6 +427,7 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
         let mut has_cache = false;
         let mut pc = ProxyCache::default();
         let mut cache_on = false;
+        let mut loc_expires = None::<String>;
         for k in kids {
             let kw = words(k);
             match kw.first().copied() {
@@ -461,7 +462,7 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                     pc.valid.push((codes, time));
                 }
                 Some("proxy_ignore_headers") if kw.len() > 1 => pc.ignore.extend(kw[1..].iter().map(|h| h.to_string())),
-                Some("expires") if kw.len() > 1 => pc.expires = Some(kw[1].to_string()),
+                Some("expires") if kw.len() > 1 => loc_expires = Some(kw[1].to_string()),
                 Some(d) if tuning(d) => {
                     if d.starts_with("proxy_cache") {
                         has_cache = true;
@@ -520,13 +521,22 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 issue(&mut s, format!("location {path} 的去前缀转发写法无法还原"));
                 continue;
             }
+            // expires:数字时长迁成「启用」,`-1` 迁成「停用」,其余(epoch、max、@时刻等)不迁
+            let browser = match loc_expires.as_deref() {
+                Some(t) if valid_cache_time(t) || t == "-1" => BrowserCache::from_directive(Some(t)),
+                Some(t) if t != "off" => {
+                    note(&mut s, format!("location {path} 的 expires {t} 没有迁入"));
+                    BrowserCache::Keep
+                }
+                _ => BrowserCache::Keep,
+            };
             let cache = (regex && cache_on).then(|| {
                 if pc.valid.is_empty() {
                     pc.valid.push(("200 301 302".into(), "10m".into()));
                 }
                 pc.clone()
             });
-            proxies.push(Location { path: path.to_string(), exact, regex, backend: Backend::Url(url), ws, host, timeout, strip: strip && path != "/", cache });
+            proxies.push(Location { path: path.to_string(), exact, regex, backend: Backend::Url(url), ws, host, timeout, strip: strip && path != "/", cache, browser });
         } else if path != "/" || !kids.is_empty() {
             // 没有 proxy_pass 的普通 location(静态目录、别名等)
             if path != "/" {
@@ -1251,7 +1261,7 @@ server { listen 80; server_name a.example.com; client_body_timeout 60s; proxy_re
         assert!(re.regex && re.path == "\\.(jpg|png|css)$" && locations[0].cache.is_none());
         assert_eq!(pc.key.as_deref(), Some("$host$uri"));
         assert_eq!(pc.ignore, ["Set-Cookie"]);
-        assert_eq!(pc.expires.as_deref(), Some("1d"));
+        assert_eq!(re.browser, BrowserCache::For("1d".into()));
         assert_eq!(pc.valid, [("200 301 302".to_string(), "10m".to_string())]);
         assert_eq!(s.spec.as_ref().unwrap().adv.client_body_timeout, Some(60));
         // 渲染 → 读回,缓存配置不丢

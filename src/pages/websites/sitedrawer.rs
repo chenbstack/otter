@@ -6,6 +6,7 @@
 use super::*;
 use gpui_kit::component::input::{Editor, EditorState};
 
+mod cache;
 mod extra;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -98,6 +99,8 @@ struct SdEdit {
     slot: Option<usize>,
     draft: Draft,
     err: Option<String>,
+    /// 编辑路径窗口的标签:0 基本,1 缓存
+    tab: u8,
 }
 
 /// 表格操作列宽(两个图标按钮)
@@ -118,10 +121,9 @@ struct LocForm {
     regex: bool,
     /// 这条路径自己的缓存(各条路径独立配置)
     cache: bool,
-    pc_valid: Entity<InputState>,
-    pc_key: Entity<InputState>,
-    pc_ignore: Entity<InputState>,
-    pc_expires: Entity<InputState>,
+    pc: cache::CacheForm,
+    /// 展开着的下拉(0 都没展开,1 匹配方式,2 转发目标,3 协议)
+    open: u8,
 }
 
 struct UpForm {
@@ -156,6 +158,11 @@ fn opt_num(e: &Entity<InputState>, what: &str, cx: &App) -> Result<Option<u32>, 
     if v.is_empty() { Ok(None) } else { v.parse::<u32>().map(Some).map_err(|_| format!("{what}要填整数")) }
 }
 
+/// 编辑窗口里一块带边框的设置(和缓存页的卡片同一风格)
+fn bpanel(title: &'static str, body: Div) -> Div {
+    div().flex_shrink_0().flex().flex_col().gap(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).px(px(14.0)).py(px(12.0)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(title)).child(body)
+}
+
 fn new_loc(path: &str, group: Option<usize>, https: bool, addr: &str, window: &mut Window, cx: &mut Context<Home>) -> LocForm {
     LocForm {
         path: mk_in("/ 或 /api/;正则如 \\.(js|css)$", path, window, cx),
@@ -169,38 +176,23 @@ fn new_loc(path: &str, group: Option<usize>, https: bool, addr: &str, window: &m
         timeout: mk_in("秒", "", window, cx),
         regex: false,
         cache: false,
-        pc_valid: mk_in("200 301 302 10m; 404 1m", "", window, cx),
-        pc_key: mk_in(web::DEFAULT_CACHE_KEY, "", window, cx),
-        pc_ignore: mk_in("如 Set-Cookie Cache-Control", "", window, cx),
-        pc_expires: mk_in("如 10m、7d;留空不加", "", window, cx),
+        pc: cache::CacheForm::new(window, cx),
+        open: 0,
     }
 }
 
 /// 把缓存设置填进表单
 fn set_loc_cache(f: &mut LocForm, c: &web::ProxyCache, window: &mut Window, cx: &mut Context<Home>) {
     f.cache = true;
-    f.pc_valid = mk_in("200 301 302 10m; 404 1m", &c.valid.iter().map(|(codes, t)| format!("{codes} {t}")).collect::<Vec<_>>().join("; "), window, cx);
-    f.pc_key = mk_in(web::DEFAULT_CACHE_KEY, c.key.as_deref().unwrap_or(""), window, cx);
-    f.pc_ignore = mk_in("如 Set-Cookie Cache-Control", &c.ignore.join(" "), window, cx);
-    f.pc_expires = mk_in("如 10m、7d;留空不加", c.expires.as_deref().unwrap_or(""), window, cx);
+    f.pc = cache::CacheForm::from(c, window, cx);
 }
 
-/// 表单 → 缓存设置;时长只写一个值时状态码默认 200 301 302,什么都不写默认 10m
-fn read_loc_cache(l: &LocForm, cx: &App) -> Option<web::ProxyCache> {
+/// 表单 → 缓存设置;没开缓存是 None
+fn read_loc_cache(l: &LocForm, cx: &App) -> Result<Option<web::ProxyCache>, String> {
     if !l.cache {
-        return None;
+        return Ok(None);
     }
-    let some = |e: &Entity<InputState>| Some(val(e, cx)).filter(|v| !v.is_empty());
-    let mut valid = Vec::new();
-    for part in val(&l.pc_valid, cx).split([';', ',', '\n']).map(str::trim).filter(|x| !x.is_empty()) {
-        let w: Vec<&str> = part.split_whitespace().collect();
-        let (time, codes) = w.split_last().map(|(t, c)| (t.to_string(), c.join(" "))).unwrap_or_default();
-        valid.push((if codes.is_empty() { "200 301 302".to_string() } else { codes }, time));
-    }
-    if valid.is_empty() {
-        valid.push(("200 301 302".into(), "10m".into()));
-    }
-    Some(web::ProxyCache { valid, key: some(&l.pc_key), ignore: val(&l.pc_ignore, cx).split_whitespace().map(str::to_string).collect(), expires: some(&l.pc_expires) })
+    l.pc.read(cx).map(Some).map_err(|e| format!("{}:{e}", val(&l.path, cx)))
 }
 
 fn new_srv(addr: &str, weight: u32, backup: bool, window: &mut Window, cx: &mut Context<Home>) -> SrvForm {
@@ -220,10 +212,7 @@ fn dup_loc(l: &LocForm, window: &mut Window, cx: &mut Context<Home>) -> LocForm 
     (f.exact, f.ws, f.host, f.strip, f.regex) = (l.exact, l.ws, l.host, l.strip, l.regex);
     f.timeout = mk_in("秒", &val(&l.timeout, cx), window, cx);
     f.cache = l.cache;
-    f.pc_valid = mk_in("200 301 302 10m; 404 1m", &val(&l.pc_valid, cx), window, cx);
-    f.pc_key = mk_in(web::DEFAULT_CACHE_KEY, &val(&l.pc_key, cx), window, cx);
-    f.pc_ignore = mk_in("如 Set-Cookie Cache-Control", &val(&l.pc_ignore, cx), window, cx);
-    f.pc_expires = mk_in("如 10m、7d;留空不加", &val(&l.pc_expires, cx), window, cx);
+    f.pc = l.pc.duplicate(window, cx);
     f
 }
 
@@ -317,6 +306,7 @@ impl SiteDrawer {
                     if let Some(c) = &l.cache {
                         set_loc_cache(&mut f, c, window, cx);
                     }
+                    f.pc.set_browser(&l.browser, window, cx);
                     if let Some(t) = l.timeout {
                         f.timeout = mk_in("秒", &t.to_string(), window, cx);
                     }
@@ -412,7 +402,7 @@ impl SiteDrawer {
                             web::Backend::Url(if a.contains("://") { a } else { format!("{}://{a}", if l.https { "https" } else { "http" }) })
                         }
                     };
-                    locations.push(web::Location { path: val(&l.path, cx), exact: l.exact, regex: l.regex, backend, ws: l.ws, host: l.host, timeout: opt_num(&l.timeout, "读取超时", cx)?, strip: l.strip, cache: read_loc_cache(l, cx) });
+                    locations.push(web::Location { path: val(&l.path, cx), exact: l.exact, regex: l.regex, backend, ws: l.ws, host: l.host, timeout: opt_num(&l.timeout, "读取超时", cx)?, strip: l.strip, cache: read_loc_cache(l, cx)?, browser: l.pc.read_browser(cx).map_err(|e| format!("{}:{e}", val(&l.path, cx)))? });
                 }
                 SiteKind::Proxy { locations, upstreams }
             }
@@ -728,7 +718,7 @@ impl Home {
             _ => None,
         };
         if let (Some(draft), Some(sd)) = (draft, self.sdm()) {
-            sd.ed = Some(SdEdit { kind, slot, draft, err: None });
+            sd.ed = Some(SdEdit { kind, slot, draft, err: None, tab: 0 });
         }
         cx.notify();
     }
@@ -833,6 +823,68 @@ impl Home {
         }
     }
 
+    /// 编辑路径窗口里的下拉:按钮显示当前项,点开一个固定宽度的面板(带说明);`which` 是它在 `LocForm.open` 里的编号
+    fn loc_sel(&self, id: &'static str, menu_w: f32, items: Vec<crate::ui::MenuItem>, cur: usize, which: u8, open: u8, pick: impl Fn(&mut LocForm, usize) + 'static, cx: &mut Context<Self>) -> Div {
+        let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+        let label = items.get(cur).map(|m| m.label.clone()).unwrap_or_default();
+        let on = open == which;
+        let mut d = div().relative().flex_shrink_0().child(
+            div()
+                .id(id)
+                .h(px(28.0))
+                .px(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(if on { c::accent().opacity(0.65) } else { c::field_border() })
+                .bg(c::field())
+                .text_size(px(t::TYPE_CONTROL))
+                .text_color(c::text())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::field_hover()))
+                .child(label)
+                .child(icon(IconName::ChevronDown, 14.0, c::ghost()))
+                .on_click(move |_, _, cx| {
+                    e1.update(cx, |h, cx| {
+                        if let Some(l) = h.ed_loc() {
+                            l.open = if l.open == which { 0 } else { which };
+                        }
+                        cx.notify();
+                    })
+                }),
+        );
+        if on {
+            d = d.child(div().absolute().top(px(32.0)).left_0().w(px(menu_w)).h(px(0.0)).child(crate::ui::dropdown_menu(
+                id,
+                items,
+                Some(cur),
+                crate::ui::MenuSide::Below,
+                0.0,
+                move |i, _, cx| {
+                    e2.update(cx, |h, cx| {
+                        if let Some(l) = h.ed_loc() {
+                            pick(l, i);
+                            l.open = 0;
+                        }
+                        cx.notify();
+                    })
+                },
+                move |_, cx| {
+                    e3.update(cx, |h, cx| {
+                        if let Some(l) = h.ed_loc() {
+                            l.open = 0;
+                        }
+                        cx.notify();
+                    })
+                },
+            )));
+        }
+        d
+    }
+
     fn chip_loc(&self, id: (&'static str, usize), text: impl Into<SharedString>, on: bool, f: impl Fn(&mut LocForm) + 'static, cx: &mut Context<Self>) -> Stateful<Div> {
         opt_chip(id, text, on).on_click(cx.listener(move |this, _, _, cx| {
             if let Some(l) = this.ed_loc() {
@@ -902,88 +954,114 @@ impl Home {
             }
             Draft::Loc(l) => {
                 let groups: Vec<String> = sd.ups.iter().map(|u| val(&u.name, cx)).collect();
-                let (exact, regex) = (l.exact, l.regex);
-                let mut be = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
-                be = be.child(self.chip_loc(("web-sd-ed-be", 0), "地址", l.group.is_none(), |l| l.group = None, cx));
-                for (gi, g) in groups.iter().enumerate() {
-                    let label = if g.is_empty() { format!("后端组 {}", gi + 1) } else { format!("后端组 {g}") };
-                    be = be.child(self.chip_loc(("web-sd-ed-be", gi + 1), label, l.group == Some(gi), move |l| l.group = Some(gi), cx));
-                }
-                let https = l.https;
-                let proto = div().flex().flex_row().gap(px(4.0)).children([(false, "http"), (true, "https")].into_iter().enumerate().map(|(k, (v, text))| self.chip_loc(("web-sd-ed-sch", k), text, https == v, move |l| l.https = v, cx)));
-                body = body
-                    .child(field("路径", if regex { "正则,不区分大小写,如 \\.(js|css|png)$" } else { "以 / 开头,如 /、/api/" }, &l.path))
-                    .child(labeled(
-                        "匹配方式",
-                        "前缀:这个路径下的所有请求;精确:只匹配这一个地址;正则:按正则匹配(优先于前缀,常用来给静态资源单独设缓存)",
+                let (exact, regex, cache, ws, host, strip) = (l.exact, l.regex, l.cache, l.ws, l.host, l.strip);
+                let tab = ed.tab;
+                // 标签:基本 / 缓存(开了缓存的标签上带个点)
+                let mut tabs = div().flex().flex_row().items_center().gap(px(4.0)).pb(px(2.0));
+                for (k, (name, ic)) in [("基本", IconName::ArrowRightLeft), ("缓存", IconName::Database)].into_iter().enumerate() {
+                    let active = tab == k as u8;
+                    tabs = tabs.child(
                         div()
+                            .id(("web-sd-ed-tab", k))
+                            .h(px(30.0))
+                            .px(px(12.0))
                             .flex()
                             .flex_row()
-                            .gap(px(4.0))
-                            .child(self.chip_loc(("web-sd-ed-m", 0), "前缀", !exact && !regex, |l| (l.exact, l.regex) = (false, false), cx))
-                            .child(self.chip_loc(
-                                ("web-sd-ed-m", 1),
-                                "精确",
-                                exact,
-                                |l| {
-                                    l.exact = true;
-                                    l.regex = false;
-                                    l.strip = false;
-                                },
-                                cx,
-                            ))
-                            .child(self.chip_loc(
-                                ("web-sd-ed-m", 2),
-                                "正则",
-                                regex,
-                                |l| {
-                                    l.regex = true;
-                                    l.exact = false;
-                                    l.strip = false;
-                                },
-                                cx,
-                            )),
-                    ))
-                    .child(labeled("后端", "", be));
-                if l.group.is_none() {
-                    body = body.child(labeled("后端地址", "不写协议时用左边选的;也可以直接写 http://主机:端口", div().flex().flex_row().items_center().gap(px(6.0)).child(proto).child(div().flex_1().min_w_0().child(ibox(&l.addr)))));
-                } else {
-                    body = body.child(labeled("协议", "转发给后端组成员用的协议;成员在「负载均衡」里设置", proto));
-                }
-                let (ws, host, strip, cache) = (l.ws, l.host, l.strip, l.cache);
-                body = body
-                    .child(labeled(
-                        "选项",
-                        "",
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
+                            .items_center()
                             .gap(px(6.0))
-                            .child(self.chip_loc(("web-sd-ed-f", 0), "WebSocket", ws, |l| l.ws = !l.ws, cx))
-                            .child(self.chip_loc(("web-sd-ed-f", 1), "透传 Host", host, |l| l.host = !l.host, cx))
-                            .child(self.chip_loc(
-                                ("web-sd-ed-f", 2),
-                                "去掉路径前缀",
-                                strip,
-                                |l| {
-                                    if !l.exact && !l.regex {
-                                        l.strip = !l.strip
-                                    }
-                                },
-                                cx,
-                            ))
-                            .child(self.chip_loc(("web-sd-ed-f", 3), "缓存响应", cache, |l| l.cache = !l.cache, cx)),
-                    ))
-                    .child(field("读取超时(秒)", "留空沿用站点的默认值", &l.timeout));
-                // 这条路径自己的缓存:各条路径独立配置,缓存区(/var/cache,最多 1g)是站点共用的一块
-                if cache {
-                    body = body
-                        .child(section("缓存", "把这条路径后端返回的内容缓存在服务器上,不用每次回源"))
-                        .child(field("缓存时长", "「状态码 时长」,多条用分号隔开,如 200 301 302 10m; 404 1m;只写时长时默认 200 301 302,留空默认 10m", &l.pc_valid))
-                        .child(field("缓存键", "留空用默认;同一个键的请求共用一份缓存", &l.pc_key))
-                        .child(field("忽略的响应头", "后端带了 Set-Cookie 等头时 nginx 默认不缓存,在这里列出要忽略的头,空格分隔", &l.pc_ignore))
-                        .child(field("浏览器缓存时长", "同时让浏览器缓存这么久(expires);留空不加", &l.pc_expires));
+                            .cursor_pointer()
+                            .text_size(px(t::TYPE_CONTROL))
+                            .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                            .when(!active, |d| d.rounded(px(t::RADIUS_MD)).border_1().border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
+                            .child(icon(ic, 14.0, if active { c::accent() } else { c::ghost() }))
+                            .child(name)
+                            .when(k == 1 && cache, |d| d.child(div().size(px(6.0)).rounded_full().bg(c::online())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(e) = this.sdm().and_then(|sd| sd.ed.as_mut()) {
+                                    e.tab = k as u8;
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                body = body.gap(px(16.0)).child(tabs);
+                if tab == 0 {
+                    let open = l.open;
+                    let https = l.https;
+                    let mut be_items = vec![crate::ui::MenuItem::new("地址").sub("直接填一个后端地址")];
+                    for (gi, g) in groups.iter().enumerate() {
+                        be_items.push(crate::ui::MenuItem::new(if g.is_empty() { format!("后端组 {}", gi + 1) } else { format!("后端组 {g}") }).sub("负载均衡里的后端组"));
+                    }
+                    let be = self.loc_sel("web-sd-ed-be", 240.0, be_items, l.group.map_or(0, |g| g + 1), 2, open, |l, i| l.group = i.checked_sub(1), cx);
+                    let proto = self.loc_sel("web-sd-ed-sch", 120.0, vec![crate::ui::MenuItem::new("http"), crate::ui::MenuItem::new("https")], https as usize, 3, open, |l, i| l.https = i == 1, cx);
+                    let mode_cur = if regex { 2 } else if exact { 1 } else { 0 };
+                    let modes = self.loc_sel(
+                        "web-sd-ed-m",
+                        280.0,
+                        vec![crate::ui::MenuItem::new("前缀").sub("这个路径下的所有请求,最长的前缀优先"), crate::ui::MenuItem::new("精确").sub("只匹配这一个地址"), crate::ui::MenuItem::new("正则").sub("不区分大小写,优先于前缀,常用来给静态资源单独设缓存")],
+                        mode_cur,
+                        1,
+                        open,
+                        |l, i| {
+                            l.exact = i == 1;
+                            l.regex = i == 2;
+                            if i != 0 {
+                                l.strip = false;
+                            }
+                        },
+                        cx,
+                    );
+                    let (mode_hint, path_hint) = if regex {
+                        ("正则:不区分大小写,优先于前缀匹配,常用来给静态资源单独设缓存", "如 \\.(js|css|png)$")
+                    } else if exact {
+                        ("精确:只匹配这一个地址", "以 / 开头,如 /health")
+                    } else {
+                        ("前缀:这个路径下的所有请求,最长的前缀优先", "以 / 开头,如 /、/api/")
+                    };
+                    // 匹配:方式和路径放在同一块
+                    body = body.child(bpanel(
+                        "匹配",
+                        div().flex().flex_col().gap(px(8.0)).child(div().flex().flex_row().items_center().gap(px(10.0)).child(modes).child(div().flex_1().min_w_0().child(ibox(&l.path).h(px(28.0))))).child(caption(format!("{mode_hint};路径{path_hint}"))),
+                    ));
+                    // 转发到:后端(地址或后端组)
+                    let fwd = if l.group.is_none() {
+                        div().flex().flex_col().gap(px(8.0)).child(div().flex().flex_row().items_center().gap(px(6.0)).child(be).child(proto).child(div().flex_1().min_w_0().child(ibox(&l.addr).h(px(28.0))))).child(caption("不写协议时用左边选的;也可以直接写 http://主机:端口"))
+                    } else {
+                        div().flex().flex_col().gap(px(8.0)).child(div().flex().flex_row().items_center().gap(px(6.0)).child(be).child(proto)).child(caption("转发给后端组成员用的协议;成员在「负载均衡」里设置"))
+                    };
+                    body = body.child(bpanel("转发到", fwd));
+                    // 转发选项:开关和读取超时放一行
+                    body = body.child(bpanel(
+                        "转发选项",
+                        div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(self.chip_loc(("web-sd-ed-f", 0), "WebSocket", ws, |l| l.ws = !l.ws, cx))
+                                    .child(self.chip_loc(("web-sd-ed-f", 1), "透传 Host", host, |l| l.host = !l.host, cx))
+                                    .child(self.chip_loc(
+                                        ("web-sd-ed-f", 2),
+                                        "去掉路径前缀",
+                                        strip,
+                                        |l| {
+                                            if !l.exact && !l.regex {
+                                                l.strip = !l.strip
+                                            }
+                                        },
+                                        cx,
+                                    ))
+                                    .child(div().flex_1())
+                                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("读取超时"))
+                                    .child(div().w(px(110.0)).child(ibox(&l.timeout).h(px(28.0))))
+                                    .child(caption("秒,留空沿用站点默认")),
+                    ));
+                } else {
+                    // 缓存标签:服务器缓存、浏览器缓存各一个「启用 / 停用」
+                    for el in self.loc_cache_fields(cx) {
+                        body = body.child(el);
+                    }
                 }
             }
             Draft::Up(u) => {
@@ -1090,7 +1168,7 @@ impl Home {
         let scroll = div().id("web-sd-ed-body").max_h(px(560.0)).overflow_y_scroll().px(px(24.0)).pb(px(20.0)).child(body);
         let m = crate::ui::modal(
             "web-sd-edit",
-            DLG_W_SITE,
+            if matches!(ed.kind, EdKind::Loc) { DLG_W_LOC } else { DLG_W_SITE },
             cx.listener(|this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
                 "escape" => {
                     if let Some(sd) = this.sdm() {
@@ -1201,10 +1279,7 @@ impl Home {
             if !to.is_empty() {
                 opts.push(format!("超时 {to}s"));
             }
-            if l.cache {
-                let v = val(&l.pc_valid, cx);
-                opts.push(if v.trim().is_empty() { "缓存".to_string() } else { format!("缓存 {v}") });
-            }
+            opts.extend(l.pc.summary(l.cache, cx));
             let act = act_box("web-sd-loc-act", i)
                 .w(px(COL_ACT))
                 .child(tip(

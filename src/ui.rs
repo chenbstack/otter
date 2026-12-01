@@ -455,6 +455,11 @@ pub fn field(ic: IconName, focused: bool, error: bool, content: impl IntoElement
 
 /// 同 `field`,高度可调(设置页等行内控件用 `control.h.md` = 30)
 pub fn field_h(h: f32, ic: IconName, focused: bool, error: bool, content: impl IntoElement) -> Div {
+    field_h_opt(h, Some(ic), focused, error, content)
+}
+
+/// 同 `field_h`,图标可省(省了左边距收到 10)
+pub fn field_h_opt(h: f32, ic: Option<IconName>, focused: bool, error: bool, content: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_row()
@@ -473,7 +478,7 @@ pub fn field_h(h: f32, ic: IconName, focused: bool, error: bool, content: impl I
         } else {
             c::field_border()
         })
-        .child(icon(ic, 16.0, if focused { c::accent() } else { c::ghost() }))
+        .children(ic.map(|ic| icon(ic, 16.0, if focused { c::accent() } else { c::ghost() })))
         .child(content)
 }
 
@@ -523,7 +528,7 @@ pub fn dropdown_menu(
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Deferred {
-    dropdown_menu_impl(id, items, selected, side, offset, false, MENU_MAX_H, None, on_pick, on_dismiss)
+    dropdown_menu_impl(id, items, selected, side, offset, false, MENU_MAX_H, None, None, on_pick, on_dismiss)
 }
 
 /// 紧凑版下拉菜单:行更矮、字号和图标更小,用于工具栏里的「更多」这类操作菜单。
@@ -536,7 +541,7 @@ pub fn dropdown_menu_compact(
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Deferred {
-    dropdown_menu_impl(id, items, selected, side, offset, true, MENU_MAX_H, None, on_pick, on_dismiss)
+    dropdown_menu_impl(id, items, selected, side, offset, true, MENU_MAX_H, None, None, on_pick, on_dismiss)
 }
 
 /// 下拉菜单的最大高度:选项再多也不超过它,超出的在菜单里滚动
@@ -550,6 +555,8 @@ fn dropdown_menu_impl(
     offset: f32,
     compact: bool,
     max_h: f32,
+    // 菜单固定宽度(None 跟触发框一样宽)
+    menu_w: Option<f32>,
     // 面板顶部固定的一行(搜索框);有它时列表单独滚动,它不跟着滚
     header: Option<AnyElement>,
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
@@ -562,7 +569,8 @@ fn dropdown_menu_impl(
         .id(id)
         .absolute()
         .left_0()
-        .right_0()
+        .when(menu_w.is_none(), |d| d.right_0())
+        .when_some(menu_w, |d, w| d.w(px(w)))
         .when(matches!(side, MenuSide::Below), |d| d.top(px(offset)))
         .when(matches!(side, MenuSide::Above), |d| d.bottom(px(offset)))
         .p(px(if compact { 3.0 } else { 4.0 }))
@@ -668,7 +676,7 @@ pub fn select_sized(
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
     trailing: Option<AnyElement>,
 ) -> Div {
-    select_impl(h, id, ic, items, selected, open, on_toggle, on_pick, on_dismiss, trailing, None)
+    select_impl(h, Some(ic), id, items, selected, open, on_toggle, on_pick, on_dismiss, trailing, None, None)
 }
 
 /// 带搜索的下拉:展开后面板顶部固定一个搜索框,下面的选项按输入实时过滤(不分大小写,匹配标签或副标题)。
@@ -687,13 +695,13 @@ pub fn select_search(
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
     trailing: Option<AnyElement>,
 ) -> Div {
-    select_impl(h, id, ic, items, selected, open, on_toggle, on_pick, on_dismiss, trailing, Some(search))
+    select_impl(h, Some(ic), id, items, selected, open, on_toggle, on_pick, on_dismiss, trailing, None, Some(search))
 }
 
 fn select_impl(
     h: f32,
+    ic: Option<IconName>,
     id: &'static str,
-    ic: IconName,
     items: Vec<MenuItem>,
     selected: usize,
     open: bool,
@@ -701,6 +709,7 @@ fn select_impl(
     on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
     trailing: Option<AnyElement>,
+    menu_w: Option<f32>,
     search: Option<(Entity<gpui_kit::component::input::InputState>, String)>,
 ) -> Div {
     let cur = items.get(selected).cloned().unwrap_or_else(|| MenuItem::new(""));
@@ -738,13 +747,13 @@ fn select_impl(
             .absolute()
             .size_full(),
         )
-        .child(field_h(h, ic, open, false, div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).child(trigger).children(trailing)))
+        .child(field_h_opt(h, ic, open, false, div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).child(trigger).children(trailing)))
         // 菜单高度不超过所在方向剩余的空间(留 16 边距),再多的选项在菜单里滚动
         .when(open, |d| {
             let room = if matches!(side, MenuSide::Below) { below } else { above };
             let max_h = (room - (h + 4.0) - 16.0).clamp(120.0, MENU_MAX_H);
             match search {
-                None => d.child(dropdown_menu_impl(id, items, Some(selected), side, h + 4.0, true, max_h, None, on_pick, on_dismiss)),
+                None => d.child(dropdown_menu_impl(id, items, Some(selected), side, h + 4.0, true, max_h, menu_w, None, on_pick, on_dismiss)),
                 Some((input, q)) => {
                     use gpui_kit::component::input::Input;
                     use gpui_kit::component::Sizable as _;
@@ -766,7 +775,7 @@ fn select_impl(
                         .child(icon(IconName::Search, 14.0, c::ghost()))
                         .child(div().flex_1().min_w_0().child(Input::new(&input).appearance(false).with_size(px(12.0 / 0.875))))
                         .into_any_element();
-                    d.child(dropdown_menu_impl(id, shown, sel, side, h + 4.0, true, max_h, Some(header), move |pos, window, cx| on_pick(map.get(pos).copied().unwrap_or(0), window, cx), on_dismiss))
+                    d.child(dropdown_menu_impl(id, shown, sel, side, h + 4.0, true, max_h, menu_w, Some(header), move |pos, window, cx| on_pick(map.get(pos).copied().unwrap_or(0), window, cx), on_dismiss))
                 }
             }
         })

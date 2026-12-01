@@ -415,7 +415,7 @@ mod tests {
         let mut new = spec.clone();
         new.adv.client_body_timeout = Some(30);
         let SiteKind::Proxy { locations, .. } = &mut new.kind else { panic!() };
-        locations.push(Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304".into(), "10m".into())], key: None, ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) }), ..Location::new("\\.(js|css)$", Backend::Url("http://127.0.0.1:3000".into())) });
+        locations.push(Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304".into(), "10m".into())], key: None, ignore: vec!["Set-Cookie".into()] }), browser: BrowserCache::For("1d".into()), ..Location::new("\\.(js|css)$", Backend::Url("http://127.0.0.1:3000".into())) });
         let out = patch_text(&hand, &new, &t).unwrap();
         assert!(out.contains("# 我的注释") && out.contains("proxy_cache_path /var/cache/otter_") && out.contains("location ~* \\.(js|css)$ {") && out.contains("client_body_timeout 30s;"), "{out}");
         let (back, _) = parse_site(&out).unwrap();

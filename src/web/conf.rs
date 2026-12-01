@@ -128,9 +128,9 @@ fn parse_location(site: &str, l: &NgxNode, ups: &[Upstream]) -> Option<(Location
             .collect(),
         key: arg0(c, "proxy_cache_key").map(str::to_string).filter(|k| k != DEFAULT_CACHE_KEY),
         ignore: one(c, "proxy_ignore_headers").map(|n| args(n).to_vec()).unwrap_or_default(),
-        expires: arg0(c, "expires").map(str::to_string),
     });
-    Some((Location { path, exact, regex, backend, ws, host, timeout: None, strip: strip && !regex, cache }, timeout))
+    let browser = BrowserCache::from_directive(arg0(c, "expires"));
+    Some((Location { path, exact, regex, backend, ws, host, timeout: None, strip: strip && !regex, cache, browser }, timeout))
 }
 
 fn parse_upstreams(site: &str, top: &[NgxNode]) -> Vec<Upstream> {
@@ -431,7 +431,7 @@ mod tests {
                     Location { strip: true, ws: false, host: false, ..Location::new("/files/", Backend::Url("http://127.0.0.1:9000".into())) },
                     Location { exact: true, ..Location::new("/health", Backend::Url("https://10.0.0.5:8443".into())) },
                     Location::new("/", Backend::Url("http://127.0.0.1:3000".into())),
-                    Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304".into(), "10m".into()), ("404".into(), "1m".into())], key: Some("$host$uri".into()), ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) }), ..Location::new("\\.(js|css)$", Backend::Url("http://127.0.0.1:9100".into())) },
+                    Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304".into(), "10m".into()), ("404".into(), "1m".into())], key: Some("$host$uri".into()), ignore: vec!["Set-Cookie".into()] }), browser: BrowserCache::For("1d".into()), ..Location::new("\\.(js|css)$", Backend::Url("http://127.0.0.1:9100".into())) },
                 ],
                 upstreams: vec![Upstream { name: "pool".into(), policy: Policy::LeastConn, servers: vec![UServer { addr: "10.0.0.1:80".into(), weight: 3, backup: false }, UServer { addr: "10.0.0.2:80".into(), weight: 1, backup: true }], max_fails: Some(3), fail_timeout: Some(20) }],
             },
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn roundtrip_https_backend_with_wide_cache() {
         // 缓存规则是独立的一条正则路径,有自己的后端
-        let cached = Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304 301 302".into(), "3d".into())], key: None, ignore: vec!["Set-Cookie".into(), "Cache-Control".into(), "expires".into()], expires: None }), ..Location::new("\\.(jpg|jpeg|woff2|js|css|txt)$", Backend::Url("https://127.0.0.1:1443".into())) };
+        let cached = Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304 301 302".into(), "3d".into())], key: None, ignore: vec!["Set-Cookie".into(), "Cache-Control".into(), "expires".into()] }), browser: BrowserCache::Off, ..Location::new("\\.(jpg|jpeg|woff2|js|css|txt)$", Backend::Url("https://127.0.0.1:1443".into())) };
         let s = SiteSpec { name: "z".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("https://127.0.0.1:1443".into())), cached], upstreams: vec![] }, listeners: vec![ls(&["z.com"], 80, None, false)], ipv6: false, hsts: false, adv: Advanced::default() };
         assert_roundtrip(&s);
     }
@@ -530,5 +530,30 @@ mod tests {
         let p = parse_conf(&text, "app", Some(&spec)).unwrap();
         assert!(p.unknown.iter().any(|u| u.contains("location ~ /health")), "{:?}", p.unknown);
         assert!(parse_conf("server { listen 80; listen 81; server_name a.com; }", "x", None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    /// 浏览器缓存和服务器缓存分开:只设浏览器缓存、停用、不修改三种都能写出并读回
+    #[test]
+    fn browser_cache_is_independent_of_server_cache() {
+        for b in [BrowserCache::Keep, BrowserCache::Off, BrowserCache::For("7d".into())] {
+            let l = Location { regex: true, browser: b.clone(), ..Location::new("\\.(png|css)$", Backend::Url("http://127.0.0.1:9000".into())) };
+            let spec = SiteSpec { name: "b".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("http://127.0.0.1:9000".into())), l], upstreams: vec![] }, listeners: vec![Listener { domains: vec!["b.com".into()], port: 80, cert: None, force_https: false }], ipv6: false, hsts: false, adv: Advanced::default() };
+            let text = render_site(&spec, &Target::own());
+            assert!(!text.contains("proxy_cache"), "没开服务器缓存不该有 proxy_cache");
+            match &b {
+                BrowserCache::Keep => assert!(!text.contains("expires")),
+                BrowserCache::Off => assert!(text.contains("expires -1;")),
+                BrowserCache::For(_) => assert!(text.contains("expires 7d;")),
+            }
+            let p = parse_conf(&text, "b", Some(&spec)).unwrap();
+            assert_eq!(p.spec.kind, spec.kind);
+            let (back, _) = parse_site(&text).unwrap();
+            assert_eq!(back.kind, spec.kind);
+        }
     }
 }
