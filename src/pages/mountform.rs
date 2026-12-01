@@ -1,13 +1,10 @@
 //! 存储页的挂载管理:「挂载」按钮、行内编辑/卸载、挂载表单。
 //! 逻辑(校验、脚本)在 `crate::mounts`,这里只管界面和把表单交给后台任务。
 
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
-use super::daemonpage::{field, labeled, switch};
 use super::dockerpages::DockAsk;
-use super::syspages::chip;
 use crate::docker::Action;
 use crate::mounts::{self, MountKind, MountSpec};
 use crate::sysops::{self, Job, Kind, Mount};
@@ -43,13 +40,15 @@ pub(crate) struct MountUi {
     had_cred: bool,
     /// 高级区是否展开(各类型各有自己的高级项)
     pub(super) adv: bool,
+    /// 高级里的下拉(文件系统类型 / SMB 版本)是否展开
+    pick_open: bool,
 }
 
 impl Home {
     /// 打开表单:`edit` 是存储列表里的下标,None 是新增
     pub(super) fn mount_open(&mut self, edit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock.sys.mt.inputs.is_none() {
-            let v = ["来源", "/mnt/data", "auto", "defaults,nofail", "用户名", "密码", "不设置", "不设置", "不设置", "不设置", "不设置"]
+            let v = ["", "/mnt/data", "auto", "defaults,nofail", "guest", "", "默认", "默认", "默认", "默认", "默认"]
                 .iter()
                 .enumerate()
                 .map(|(i, ph)| {
@@ -128,6 +127,7 @@ impl Home {
         }
         mt.kind = k;
         mt.adv = false;
+        mt.pick_open = false;
         if let Some(ins) = &mt.inputs {
             ins[FST].update(cx, |s, cx| s.set_value(k.default_fstype(), window, cx));
             ins[OPT].update(cx, |s, cx| s.set_value(k.default_options(), window, cx));
@@ -319,264 +319,175 @@ impl Home {
         let untouched = ins[SRC].read(cx).value().trim().is_empty() && (editing || ins[MNT].read(cx).value().trim().is_empty());
         let warn = !can && !untouched;
 
-        // 一组设置:淡底色的圆角块,行与行之间一条细线,不画边框
-        let group = |rows: Vec<AnyElement>| {
-            div().flex_shrink_0().flex().flex_col().rounded(px(t::RADIUS_MD)).bg(c::field_hover()).children(rows.into_iter().enumerate().map(|(i, r)| div().px(px(14.0)).py(px(10.0)).when(i > 0, |d| d.border_t_1().border_color(c::line())).child(r)))
-        };
-        // 一行:左边标签,右边直接是输入(没有自己的框);说明在输入下面
-        let irow = |label: &'static str, i: &Entity<InputState>, hint: &'static str| {
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(12.0))
-                .child(div().w(px(72.0)).flex_shrink_0().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).child(div().flex_1().min_w_0().child(gpui_kit::component::input::Input::new(i).appearance(false).with_size(px(12.0 / 0.875)))))
-                        .when(!hint.is_empty(), |d| d.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(hint))),
-                )
-                .into_any_element()
-        };
-        let mut sections: Vec<AnyElement> = Vec::new();
+        // 方案 B(docs/design/spec/01-dialog.md):标签在上,类型用选项卡片,开关用复选框,高级设置原处展开
+        use crate::ui::{form_check, form_field, form_pair, option_card, option_cards, text_field};
+        let mut body = crate::ui::form_body();
         let src_label = match kind {
             MountKind::Local => "设备",
             MountKind::Nfs => "NFS 共享",
             MountKind::Cifs => "SMB 共享",
         };
-        let mut src_rows: Vec<AnyElement> = Vec::new();
         if editing {
-            src_rows.push(div().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(format!("{} · 挂载点 {}", kind.label(), editing_mount.clone().unwrap_or_default()))).into_any_element());
+            body = body.child(form_field("挂载点").hint(format!("{},挂载点不能改;要换目录请卸载后重新挂载", kind.label())).child(crate::ui::field_static(editing_mount.clone().unwrap_or_default(), true)));
         } else {
-            let row = div().flex().flex_row().gap(px(6.0)).children([MountKind::Local, MountKind::Nfs, MountKind::Cifs].into_iter().enumerate().map(|(i, k)| {
-                chip(("mt-kind", i), k.label(), kind == k).on_click(cx.listener(move |this, _, window, cx| this.mount_set_kind(k, window, cx)))
-            }));
-            src_rows.push(div().flex().flex_row().gap(px(12.0)).child(div().w(px(72.0)).flex_shrink_0().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("类型")).child(row).into_any_element());
+            let kinds = [
+                (MountKind::Local, IconName::HardDrive, "本地磁盘", "服务器上的硬盘或分区"),
+                (MountKind::Nfs, IconName::Network, "NFS", "Linux 常用的网络共享"),
+                (MountKind::Cifs, IconName::FolderOpen, "SMB", "NAS、Windows 共享"),
+            ];
+            body = body.child(form_field("类型").child(option_cards(kinds.into_iter().enumerate().map(|(i, (k, ic, title, desc))| {
+                option_card(("mt-kind", i), ic, title, desc, kind == k).on_click(cx.listener(move |this, _, window, cx| this.mount_set_kind(k, window, cx)))
+            }))));
         }
-        src_rows.push(irow(src_label, &ins[SRC], kind.source_hint()));
+        body = body.child(form_field(src_label).required().hint(kind.source_hint()).child(text_field(&ins[SRC]).mono(true)));
         if !editing {
-            src_rows.push(irow("挂载点", &ins[MNT], "服务器上的目录,不存在会自动创建;写绝对路径"));
+            body = body.child(form_field("挂载点").required().hint("服务器上的目录,不存在会自动创建;写绝对路径").child(text_field(&ins[MNT]).mono(true)));
         }
-        sections.push(group(src_rows).into_any_element());
         if kind == MountKind::Cifs {
-            sections.push(
-                group(vec![
-                    irow("用户名", &ins[USR], if mt.had_cred { "这个挂载用过账号,请重新填写用户名;留空是匿名访问" } else { "留空是匿名访问(guest)" }),
-                    irow("密码", &ins[PWD], if editing { "留空沿用以前保存的密码;保存在服务器 /root 下的凭据文件里,权限 600" } else { "保存在服务器 /root 下的凭据文件里,权限 600,不会出现在命令行里" }),
-                ])
-                .into_any_element(),
-            );
+            body = body.child(form_pair(
+                form_field("用户名").note("可不填").hint(if mt.had_cred { "用过账号,请重新填写" } else { "留空是匿名访问" }).child(text_field(&ins[USR])),
+                form_field("密码").note("可不填").hint(if editing { "留空沿用以前保存的密码" } else { "存在 /root 下的凭据文件,权限 600" }).child(text_field(&ins[PWD])),
+            ));
         }
-        let persist = mt.persist;
-        let mut opt_rows: Vec<AnyElement> = Vec::new();
-        // 标题和说明在左,开关在右
-        opt_rows.push(
-            div()
-                .id("mt-persist")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .cursor_pointer()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("开机自动挂载"))
-                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if editing { "写入 /etc/fstab;关掉会去掉这一行,当前挂载保持,重启后不再挂" } else { "写入 /etc/fstab;关掉只做临时挂载,重启后消失" })),
-                )
-                .child(switch("mt-persist-sw", persist))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.mount_refocus(window, cx);
-                    this.dock.sys.mt.persist = !this.dock.sys.mt.persist;
-                    cx.notify();
-                }))
-                .into_any_element(),
+        body = body.child(
+            form_check("mt-persist", mt.persist, "开机自动挂载", if editing { "写入 /etc/fstab;关掉会去掉这一行,当前挂载保持,重启后不再挂" } else { "写入 /etc/fstab;关掉只做临时挂载,重启后消失" }).on_click(cx.listener(|this, _, window, cx| {
+                this.mount_refocus(window, cx);
+                this.dock.sys.mt.persist = !this.dock.sys.mt.persist;
+                cx.notify();
+            })),
         );
-
-        // 高级:各类型自己的参数,默认收起
-        let adv_note = match kind {
-            MountKind::Local => "文件系统类型、挂载选项",
-            MountKind::Nfs => "NFS 版本、挂载选项",
-            MountKind::Cifs => "挂载选项",
-        };
         let adv = mt.adv;
-        opt_rows.push(
-            div()
-                .id("mt-adv")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .cursor_pointer()
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("高级")).child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(adv_note)))
-                .child(icon(if adv { IconName::ChevronDown } else { IconName::ChevronRight }, 14.0, c::ghost()))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.mount_refocus(window, cx);
-                    this.dock.sys.mt.adv = !this.dock.sys.mt.adv;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        );
+        body = body.child(div().flex().child(crate::ui::form_more("mt-adv", adv, "高级选项").on_click(cx.listener(|this, _, window, cx| {
+            this.mount_refocus(window, cx);
+            this.dock.sys.mt.adv = !this.dock.sys.mt.adv;
+            this.dock.sys.mt.pick_open = false;
+            cx.notify();
+        }))));
         if adv {
-            let mut a = div().flex().flex_col().gap(px(12.0)).pl(px(2.0));
             let opts = self.mount_opts(cx);
             let has = |t: &str| opts.iter().any(|x| x == t);
             let fst_now = ins[FST].read(cx).value().trim().to_string();
-            // 单选一排:(显示, 值)
-            let pick = |label: &'static str, hint: &'static str, items: Vec<(String, String)>, cur: String, id: &'static str, cx: &mut Context<Self>| {
-                let row = div().flex().flex_row().flex_wrap().gap(px(6.0)).children(items.into_iter().enumerate().map(|(i, (l, v))| {
-                    let on = v == cur;
-                    chip((id, i), l, on).on_click(cx.listener(move |this, _, window, cx| {
-                        if id == "mt-fst" {
-                            this.mount_set_fstype(&v, window, cx);
-                        } else {
-                            this.mount_opt_set("vers=", if v.is_empty() { None } else { Some(v.as_str()) }, window, cx);
-                        }
-                    }))
-                }));
-                labeled(label, hint, row)
+            // 下拉:(显示, 值);当前值不在列表里时补一项
+            let dropdown = |id: &'static str, ic: IconName, mut items: Vec<(String, String)>, cur: String, vers: bool, cx: &mut Context<Self>| {
+                if !items.iter().any(|(_, v)| *v == cur) && !cur.is_empty() {
+                    items.push((cur.clone(), cur.clone()));
+                }
+                let sel = items.iter().position(|(_, v)| *v == cur).unwrap_or(0);
+                let vals: Vec<String> = items.iter().map(|(_, v)| v.clone()).collect();
+                let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+                crate::ui::select_sized(
+                    crate::ui::FIELD_H,
+                    id,
+                    ic,
+                    items.into_iter().map(|(l, _)| crate::ui::MenuItem::new(l)).collect(),
+                    sel,
+                    self.dock.sys.mt.pick_open,
+                    move |_, cx| {
+                        e1.update(cx, |h, cx| {
+                            h.dock.sys.mt.pick_open = !h.dock.sys.mt.pick_open;
+                            cx.notify();
+                        })
+                    },
+                    move |i, window, cx| {
+                        let v = vals[i].clone();
+                        e2.update(cx, |h, cx| {
+                            h.dock.sys.mt.pick_open = false;
+                            if vers {
+                                h.mount_opt_set("vers=", if v.is_empty() { None } else { Some(v.as_str()) }, window, cx);
+                            } else {
+                                h.mount_set_fstype(&v, window, cx);
+                            }
+                        })
+                    },
+                    move |_, cx| {
+                        e3.update(cx, |h, cx| {
+                            h.dock.sys.mt.pick_open = false;
+                            cx.notify();
+                        })
+                    },
+                    None,
+                )
             };
+            let s = |v: &[(&str, &str)]| v.iter().map(|(l, v)| (l.to_string(), v.to_string())).collect::<Vec<_>>();
             match kind {
                 MountKind::Local => {
-                    let mut items: Vec<(String, String)> = [("自动识别", "auto"), ("ext4", "ext4"), ("xfs", "xfs"), ("btrfs", "btrfs"), ("exFAT", "exfat"), ("NTFS", "ntfs3"), ("FAT32", "vfat")].iter().map(|(l, v)| (l.to_string(), v.to_string())).collect();
-                    if !items.iter().any(|(_, v)| *v == fst_now) && !fst_now.is_empty() {
-                        items.push((fst_now.clone(), fst_now.clone()));
-                    }
-                    a = a.child(pick("文件系统类型", "一般选「自动识别」,让系统自己判断", items, fst_now.clone(), "mt-fst", cx));
+                    let items = s(&[("自动识别", "auto"), ("ext4", "ext4"), ("xfs", "xfs"), ("btrfs", "btrfs"), ("exFAT", "exfat"), ("NTFS", "ntfs3"), ("FAT32", "vfat")]);
+                    body = body.child(form_field("文件系统类型").hint("一般选「自动识别」,让系统自己判断").child(dropdown("mt-fst", IconName::HardDrive, items, fst_now.clone(), false, cx)));
                 }
                 MountKind::Nfs => {
-                    let items = vec![("自动协商".to_string(), "nfs".to_string()), ("NFSv4".to_string(), "nfs4".to_string())];
-                    a = a.child(pick("NFS 版本", "「自动协商」由客户端和服务器商量;服务器只支持 v4 时选 NFSv4", items, fst_now.clone(), "mt-fst", cx));
+                    let cards = [("nfs", "自动协商", "客户端和服务器商量版本"), ("nfs4", "NFSv4", "服务器只支持 v4 时选")];
+                    body = body.child(form_field("NFS 版本").child(option_cards(cards.into_iter().enumerate().map(|(i, (v, title, desc))| {
+                        option_card(("mt-nfsv", i), IconName::Network, title, desc, fst_now == v).on_click(cx.listener(move |this, _, window, cx| this.mount_set_fstype(v, window, cx)))
+                    }))));
                 }
                 MountKind::Cifs => {
                     let cur = opts.iter().find_map(|x| x.strip_prefix("vers=")).unwrap_or("").to_string();
-                    let mut items: Vec<(String, String)> = [("自动", ""), ("3.1.1", "3.1.1"), ("3.0", "3.0"), ("2.1", "2.1"), ("2.0", "2.0")].iter().map(|(l, v)| (l.to_string(), v.to_string())).collect();
-                    if !items.iter().any(|(_, v)| *v == cur) {
-                        items.push((cur.clone(), cur.clone()));
-                    }
-                    a = a.child(pick("SMB 版本", "「自动」由系统协商;老设备连不上时试 2.1 或 2.0", items, cur, "mt-vers", cx));
+                    let items = s(&[("自动", ""), ("3.1.1", "3.1.1"), ("3.0", "3.0"), ("2.1", "2.1"), ("2.0", "2.0")]);
+                    body = body.child(form_field("SMB 版本").hint("「自动」由系统协商;老设备连不上时试 2.1 或 2.0").child(dropdown("mt-vers", IconName::FolderOpen, items, cur, true, cx)));
                 }
             }
-            let tog = |id: &'static str, title: &'static str, sub: &'static str, tok: &'static str, on: bool, cx: &mut Context<Self>| {
-                div()
-                    .id(id)
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .child(switch(tok, on))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(title))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(sub)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| this.mount_opt_toggle(tok, window, cx)))
-            };
-            let mut cards: Vec<Stateful<Div>> = vec![tog("mt-o-nofail", "不在时继续开机", "nofail", "nofail", has("nofail"), cx)];
+            // 挂载选项:复选框两列
+            let mut checks: Vec<(&'static str, &'static str, &'static str)> = vec![("nofail", "不在时继续开机", "设备不在也不卡住开机 · nofail")];
             if kind != MountKind::Local {
-                cards.push(tog("mt-o-net", "等网络就绪", "_netdev", "_netdev", has("_netdev"), cx));
+                checks.push(("_netdev", "等网络就绪", "网络通了再挂载 · _netdev"));
             }
-            cards.push(tog("mt-o-ro", "只读", "ro", "ro", has("ro"), cx));
+            checks.push(("ro", "只读", "不能写入 · ro"));
             if kind != MountKind::Cifs {
-                cards.push(tog("mt-o-atime", "不记访问时间", "noatime", "noatime", has("noatime"), cx));
+                checks.push(("noatime", "不记访问时间", "减少写入 · noatime"));
             }
-            let mut tg = div().flex().flex_col().gap(px(8.0));
-            // 三个一排,不足的补空位
-            let mut it = cards.into_iter().peekable();
-            while it.peek().is_some() {
-                let mut r = div().flex().flex_row().gap(px(10.0));
-                for _ in 0..3 {
-                    r = match it.next() {
-                        Some(x) => r.child(x),
-                        None => r.child(div().flex_1().min_w_0()),
-                    };
+            let mut grid = div().flex().flex_col().gap(px(14.0));
+            for pair in checks.chunks(2) {
+                let mut r = div().flex().flex_row().gap(px(12.0));
+                for (i, (tok, title, desc)) in pair.iter().enumerate() {
+                    let tok: &'static str = tok;
+                    r = r.child(div().flex_1().min_w_0().child(form_check(("mt-o", i + 10 * checks.iter().position(|x| x.0 == tok).unwrap_or(0)), has(tok), *title, *desc).on_click(cx.listener(move |this, _, window, cx| this.mount_opt_toggle(tok, window, cx)))));
                 }
-                tg = tg.child(r);
-            }
-            a = a.child(labeled("选项", "", tg));
-            // 数值参数:每排 3 个(4 个时 2×2),说明合并成一行
-            let ps = params(kind);
-            let cols = if ps.len() == 4 { 2 } else { 3 };
-            let mut grid = div().flex().flex_col().gap(px(8.0));
-            for group in (0..ps.len()).collect::<Vec<_>>().chunks(cols) {
-                let mut r = div().flex().flex_row().gap(px(10.0));
-                for &i in group {
-                    r = r.child(div().flex_1().min_w_0().child(field(ps[i].1, "", &ins[P0 + i])));
-                }
-                for _ in group.len()..cols {
-                    r = r.child(div().flex_1().min_w_0());
+                if pair.len() == 1 {
+                    r = r.child(div().flex_1());
                 }
                 grid = grid.child(r);
             }
+            body = body.child(form_field("挂载选项").child(grid));
+            // 数值参数:两个一排
+            let ps = params(kind);
             let note = match kind {
-                MountKind::Local => "UID / GID / 掩码:给 exFAT、NTFS 这类没有属主的文件系统用,如 1000、022",
-                MountKind::Nfs => "超时:服务器没响应多久算超时,默认 60 秒;块大小一般不用改。都不填就用系统默认",
-                MountKind::Cifs => "UID / GID:文件显示为谁的,如 1000;权限如 0664、0775。都不填就用系统默认",
+                MountKind::Local => "给 exFAT、NTFS 这类没有属主的文件系统用,如 1000、022;不填用系统默认",
+                MountKind::Nfs => "超时默认 60 秒;块大小一般不用改;不填用系统默认",
+                MountKind::Cifs => "UID / GID 是文件显示为谁的,如 1000;权限如 0664、0775;不填用系统默认",
             };
-            a = a.child(labeled("数值参数", "", grid.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(note))));
+            let mut nums = div().flex().flex_col().gap(px(12.0));
+            for group in (0..ps.len()).collect::<Vec<_>>().chunks(2) {
+                let a = div().flex().flex_col().gap(px(6.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(ps[group[0]].1)).child(text_field(&ins[P0 + group[0]]).mono(true));
+                let b: AnyElement = match group.get(1) {
+                    Some(&j) => div().flex().flex_col().gap(px(6.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(ps[j].1)).child(text_field(&ins[P0 + j]).mono(true)).into_any_element(),
+                    None => div().into_any_element(),
+                };
+                nums = nums.child(form_pair(a, b));
+            }
+            body = body.child(form_field("数值参数").note("可不填").hint(note).child(nums));
             // 其他没有对应开关的选项(例如已有挂载里的 uid=、dmask=):原样保留,只读显示
             let known = ["defaults", "nofail", "_netdev", "ro", "rw", "noatime"];
             let other: Vec<&String> = opts.iter().filter(|x| !known.contains(&x.as_str()) && !x.starts_with("vers=")).collect();
             if !other.is_empty() {
-                a = a.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("其他选项(原样保留):{}", other.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(",")))));
+                body = body.child(form_field("其他选项").note("原样保留").child(crate::ui::field_static(other.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(","), true)));
             }
-            opt_rows.push(a.into_any_element());
         }
-        sections.push(group(opt_rows).into_any_element());
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(if editing { "编辑挂载" } else { "挂载存储" }))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(if editing { "先卸载再按新参数挂载;失败会自动恢复原来的挂载" } else { "用服务器自带的 mount 挂载,先试挂,成功了才改 /etc/fstab" }));
-        let body = div().id("mt-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(12.0)).px(px(24.0)).pb(px(20.0)).children(sections);
+        let title = crate::ui::form_head(
+            if editing { "编辑挂载" } else { "挂载存储" },
+            if editing { "先卸载再按新参数挂载,失败会自动恢复原来的挂载" } else { "用服务器自带的 mount 挂载,先试挂,成功了才改 /etc/fstab" },
+            cx.listener(|this, _, _, cx| {
+                this.dock.sys.mt.form = None;
+                cx.notify();
+            }),
+        );
+        let body = div().id("mt-body").flex_1().min_h_0().overflow_y_scroll().child(body);
         let cancel = crate::node_form::ctl_btn("mt-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.dock.sys.mt.form = None;
             cx.notify();
         }));
-        let submit = div()
-            .id("mt-ok")
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(can, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
-            .when(!can, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .child(if editing { "保存" } else { "挂载" })
-            .on_click(cx.listener(|this, _, _, cx| this.mount_submit(cx)));
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_MICRO)).text_color(if warn { c::warn() } else { c::ghost() }).child(SharedString::from(if untouched { "填好来源和挂载点就可以挂载".to_string() } else { summary })))
-            .child(cancel)
-            .child(submit);
+        let submit = crate::ui::pri_btn("mt-ok", if editing { "保存" } else { "挂载" }, can, None).on_click(cx.listener(|this, _, _, cx| this.mount_submit(cx)));
+        let left: SharedString = if untouched { "填好来源和挂载点就可以挂载".into() } else { summary.into() };
+        let footer = crate::ui::form_foot(Some((left, if warn { c::danger() } else { c::ghost() })), [cancel.into_any_element(), submit.into_any_element()]);
         Some(crate::ui::modal(
             "mount-dialog",
             560.0,

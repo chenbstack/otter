@@ -1,14 +1,12 @@
 //! 文件页的文本编辑窗口:右键「编辑」打开,改完保存回服务器(SFTP)或容器(docker exec)。
 //! 设计见 `docs/modules/sftp.md`「在线编辑」。读写在 `sftp.rs` / `docker.rs`,这里只管界面和状态。
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::sftp::{EditMsg, Stamp, TextStyle, encode_text};
 use crate::ui::modal_anim;
-use crate::{Home, MONO, c, icon, t};
+use crate::{Home, c, t};
 
 /// 编辑窗口尺寸(`layout.editor.w/h`,见 docs/design/tokens.md)
 const WIN_W: f32 = 900.0;
@@ -176,21 +174,7 @@ impl Home {
         let dirty = self.fedit_dirty(cx);
         let dir = f.path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/").to_string();
 
-        let head = div()
-            .flex_shrink_0()
-            .h(px(52.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(16.0))
-            .border_b_1()
-            .border_color(c::border())
-            .child(icon(IconName::FilePen, 16.0, c::secondary()))
-            .child(div().flex_none().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(f.name.clone()))
-            .when(dirty, |d| d.child(div().size(px(7.0)).rounded_full().bg(c::warn())))
-            .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(dir))
-            .child(crate::pages::syspages::tip(crate::pages::dockerpages::icon_btn(("fedit-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.fedit_close(cx))), "关闭"));
+        let head = crate::ui::form_head(f.name.clone(), if dirty { format!("{dir} · 有未保存的修改") } else { dir }, cx.listener(|this, _, _, cx| this.fedit_close(cx)));
 
         let body = div().flex_1().min_h_0().relative().bg(c::field()).overflow_hidden().child(Editor::new(&f.editor).appearance(false).bordered(false).h_full());
         let body = if f.loading {
@@ -199,70 +183,56 @@ impl Home {
             body
         };
 
-        let btn = |id: &'static str, label: &'static str, primary: bool| {
-            div()
-                .id(id)
-                .h(px(34.0))
-                .px(px(16.0))
-                .flex()
-                .items_center()
-                .rounded(px(t::RADIUS_MD))
-                .text_size(px(t::TYPE_CONTROL))
-                .font_weight(FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .when(primary, |d| d.bg(c::accent()).text_color(c::on_accent()).hover(|s| s.opacity(0.88)))
-                .when(!primary, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::secondary()).hover(|s| s.text_color(c::text())))
-                .child(label)
-        };
-        let note = |ic: IconName, col: Rgba, text: String| div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(6.0)).text_size(px(t::TYPE_CONTROL)).text_color(col).child(icon(ic, 13.0, col)).child(div().min_w_0().truncate().child(text));
-        let foot = div().flex_shrink_0().flex().flex_row().items_center().gap(px(10.0)).px(px(16.0)).py(px(12.0)).border_t_1().border_color(c::border());
+        let ctl = |id: &'static str, label: &'static str| crate::node_form::ctl_btn(id, None, label, 34.0);
         let foot = match f.ask {
-            Ask::Discard => foot
-                .child(note(IconName::TriangleAlert, c::warn(), "有未保存的修改,关闭后会丢失".into()))
-                .child(btn("fedit-keep", "继续编辑", false).on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(f) = this.fedit.as_mut() {
-                        f.ask = Ask::None;
-                    }
-                    cx.notify();
-                })))
-                .child(btn("fedit-drop", "放弃修改", true).on_click(cx.listener(|this, _, _, cx| {
-                    this.fedit = None;
-                    cx.notify();
-                }))),
-            Ask::Overwrite => foot
-                .child(note(IconName::TriangleAlert, c::warn(), "这个文件在你打开之后被改动过,保存会覆盖对方的修改".into()))
-                .child(btn("fedit-no", "取消", false).on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(f) = this.fedit.as_mut() {
-                        f.ask = Ask::None;
-                    }
-                    cx.notify();
-                })))
-                .child(btn("fedit-over", "覆盖保存", true).on_click(cx.listener(|this, _, _, cx| this.fedit_save(true, cx)))),
+            Ask::Discard => crate::ui::form_foot(
+                Some(("有未保存的修改,关闭后会丢失".into(), c::warn())),
+                [
+                    ctl("fedit-keep", "继续编辑")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(f) = this.fedit.as_mut() {
+                                f.ask = Ask::None;
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    crate::confirm::danger_btn("fedit-drop", "放弃修改", crate::confirm::ConfirmKind::Danger)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.fedit = None;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ],
+            ),
+            Ask::Overwrite => crate::ui::form_foot(
+                Some(("这个文件在你打开之后被改动过,保存会覆盖对方的修改".into(), c::warn())),
+                [
+                    ctl("fedit-no", "取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(f) = this.fedit.as_mut() {
+                                f.ask = Ask::None;
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    crate::ui::pri_btn("fedit-over", "覆盖保存", true, None).on_click(cx.listener(|this, _, _, cx| this.fedit_save(true, cx))).into_any_element(),
+                ],
+            ),
             Ask::None => {
-                let status = if let Some(e) = f.error.clone() {
-                    note(IconName::CircleX, c::danger(), e)
+                let status: (SharedString, Rgba) = if let Some(e) = f.error.clone() {
+                    (e.into(), c::danger())
                 } else if f.saved && !dirty {
-                    note(IconName::CircleCheck, c::online(), "已保存".into())
+                    ("已保存".into(), c::online())
                 } else {
-                    div().flex_1().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{}{}", if f.style.crlf { "CRLF · " } else { "LF · " }, "UTF-8"))
+                    (format!("{}UTF-8", if f.style.crlf { "CRLF · " } else { "LF · " }).into(), c::ghost())
                 };
                 let can = dirty && !f.saving;
-                let save = div()
-                    .id("fedit-save")
-                    .h(px(34.0))
-                    .px(px(18.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .text_size(px(t::TYPE_CONTROL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(can || f.saving, |d| d.bg(c::accent()).text_color(c::on_accent()))
-                    .when(can, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)).on_click(cx.listener(|this, _, _, cx| this.fedit_save(false, cx))))
-                    .when(!can && !f.saving, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-                    .when(f.saving, |d| d.opacity(0.6).child(crate::ui::dot_spinner(("fedit-save-spin", 0), c::on_accent())))
-                    .child(if f.saving { "保存中" } else { "保存" });
-                foot.child(status).child(btn("fedit-close", "关闭", false).on_click(cx.listener(|this, _, _, cx| this.fedit_close(cx)))).child(save)
+                let save = crate::ui::pri_btn("fedit-save", "保存", can, f.saving.then(|| SharedString::from("保存中"))).on_click(cx.listener(move |this, _, _, cx| {
+                    if can {
+                        this.fedit_save(false, cx)
+                    }
+                }));
+                crate::ui::form_foot(Some(status), [ctl("fedit-close", "关闭").on_click(cx.listener(|this, _, _, cx| this.fedit_close(cx))).into_any_element(), save.into_any_element()])
             }
         };
 

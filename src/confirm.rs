@@ -37,7 +37,7 @@ const CONFIRM_PANEL_W: f32 = 460.0;
 
 
 /// 危险色的确认按钮(撑满剩余宽度,和取消按钮等宽)
-fn danger_btn(id: &'static str, label: &'static str, kind: ConfirmKind) -> Stateful<Div> {
+pub(crate) fn danger_btn(id: &'static str, label: &'static str, kind: ConfirmKind) -> Stateful<Div> {
     let wait = kind == ConfirmKind::DangerWait;
     let (bg, ic) = if kind != ConfirmKind::Action { (c::danger(), IconName::Trash) } else { (c::accent(), IconName::Check) };
     div()

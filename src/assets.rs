@@ -1,4 +1,4 @@
-//! 资源源:gpui-kit 自带的图标 + 程序内置的系统图标(`assets/os/*.svg`,来源见该目录的 README)。
+//! 资源源:gpui-kit 自带的图标 + 程序内置的系统图标(`assets/os/*.svg`)和 agent 图标(`assets/agents/*.svg`),来源见各目录的 README。
 //! 内置图标用 `include_bytes!` 编进二进制,运行时不依赖外部文件。
 
 use std::borrow::Cow;
@@ -22,6 +22,9 @@ const OS_ICONS: &[(&str, &[u8])] = &[
     ("os/openwrt.svg", include_bytes!("../assets/os/openwrt.svg")),
     ("os/freebsd.svg", include_bytes!("../assets/os/freebsd.svg")),
     ("os/linux.svg", include_bytes!("../assets/os/linux.svg")),
+    ("agents/anthropic.svg", include_bytes!("../assets/agents/anthropic.svg")),
+    ("agents/openai.svg", include_bytes!("../assets/agents/openai.svg")),
+    ("agents/githubcopilot.svg", include_bytes!("../assets/agents/githubcopilot.svg")),
 ];
 
 impl AssetSource for AppAssets {

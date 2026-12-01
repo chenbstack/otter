@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Home, MONO, c, icon, t};
-use crate::ui::{Glass as _, GlassHover as _, GlassStyle, MenuItem, MenuSide, dropdown_menu, field, select, select_with};
+use crate::ui::{Glass as _, GlassHover as _, GlassStyle, MenuItem, MenuSide, dropdown_menu};
 use crate::mock::{Node, NodeId};
 
 #[derive(Clone, PartialEq)]
@@ -64,14 +64,14 @@ impl NodeForm {
         let form = Self {
             editing: None,
             name: input("例如 prod-web-01", "", window, cx),
-            host: input("IP 或域名", "", window, cx),
+            host: input("203.0.113.10", "", window, cx),
             port: input("22", "22", window, cx),
             user: input("root", "root", window, cx),
-            password: cx.new(|cx| InputState::new(window, cx).placeholder("SSH 密码").masked(true)),
+            password: cx.new(|cx| InputState::new(window, cx).placeholder("").masked(true)),
             key_path: input("~/.ssh/id_ed25519", "~/.ssh/id_ed25519", window, cx),
-            passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("可选,没有可留空").masked(true)),
-            note: input("备注(可选)", "", window, cx),
-            tags: input("标签,用逗号分隔", "", window, cx),
+            passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("").masked(true)),
+            note: input("", "", window, cx),
+            tags: input("web, db", "", window, cx),
             use_key: false,
             key_path_mode: false,
             key_id: None,
@@ -568,18 +568,7 @@ impl Home {
 }
 
 // ---- 渲染 --------------------------------------------------------------------
-// 布局:分组圆角容器(iOS 设置式),每行「左标签 + 右输入」,输入框不再各自带边框;
-// 焦点用整行淡紫底表示,错误用整行淡红底 + 红标签。
-
-/// 小节:粗体标题 + 一组字段(节与节之间由调用方画分隔线)
-pub(crate) fn section(title: &'static str, rows: Vec<Div>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).text_color(c::text()).child(title))
-        .children(rows)
-}
+// 布局:窗口规范第 1 章方案 B(标签在上,`form_*` 部件)。
 
 /// 行尾的小图标按钮(移除)
 fn x_btn(id: &'static str) -> Stateful<Div> {
@@ -621,10 +610,12 @@ impl Home {
         let name_err = f.tried && NodeForm::val(&f.name, cx).is_empty();
         let host_err = f.tried && NodeForm::val(&f.host, cx).is_empty();
 
+        use crate::ui::{FIELD_H, field_static, form_field, form_link, form_pair, select_sized, text_field};
         // 分组:下拉选择
         let this = cx.entity();
         let (t1, t2, t3) = (this.clone(), this.clone(), this);
-        let group_select = select(
+        let group_select = select_sized(
+            FIELD_H,
             "group-menu",
             IconName::Folder,
             self.groups.iter().map(|g| MenuItem::new(g.name.clone()).color(g.color)).collect(),
@@ -633,16 +624,13 @@ impl Home {
             move |_, cx| t1.update(cx, |h, cx| h.set_group_menu(None, cx)),
             move |i, _, cx| t2.update(cx, |h, cx| h.set_group_menu(Some(i), cx)),
             move |_, cx| t3.update(cx, |h, cx| h.close_menus(cx)),
+            None,
         );
 
-        // ---- 连接 ----
-        let conn = section(
-            "连接",
-            vec![
-                div().child(crate::ui::text_field(&f.host).icon(IconName::Globe).error(host_err).mono(true)),
-                div().child(crate::ui::text_field(&f.name).icon(IconName::Server).error(name_err)),
-            ],
-        );
+        let mut body = crate::ui::form_body()
+            .child(form_field("名称").required().err(name_err.then_some("填一个名字,方便在列表里认出它")).child(text_field(&f.name).error(name_err)))
+            .child(form_field("地址").required().hint("IP 或域名").err(host_err.then_some("填服务器的 IP 或域名")).child(text_field(&f.host).error(host_err).mono(true)))
+            .child(form_pair(form_field("用户名").child(text_field(&f.user).mono(true)), form_field("SSH 端口").child(text_field(&f.port).mono(true))));
 
         // ---- 认证 ----
         let eye = div()
@@ -657,88 +645,8 @@ impl Home {
             .hover(|s| s.bg(c::hover()))
             .child(icon(if f.show_pwd { IconName::EyeOff } else { IconName::Eye }, 15.0, c::muted()))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_pwd(window, cx)));
-        let mut cred_rows: Vec<Div> = vec![
-            div().child(crate::ui::text_field(&f.port).icon(IconName::Hash).mono(true).prefix(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("SSH 端口"))),
-            div().child(crate::ui::text_field(&f.user).icon(IconName::User).mono(true)),
-            div().child(crate::ui::text_field(&f.password).icon(IconName::LockKeyhole).suffix(eye)),
-        ];
-        if f.use_key && !f.key_path_mode {
-            // 只从钥匙串里选;钥匙串为空时给一个提示项,选它什么也不做
-            let mut items: Vec<MenuItem> = self.keys.iter().map(|k| MenuItem::new(k.name.clone()).sub(k.algo.trim_start_matches("ssh-").to_string()).icon(IconName::KeyRound)).collect();
-            if items.is_empty() {
-                items.push(MenuItem::new("钥匙串里还没有密钥").sub("先到节点页的「钥匙串」导入或生成").icon(IconName::KeyRound));
-            }
-            let n_keys = self.keys.len();
-            let ids: Vec<i64> = self.keys.iter().map(|k| k.id).collect();
-            let sel = f.key_id.and_then(|id| ids.iter().position(|&x| x == id)).unwrap_or(0);
-            let (k1, k2, k3) = (cx.entity(), cx.entity(), cx.entity());
-            let rm = x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
-                if let Some(f) = &mut this.form {
-                    f.use_key = false;
-                    f.key_id = None;
-                    cx.notify();
-                }
-            }));
-            let sel_el = select_with(
-                "key-select",
-                IconName::KeyRound,
-                items,
-                sel,
-                f.key_menu,
-                move |_, cx| k1.update(cx, |h, cx| { if let Some(f) = &mut h.form { f.key_menu = !f.key_menu; cx.notify(); } }),
-                move |i, _, cx| {
-                    k2.update(cx, |h, cx| {
-                        if let Some(f) = &mut h.form {
-                            if i < n_keys { f.key_id = Some(ids[i]) }
-                            f.key_menu = false;
-                            cx.notify();
-                        }
-                    })
-                },
-                move |_, cx| k3.update(cx, |h, cx| h.close_menus(cx)),
-                Some(rm.into_any_element()),
-            );
-            cred_rows.push(sel_el);
-        } else if f.use_key {
-            cred_rows.push(
-                div().child(
-                    crate::ui::text_field(&f.key_path)
-                        .icon(IconName::KeyRound)
-                        .mono(true)
-                        .suffix(ctl_btn("browse-key", Some(IconName::FolderOpen), "浏览", 28.0).on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))))
-                        .suffix(x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(f) = &mut this.form {
-                                f.use_key = false;
-                                cx.notify();
-                            }
-                        }))),
-                ),
-            );
-            cred_rows.push(div().child(crate::ui::text_field(&f.passphrase).icon(IconName::Lock)));
-        }
-        if f.use_agent {
-            cred_rows.push(field(
-                IconName::FingerprintPattern,
-                false,
-                false,
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().flex_1().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("使用本机 ssh-agent 中的密钥"))
-                    .child(x_btn("rm-agent").on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(f) = &mut this.form {
-                            f.use_agent = false;
-                            cx.notify();
-                        }
-                    }))),
-            ));
-        }
 
-        // 「+ 添加私钥、SSH Agent」链接,点开下拉(向上展开,盖在表单上)
+        // 密码标签行右侧「+ 私钥、SSH Agent」,点开下拉
         let mut remaining: Vec<&'static str> = vec![];
         if !f.use_key {
             remaining.push("私钥");
@@ -763,8 +671,8 @@ impl Home {
                     "add-auth-menu",
                     items,
                     None,
-                    MenuSide::Above,
-                    38.0,
+                    MenuSide::Below,
+                    22.0,
                     move |i, _, cx| {
                         let key = kinds[i];
                         t1.update(cx, |h, cx| {
@@ -785,147 +693,107 @@ impl Home {
                     move |_, cx| t2.update(cx, |h, cx| h.close_menus(cx)),
                 )
             });
-            // 外层是横向容器,里面的可点元素只占文字宽度,点右边空白不触发
             div()
                 .relative()
-                .w(px(crate::ui::DROPDOWN_W))
                 .flex()
                 .flex_row()
-                .child(
-                    div()
-                        .id("add-auth")
-                        .h(px(30.0))
-                        .px(px(4.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .rounded(px(t::RADIUS_SM))
-                        .cursor_pointer()
-                        .text_size(px(t::TYPE_CONTROL))
-                        .text_color(c::ghost())
-                        .hover(|s| s.text_color(c::secondary()))
-                        .child(icon(IconName::Plus, 14.0, c::muted()))
-                        .child(format!("添加 {}", remaining.join("、")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(f) = &mut this.form {
-                                f.add_menu = true;
-                                cx.notify();
-                            }
-                        })),
-                )
+                .justify_end()
+                .child(form_link("add-auth", Some(IconName::Plus), remaining.join("、")).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.form {
+                        f.add_menu = true;
+                        cx.notify();
+                    }
+                })))
                 .children(menu)
         });
-        let cred = section("SSH 认证", cred_rows).children(add_link);
-        let general = section(
-            "通用",
-            vec![
-                group_select,
-                div().child(crate::ui::text_field(&f.tags).icon(IconName::Tag)),
-                div().child(crate::ui::text_field(&f.note).icon(IconName::FileText)),
-            ],
-        );
-
-        let body = div().flex().flex_col().gap(px(18.0)).px(px(24.0)).pt(px(4.0)).pb(px(22.0)).child(conn).child(div().h(px(1.0)).bg(c::line())).child(general).child(div().h(px(1.0)).bg(c::line())).child(cred);
+        let mut pwd = form_field("密码").note("可不填").hint("用密钥或 Agent 登录时可以不填").child(text_field(&f.password).suffix(eye));
+        if let Some(a) = add_link {
+            pwd = pwd.action(a);
+        }
+        body = body.child(pwd);
+        if f.use_key && !f.key_path_mode {
+            // 只从钥匙串里选;钥匙串为空时给一个提示项,选它什么也不做
+            let mut items: Vec<MenuItem> = self.keys.iter().map(|k| MenuItem::new(k.name.clone()).sub(k.algo.trim_start_matches("ssh-").to_string()).icon(IconName::KeyRound)).collect();
+            if items.is_empty() {
+                items.push(MenuItem::new("钥匙串里还没有密钥").sub("先到节点页的「钥匙串」导入或生成").icon(IconName::KeyRound));
+            }
+            let n_keys = self.keys.len();
+            let ids: Vec<i64> = self.keys.iter().map(|k| k.id).collect();
+            let sel = f.key_id.and_then(|id| ids.iter().position(|&x| x == id)).unwrap_or(0);
+            let (k1, k2, k3) = (cx.entity(), cx.entity(), cx.entity());
+            let rm = x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(f) = &mut this.form {
+                    f.use_key = false;
+                    f.key_id = None;
+                    cx.notify();
+                }
+            }));
+            let sel_el = select_sized(
+                FIELD_H,
+                "key-select",
+                IconName::KeyRound,
+                items,
+                sel,
+                f.key_menu,
+                move |_, cx| k1.update(cx, |h, cx| { if let Some(f) = &mut h.form { f.key_menu = !f.key_menu; cx.notify(); } }),
+                move |i, _, cx| {
+                    k2.update(cx, |h, cx| {
+                        if let Some(f) = &mut h.form {
+                            if i < n_keys { f.key_id = Some(ids[i]) }
+                            f.key_menu = false;
+                            cx.notify();
+                        }
+                    })
+                },
+                move |_, cx| k3.update(cx, |h, cx| h.close_menus(cx)),
+                Some(rm.into_any_element()),
+            );
+            body = body.child(form_field("私钥").hint("钥匙串里的密钥;右侧 × 不再用私钥").child(sel_el));
+        } else if f.use_key {
+            body = body.child(
+                form_field("私钥文件").child(
+                    text_field(&f.key_path)
+                        .mono(true)
+                        .suffix(ctl_btn("browse-key", Some(IconName::FolderOpen), "浏览", 28.0).on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))))
+                        .suffix(x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(f) = &mut this.form {
+                                f.use_key = false;
+                                cx.notify();
+                            }
+                        }))),
+                ),
+            );
+            body = body.child(form_field("私钥口令").note("可不填").child(text_field(&f.passphrase)));
+        }
+        if f.use_agent {
+            body = body.child(form_field("SSH Agent").child(field_static("使用本机 ssh-agent 中的密钥", false).child(x_btn("rm-agent").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(f) = &mut this.form {
+                    f.use_agent = false;
+                    cx.notify();
+                }
+            })))));
+        }
+        body = body
+            .child(form_pair(form_field("分组").child(group_select), form_field("标签").note("可不填").hint("多个用逗号隔开").child(text_field(&f.tags))))
+            .child(form_field("备注").note("可不填").child(text_field(&f.note)));
 
         let test_result = match &f.test {
             TestState::Idle => None,
-            TestState::Running => Some((IconName::LoaderCircle, c::muted(), "正在连接…".to_string())),
-            TestState::Ok(ms) => Some((IconName::CircleCheck, c::online(), format!("连接成功 · {ms}ms"))),
-            TestState::Err(e) => Some((IconName::CircleX, c::danger(), e.to_string())),
+            TestState::Running => Some((c::muted(), "正在连接…".to_string())),
+            TestState::Ok(ms) => Some((c::online(), format!("连接成功 · {ms}ms"))),
+            TestState::Err(e) => Some((c::danger(), e.to_string())),
         };
-        let no_result = test_result.is_none();
         let can_submit = !NodeForm::val(&f.name, cx).is_empty() && !NodeForm::val(&f.host, cx).is_empty();
-
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .child(ctl_btn("test-conn", Some(IconName::Zap), "测试连接", 34.0).on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))))
-            .when_some(test_result, |d, (ic, color, text)| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(t::TYPE_CONTROL))
-                        .text_color(color)
-                        .child(div().flex_shrink_0().child(icon(ic, 13.0, color)))
-                        .child(div().min_w_0().truncate().child(text)),
-                )
-            })
-            .when(no_result, |d| d.child(div().flex_1()))
-            .child(ctl_btn("cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.close_form(cx))))
-            .child(
-                div()
-                    .id("submit")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(34.0))
-                    .px(px(16.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .text_size(px(t::TYPE_CONTROL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .when(can_submit, |d| d.bg(c::accent()).text_color(c::on_accent()).hover(|s| s.opacity(0.88)))
-                    .when(!can_submit, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()).cursor_default())
-                    .child(icon(IconName::Plus, 13.0, if can_submit { c::on_accent() } else { c::ghost() }))
-                    .child(if f.editing.is_some() { "保存" } else { "添加节点" })
-                    .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
-            );
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
-            .pl(px(24.0))
-            .pr(px(52.0)) // 给右上角的关闭按钮让位
-            .pt(px(24.0))
-            .pb(px(18.0))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_size(px(t::TYPE_TITLE_LG))
-                            .font_weight(FontWeight::BOLD)
-                            .child(if f.editing.is_some() { "编辑节点" } else { "添加节点" }),
-                    )
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("通过 SSH 连接一台运行 Docker 的服务器")),
-            );
-
-        let close = div()
-            .id("close-form")
-            .absolute()
-            .top(px(14.0))
-            .right(px(14.0))
-            .size(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(t::RADIUS_SM))
-            .cursor_pointer()
-            .hover(|s| s.bg(c::hover()))
-            .child(icon(IconName::X, 14.0, c::muted()))
-            .on_click(cx.listener(|this, _, _, cx| this.close_form(cx)));
+        let editing = f.editing.is_some();
+        let test_btn = ctl_btn("test-conn", Some(IconName::Zap), "测试连接", 34.0).on_click(cx.listener(|this, _, _, cx| this.test_connection(cx)));
+        let cancel = ctl_btn("cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.close_form(cx)));
+        let submit = crate::ui::pri_btn("submit", if editing { "保存" } else { "添加节点" }, can_submit, None).on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx)));
+        let footer = crate::ui::form_foot(test_result.map(|(color, text)| (SharedString::from(text), color)), [test_btn.into_any_element(), cancel.into_any_element(), submit.into_any_element()]);
+        let header = crate::ui::form_head(if editing { "编辑节点" } else { "添加节点" }, "通过 SSH 连接一台服务器,服务器上不用装任何东西", cx.listener(|this, _, _, cx| this.close_form(cx)));
 
         Some(crate::ui::modal(
             "node-dialog",
-            440.0,
+            540.0,
             cx.listener(|this, e: &KeyDownEvent, window, cx| match e.keystroke.key.as_str() {
                 "escape" => {
                     match this.form.as_mut() {
@@ -945,12 +813,7 @@ impl Home {
                 }
                 _ => {}
             }),
-            [
-                header.into_any_element(),
-                div().id("form-body").flex_1().min_h_0().overflow_y_scroll().child(body).into_any_element(),
-                footer.into_any_element(),
-                close.into_any_element(),
-            ],
+            [header.into_any_element(), div().id("form-body").flex_1().min_h_0().overflow_y_scroll().child(body).into_any_element(), footer.into_any_element()],
         ))
     }
 }

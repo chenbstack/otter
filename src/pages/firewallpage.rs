@@ -8,7 +8,6 @@ use std::time::Instant;
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
-use super::daemonpage::field;
 use super::dockerpages::{DockAsk, head, icon_btn, row};
 use super::syspages::{chip, message, reading, tip};
 use crate::docker::Action as DockAction;
@@ -30,6 +29,8 @@ pub(crate) struct FwForm {
     tab: FwTab,
     action: Option<Action>,
     proto: Option<Proto>,
+    /// 协议下拉开着
+    pick: bool,
     /// 端口、来源
     pub(super) inputs: Option<Vec<Entity<InputState>>>,
     /// 「限制来源」窗口:(协议, 端口, 容器名);None 表示没打开
@@ -454,60 +455,23 @@ impl Home {
             Err(e) => (false, e.clone()),
         };
         let preview = firewall::du_preview(&proto, port, &mode, self.fw_info().is_some_and(|i| i.du_nft)).join("\n");
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("限制访问来源"))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(format!("{who} 发布的 {port}/{proto}:只有下面的来源能从外部访问,本机和 Docker 内部网络不受影响"))));
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .px(px(24.0))
-            .pb(px(20.0))
-            .child(field("允许的来源", "IPv4 地址或网段,多个用逗号隔开", &input))
-            .child(div().p(px(12.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(SharedString::from(preview)));
-        let cancel = crate::node_form::ctl_btn("fw-du-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let close = |this: &mut Home, cx: &mut Context<Home>| {
             this.dock.sys.fwf.du = None;
             cx.notify();
-        }));
-        let submit = div()
-            .id("fw-du-ok")
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(can, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
-            .when(!can, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .child("写入规则")
-            .on_click(cx.listener(|this, _, _, cx| this.fw_du_submit(cx)));
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_MICRO)).text_color(if can { c::ghost() } else { c::warn() }).child(SharedString::from(summary)))
-            .child(cancel)
-            .child(submit);
+        };
+        let title = crate::ui::form_head("限制访问来源", format!("{who} 发布的 {port}/{proto}:只有下面的来源能从外部访问,本机和 Docker 内部网络不受影响"), cx.listener(move |this, _, _, cx| close(this, cx)));
+        let body = crate::ui::form_body()
+            .child(crate::ui::form_field("允许的来源").required().hint("IPv4 地址或网段,多个用逗号隔开").child(crate::ui::text_field(&input).mono(true)))
+            .child(crate::ui::form_field("将写入的规则").child(div().p(px(12.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(SharedString::from(preview))));
+        let cancel = crate::node_form::ctl_btn("fw-du-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let submit = crate::ui::pri_btn("fw-du-ok", "写入规则", can, None).on_click(cx.listener(|this, _, _, cx| this.fw_du_submit(cx)));
+        let footer = crate::ui::form_foot(Some((summary.into(), if can { c::ghost() } else { c::danger() })), [cancel.into_any_element(), submit.into_any_element()]);
         Some(crate::ui::modal(
             "fw-du-dialog",
             560.0,
-            cx.listener(|this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+            cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
                 "escape" => {
-                    this.dock.sys.fwf.du = None;
-                    cx.notify();
+                    close(this, cx);
                     cx.stop_propagation();
                 }
                 "enter" => {
@@ -840,37 +804,50 @@ impl Home {
             None if rules.iter().any(|r| firewall::blocks_ssh(r, &ssh)) => (false, "这条规则会挡住 SSH 端口,保存后可能连不上服务器".to_string()),
             None => (true, fw_describe(&rules)),
         };
-        let acts = div().flex().flex_row().gap(px(6.0)).children([("放行", Action::Allow), ("丢弃", Action::Deny), ("拒绝", Action::Reject)].into_iter().enumerate().map(|(i, (l, a))| {
-            chip(("fw-act", i), l, f.action() == a).on_click(cx.listener(move |this, _, _, cx| {
+        use crate::ui::{form_field, form_pair, option_card, option_cards, text_field};
+        let acts = option_cards([(Action::Allow, IconName::ShieldCheck, "放行", "允许访问这些端口"), (Action::Deny, IconName::ShieldBan, "丢弃", "直接不回应"), (Action::Reject, IconName::ShieldX, "拒绝", "回复对方端口不可用")].into_iter().enumerate().map(|(i, (a, ic, title, desc))| {
+            option_card(("fw-act", i), ic, title, desc, f.action() == a).on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.sys.fwf.action = Some(a);
                 cx.notify();
             }))
         }));
-        let protos = div().flex().flex_row().gap(px(6.0)).children([("TCP", Proto::Tcp), ("UDP", Proto::Udp), ("TCP 和 UDP", Proto::Both)].into_iter().enumerate().map(|(i, (l, p))| {
-            chip(("fw-proto", i), l, f.proto() == p).on_click(cx.listener(move |this, _, _, cx| {
-                this.dock.sys.fwf.proto = Some(p);
-                cx.notify();
-            }))
-        }));
+        const PROTOS: [(&str, Proto); 3] = [("TCP", Proto::Tcp), ("UDP", Proto::Udp), ("TCP 和 UDP", Proto::Both)];
+        let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+        let protos = crate::ui::select_sized(
+            crate::ui::FIELD_H,
+            "fw-proto",
+            IconName::Network,
+            PROTOS.iter().map(|(l, _)| crate::ui::MenuItem::new(*l)).collect(),
+            PROTOS.iter().position(|(_, p)| *p == f.proto()).unwrap_or(0),
+            f.pick,
+            move |_, cx| {
+                e1.update(cx, |h, cx| {
+                    h.dock.sys.fwf.pick = !h.dock.sys.fwf.pick;
+                    cx.notify();
+                })
+            },
+            move |i, _, cx| {
+                e2.update(cx, |h, cx| {
+                    h.dock.sys.fwf.pick = false;
+                    h.dock.sys.fwf.proto = Some(PROTOS[i].1);
+                    cx.notify();
+                })
+            },
+            move |_, cx| {
+                e3.update(cx, |h, cx| {
+                    h.dock.sys.fwf.pick = false;
+                    cx.notify();
+                })
+            },
+            None,
+        );
         // 常用端口预设:点一下填入端口并选 TCP
         let port_in = ins[0].clone();
         let picked = fw_ports(ins[0].read(cx).value().as_ref());
         let presets = div().flex().flex_row().flex_wrap().gap(px(6.0)).children([("SSH 22", "22"), ("HTTP 80", "80"), ("HTTPS 443", "443"), ("FTP 21", "21"), ("SMTP 25", "25"), ("DNS 53", "53"), ("MySQL 3306", "3306"), ("PostgreSQL 5432", "5432"), ("Redis 6379", "6379"), ("MongoDB 27017", "27017")].into_iter().enumerate().map(|(i, (l, port))| {
             let port_in = port_in.clone();
             let on = picked.iter().any(|p| p == port);
-            div()
-                .id(("fw-preset", i))
-                .h(px(24.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .rounded(px(t::RADIUS_SM))
-                .border_1()
-                .text_size(px(t::TYPE_CAPTION))
-                .when(on, |d| d.bg(c::accent_soft()).border_color(c::accent().opacity(0.6)).text_color(c::accent()).font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.bg(c::field()).border_color(c::field_border()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-                .child(l)
+            crate::ui::fill_tag(("fw-preset", i), l, on)
                 .on_click(cx.listener(move |this, _, window, cx| {
                 // 再点一次取消;可以连续点多个
                 let mut v = fw_ports(port_in.read(cx).value().as_ref());
@@ -887,63 +864,25 @@ impl Home {
                 cx.notify();
             }))
         }));
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("新增防火墙规则"))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("保存后立即生效"));
-        let ibox = |i: &Entity<InputState>| crate::ui::text_field(i).mono(true);
-        let lrow = |label: &'static str, content: Div| div().flex().flex_row().items_center().gap(px(10.0)).child(div().w(px(48.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label)).child(content);
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .px(px(24.0))
-            .pb(px(20.0))
-            .child(crate::ui::dlg_card("动作和协议", "「丢弃」直接不回应,「拒绝」会回复对方端口不可用", div().flex().flex_col().gap(px(8.0)).child(lrow("动作", acts)).child(lrow("协议", protos))))
-            .child(crate::ui::dlg_card("端口", "单个端口或一段,如 80、8000-8100;多个用逗号隔开,如 22,80,443", div().flex().flex_col().gap(px(8.0)).child(ibox(&ins[0])).child(presets)))
-            .child(crate::ui::dlg_card("来源", "只对这个 IP 或网段生效;留空表示任意地址", ibox(&ins[1])));
-        let cancel = crate::node_form::ctl_btn("fw-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let close = |this: &mut Home, cx: &mut Context<Home>| {
             this.dock.sys.fwf.open = false;
+            this.dock.sys.fwf.pick = false;
             cx.notify();
-        }));
-        let submit = div()
-            .id("fw-ok")
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(can, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
-            .when(!can, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .child("保存")
-            .on_click(cx.listener(|this, _, _, cx| this.fw_submit(cx)));
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_MICRO)).text_color(if can { c::ghost() } else { c::warn() }).child(SharedString::from(summary)))
-            .child(cancel)
-            .child(submit);
+        };
+        let title = crate::ui::form_head("新增防火墙规则", "保存后立即生效", cx.listener(move |this, _, _, cx| close(this, cx)));
+        let body = crate::ui::form_body()
+            .child(form_field("动作").child(acts))
+            .child(form_field("端口").required().hint("单个端口或一段,如 80、8000-8100;多个用逗号隔开。点下面的常用端口可直接填入").child(text_field(&ins[0]).mono(true)).child(presets))
+            .child(form_pair(form_field("协议").child(protos), form_field("来源").note("可不填").hint("留空表示任意地址").child(text_field(&ins[1]).mono(true))));
+        let cancel = crate::node_form::ctl_btn("fw-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let submit = crate::ui::pri_btn("fw-ok", "保存", can, None).on_click(cx.listener(|this, _, _, cx| this.fw_submit(cx)));
+        let footer = crate::ui::form_foot(Some((summary.into(), if can { c::ghost() } else { c::danger() })), [cancel.into_any_element(), submit.into_any_element()]);
         Some(crate::ui::modal(
             "fw-dialog",
-            520.0,
-            cx.listener(|this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+            560.0,
+            cx.listener(move |this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
                 "escape" => {
-                    this.dock.sys.fwf.open = false;
-                    cx.notify();
+                    close(this, cx);
                     cx.stop_propagation();
                 }
                 "enter" => {

@@ -472,6 +472,15 @@ impl Home {
                     .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child("大小"))
                     .child(div().w(px(118.0)).flex_shrink_0().child("修改时间"));
                 let mut rows = div().id("left-srv-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px(px(8.0)).py(px(4.0));
+                // 不在根目录时第一行是「..」返回上级
+                if ready && path != "/" && d.as_ref().is_some_and(|d| d.error.is_none()) {
+                    let to = parent(&path);
+                    rows = rows.child(super::up_row("s-up-row", cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if ev.click_count() >= 2 {
+                            this.left_go(to.clone(), cx);
+                        }
+                    })));
+                }
                 if let Some(err) = d.as_ref().and_then(|d| d.error.clone()) {
                     rows = rows.child(centered(IconName::TriangleAlert, c::warn(), "读取目录失败".into(), err));
                 } else if entries.is_empty() {

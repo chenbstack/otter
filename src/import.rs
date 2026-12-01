@@ -371,8 +371,8 @@ pub fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, ex: &Existing) ->
 const IMPORT_NARROW_W: f32 = 560.0;
 const IMPORT_WIDE_W: f32 = 960.0;
 /// 三步窗口的固定高度(切换时高度也做过渡,所以不能随内容变)
-const IMPORT_METHODS_H: f32 = 272.0;
-const IMPORT_PICKER_H: f32 = 344.0;
+const IMPORT_METHODS_H: f32 = 300.0;
+const IMPORT_PICKER_H: f32 = 410.0;
 const IMPORT_PREVIEW_H: f32 = 860.0;
 
 pub struct ImportDialog {
@@ -587,6 +587,7 @@ impl Home {
             .items_center()
             .gap(px(6.0))
             .px(px(24.0))
+            .pt(px(16.0))
             .pb(px(10.0))
             .child(chip(format!("将新增 {n_new}"), c::online(), c::online_soft()))
             .when(n_dup > 0, |s| s.child(chip(format!("重复 {n_dup}"), c::warn(), c::warn_soft())))
@@ -617,48 +618,17 @@ impl Home {
         }
         let list = div().flex_1().min_h_0().flex().flex_col().px(px(24.0)).pb(px(14.0)).child(div().flex_1().min_h_0().flex().flex_col().rounded(px(t::RADIUS_LG)).border_1().border_color(c::line()).overflow_hidden().child(head).child(body));
 
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("导入节点"))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(format!("{} · 确认前不会写入任何内容", d.file)));
-        let enabled = n_sel > 0;
-        let submit = div()
-            .id("imp-submit")
-            .flex()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(enabled, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
-            .when(!enabled, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .child(format!("导入 {n_sel} 个节点"))
-            .on_click(cx.listener(|this, _, _, cx| this.submit_import(cx)));
-        let footer = div()
-            .mt_auto()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .when_some(d.error.clone(), |f, e| {
-                f.child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(icon(IconName::CircleX, 13.0, c::danger())).child(e))
-            })
-            .child(div().flex_1())
-            .child(ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let title = crate::ui::form_head("导入节点", format!("{} · 确认前不会写入任何内容", d.file), cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
-            })))
-            .child(submit);
+            }));
+        let enabled = n_sel > 0;
+        let submit = crate::ui::pri_btn("imp-submit", format!("导入 {n_sel} 个节点"), enabled, None).on_click(cx.listener(|this, _, _, cx| this.submit_import(cx)));
+        let cancel = ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+                this.import = None;
+                cx.notify();
+            }));
+        let footer = crate::ui::form_foot(d.error.clone().map(|e| (e, c::danger())), [cancel.into_any_element(), submit.into_any_element()]).mt_auto();
 
         Some(modal_anim(
             "import-dialog",
@@ -677,15 +647,10 @@ impl Home {
 
     /// 第一步:选导入方式(~/.ssh/config 或 CSV)。
     fn import_methods(&self, error: Option<SharedString>, from: (f32, f32), cx: &mut Context<Self>) -> Stateful<Div> {
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(16.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("导入节点"))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("选择导入方式,先预览,确认前不会写入任何内容"));
+        let title = crate::ui::form_head("导入节点", "选择导入方式,先预览,确认前不会写入任何内容", cx.listener(|this, _, _, cx| {
+                this.import = None;
+                cx.notify();
+            }));
         let card = |id: &'static str, ic: IconName, name: &'static str, desc: &'static str| {
             div()
                 .id(id)
@@ -709,27 +674,15 @@ impl Home {
             .flex_row()
             .gap(px(12.0))
             .px(px(24.0))
-            .pb(px(20.0))
+            .pt(px(20.0))
+            .pb(px(24.0))
             .child(card("imp-m-ssh", IconName::FileTerminal, "~/.ssh/config", "读取本机 SSH 配置").on_click(cx.listener(|this, _, _, cx| this.load_ssh_config(cx))))
             .child(card("imp-m-csv", IconName::FileSpreadsheet, "CSV", "兼容 Termius 导出").on_click(cx.listener(|this, _, _, cx| this.import_choose_csv(cx))));
-        let footer = div()
-            .mt_auto()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .when_some(error, |f, e| {
-                f.child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(icon(IconName::CircleX, 13.0, c::danger())).child(e))
-            })
-            .child(div().flex_1())
-            .child(ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let cancel = ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
-            })));
+            }));
+        let footer = crate::ui::form_foot(error.map(|e| (e, c::danger())), [cancel.into_any_element()]).mt_auto();
         modal_anim(
             "import-methods",
             from,
@@ -747,34 +700,12 @@ impl Home {
 
     /// 第二步(CSV):下载模板 + 拖入或点击选择 CSV。
     fn import_picker(&self, error: Option<SharedString>, from: (f32, f32), cx: &mut Context<Self>) -> Stateful<Div> {
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child("导入节点"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .text_size(px(t::TYPE_CONTROL))
-                    .child(div().flex_1().min_w_0().text_color(c::muted()).child("从 CSV 文件批量添加节点,选择文件后先预览,确认前不会写入任何内容"))
-                    .child(
-                        div()
-                            .id("imp-tpl")
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .text_color(c::accent())
-                            .hover(|s| s.opacity(0.8))
-                            .on_click(cx.listener(|this, _, window, cx| this.save_template(window, cx)))
-                            .child("下载模板"),
-                    ),
-            );
-        let zone = div().px(px(24.0)).pb(px(20.0)).child(
+        let title = crate::ui::form_head("导入节点", "从 CSV 文件批量添加节点,选择文件后先预览,确认前不会写入任何内容", cx.listener(|this, _, _, cx| {
+                this.import = None;
+                cx.notify();
+            }));
+        let tpl = crate::ui::form_link("imp-tpl", Some(IconName::Download), "下载模板").on_click(cx.listener(|this, _, window, cx| this.save_template(window, cx)));
+        let zone = crate::ui::form_body().child(crate::ui::form_field("CSV 文件").action(tpl).child(
             div()
                 .id("imp-drop")
                 .h(px(180.0))
@@ -799,26 +730,13 @@ impl Home {
                 .child(icon(IconName::FileUp, 28.0, c::muted()))
                 .child(div().text_size(px(t::TYPE_BODY)).text_color(c::secondary()).child("拖入 CSV 文件,或点击选择文件"))
                 .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("UTF-8 编码,第一行是表头")),
-        );
-        let footer = div()
-            .mt_auto()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .when_some(error, |f, e| {
-                f.child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(icon(IconName::CircleX, 13.0, c::danger())).child(e))
-            })
-            .child(div().flex_1())
-            .child(ctl_btn("imp-back", None, "返回", 34.0).on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))))
-            .child(ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        ));
+        let back = ctl_btn("imp-back", None, "返回", 34.0).on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx)));
+        let cancel = ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
-            })));
+            }));
+        let footer = crate::ui::form_foot(error.map(|e| (e, c::danger())), [back.into_any_element(), cancel.into_any_element()]).mt_auto();
         modal_anim(
             "import-picker",
             from,

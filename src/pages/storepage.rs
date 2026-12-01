@@ -4,7 +4,6 @@
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
-use super::composeedit::field_col;
 use crate::appstore::{self, App as AppDef, Record};
 use crate::appupdate::{self, Status};
 
@@ -676,8 +675,8 @@ impl Home {
         if let Some(u) = &self.dock.api.st.up {
             let title = format!("升级 {}({})", u.app.name, u.container);
             let (cur, body): (String, AnyElement) = match (&u.rec, &u.err) {
-                (_, Some(e)) => (String::new(), div().text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(SharedString::from(e.clone())).into_any_element()),
-                (None, _) => (String::new(), div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在读取实例记录…").into_any_element()),
+                (_, Some(e)) => (String::new(), crate::ui::form_body().child(div().text_size(px(t::TYPE_BODY)).text_color(c::danger()).child(SharedString::from(e.clone()))).into_any_element()),
+                (None, _) => (String::new(), crate::ui::form_body().child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("正在读取实例记录…")).into_any_element()),
                 (Some((rec, old)), _) => {
                     let target = u.ver.read(cx).value().trim().to_string();
                     let diff: Vec<(char, String)> = appstore::render(&u.app, &rec.values_for(&u.app, &target)).map(|p| appstore::diff_lines(old, &p.compose).into_iter().filter(|(k, _)| *k != ' ').collect()).unwrap_or_default();
@@ -694,7 +693,7 @@ impl Home {
                     let sel = if u.custom { n } else { list.as_ref().and_then(|l| l.iter().position(|v| *v == target)).unwrap_or(n) };
                     let (e1, e2, e3, ver_in) = (cx.entity(), cx.entity(), cx.entity(), u.ver.clone());
                     let ver_select = crate::ui::select_sized(
-                        34.0,
+                        crate::ui::FIELD_H,
                         "st-up-ver",
                         IconName::Tag,
                         items,
@@ -734,87 +733,74 @@ impl Home {
                     let lines = diff.into_iter().map(|(k, l)| div().whitespace_nowrap().text_color(if k == '+' { c::online() } else { c::danger() }).child(SharedString::from(format!("{k} {l}"))));
                     (
                         rec.version.clone(),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(div().flex().flex_col().gap(px(6.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("目标版本")).child(div().h(px(34.0)).child(ver_select)))
-                            .children(u.custom.then(|| field_col("自定义版本号", None, crate::ui::text_field(&u.ver).mono(true))))
+                        crate::ui::form_body()
+                            .child(crate::ui::form_field("目标版本").child(ver_select))
+                            .children(u.custom.then(|| crate::ui::form_field("自定义版本号").required().child(crate::ui::text_field(&u.ver).mono(true))))
                             .child(if empty {
-                                div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if target == rec.version { "和当前版本相同,配置没有变化" } else { "配置没有变化" }).into_any_element()
+                                crate::ui::form_field("配置变化").child(crate::ui::field_static(if target == rec.version { "和当前版本相同,配置没有变化" } else { "配置没有变化" }, false)).into_any_element()
                             } else {
-                                div().p(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).bg(c::field()).font_family(MONO).text_size(px(t::TYPE_CAPTION)).children(lines).into_any_element()
+                                crate::ui::form_field("配置变化").hint("+ 新增的行,- 去掉的行").child(div().p(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).bg(c::field()).font_family(MONO).text_size(px(t::TYPE_CAPTION)).children(lines)).into_any_element()
                             })
                             .into_any_element(),
                     )
                 }
             };
             let ready = u.rec.is_some();
-            let content = div()
-                .p(px(20.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(title)))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(if cur.is_empty() { String::new() } else { format!("当前版本 {cur};会拉取新镜像并重建容器,失败时自动还原配置(compose.yml.bak)") })))
-                .child(body)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(crate::node_form::ctl_btn("st-up-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
-                            this.dock.api.st.up = None;
-                            cx.notify();
-                        })))
-                        .children(ready.then(|| crate::node_form::ctl_btn("st-up-go", None, "升级", 34.0).on_click(cx.listener(|this, _, _, cx| this.store_upgrade_go(cx))))),
-                );
+            let head = crate::ui::form_head(
+                title,
+                if cur.is_empty() { String::new() } else { format!("当前版本 {cur};会拉取新镜像并重建容器,失败时自动还原配置(compose.yml.bak)") },
+                cx.listener(|this, _, _, cx| {
+                    this.dock.api.st.up = None;
+                    cx.notify();
+                }),
+            );
+            let cancel = crate::node_form::ctl_btn("st-up-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+                this.dock.api.st.up = None;
+                cx.notify();
+            }));
+            let go = crate::ui::pri_btn("st-up-go", "升级", ready, None).on_click(cx.listener(move |this, _, _, cx| {
+                if ready {
+                    this.store_upgrade_go(cx)
+                }
+            }));
+            let foot = crate::ui::form_foot(None, [cancel.into_any_element(), go.into_any_element()]);
+            let body = div().id("st-up-body").flex_1().min_h_0().overflow_y_scroll().child(body);
             let _ = &u.project;
-            v.push(crate::ui::modal("st-up-dialog", 560.0, |_, _, _| {}, [content.into_any_element()]).into_any_element());
+            let esc = cx.listener(|this: &mut Self, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.dock.api.st.up = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            });
+            v.push(crate::ui::modal("st-up-dialog", 560.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element());
         }
         if let Some(u) = &self.dock.api.st.un {
             let name = u.container.clone();
             let delete = u.delete;
-            let content = div()
-                .p(px(20.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(format!("卸载 {}({})", u.app.name, name))))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("会停止并删除容器。默认保留数据卷和堆栈目录,以后可以原样装回来。"))
-                .child(
-                    div()
-                        .id("st-un-del")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .child(Self::pill_switch("st-un-switch", delete))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).child("同时删除数据(数据卷和堆栈目录,不能恢复)"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(u) = this.dock.api.st.un.as_mut() {
-                                u.delete = !u.delete;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .children(delete.then(|| field_col(format!("输入 {name} 确认"), None, crate::ui::text_field(&u.confirm).mono(true))))
-                .children(u.err.clone().map(|e| div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(SharedString::from(e))))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(crate::node_form::ctl_btn("st-un-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
-                            this.dock.api.st.un = None;
-                            cx.notify();
-                        })))
-                        .child(crate::node_form::ctl_btn("st-un-go", None, "卸载", 34.0).on_click(cx.listener(|this, _, _, cx| this.store_uninstall_go(cx)))),
-                );
-            v.push(crate::ui::modal("st-un-dialog", 480.0, |_, _, _| {}, [content.into_any_element()]).into_any_element());
+            let close = |this: &mut Self, cx: &mut Context<Self>| {
+                this.dock.api.st.un = None;
+                cx.notify();
+            };
+            let head = crate::ui::form_head(format!("卸载 {}({})", u.app.name, name), "会停止并删除容器。默认保留数据卷和堆栈目录,以后可以原样装回来", cx.listener(move |this, _, _, cx| close(this, cx)));
+            let body = crate::ui::form_body()
+                .child(crate::ui::form_check("st-un-del", delete, "同时删除数据", "数据卷和堆栈目录一起删掉,不能恢复").on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(u) = this.dock.api.st.un.as_mut() {
+                        u.delete = !u.delete;
+                    }
+                    cx.notify();
+                })))
+                .children(delete.then(|| crate::ui::form_field(format!("输入 {name} 确认")).required().child(crate::ui::text_field(&u.confirm).mono(true))));
+            let cancel = crate::node_form::ctl_btn("st-un-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+            let go = crate::confirm::danger_btn("st-un-go", "卸载", crate::confirm::ConfirmKind::Danger).on_click(cx.listener(|this, _, _, cx| this.store_uninstall_go(cx)));
+            let foot = crate::ui::form_foot(u.err.clone().map(|e| (SharedString::from(e), c::danger())), [cancel.into_any_element(), go.into_any_element()]);
+            let esc = cx.listener(move |this: &mut Self, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    close(this, cx);
+                    cx.stop_propagation();
+                }
+            });
+            v.push(crate::ui::modal("st-un-dialog", 540.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element());
         }
         v
     }

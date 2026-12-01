@@ -696,22 +696,7 @@ impl Home {
             )));
         }
 
-        let head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
-            .child(Self::icon_tile(IconName::DatabaseBackup, c::accent(), c::accent().opacity(0.16)).size(px(36.0)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(format!("备份 · {}", b.db)))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).truncate().child(dir)),
-            )
-            .child(icon_btn_c(("dbm-bk-close", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.dbm_bk_close(cx))));
+        let head = crate::ui::form_head(format!("备份 · {}", b.db), dir, cx.listener(|this, _, _, cx| this.dbm_bk_close(cx)));
 
         let banner = |spin: bool, text: String, col: Rgba| {
             div()
@@ -967,23 +952,22 @@ impl Home {
             .child(upload)
             .child(start);
         let has_notes = running || (b.starting && !backing) || b.err.is_some() || b.ens.is_some() || b.up.is_some();
-        let body = div()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
+        let body = crate::ui::form_body()
             .gap(px(14.0))
-            .child(head)
             .child(bar)
             .children(has_notes.then_some(notes))
-            .child(div().id("dbm-bk-list").max_h(px(300.0)).overflow_y_scroll().child(list))
-            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("恢复会覆盖库里现有数据;恢复时可以选择先备份当前数据"));
+            .child(div().id("dbm-bk-list").max_h(px(300.0)).overflow_y_scroll().child(list));
+        let foot = crate::ui::form_foot(
+            Some(("恢复会覆盖库里现有数据;恢复时可以选择先备份当前数据".into(), c::ghost())),
+            [crate::node_form::ctl_btn("dbm-bk-done", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.dbm_bk_close(cx))).into_any_element()],
+        );
         let esc = cx.listener(|this: &mut Self, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.dbm_bk_close(cx);
                 cx.stop_propagation();
             }
         });
-        Some(crate::ui::modal("dbm-bk-dialog", 560.0, esc, [body.into_any_element()]).into_any_element())
+        Some(crate::ui::modal("dbm-bk-dialog", 560.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element())
     }
 
     /// 恢复、删除前的确认框

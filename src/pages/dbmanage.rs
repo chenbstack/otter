@@ -118,6 +118,8 @@ struct UserForm {
     /// 授权的库和各自的权限档位,空 = 不授权
     grants: Vec<dbinst::Grant>,
     add_open: bool,
+    /// 哪一行的权限下拉开着
+    lv_open: Option<usize>,
     show_pw: bool,
     /// 把密码保存到服务器(默认开;编辑时不用)
     save_pw: bool,
@@ -991,7 +993,7 @@ impl Home {
         let fh = name.focus_handle(cx);
         window.focus(&fh, cx);
         let m = &mut self.dock.dbm;
-        m.uform = Some(UserForm { name, ips, ips_orig: (!pg).then(|| vec!['%'.to_string()]), hba: None, ips_fill: None, password, grants: Vec::new(), add_open: false, show_pw: false, save_pw: true, edit: None, orig: None });
+        m.uform = Some(UserForm { name, ips, ips_orig: (!pg).then(|| vec!['%'.to_string()]), hba: None, ips_fill: None, password, grants: Vec::new(), add_open: false, lv_open: None, show_pw: false, save_pw: true, edit: None, orig: None });
         m.busy = false;
         m.form_err = None;
         cx.notify();
@@ -1295,7 +1297,8 @@ impl Home {
             window.defer(cx, move |w, cx| a.update(cx, |s, cx| s.set_value(&txt, w, cx)));
         }
         let ips_loading = f.edit.is_some() && f.ips_orig.is_none() && !matches!(f.hba, Some(Err(_)));
-        let ips_box = {
+        use crate::ui::{FIELD_H, field_static, form_check, form_field, form_link, form_pair, select_sized, text_field};
+        let ips_field = {
             let (label, hint) = if mysql {
                 ("允许连接的主机", "一行一个,% 表示任意。每个主机是一个独立账号,密码和权限相同".to_string())
             } else {
@@ -1304,19 +1307,14 @@ impl Home {
                     _ => "一行一个 IP 或网段。0.0.0.0/0 表示授权所有(= 不限制,也可以留空)。只管 Otter 写的规则;经 Docker 端口映射进来时,PostgreSQL 看到的可能是网关地址".to_string(),
                 })
             };
-            let area = div().h(px(72.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_CONTROL)).child(Textarea::new(&f.ips).appearance(false).with_size(px(12.0 / 0.875)).h_full());
-            div()
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(label))
+            let area = div().h(px(72.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_BODY)).font_family(MONO).child(Textarea::new(&f.ips).appearance(false).with_size(px(t::TYPE_BODY / 0.875)).h_full());
+            let hba_err = matches!(f.hba, Some(Err(_)));
+            form_field(label)
+                .when_note(!mysql, "可不填")
+                .hint(if hba_err { String::new() } else { hint.clone() })
+                .err(hba_err.then_some(hint))
                 .child(if ips_loading { div().py(px(8.0)).child(loading("正在读取现有授权 IP…")).into_any_element() } else { area.into_any_element() })
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(hint))
         };
-        let input = |i: &Entity<InputState>| crate::ui::text_field(i).into_any_element();
-        let col = |label: &'static str, inner: AnyElement| div().w_full().flex_none().child(super::composeedit::field_col(label, None, inner));
         let eye = super::syspages::tip(
             super::dockerpages::icon_btn(("dbm-uf-eye", 0), if f.show_pw { IconName::EyeOff } else { IconName::Eye }, c::muted()).on_click(cx.listener(|this, _, window, cx| {
                 if let Some(f) = this.dock.dbm.uform.as_mut() {
@@ -1336,145 +1334,102 @@ impl Home {
             })),
             "重新生成",
         );
-        let pw_inner = crate::ui::text_field(&f.password).suffix(eye).suffix(regen).into_any_element();
+        let pw_inner = text_field(&f.password).mono(true).suffix(eye).suffix(regen);
 
-        // 授权:每个库一行(库名 + 四档权限),自定义档展开勾选项;下面「添加数据库」选还没加的库
+        // 授权:每个库一行(库名 + 权限下拉 + 移除),行不加描边;自定义档在行下多一排复选框
         let pg = !mysql;
-        // 一个库一张卡:第一行库名 + 移除;第二行四档分段(等宽);一句话说明这一档;自定义时再多一行等宽的勾选项
-        let seg = |id: (&'static str, usize), text: &'static str, on: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(t::RADIUS_SM))
-                .cursor_pointer()
-                .text_size(px(t::TYPE_CONTROL))
-                .when(on, |d| d.bg(c::accent().opacity(0.22)).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::text())))
-                .child(text)
-        };
-        let mut rows = div().flex().flex_col().gap(px(8.0));
+        let levels = [
+            (dbinst::Level::Read, "只读", "只能查询数据"),
+            (dbinst::Level::Write, "读写", "查询、新增、修改、删除数据,不能改表结构"),
+            (dbinst::Level::All, "全部", if pg { "包括建表、改表、删表,拥有这个库的全部权限" } else { "包括建表、改表、删表、建索引等,拥有这个库的全部权限" }),
+            (dbinst::Level::Custom, "自定义", "勾选允许的操作"),
+        ];
+        let mut rows = div().flex().flex_col().gap(px(10.0));
         for (i, g) in f.grants.iter().enumerate() {
-            let levels = [(dbinst::Level::Read, "只读"), (dbinst::Level::Write, "读写"), (dbinst::Level::All, "全部"), (dbinst::Level::Custom, "自定义")];
-            let mut segs = div().flex().flex_row().items_center().gap(px(2.0)).p(px(2.0)).rounded(px(t::RADIUS_MD)).bg(c::field_hover());
-            for (k, (lv, text)) in levels.into_iter().enumerate() {
-                segs = segs.child(seg(("dbm-ug-lv", i * 4 + k), text, g.level == lv).on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(g) = this.dock.dbm.uform.as_mut().and_then(|f| f.grants.get_mut(i)) {
-                        if lv == dbinst::Level::Custom && g.level != dbinst::Level::Custom && g.perms == 0 {
-                            g.perms = g.level.bits(0).max(dbinst::P_SELECT);
+            let sel = levels.iter().position(|(lv, _, _)| *lv == g.level).unwrap_or(0);
+            let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+            let lv_sel = select_sized(
+                FIELD_H,
+                "dbm-ug-lv",
+                IconName::ShieldCheck,
+                levels.iter().map(|(_, l, d)| crate::ui::MenuItem::new(*l).sub(*d)).collect(),
+                sel,
+                f.lv_open == Some(i),
+                move |_, cx| {
+                    e1.update(cx, |h, cx| {
+                        if let Some(f) = h.dock.dbm.uform.as_mut() {
+                            f.lv_open = if f.lv_open == Some(i) { None } else { Some(i) };
+                            f.add_open = false;
                         }
-                        g.level = lv;
+                        cx.notify();
+                    })
+                },
+                move |k, _, cx| {
+                    e2.update(cx, |h, cx| {
+                        if let Some(f) = h.dock.dbm.uform.as_mut() {
+                            f.lv_open = None;
+                            if let Some(g) = f.grants.get_mut(i) {
+                                let lv = levels[k].0;
+                                if lv == dbinst::Level::Custom && g.level != dbinst::Level::Custom && g.perms == 0 {
+                                    g.perms = g.level.bits(0).max(dbinst::P_SELECT);
+                                }
+                                g.level = lv;
+                            }
+                        }
+                        cx.notify();
+                    })
+                },
+                move |_, cx| {
+                    e3.update(cx, |h, cx| {
+                        if let Some(f) = h.dock.dbm.uform.as_mut() {
+                            if f.lv_open == Some(i) {
+                                f.lv_open = None;
+                            }
+                        }
+                        cx.notify();
+                    })
+                },
+                None,
+            );
+            let rm = super::syspages::tip(
+                super::dockerpages::icon_btn(("dbm-ug-rm", i), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = this.dock.dbm.uform.as_mut() {
+                        if i < f.grants.len() {
+                            f.grants.remove(i);
+                        }
+                        f.lv_open = None;
                     }
                     cx.notify();
+                })),
+                "移除这个库",
+            );
+            let line = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().child(field_static(g.db.clone(), true)))
+                .child(div().flex_1().min_w_0().child(lv_sel))
+                .child(rm);
+            let mut item = div().flex().flex_col().gap(px(10.0)).child(line);
+            if g.level == dbinst::Level::Custom {
+                let all = [(dbinst::P_SELECT, "查询"), (dbinst::P_INSERT, "新增"), (dbinst::P_UPDATE, "修改"), (dbinst::P_DELETE, "删除"), (dbinst::P_STRUCT, if pg { "建表" } else { "表结构" })];
+                item = item.child(div().flex().flex_row().flex_wrap().gap(px(14.0)).children(all.into_iter().enumerate().map(|(k, (bit, text))| {
+                    form_check(("dbm-ug-p", i * 8 + k), g.perms & bit != 0, text, "").on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(g) = this.dock.dbm.uform.as_mut().and_then(|f| f.grants.get_mut(i)) {
+                            g.perms ^= bit;
+                        }
+                        cx.notify();
+                    }))
                 })));
             }
-            let note = match g.level {
-                dbinst::Level::Read => "只能查询数据",
-                dbinst::Level::Write => "查询、新增、修改、删除数据,不能改表结构",
-                dbinst::Level::All => if pg { "包括建表、改表、删表,拥有这个库的全部权限" } else { "包括建表、改表、删表、建索引等,拥有这个库的全部权限" },
-                dbinst::Level::Custom => "勾选下面允许的操作",
-            };
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .p(px(12.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .bg(c::field())
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(icon(IconName::Database, 14.0, c::secondary()))
-                        .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_BODY)).child(g.db.clone()))
-                        .child(super::syspages::tip(
-                            super::dockerpages::icon_btn(("dbm-ug-rm", i), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(f) = this.dock.dbm.uform.as_mut() {
-                                    if i < f.grants.len() {
-                                        f.grants.remove(i);
-                                    }
-                                }
-                                cx.notify();
-                            })),
-                            "移除这个库",
-                        )),
-                )
-                .child(segs)
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(note));
-            if g.level == dbinst::Level::Custom {
-                let mut chips = div().flex().flex_row().gap(px(6.0));
-                let all = [(dbinst::P_SELECT, "查询"), (dbinst::P_INSERT, "新增"), (dbinst::P_UPDATE, "修改"), (dbinst::P_DELETE, "删除"), (dbinst::P_STRUCT, if pg { "建表" } else { "表结构" })];
-                for (k, (bit, text)) in all.into_iter().enumerate() {
-                    let on = g.perms & bit != 0;
-                    chips = chips.child(
-                        div()
-                            .id(("dbm-ug-p", i * 8 + k))
-                            .flex_1()
-                            .h(px(30.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(5.0))
-                            .rounded(px(t::RADIUS_SM))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if on { c::accent() } else { c::field_border() })
-                            .when(on, |d| d.bg(c::accent().opacity(0.12)))
-                            .when(!on, |d| d.hover(|s| s.bg(c::field_hover())))
-                            .text_size(px(t::TYPE_CONTROL))
-                            .text_color(if on { c::text() } else { c::muted() })
-                            .when(on, |d| d.child(icon(IconName::Check, 12.0, c::accent())))
-                            .child(text)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(g) = this.dock.dbm.uform.as_mut().and_then(|f| f.grants.get_mut(i)) {
-                                    g.perms ^= bit;
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
-                card = card.child(chips);
-            }
-            rows = rows.child(card);
+            rows = rows.child(item);
         }
-        // 还能添加的库
+        // 还能添加的库:标签行右侧「+ 添加数据库」
         let free: Vec<String> = match &self.dock.dbm.dbs {
             Some(Ok(v)) => v.iter().filter(|d| !d.system && !f.grants.iter().any(|g| g.db == d.name)).map(|d| d.name.clone()).collect(),
             _ => Vec::new(),
         };
-        let add_btn = div()
-            .id("dbm-ug-add")
-            .w_full()
-            .h(px(36.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_dashed()
-            .border_color(c::field_border())
-            .text_size(px(t::TYPE_CONTROL))
-            .when(!free.is_empty(), |d| d.cursor_pointer().text_color(c::secondary()).hover(|s| s.bg(c::field_hover()).text_color(c::text())))
-            .when(free.is_empty(), |d| d.text_color(c::ghost()))
-            .child(icon(IconName::Plus, 13.0, if free.is_empty() { c::ghost() } else { c::secondary() }))
-            .child(if free.is_empty() { if f.grants.is_empty() { "还没有可授权的数据库" } else { "没有更多数据库了" } } else { "添加数据库" })
-            .when(!free.is_empty(), |d| {
-                d.on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(f) = this.dock.dbm.uform.as_mut() {
-                        f.add_open = !f.add_open;
-                    }
-                    cx.notify();
-                }))
-            });
         let add_menu = (f.add_open && !free.is_empty()).then(|| {
             let (t1, t2) = (cx.entity(), cx.entity());
             let items: Vec<crate::ui::MenuItem> = free.iter().map(|n| crate::ui::MenuItem::new(n.clone())).collect();
@@ -1483,7 +1438,7 @@ impl Home {
                 items,
                 None,
                 crate::ui::MenuSide::Below,
-                34.0,
+                22.0,
                 move |i, _, cx| {
                     t1.update(cx, |h, cx| {
                         if let (Some(f), Some(n)) = (h.dock.dbm.uform.as_mut(), free.get(i)) {
@@ -1503,90 +1458,76 @@ impl Home {
                 },
             )
         });
-        let hint = if pg { "只对现有的库授权;表权限覆盖现有和以后管理员建的表" } else { "只对现有的库授权,以后新建的库不会自动授权" };
-        let grant = div()
-            .w_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("数据库权限(可不选)"))
-            .child(div().id("dbm-ug-rows").max_h(px(300.0)).overflow_y_scroll().child(rows))
-            .child(div().relative().child(add_btn).children(add_menu))
-            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(hint));
-        let err = self.dock.dbm.form_err.clone();
-        let ok = div()
-            .id("dbm-uf-ok")
-            .h(px(34.0))
-            .px(px(18.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(c::accent())
-            .text_color(c::on_accent())
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.88))
-            .when(busy, |d| d.opacity(0.6))
-            .when(busy, |d| d.child(crate::ui::dot_spinner(("dbm-uf-spin", 0), c::on_accent())))
-            .child(if f.edit.is_some() { if busy { "保存中" } else { "保存" } } else if busy { "创建中" } else { "创建" })
-            .when(f.edit.is_some() && (f.orig.is_none() || ips_loading), |d| d.opacity(0.5))
-            .on_click(cx.listener(|this, _, _, cx| this.dbm_user_submit(cx)));
-        let body = div()
-            .p(px(20.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(if f.edit.is_some() { "编辑用户" } else { "新建用户" }))
-            .children(match &f.edit {
-                Some((u, h)) => vec![div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(IconName::Users, 14.0, c::muted()))
-                    .child(div().font_family(MONO).text_size(px(t::TYPE_BODY)).child(if mysql { format!("{u}@{h}") } else { u.clone() }))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("(改密码请用「重置密码」)"))
-                    .into_any_element()],
-                None => {
-                    let mut v = vec![col("用户名", input(&f.name)).into_any_element()];
-                    v.push(col("密码", pw_inner).into_any_element());
-                    v.push(
-                        Self::dbm_save_card(
-                            f.save_pw,
-                            Self::pill_switch("dbm-uf-save", f.save_pw).on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(f) = this.dock.dbm.uform.as_mut() {
-                                    f.save_pw = !f.save_pw;
-                                }
-                                cx.notify();
-                            })),
-                        )
-                        .into_any_element(),
-                    );
-                    v
+        let n_free = match &self.dock.dbm.dbs {
+            Some(Ok(v)) => v.iter().filter(|d| !d.system && !f.grants.iter().any(|g| g.db == d.name)).count(),
+            _ => 0,
+        };
+        let add = (n_free > 0).then(|| {
+            div().relative().flex().flex_row().justify_end().child(form_link("dbm-ug-add", Some(IconName::Plus), "添加数据库").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(f) = this.dock.dbm.uform.as_mut() {
+                    f.add_open = !f.add_open;
+                    f.lv_open = None;
                 }
-            })
-            .child(ips_box)
-            .child(if f.edit.is_some() && f.orig.is_none() && self.dock.dbm.form_err.is_none() { div().py(px(12.0)).child(loading("正在读取现有权限…")).into_any_element() } else { grant.into_any_element() })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(if err.is_some() { c::danger() } else { c::ghost() }).child(err.unwrap_or_else(|| if f.edit.is_some() { "只改有变化的授权 IP 和库权限".into() } else { if f.save_pw { "创建后会显示一次密码,也已保存到服务器".into() } else { "密码只在创建成功后显示一次".into() } })))
-                    .child(button("dbm-uf-cancel", IconName::X, "取消").on_click(cx.listener(|this, _, _, cx| this.dbm_close_uform(cx))))
-                    .child(ok),
-            );
+                cx.notify();
+            }))).children(add_menu)
+        });
+        let hint = if pg { "只对现有的库授权;表权限覆盖现有和以后管理员建的表" } else { "只对现有的库授权,以后新建的库不会自动授权" };
+        let mut grant = form_field("数据库权限").note("可不选").hint(hint);
+        if let Some(a) = add {
+            grant = grant.action(a);
+        }
+        grant = if f.grants.is_empty() {
+            grant.child(field_static(if n_free == 0 { "还没有可授权的数据库" } else { "不授权任何库;点右上角「添加数据库」" }, false))
+        } else {
+            grant.child(rows)
+        };
+        let editing = f.edit.is_some();
+        let mut body = crate::ui::form_body();
+        match &f.edit {
+            Some((u, h)) => body = body.child(form_field("用户").hint("改密码请用列表里的「重置密码」").child(field_static(if mysql { format!("{u}@{h}") } else { u.clone() }, true))),
+            None => {
+                body = body.child(form_pair(form_field("用户名").required().child(text_field(&f.name).mono(true)), form_field("密码").required().child(pw_inner)));
+                body = body.child(
+                    form_check(
+                        "dbm-uf-save",
+                        f.save_pw,
+                        "保存密码到服务器",
+                        if f.save_pw { "存到服务器的 /opt/otter/databases/secrets/(只有 root 能读),以后可以在列表里查看和复制" } else { "不保存:密码只在创建后显示这一次,数据库里只存哈希,以后拿不到,只能重置密码" },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(f) = this.dock.dbm.uform.as_mut() {
+                            f.save_pw = !f.save_pw;
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        body = body.child(ips_field).child(if editing && f.orig.is_none() && self.dock.dbm.form_err.is_none() { div().py(px(12.0)).child(loading("正在读取现有权限…")).into_any_element() } else { grant.into_any_element() });
+        let err = self.dock.dbm.form_err.clone();
+        let left: (SharedString, Rgba) = match err {
+            Some(e) => (e.into(), c::danger()),
+            None if editing => ("只改有变化的授权 IP 和库权限".into(), c::ghost()),
+            None if f.save_pw => ("创建后会显示一次密码,也已保存到服务器".into(), c::ghost()),
+            None => ("密码只在创建成功后显示一次".into(), c::ghost()),
+        };
+        let enabled = !(editing && (f.orig.is_none() || ips_loading));
+        let ok = crate::ui::pri_btn("dbm-uf-ok", if editing { "保存" } else { "创建" }, enabled, busy.then(|| SharedString::from(if editing { "保存中" } else { "创建中" }))).on_click(cx.listener(|this, _, _, cx| this.dbm_user_submit(cx)));
+        let cancel = crate::node_form::ctl_btn("dbm-uf-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.dbm_close_uform(cx)));
+        let head = crate::ui::form_head(
+            if editing { "编辑用户" } else { "新建用户" },
+            format!("{} · {}", inst.container.name, inst.kind.label()),
+            cx.listener(|this, _, _, cx| this.dbm_close_uform(cx)),
+        );
+        let foot = crate::ui::form_foot(Some(left), [cancel.into_any_element(), ok.into_any_element()]);
+        let body = div().id("dbm-uf-body").flex_1().min_h_0().overflow_y_scroll().child(body);
         let esc = cx.listener(|this: &mut Self, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.dbm_close_uform(cx);
                 cx.stop_propagation();
             }
         });
-        Some(crate::ui::modal("dbm-uform", 440.0, esc, [body.into_any_element()]).into_any_element())
+        Some(crate::ui::modal("dbm-uform", 560.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element())
     }
 
     /// 调试(截图用):演示数据下直接打开某个弹层
@@ -1772,22 +1713,7 @@ impl Home {
                 .children(extra)
                 .children(copy.map(|text| super::syspages::tip(super::dockerpages::icon_btn((id, 0), IconName::Copy, c::muted()), "复制").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))))
         };
-        let head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
-            .child(Self::icon_tile(IconName::Database, c::accent(), c::accent().opacity(0.16)).size(px(36.0)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(title))
-                    .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(format!("{} · {}", inst.kind.label(), inst.container.name))),
-            )
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("dbm-cred-x", 0), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| do_close(this, cx))), "关闭"));
+        let head = crate::ui::form_head(title, format!("{} · {}", inst.kind.label(), inst.container.name), cx.listener(move |this, _, _, cx| do_close(this, cx)));
 
         // 地址:本机 / 内网 / 公网各占一行,每行两个按钮——复制地址、复制用这个地址拼好的连接串
         let node_host = host.clone();
@@ -1838,24 +1764,30 @@ impl Home {
                 }
             }
         }
-        let mut body = div().p(px(20.0)).flex().flex_col().gap(px(14.0)).child(head);
+        let mut body = crate::ui::form_body().gap(px(14.0));
         if let Some(d) = desc {
-            body = body.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(d));
+            body = body.child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(d));
         }
         body = body.child(fields);
         if local_only {
             body = body.child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(icon(IconName::Info, 13.0, c::muted())).child("端口只绑定在服务器本机(127.0.0.1),外部要通过 SSH 隧道连接"));
         }
-        if one_time {
-            body = body.child(div().flex().flex_row().justify_end().child(button("dbm-cred-ok", IconName::Check, "我已保存").on_click(cx.listener(move |this, _, _, cx| do_close(this, cx)))));
-        }
+        let foot = one_time.then(|| {
+            crate::ui::form_foot(
+                Some(("密码只显示这一次,关闭前请保存好".into(), c::warn())),
+                [crate::ui::pri_btn("dbm-cred-ok", "我已保存", true, None).on_click(cx.listener(move |this, _, _, cx| do_close(this, cx))).into_any_element()],
+            )
+        });
         let esc = cx.listener(move |this: &mut Self, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 do_close(this, cx);
                 cx.stop_propagation();
             }
         });
-        Some(crate::ui::modal("dbm-cred", 480.0, esc, [body.into_any_element()]).into_any_element())
+        let body = div().id("dbm-cred-body").flex_1().min_h_0().overflow_y_scroll().child(body);
+        let mut parts = vec![head.into_any_element(), body.into_any_element()];
+        parts.extend(foot.map(|f| f.into_any_element()));
+        Some(crate::ui::modal("dbm-cred", 540.0, esc, parts).into_any_element())
     }
 
     /// 数据库页的弹层:新建数据库抽屉、创建成功后的一次性密码

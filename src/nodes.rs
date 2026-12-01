@@ -355,7 +355,7 @@ impl Home {
         Self::icon_tile_with(fg, bg, icon(ic, 16.0, fg))
     }
 
-    fn icon_tile_with(fg: Rgba, bg: Rgba, content: impl IntoElement) -> Div {
+    pub(crate) fn icon_tile_with(fg: Rgba, bg: Rgba, content: impl IntoElement) -> Div {
         div()
             .size(px(NODE_ICON))
             .flex_shrink_0()

@@ -566,6 +566,14 @@ impl FormField {
         self.required = true;
         self
     }
+    /// 条件成立时才加备注
+    pub fn when_note(self, on: bool, s: impl Into<SharedString>) -> Self {
+        if on { self.note(s) } else { self }
+    }
+    pub fn when_required(mut self, on: bool) -> Self {
+        self.required = on;
+        self
+    }
     /// 标签行右侧的操作(`form_link`)
     pub fn action(mut self, a: impl IntoElement) -> Self {
         self.action = Some(a.into_any_element());
@@ -760,6 +768,24 @@ pub fn option_card(id: impl Into<ElementId>, ic: IconName, title: impl Into<Shar
         .when(!desc.is_empty(), |d| d.child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(desc)))
 }
 
+/// 快捷填入的小标签(常用端口、加载到的 bucket):放在输入框下面,点一下把值填进输入框;`on` 是输入框里已有这个值。
+/// 不是选择控件,单选请用选项卡片或下拉
+pub fn fill_tag(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(24.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .rounded(px(t::RADIUS_SM))
+        .border_1()
+        .text_size(px(t::TYPE_CAPTION))
+        .when(on, |d| d.bg(c::accent_soft()).border_color(c::accent().opacity(0.6)).text_color(c::accent()).font_weight(FontWeight::MEDIUM))
+        .when(!on, |d| d.bg(c::field()).border_color(c::field_border()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
+        .child(label.into())
+}
+
 /// 一排选项卡片,等宽
 pub fn option_cards(cards: impl IntoIterator<Item = Stateful<Div>>) -> Div {
     div().flex().flex_row().gap(px(10.0)).children(cards)
@@ -936,6 +962,19 @@ pub fn dropdown_menu_compact(
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Deferred {
     dropdown_menu_impl(id, items, selected, side, offset, true, MENU_MAX_H, None, None, on_pick, on_dismiss)
+}
+
+/// 固定宽度的下拉菜单,左边和锚点对齐;要右对齐就把它放进一个同宽、贴右的绝对定位容器里。
+pub fn dropdown_menu_w(
+    id: &'static str,
+    items: Vec<MenuItem>,
+    side: MenuSide,
+    offset: f32,
+    w: f32,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> Deferred {
+    dropdown_menu_impl(id, items, None, side, offset, false, MENU_MAX_H, Some(w), None, on_pick, on_dismiss)
 }
 
 /// 下拉菜单的最大高度:选项再多也不超过它,超出的在菜单里滚动

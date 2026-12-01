@@ -17,6 +17,7 @@ use crate::mock::NodeId;
 use crate::terminal::ssh::Status;
 use crate::workspace::{NodeMode, TabKind};
 use crate::ui::*;
+use crate::ui::MenuItem;
 use crate::{Home, icon};
 
 /// 空闲超时和单次最长时长(分钟,设置页「AI 接管」可改)
@@ -138,6 +139,8 @@ pub struct SudoPrompt {
     kind: Fg,
     /// 节点没保存密码、或者是 su 时,让用户输入
     input: Option<Entity<InputState>>,
+    /// 「仅这一次 ▾」的时长菜单是否展开
+    menu: bool,
     reply: Reply,
 }
 
@@ -167,6 +170,8 @@ pub struct Prompt {
     client: Arc<Client>,
     reason: String,
     lease: bool,
+    /// 「允许一次 ▾」的授权菜单是否展开
+    menu: bool,
     reply: Reply,
 }
 
@@ -495,7 +500,7 @@ impl Home {
             return;
         }
         alog(format!("{} 申请接管 {}", client.name, self.node_name(Some(node))));
-        self.takeover_prompts.push_back(Prompt { tab_id: sid, client: client.clone(), reason, lease, reply });
+        self.takeover_prompts.push_back(Prompt { tab_id: sid, client: client.clone(), reason, lease, menu: false, reply });
         // 申请要让用户看见:把窗口带到前台,并切到被申请的那个标签
         cx.activate(true);
         self.activate(ix);
@@ -930,12 +935,12 @@ impl Home {
             let (reply, _rx) = tokio::sync::oneshot::channel();
             let tab_id = self.workspace.tabs[a].id;
             let input = (mode == "sudo").then(|| cx.new(|cx| InputState::new(window, cx).placeholder("sudo 密码").masked(true)));
-            self.sudo_prompt = Some(SudoPrompt { tab_id, client, reason: "清理 /var/log 下的旧日志".into(), line: "[sudo] password for chen:".into(), cmd: "sudo rm -rf /var/log/old".into(), kind: Fg::Sudo, input, reply });
+            self.sudo_prompt = Some(SudoPrompt { tab_id, client, reason: "清理 /var/log 下的旧日志".into(), line: "[sudo] password for chen:".into(), cmd: "sudo rm -rf /var/log/old".into(), kind: Fg::Sudo, input, menu: false, reply });
         } else if mode.starts_with("prompt") {
             let client = if mode == "prompt-unverified" { Arc::new(Client { id: 0, name: "Claude Code".into(), parent_exe: String::new() }) } else { client };
             let (reply, _rx) = tokio::sync::oneshot::channel();
             let tab_id = self.workspace.tabs[a].id;
-            self.takeover_prompts.push_back(Prompt { tab_id, client, reason: "排查磁盘占用,执行 df -h 和 du".into(), lease: false, reply });
+            self.takeover_prompts.push_back(Prompt { tab_id, client, reason: "排查磁盘占用,执行 df -h 和 du".into(), lease: false, menu: false, reply });
         } else {
             self.start_takeover(a, &client, "", false, window, cx);
             self.workspace.tabs[a].takeover.as_mut().map(|t| {
@@ -1048,49 +1053,91 @@ impl Home {
         )
     }
 
-    /// 接管申请的确认框:拒绝 / 允许一次(默认) / 总是允许,三个按钮等宽。
+    /// 接管申请的确认框:头部 agent 图标 +「X 想接管 节点」+ 来源路径,右上角 ×;原因卡片;能做什么;
+    /// 底栏「拒绝」+「允许一次 ▾」(箭头展开 24 小时 / 总是允许,选中即生效)。来源未验证时只有「允许一次」。
     pub(crate) fn takeover_prompt_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let p = self.takeover_prompts.front()?;
         let ix = self.tab_ix_by_id(p.tab_id)?;
         let node_id = self.workspace.tabs[ix].node()?;
         let node = self.all_nodes().find(|n| n.id == node_id)?;
-        let hero = crate::ui::alert_hero(IconName::Bot, c::accent(), format!("允许 {} 接管终端？", p.client.name), "它将直接使用你正在用的这个会话");
-        let target = Self::node_target_card(node);
-        let mut rows: Vec<(IconName, Rgba, String)> = vec![];
-        if !p.reason.is_empty() {
-            rows.push((IconName::Sparkles, c::accent(), format!("原因:{}", p.reason)));
-        }
         let verified = !p.client.parent_exe.is_empty();
-        if verified {
-            rows.push((IconName::Terminal, c::muted(), format!("来自 {}", p.client.parent_exe)));
+        let close = cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx));
+        let head = prompt_head(&p.client, format!("{} 想接管 {}", p.client.name, node.name), &node.user_host, "tp-close", close);
+        // 原因
+        let reason = (!p.reason.is_empty()).then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("原因"))
+                .child(div().text_size(px(t::TYPE_TITLE_SM)).text_color(c::text()).child(p.reason.clone()))
+        });
+        // 它能做什么
+        let can = |ic: IconName, text: &'static str| div().flex().flex_row().items_center().gap(px(6.0)).child(icon(ic, 13.0, c::warn())).child(text);
+        let caps = div()
+            .flex()
+            .flex_row()
+            .gap(px(16.0))
+            .text_size(px(t::TYPE_CONTROL))
+            .text_color(c::secondary())
+            .child(can(IconName::Keyboard, "能输入命令"))
+            .child(can(IconName::ScanEye, "能读取屏幕和历史内容"));
+        let body = div().flex().flex_col().gap(px(16.0)).px(px(20.0)).pt(px(20.0)).pb(px(18.0)).child(head).children(reason).child(caps);
+        // 底栏
+        let deny = crate::node_form::ctl_btn("tp-deny", None, "拒绝", 34.0).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx)));
+        let once = pri_btn("tp-once", "允许一次", true, None).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Once, window, cx)));
+        let allow = if verified {
+            let more = chevron_btn("tp-more", true)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(p) = this.takeover_prompts.front_mut() {
+                        p.menu = !p.menu;
+                    }
+                    cx.notify();
+                }));
+            let menu = p.menu.then(|| {
+                let items = vec![
+                    MenuItem::new("允许一次").sub("这次接管结束即失效").icon(IconName::Hand),
+                    MenuItem::new("24 小时内允许").sub(format!("期间对 {} 免确认", node.name)).icon(IconName::Clock),
+                    MenuItem::new("总是允许").sub("可在「信任」页撤销").icon(IconName::Infinity),
+                ];
+                let (t1, t2) = (cx.entity(), cx.entity());
+                let menu = dropdown_menu_w(
+                    "tp-menu",
+                    items,
+                    MenuSide::Below,
+                    40.0,
+                    DROPDOWN_W,
+                    move |i, window, cx| {
+                        let d = [Decision::Once, Decision::Day, Decision::Always][i];
+                        t1.update(cx, |h, cx| h.resolve_takeover_prompt(d, window, cx));
+                    },
+                    move |_, cx| {
+                        t2.update(cx, |h, cx| {
+                            if let Some(p) = h.takeover_prompts.front_mut() {
+                                p.menu = false;
+                            }
+                            cx.notify();
+                        })
+                    },
+                );
+                // 菜单右边和按钮对齐
+                div().absolute().top_0().right_0().w(px(DROPDOWN_W)).child(menu)
+            });
+            div().relative().flex().flex_row().child(once.rounded_r(px(0.0))).child(more).children(menu).into_any_element()
         } else {
-            rows.push((IconName::TriangleAlert, c::warn(), "无法确认调用方来自哪个程序,只能允许这一次".into()));
-        }
-        rows.push((IconName::Keyboard, c::warn(), "能在终端里输入命令、读取屏幕".into()));
-        rows.push((IconName::ScanEye, c::warn(), "能看到终端里已有的历史内容".into()));
-        rows.push((IconName::OctagonX, c::online(), "随时点「停止接管」或按 Esc 中止".to_string()));
-        let points = crate::ui::alert_rows(rows);
-        // 两排:上面三个允许选项等宽(「允许一次」是默认项,主色,回车也触发;「24 小时」「总是允许」是更重的决定,不抢眼),下面整行宽的「拒绝」
-        let btn_w = crate::ui::alert_btn_w(3);
-        let choice = |id: &'static str, label: &'static str, d: Decision, cx: &mut Context<Self>| {
-            crate::node_form::ctl_btn(id, None, label, 38.0).w(px(btn_w)).flex_none().justify_center().on_click(cx.listener(move |this, _, window, cx| this.resolve_takeover_prompt(d, window, cx)))
+            once.into_any_element()
         };
-        let deny = crate::node_form::ctl_btn("tp-deny", None, "拒绝", 38.0).w_full().flex_none().justify_center().on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx)));
-        let once_w = if verified { btn_w } else { crate::ui::alert_btn_w(1) };
-        let once = crate::ui::alert_primary_btn("tp-once", None, "允许一次", Some(once_w)).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Once, window, cx)));
-        let buttons = if verified {
-            let day = choice("tp-day", "24 小时", Decision::Day, cx);
-            let always = choice("tp-always", "总是允许", Decision::Always, cx);
-            let hint = div().w_full().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).text_center().child(format!("「24 小时」「总是允许」只对 {} 生效,可在「信任」页撤销", node.name));
-            div().w_full().flex().flex_col().gap(px(10.0)).child(div().w_full().flex().flex_row().gap(px(10.0)).child(always).child(day).child(once)).child(deny).child(hint)
-        } else {
-            div().w_full().flex().flex_col().gap(px(10.0)).child(once).child(deny)
-        };
-        let body = crate::ui::alert_body(hero, Some(target), points, buttons);
-        Some(crate::ui::modal_bg(
+        let foot = form_foot(Some(("Esc 拒绝 · 回车允许一次".into(), c::ghost())), [deny.into_any_element(), allow]);
+        Some(modal(
             "takeover-prompt",
             crate::confirm::CONFIRM_W,
-            c::dialog_glass(),
             cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 match e.keystroke.key.as_str() {
                     "escape" => this.resolve_takeover_prompt(Decision::Deny, window, cx),
@@ -1099,8 +1146,32 @@ impl Home {
                 }
                 cx.stop_propagation();
             }),
-            [body.into_any_element()],
+            [body.into_any_element(), foot.into_any_element()],
         ))
+    }
+}
+
+/// 认得出的 agent:返回图标路径和品牌色(tokens.md 的 `agent.*`)。先看 Otter 自己查到的调用方程序路径,再看 agent 自报的名称。
+pub(crate) fn agent_brand(client: &Client) -> Option<(&'static str, u32)> {
+    let exe = client.parent_exe.rsplit('/').next().unwrap_or("").to_lowercase();
+    let name = client.name.to_lowercase();
+    let has = |k: &str| exe.contains(k) || name.contains(k);
+    if has("claude") {
+        Some(("agents/anthropic.svg", 0xD97757))
+    } else if has("codex") || has("openai") || has("chatgpt") {
+        Some(("agents/openai.svg", 0xC9CCE0))
+    } else if has("copilot") {
+        Some(("agents/githubcopilot.svg", 0xC9CCE0))
+    } else {
+        None
+    }
+}
+
+/// agent 的图标块:认得出就用品牌图标和品牌色,否则强调色的机器人
+pub(crate) fn agent_tile(client: &Client) -> Div {
+    match agent_brand(client) {
+        Some((path, hue)) => Home::icon_tile_with(rgb(hue), rgb(hue).opacity(0.18), gpui::svg().path(path).size(px(18.0)).text_color(rgb(hue))),
+        None => Home::icon_tile(IconName::Bot, c::accent(), c::accent_soft()),
     }
 }
 
@@ -1186,7 +1257,7 @@ impl Home {
         }
         let reason = clip(params.get("reason").and_then(Value::as_str).unwrap_or("").trim(), 200);
         alog(format!("{} 申请在 {} 提权({})", client.name, self.node_name(Some(node)), kind.name()));
-        self.sudo_prompt = Some(SudoPrompt { tab_id: sid, client: client.clone(), reason, line, cmd, kind, input, reply });
+        self.sudo_prompt = Some(SudoPrompt { tab_id: sid, client: client.clone(), reason, line, cmd, kind, input, menu: false, reply });
         cx.activate(true);
         self.activate(ix);
         cx.notify();
@@ -1323,67 +1394,125 @@ impl Home {
         }
     }
 
-    /// 提权请求的确认框:拒绝 / 仅这一次(默认) / 10 分钟 / 30 分钟。节点没保存密码时多一个密码输入框。
+    /// 提权请求的确认框,版式同接管确认框:头部 agent 图标 +「X 想在 节点 上提权」;原因 / 命令 / 屏幕提示;要 root shell 时红色警告;
+    /// 需要时有密码框;底栏「拒绝」+「仅这一次 ▾」(箭头展开 10 / 30 分钟内免确认)。
     pub(crate) fn sudo_prompt_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let p = self.sudo_prompt.as_ref()?;
         let ix = self.tab_ix_by_id(p.tab_id)?;
         let node_id = self.workspace.tabs[ix].node()?;
         let node = self.all_nodes().find(|n| n.id == node_id)?;
-        let hero = crate::ui::alert_hero(IconName::KeyRound, c::warn(), format!("允许 {} 提权？", p.client.name), if p.kind == Fg::Su { "由 Otter 代为输入你填的 root 密码,agent 看不到密码" } else { "由 Otter 代为输入 sudo 密码,agent 看不到密码" });
-        let target = Self::node_target_card(node);
-        let mut rows: Vec<(IconName, Rgba, String)> = vec![];
-        if !p.reason.is_empty() {
-            rows.push((IconName::Sparkles, c::accent(), format!("原因:{}", p.reason)));
-        }
-        if !p.cmd.is_empty() {
-            rows.push((IconName::Terminal, c::accent(), format!("agent 刚执行的命令:{}", p.cmd)));
-        }
-        rows.push((IconName::Terminal, c::muted(), format!("屏幕上的提示:{}", p.line)));
-        if opens_root_shell(&p.cmd) {
-            rows.push((IconName::TriangleAlert, c::danger(), "这会打开 root shell:同意后 agent 之后的所有命令都以 root 运行,不会再询问,直到它退出。只想授权一条命令的话,请拒绝并让它改用 su -c '…' 或 sudo <命令>".into()));
-        }
-        rows.push((IconName::KeyRound, c::warn(), if p.kind == Fg::Su { "su 要的是 root 密码,请在下面输入;只用这一次,不会保存".into() } else if p.input.is_some() { "这个节点没有保存密码,请在下面输入".into() } else { "将使用节点里保存的密码".into() }));
-        rows.push((IconName::OctagonX, c::online(), "随时可以在遮罩上撤销授权或停止接管".into()));
-        let points = crate::ui::alert_rows(rows);
-        let needs_pw = p.input.is_some();
-        let empty = p.input.as_ref().is_some_and(|i| i.read(cx).value().is_empty());
-        let off = needs_pw && empty;
-        let pw_field = p.input.as_ref().map(|i| {
-            div().w_full().child(crate::ui::text_field(i).icon(IconName::Lock))
-        });
-        let btn_w = crate::ui::alert_btn_w(3);
-        let choice = |id: &'static str, label: &'static str, s: SudoScope, cx: &mut Context<Self>| {
-            crate::node_form::ctl_btn(id, None, label, 38.0)
-                .w(px(btn_w))
-                .flex_none()
-                .justify_center()
-                .when(off, |d| d.opacity(0.4))
-                .on_click(cx.listener(move |this, _, _, cx| this.resolve_sudo_prompt(Some(s), cx)))
+        let su = p.kind == Fg::Su;
+        let title = if su { format!("{} 想在 {} 上切换到 root", p.client.name, node.name) } else { format!("{} 想在 {} 上提权", p.client.name, node.name) };
+        let head = prompt_head(&p.client, title, &node.user_host, "sp-close", cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(None, cx)));
+        // 原因、命令、屏幕提示放在一块卡片里
+        let row = |label: &'static str, v: String, mono: bool, size: f32, color: Rgba| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(label))
+                .child(div().text_size(px(size)).text_color(color).when(mono, |d| d.font_family(crate::MONO)).child(v))
         };
-        let m30 = choice("sp-30", "30 分钟", SudoScope::Min30, cx);
-        let m10 = choice("sp-10", "10 分钟", SudoScope::Min10, cx);
-        let once = crate::ui::alert_primary_btn("sp-once", None, "仅这一次", Some(btn_w)).when(off, |d| d.opacity(0.4)).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(Some(SudoScope::Once), cx)));
-        let deny = crate::node_form::ctl_btn("sp-deny", None, "拒绝", 38.0).w_full().flex_none().justify_center().on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(None, cx)));
-        let hint = div().w_full().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).text_center().child("授权只对当前这次接管有效,接管结束即失效;密码不会保存");
-        let buttons = div()
+        let info = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .children(pw_field)
-            .child(if crate::prefs::sudo_allow_window() && p.kind == Fg::Sudo {
-                div().w_full().flex().flex_row().gap(px(10.0)).child(m30).child(m10).child(once)
-            } else {
-                // 设置里关了「允许一段时间内免确认」:每次都要确认,只留「仅这一次」
-                div().w_full().flex().flex_row().gap(px(10.0)).child(once.w(px(crate::ui::alert_btn_w(1))))
-            })
-            .child(deny)
-            .child(hint);
-        let body = crate::ui::alert_body(hero, Some(target), points, buttons);
-        Some(crate::ui::modal_bg(
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(t::RADIUS_MD))
+            .bg(c::field())
+            .border_1()
+            .border_color(c::field_border())
+            .when(!p.reason.is_empty(), |d| d.child(row("原因", p.reason.clone(), false, t::TYPE_TITLE_SM, c::text())))
+            .when(!p.cmd.is_empty(), |d| d.child(row("agent 刚执行的命令", p.cmd.clone(), true, t::TYPE_CONTROL, c::text())))
+            .child(row("屏幕上的提示", p.line.clone(), true, t::TYPE_CONTROL, c::muted()));
+        // 打开 root shell:后面所有命令都是 root,红色提醒
+        let root_warn = opens_root_shell(&p.cmd).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::danger().opacity(0.12))
+                .text_size(px(t::TYPE_CONTROL))
+                .text_color(c::danger())
+                .child(div().pt(px(1.0)).child(icon(IconName::TriangleAlert, 13.0, c::danger())))
+                .child(div().flex_1().min_w_0().child("这会打开 root shell:之后 agent 的所有命令都以 root 运行、不再询问,直到它退出。只想授权一条命令,请拒绝并让它改用 sudo <命令>"))
+        });
+        // 密码:要输入时是输入框,否则一行说明
+        let pw = match &p.input {
+            Some(i) => div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(text_field(i).icon(IconName::Lock))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if su { "su 要的是 root 密码,只用这一次,不会保存" } else { "这个节点没有保存密码,输入后只用这一次,不会保存" })),
+            None => div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(t::TYPE_CONTROL))
+                .text_color(c::secondary())
+                .child(icon(IconName::KeyRound, 13.0, c::warn()))
+                .child("由 Otter 代为输入节点保存的密码,agent 看不到"),
+        };
+        let body = div().flex().flex_col().gap(px(16.0)).px(px(20.0)).pt(px(20.0)).pb(px(18.0)).child(head).child(info).children(root_warn).child(pw);
+        // 底栏
+        let ready = !p.input.as_ref().is_some_and(|i| i.read(cx).value().is_empty());
+        let deny = crate::node_form::ctl_btn("sp-deny", None, "拒绝", 34.0).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(None, cx)));
+        let once = pri_btn("sp-once", "仅这一次", ready, None).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(Some(SudoScope::Once), cx)));
+        // 设置里关了「允许一段时间内免确认」、或者是 su:只有「仅这一次」
+        let windowed = crate::prefs::sudo_allow_window() && !su;
+        let allow = if windowed {
+            let more = chevron_btn("sp-more", ready).when(ready, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(p) = this.sudo_prompt.as_mut() {
+                        p.menu = !p.menu;
+                    }
+                    cx.notify();
+                }))
+            });
+            let menu = (p.menu && ready).then(|| {
+                let items = vec![
+                    MenuItem::new("仅这一次").sub("只代填这一次密码").icon(IconName::Hand),
+                    MenuItem::new("10 分钟内免确认").sub("这次接管内,10 分钟里再提权直接代填").icon(IconName::Clock),
+                    MenuItem::new("30 分钟内免确认").sub("这次接管内,30 分钟里再提权直接代填").icon(IconName::Clock),
+                ];
+                let (t1, t2) = (cx.entity(), cx.entity());
+                let menu = dropdown_menu_w(
+                    "sp-menu",
+                    items,
+                    MenuSide::Below,
+                    40.0,
+                    DROPDOWN_W,
+                    move |i, _, cx| {
+                        let s = [SudoScope::Once, SudoScope::Min10, SudoScope::Min30][i];
+                        t1.update(cx, |h, cx| h.resolve_sudo_prompt(Some(s), cx));
+                    },
+                    move |_, cx| {
+                        t2.update(cx, |h, cx| {
+                            if let Some(p) = h.sudo_prompt.as_mut() {
+                                p.menu = false;
+                            }
+                            cx.notify();
+                        })
+                    },
+                );
+                div().absolute().top_0().right_0().w(px(DROPDOWN_W)).child(menu)
+            });
+            div().relative().flex().flex_row().child(once.rounded_r(px(0.0))).child(more).children(menu).into_any_element()
+        } else {
+            once.into_any_element()
+        };
+        let foot = form_foot(Some(("授权只在这次接管内有效 · Esc 拒绝".into(), c::ghost())), [deny.into_any_element(), allow]);
+        Some(modal(
             "sudo-prompt",
             crate::confirm::CONFIRM_W,
-            c::dialog_glass(),
             cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 match e.keystroke.key.as_str() {
                     "escape" => this.resolve_sudo_prompt(None, cx),
@@ -1392,9 +1521,63 @@ impl Home {
                 }
                 cx.stop_propagation();
             }),
-            [body.into_any_element()],
+            [body.into_any_element(), foot.into_any_element()],
         ))
     }
+}
+
+/// 接管 / 提权确认框的头部:agent 图标、标题、「调用方程序 → 用户@主机」(来源未验证时是橙色警告),右上角 ×
+fn prompt_head(client: &Client, title: String, user_host: &str, close_id: &'static str, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
+    let from = if client.parent_exe.is_empty() {
+        div().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child(icon(IconName::TriangleAlert, 11.0, c::warn())).child("无法确认来自哪个程序,只能允许这一次")
+    } else {
+        div().truncate().text_size(px(t::TYPE_MICRO)).font_family(crate::MONO).text_color(c::ghost()).child(format!("{} → {}", client.parent_exe, user_host))
+    };
+    let close = div()
+        .id(close_id)
+        .size(px(26.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(t::RADIUS_SM))
+        .cursor_pointer()
+        .hover(|s| s.bg(c::hover()))
+        .child(icon(IconName::X, 14.0, c::muted()))
+        .on_click(on_close);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(agent_tile(client))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(div().truncate().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::BOLD).text_color(c::text()).child(title))
+                .child(from),
+        )
+        .child(div().self_start().child(close))
+}
+
+/// 主按钮右侧的下拉箭头段(和主按钮拼成一个分体按钮);不可用时同主按钮的禁用样式
+fn chevron_btn(id: &'static str, enabled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(34.0))
+        .w(px(30.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_r(px(t::RADIUS_MD))
+        .border_l_1()
+        .when(enabled, |d| d.bg(c::accent()).border_color(c::on_accent().opacity(0.3)).cursor_pointer().hover(|s| s.opacity(0.88)))
+        .when(!enabled, |d| d.bg(c::field()).border_1().border_color(c::field_border()))
+        .child(icon(IconName::ChevronDown, 14.0, if enabled { c::on_accent() } else { c::ghost() }))
 }
 
 fn revoke_label(r: &str) -> &'static str {

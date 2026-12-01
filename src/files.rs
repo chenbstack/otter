@@ -1875,6 +1875,14 @@ impl Home {
                 this.files.ctx = Some(CtxMenu { which: 1, name: None, pos: ev.position });
                 cx.notify();
             }));
+        if path != "/" {
+            let to = lparent(&path);
+            rows = rows.child(up_row("l-up-row", cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.click_count() >= 2 {
+                    this.local_go(to.clone(), cx);
+                }
+            })));
+        }
         if entries.is_empty() {
             rows = rows.child(super::empty_state(IconName::FolderOpen, "空文件夹", "或没有访问权限"));
         }
@@ -1981,6 +1989,25 @@ impl Home {
 }
 
 // ---- 渲染 --------------------------------------------------------------------
+/// 文件列表第一行的「..」:返回上级目录,和文件行同高同内边距
+fn up_row(id: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
+        .h(px(32.0))
+        .flex_shrink_0()
+        .px(px(10.0))
+        .rounded(px(t::RADIUS_MD))
+        .cursor_pointer()
+        .hover(|s| s.bg(c::hover()))
+        .child(icon(IconName::CornerLeftUp, 15.0, c::muted()))
+        .child(div().text_size(px(t::TYPE_BODY)).font_family(MONO).text_color(c::secondary()).child(".."))
+        .on_click(on_click)
+}
+
 fn file_icon(e: &Entry) -> (IconName, Rgba) {
     match e.kind {
         Kind::Dir if e.mount.is_some() => (IconName::HardDrive, c::accent()),
@@ -2420,6 +2447,15 @@ impl Home {
         let real_state = self.sftp_state_view(cx);
         let loading = real_state.is_none() && self.sftp_loading();
         let entries: Vec<Entry> = if real_state.is_some() || loading { vec![] } else { entries };
+        // 不在根目录时,第一行是「..」返回上级(双击进入,和文件夹一样)
+        if !loading && real_state.is_none() && path != "/" {
+            let to = parent(&path);
+            rows = rows.child(up_row("f-up-row", cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.click_count() >= 2 {
+                    this.go(to.clone(), cx);
+                }
+            })));
+        }
         if loading {
             // 加载中:用和文件行同样版式的骨架占位,内容出来时版面不跳
             const NAME_W: [f32; 9] = [140.0, 96.0, 180.0, 120.0, 76.0, 160.0, 110.0, 88.0, 132.0];
@@ -2533,6 +2569,7 @@ impl Home {
             .id("remote-table")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             // 把本地项拖到远程栏:上传到当前目录

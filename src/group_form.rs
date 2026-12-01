@@ -1,15 +1,13 @@
 //! 新建/编辑分组弹窗:分组名 + 一行颜色。「新建节点」旁下拉里的「新建分组」和分组卡片右键菜单的「编辑」打开。
 //! 名称不能为空、不能和已有分组重名(忽略大小写);颜色从 `GROUP_COLORS` 里选。
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputState;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::mock::Group;
 use crate::node_form::ctl_btn;
 use crate::ui::{GROUP_COLORS, modal};
-use crate::{Home, c, icon, t};
+use crate::Home;
 
 pub struct GroupForm {
     name: Entity<InputState>,
@@ -25,7 +23,7 @@ fn val(s: &Entity<InputState>, cx: &App) -> String {
 
 impl Home {
     pub(crate) fn open_add_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("分组名称"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(""));
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         let focus = name.focus_handle(cx);
         window.focus(&focus, cx);
@@ -39,7 +37,7 @@ impl Home {
     pub(crate) fn open_edit_group(&mut self, gi: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(g) = self.groups.get(gi) else { return };
         let (old, color) = (g.name.clone(), g.color);
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("分组名称"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(""));
         name.update(cx, |s, cx| s.set_value(old, window, cx));
         cx.observe(&name, |_, _, cx| cx.notify()).detach();
         let focus = name.focus_handle(cx);
@@ -109,15 +107,11 @@ impl Home {
         let editing = f.editing.is_some();
         let can = !val(&f.name, cx).is_empty();
 
-        let title = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(if editing { "编辑分组" } else { "新建分组" }))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(if editing { "修改分组的名称和颜色" } else { "用分组整理节点,可以随时把节点拖进来" }));
+        let title = crate::ui::form_head(
+            if editing { "编辑分组" } else { "新建分组" },
+            if editing { "修改分组的名称和颜色" } else { "用分组整理节点,可以随时把节点拖进来" },
+            cx.listener(|this, _, _, cx| this.close_group_form(cx)),
+        );
 
         // 颜色:一行圆形色块,选中的外面套一圈描边
         let swatches = GROUP_COLORS.iter().enumerate().map(|(i, &col)| {
@@ -140,49 +134,17 @@ impl Home {
                     cx.notify();
                 }))
         });
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .px(px(24.0))
-            .pb(px(20.0))
-            .child(crate::ui::text_field(&f.name).icon(IconName::Folder).error(f.error.is_some()))
-            .child(div().flex().flex_row().items_center().justify_between().children(swatches));
+        let body = crate::ui::form_body()
+            .child(crate::ui::form_field("名称").required().err(f.error.clone()).child(crate::ui::text_field(&f.name).error(f.error.is_some())))
+            .child(crate::ui::form_field("颜色").child(div().flex().flex_row().items_center().gap(px(8.0)).children(swatches)));
 
         let cancel = ctl_btn("gf-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.close_group_form(cx)));
-        let submit = div()
-            .id("gf-ok")
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(34.0))
-            .px(px(16.0))
-            .rounded(px(t::RADIUS_MD))
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .when(can, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
-            .when(!can, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .child(if editing { "保存" } else { "创建" })
-            .on_click(cx.listener(|this, _, _, cx| this.submit_group_form(cx)));
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .when_some(f.error.clone(), |d, e| {
-                d.child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(icon(IconName::CircleX, 13.0, c::danger())).child(e))
-            })
-            .child(div().flex_1())
-            .child(cancel)
-            .child(submit);
+        let submit = crate::ui::pri_btn("gf-ok", if editing { "保存" } else { "创建" }, can, None).on_click(cx.listener(|this, _, _, cx| this.submit_group_form(cx)));
+        let footer = crate::ui::form_foot(None, [cancel.into_any_element(), submit.into_any_element()]);
 
         Some(modal(
             "group-form-dialog",
-            440.0,
+            540.0,
             cx.listener(|this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
                 "escape" => {
                     this.close_group_form(cx);

@@ -3,7 +3,6 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputState;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
 
@@ -161,14 +160,15 @@ impl Home {
             provider: if row.is_some() { r.provider.clone() } else { "aliyun".into() },
             sel_region: r.region.clone(),
             region_open: false,
-            account: inp("账号 ID", &bs::provider(&r.provider).account_of(&r.endpoint), false, window, cx),
-            name: inp("名称,例如 阿里云 OSS 备份", &r.name, false, window, cx),
-            endpoint: inp("Endpoint,例如 https://s3.oss-cn-hangzhou.aliyuncs.com", &r.endpoint, false, window, cx),
-            region: inp("Region,例如 cn-hangzhou", &r.region, false, window, cx),
-            bucket: inp("Bucket", &r.bucket, false, window, cx),
-            prefix: inp("路径前缀(可选),例如 otter", &r.prefix, false, window, cx),
-            ak: inp("Access Key", &r.access_key, false, window, cx),
-            sk: inp(if row.is_some() { "Secret Key(留空则不修改)" } else { "Secret Key" }, "", true, window, cx),
+            prov_open: false,
+            account: inp("1234567890", &bs::provider(&r.provider).account_of(&r.endpoint), false, window, cx),
+            name: inp("阿里云 OSS 备份", &r.name, false, window, cx),
+            endpoint: inp("https://s3.example.com", &r.endpoint, false, window, cx),
+            region: inp("us-east-1", &r.region, false, window, cx),
+            bucket: inp("my-backups", &r.bucket, false, window, cx),
+            prefix: inp("otter", &r.prefix, false, window, cx),
+            ak: inp("", &r.access_key, false, window, cx),
+            sk: inp("", "", true, window, cx),
             path_style: r.path_style,
             error: None,
             tried: false,
@@ -448,197 +448,160 @@ impl Home {
             return Some(self.delete_confirm("bs-del-dialog", spec, |this| this.bs_modal = None, |this, cx| this.confirm_delete_bs(cx), cx));
         }
         let BsModal::Edit(d) = m else { return None };
-        let miss = |s: &Entity<InputState>, need: bool| d.tried && need && val(s, cx).is_empty();
+        let miss_of = |s: &Entity<InputState>, need: bool| d.tried && need && val(s, cx).is_empty();
+        let editing0 = d.id.is_some();
+        let (m_name, m_ep, m_bucket, m_ak, m_sk) = (miss_of(&d.name, true), miss_of(&d.endpoint, true), miss_of(&d.bucket, true), miss_of(&d.ak, true), miss_of(&d.sk, !editing0));
+        let m_acct = d.tried && val(&d.account, cx).is_empty();
+        let acct_now = val(&d.account, cx);
+        let bucket_now = val(&d.bucket, cx);
         let pv = bs::provider(&d.provider);
         let custom = pv.endpoint.is_empty();
-        let chip = crate::pages::syspages::chip;
-        let providers = div().flex().flex_row().flex_wrap().gap(px(4.0)).children(bs::PROVIDERS.iter().enumerate().map(|(i, p)| {
-            let key = p.key;
-            chip(("bs-prov", i), p.name, d.provider == key).on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(BsModal::Edit(d)) = &mut this.bs_modal {
-                    if d.provider != key {
-                        d.provider = key.to_string();
-                        d.sel_region = bs::provider(key).regions.first().map(|r| r.0.to_string()).unwrap_or_default();
-                        d.test_result = None;
-                        d.region_open = false;
-                    }
-                }
-                cx.notify();
-            }))
-        }));
-        let mut rows: Vec<AnyElement> = vec![providers.into_any_element(), crate::ui::text_field(&d.name).icon(IconName::Tag).error(miss(&d.name, true)).into_any_element()];
+        use crate::ui::{FIELD_H, field_static, form_check, form_field, form_link, form_pair, select_sized, text_field};
+        let editing = d.id.is_some();
+        // 下拉:服务商、地域
+        let dd = |id: &'static str, ic: IconName, items: Vec<crate::ui::MenuItem>, sel: usize, open: bool, region: bool, cx: &mut Context<Self>| {
+            let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+            select_sized(
+                FIELD_H,
+                id,
+                ic,
+                items,
+                sel,
+                open,
+                move |_, cx| {
+                    e1.update(cx, |h, cx| {
+                        if let Some(BsModal::Edit(d)) = &mut h.bs_modal {
+                            if region {
+                                d.region_open = !d.region_open;
+                                d.prov_open = false;
+                            } else {
+                                d.prov_open = !d.prov_open;
+                                d.region_open = false;
+                            }
+                        }
+                        cx.notify();
+                    })
+                },
+                move |i, _, cx| {
+                    e2.update(cx, |h, cx| {
+                        if let Some(BsModal::Edit(d)) = &mut h.bs_modal {
+                            d.region_open = false;
+                            d.prov_open = false;
+                            if region {
+                                if let Some((id, _)) = bs::provider(&d.provider).regions.get(i) {
+                                    d.sel_region = id.to_string();
+                                    d.test_result = None;
+                                }
+                            } else if let Some(p) = bs::PROVIDERS.get(i) {
+                                if d.provider != p.key {
+                                    d.provider = p.key.to_string();
+                                    d.sel_region = p.regions.first().map(|r| r.0.to_string()).unwrap_or_default();
+                                    d.test_result = None;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })
+                },
+                move |_, cx| {
+                    e3.update(cx, |h, cx| {
+                        if let Some(BsModal::Edit(d)) = &mut h.bs_modal {
+                            d.region_open = false;
+                            d.prov_open = false;
+                        }
+                        cx.notify();
+                    })
+                },
+                None,
+            )
+        };
+        let prov_sel = bs::PROVIDERS.iter().position(|p| p.key == d.provider).unwrap_or(0);
+        let prov_el = dd("bs-prov", IconName::Cloud, bs::PROVIDERS.iter().map(|p| crate::ui::MenuItem::new(p.name)).collect(), prov_sel, d.prov_open, false, cx);
+        let need = |m: bool| m.then_some("必填");
+        let mut body = crate::ui::form_body()
+            .child(form_pair(form_field("服务商").hint(pv.hint).child(prov_el), form_field("名称").required().err(need(m_name)).child(text_field(&d.name).error(m_name))));
         if custom {
-            rows.push(crate::ui::text_field(&d.endpoint).icon(IconName::Globe).error(miss(&d.endpoint, true)).mono(true).into_any_element());
-            rows.push(crate::ui::text_field(&d.region).icon(IconName::MapPin).mono(true).into_any_element());
+            body = body.child(form_field("Endpoint").required().err(need(m_ep)).child(text_field(&d.endpoint).error(m_ep).mono(true)));
+            body = body.child(form_pair(form_field("Region").note("可不填").child(text_field(&d.region).mono(true)), div()));
         } else {
-            if pv.account {
-                rows.push(crate::ui::text_field(&d.account).icon(IconName::User).error(d.tried && val(&d.account, cx).is_empty()).mono(true).into_any_element());
-            }
-            if pv.regions.len() > 1 {
+            let region_f = (pv.regions.len() > 1).then(|| {
                 let items: Vec<crate::ui::MenuItem> = pv.regions.iter().map(|(id, label)| crate::ui::MenuItem::new(format!("{label}  ·  {id}"))).collect();
                 let sel = pv.regions.iter().position(|(id, _)| *id == d.sel_region).unwrap_or(0);
-                let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
-                rows.push(
-                    crate::ui::select_sized(
-                        42.0,
-                        "bs-region",
-                        IconName::MapPin,
-                        items,
-                        sel,
-                        d.region_open,
-                        move |_, cx| {
-                            e1.update(cx, |h, cx| {
-                                if let Some(BsModal::Edit(d)) = &mut h.bs_modal {
-                                    d.region_open = !d.region_open;
-                                }
-                                cx.notify();
-                            })
-                        },
-                        move |i, _, cx| {
-                            e2.update(cx, |h, cx| {
-                                if let Some(BsModal::Edit(d)) = &mut h.bs_modal {
-                                    if let Some((id, _)) = bs::provider(&d.provider).regions.get(i) {
-                                        d.sel_region = id.to_string();
-                                        d.test_result = None;
-                                    }
-                                    d.region_open = false;
-                                }
-                                cx.notify();
-                            })
-                        },
-                        move |_, cx| {
-                            e3.update(cx, |h, cx| {
-                                if let Some(BsModal::Edit(d)) = &mut h.bs_modal {
-                                    d.region_open = false;
-                                }
-                                cx.notify();
-                            })
-                        },
-                        None,
-                    )
-                    .into_any_element(),
-                );
+                form_field("地域").child(dd("bs-region", IconName::MapPin, items, sel, d.region_open, true, cx))
+            });
+            let account_f = pv.account.then(|| {
+                let bad = m_acct;
+                form_field("账号 ID").required().err(bad.then_some("必填")).child(text_field(&d.account).error(bad).mono(true))
+            });
+            match (account_f, region_f) {
+                (Some(a), Some(r)) => body = body.child(form_pair(a, r)),
+                (Some(a), None) => body = body.child(a),
+                (None, Some(r)) => body = body.child(r),
+                (None, None) => {}
             }
-            let ep = pv.endpoint_for(&d.sel_region, &val(&d.account, cx));
-            rows.push(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).truncate().child(if ep.is_empty() { "Endpoint 会在填完账号 ID 后生成".to_string() } else { format!("Endpoint  {ep}") }).into_any_element());
+            let ep = pv.endpoint_for(&d.sel_region, &acct_now);
+            body = body.child(form_field("Endpoint").hint("按服务商和地域自动生成").child(field_static(if ep.is_empty() { "填完账号 ID 后生成".to_string() } else { ep }, true)));
         }
-        rows.extend(vec![
-            crate::ui::text_field(&d.bucket)
-                    .icon(IconName::Database)
-                    .error(miss(&d.bucket, true))
-                    .mono(true)
-                    .suffix(
-                        div()
-                            .id("bs-load")
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded(px(t::RADIUS_MD))
-                            .text_size(px(t::TYPE_CAPTION))
-                            .text_color(if d.loading { c::ghost() } else { c::accent() })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c::hover()))
-                            .child(icon(IconName::RefreshCw, 13.0, if d.loading { c::ghost() } else { c::accent() }))
-                            .child(if d.loading { "加载中…" } else { "加载" })
-                            .on_click(cx.listener(|this, _, _, cx| this.load_buckets(cx))),
-                    )
-            .into_any_element(),
-        ]);
-        if let Some(note) = match &d.buckets {
-                Some(Ok(v)) => Some(div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("点选:"))
-                    .children(v.iter().enumerate().map(|(i, name)| {
-                        let n = name.clone();
-                        chip(("bs-bucket", i), name.as_str(), val(&d.bucket, cx) == *name).on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(BsModal::Edit(d)) = &this.bs_modal {
-                                let b = d.bucket.clone();
-                                b.update(cx, |s, cx| s.set_value(n.clone(), window, cx));
-                            }
-                            cx.notify();
-                        }))
+        // Bucket:标签行右侧「加载列表」,加载到的名字以小标签列在输入框下,点一下填入
+        let load = form_link("bs-load", Some(IconName::RefreshCw), if d.loading { "加载中…" } else { "加载列表" }).on_click(cx.listener(|this, _, _, cx| this.load_buckets(cx)));
+        let mut bucket_f = form_field("Bucket").required().action(load).child(text_field(&d.bucket).error(m_bucket).mono(true));
+        match &d.buckets {
+            Some(Ok(v)) => {
+                let cur = bucket_now.clone();
+                bucket_f = bucket_f.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(v.iter().enumerate().map(|(i, name)| {
+                    let n = name.clone();
+                    crate::ui::fill_tag(("bs-bucket", i), name.clone(), cur == *name).on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(BsModal::Edit(d)) = &this.bs_modal {
+                            let b = d.bucket.clone();
+                            b.update(cx, |s, cx| s.set_value(n.clone(), window, cx));
+                        }
+                        cx.notify();
                     }))
-                    .into_any_element()),
-                Some(Err(m)) => Some(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(m.clone()).into_any_element()),
-                None => None,
-            } {
-            rows.push(note);
+                })));
+            }
+            Some(Err(m)) => bucket_f = bucket_f.err(Some(m.clone())),
+            None => {}
         }
-        rows.extend(vec![
-            crate::ui::text_field(&d.prefix).icon(IconName::Folder).mono(true).into_any_element(),
-            crate::ui::text_field(&d.ak).icon(IconName::User).error(miss(&d.ak, true)).mono(true).into_any_element(),
-            crate::ui::text_field(&d.sk).icon(IconName::KeyRound).error(miss(&d.sk, d.id.is_none())).mono(true).into_any_element(),
-            div()
-                .id("bs-pathstyle")
-                .when(!custom, |x| x.hidden())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(BsModal::Edit(d)) = &mut this.bs_modal {
-                        d.path_style = !d.path_style;
-                    }
-                    cx.notify();
-                }))
-                .child(icon(if d.path_style { IconName::SquareCheck } else { IconName::Square }, 16.0, if d.path_style { c::accent() } else { c::muted() }))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("路径风格(MinIO、自建存储需要勾选;阿里云、腾讯云、AWS 不勾)"))
-                .into_any_element(),
-        ]);
-        if !pv.hint.is_empty() {
-            rows.push(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(pv.hint).into_any_element());
+        body = body
+            .child(form_pair(bucket_f, form_field("路径前缀").note("可不填").hint("备份放在这个目录下").child(text_field(&d.prefix).mono(true))))
+            .child(form_pair(
+                form_field("Access Key").required().err(need(m_ak)).child(text_field(&d.ak).error(m_ak).mono(true)),
+                form_field("Secret Key").when_required(!editing).note(if editing { "留空不修改" } else { "" }).err(need(m_sk)).child(text_field(&d.sk).error(m_sk).mono(true)),
+            ));
+        if custom {
+            body = body.child(form_check("bs-pathstyle", d.path_style, "路径风格", "MinIO、自建存储需要勾选;阿里云、腾讯云、AWS 不勾").on_click(cx.listener(|this, _, _, cx| {
+                if let Some(BsModal::Edit(d)) = &mut this.bs_modal {
+                    d.path_style = !d.path_style;
+                }
+                cx.notify();
+            })));
         }
-        let testing = d.testing.then_some("正在连接存储…");
-        let note: AnyElement = match (&d.test_result, testing) {
-            (_, Some(s)) => div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(s).into_any_element(),
-            (Some(Ok(_)), _) => div().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::online()).child(icon(IconName::CircleCheck, 13.0, c::online())).child("连接正常,读写都通过").into_any_element(),
-            (Some(Err(e)), _) => div().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(icon(IconName::CircleX, 13.0, c::danger())).child(e.clone()).into_any_element(),
-            _ => div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("测试在本机直连存储:列出、写入、读回并删除一个小对象,不需要连服务器").into_any_element(),
+        let left: (SharedString, Rgba) = match (&d.error, &d.test_result, d.testing) {
+            (Some(e), _, _) => (e.clone(), c::danger()),
+            (_, _, true) => ("正在连接存储…".into(), c::muted()),
+            (_, Some(Ok(_)), _) => ("连接正常,读写都通过".into(), c::online()),
+            (_, Some(Err(e)), _) => (e.clone().into(), c::danger()),
+            _ => ("测试在本机直连存储:列出、写入、读回并删除一个小对象".into(), c::ghost()),
         };
-        let btn = |id: &'static str, label: &'static str, primary: bool| {
-            let b = div().id(id).flex().flex_row().items_center().h(px(34.0)).px(px(16.0)).rounded(px(t::RADIUS_MD)).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).cursor_pointer();
-            if primary { b.bg(c::accent()).text_color(c::on_accent()).hover(|s| s.opacity(0.88)).child(label) } else { b.border_1().border_color(c::field_border()).bg(c::field()).text_color(c::secondary()).hover(|s| s.bg(c::hover())).child(label) }
-        };
-        let editing = d.id.is_some();
-        let body = div().flex().flex_col().gap(px(10.0)).px(px(24.0)).pb(px(16.0)).children(rows).child(note);
-        let footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(24.0))
-            .py(px(14.0))
-            .border_t_1()
-            .border_color(c::line())
-            .when_some(d.error.clone(), |x, e| x.child(div().flex_1().min_w_0().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(icon(IconName::CircleX, 13.0, c::danger())).child(e)))
-            .child(div().flex_1())
-            .child(btn("bs-test", "测试连接", false).on_click(cx.listener(|this, _, _, cx| this.test_bs(cx))))
-            .child(ctl_btn("bs-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let test = ctl_btn("bs-test", Some(IconName::Zap), "测试连接", 34.0).on_click(cx.listener(|this, _, _, cx| this.test_bs(cx)));
+        let cancel = ctl_btn("bs-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            this.bs_modal = None;
+            cx.notify();
+        }));
+        let save = crate::ui::pri_btn("bs-save", "保存", true, None).on_click(cx.listener(|this, _, _, cx| this.submit_bs(cx)));
+        let footer = crate::ui::form_foot(Some(left), [test.into_any_element(), cancel.into_any_element(), save.into_any_element()]);
+        let head = crate::ui::form_head(
+            if editing { "编辑备份存储" } else { "添加备份存储" },
+            "S3 兼容的对象存储。建议用只授权这个 bucket 的子账号密钥:用到时它会存到对应服务器上",
+            cx.listener(|this, _, _, cx| {
                 this.bs_modal = None;
                 cx.notify();
-            })))
-            .child(btn("bs-save", "保存", true).on_click(cx.listener(|this, _, _, cx| this.submit_bs(cx))));
-        let head = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(24.0))
-            .pt(px(24.0))
-            .pb(px(14.0))
-            .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(if editing { "编辑备份存储" } else { "添加备份存储" }))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("S3 兼容的对象存储。建议用只授权这个 bucket 的子账号密钥:用到时它会存到对应服务器上"));
+            }),
+        );
+        let body = div().id("bs-body").flex_1().min_h_0().overflow_y_scroll().child(body);
         Some(crate::ui::modal_bg(
             "bs-dialog",
-            520.0,
+            580.0,
             c::dialog(),
             cx.listener(|this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
                 "escape" => {
@@ -677,6 +640,8 @@ pub struct BsDialog {
     provider: String,
     sel_region: String,
     region_open: bool,
+    /// 服务商下拉开着
+    prov_open: bool,
     account: Entity<InputState>,
     error: Option<SharedString>,
     tried: bool,
