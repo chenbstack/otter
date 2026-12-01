@@ -195,33 +195,40 @@ impl Home {
             }
             let changed = !same && !bad;
             let pending = now.as_ref().is_some_and(|x| x.pending);
+            // 设置列表的一行:左边名称(+ 需重启)、说明、参数名 · 默认值,右边输入框
             let mut head = div().flex().flex_row().items_center().gap(px(8.0)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(p.label));
-            if p.restart {
-                head = head.child(pill("需重启", c::warn(), c::warn_soft()));
-            }
             if pending {
-                head = head.child(pill("待重启生效", c::warn(), c::warn_soft()));
+                head = head.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child("待重启生效"));
+            } else if p.restart {
+                head = head.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child("需重启"));
             }
             let row = div()
                 .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::dialog_border())
-                .child(head)
-                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(p.desc))
-                .child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(format!("{}  ·  默认 {}", p.name, p.default)))
-                .child(crate::ui::text_field(pin).bar().mono(true).error(bad).changed(changed));
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
+                .py(px(12.0))
+                .when(i > 1, |d| d.border_t_1().border_color(c::border()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(head)
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(p.desc))
+                        .child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(format!("{} · 默认 {}", p.name, p.default))),
+                )
+                .child(crate::ui::text_field(pin).bar().w(px(crate::ui::SET_FIELD_W)).flex_shrink_0().mono(true).error(bad).changed(changed));
             items.push(row);
         }
-        // 两列各占一半,窄了整列换行
-        let (mut left, mut right) = (div().flex_1().min_w(px(crate::ui::SET_CARD_MIN_W)).flex().flex_col().gap(px(10.0)), div().flex_1().min_w(px(crate::ui::SET_CARD_MIN_W)).flex().flex_col().gap(px(10.0)));
+        // 两列(按奇偶分),每列至少 SET_CARD_MIN_W;窗口窄了换成一列
+        let (mut left, mut right) = (div().flex_1().min_w(px(crate::ui::SET_CARD_MIN_W)).flex().flex_col(), div().flex_1().min_w(px(crate::ui::SET_CARD_MIN_W)).flex().flex_col());
         for (i, it) in items.into_iter().enumerate() {
             if i % 2 == 0 { left = left.child(it) } else { right = right.child(it) }
         }
-        let rows = div().flex().flex_row().flex_wrap().gap(px(10.0)).child(left).child(right);
+        let rows = div().flex().flex_row().flex_wrap().gap_x(px(32.0)).child(left).child(right);
         let n = changes.len();
         let cont = inst.container.name.clone();
         let mut save = button_busy("dbm-p-save", IconName::Save, "保存", busy);
@@ -239,7 +246,7 @@ impl Home {
             })
         };
         let foot = div().flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().children(note)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n == 0 { "没有改动".to_string() } else { format!("{n} 项待保存") })).child(save);
-        card("常用参数", sub, None, div().flex().flex_col().gap(px(12.0)).child(rows).child(foot))
+        card("常用参数", sub, None, div().flex().flex_col().gap(px(4.0)).child(rows).child(div().pt(px(10.0)).border_t_1().border_color(c::border()).child(foot)))
     }
 
     fn dbm_params_apply(&mut self, cont: &str, kind: DbKind, changes: Vec<dp::Change>, cx: &mut Context<Self>) {
