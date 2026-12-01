@@ -257,13 +257,6 @@ fn secs(v: &str) -> Option<u32> {
     }
 }
 
-/// `\.(jpg|png)$` 这种按扩展名匹配的正则 → `jpg png`
-fn cache_exts(path: &str) -> Option<String> {
-    let inner = path.strip_prefix(".*").unwrap_or(path).strip_prefix("\\.(")?.strip_suffix(")$")?;
-    let v: Vec<&str> = inner.split('|').collect();
-    (!v.is_empty() && v.iter().all(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))).then(|| v.join(" "))
-}
-
 const PANEL_INDEX: &str = "index.php index.html index.htm default.php default.htm default.html";
 
 /// 一个 server 块 → 站点;转不了的原因记在 `issues`
@@ -417,7 +410,6 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
     }
     // location
     let mut proxies: Vec<Location> = Vec::new();
-    let mut cache_loc: Option<(ProxyCache, String)> = None;
     let mut spa = false;
     let mut autoindex = false;
     for l in locs {
@@ -480,29 +472,19 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 None => {}
             }
         }
-        if regex && cache_on && pass.is_some() {
-            if let (Some(exts), None) = (cache_exts(path), &cache_loc) {
-                if pc.valid.is_empty() {
-                    pc.valid.push(("200 301 302".into(), "10m".into()));
-                }
-                pc.exts = exts;
-                // 这条 location 里 tuning 记的缓存类提示作废:已经按缓存迁入
-                s.notes.retain(|n| !n.starts_with(&format!("location {path} 的")));
-                cache_loc = Some((pc, pass.clone().unwrap_or_default()));
-                continue;
-            }
-        }
-        if regex && (has_cache || cache_on) && pass.is_some() {
-            // 静态资源缓存用的正则 location:丢掉后请求走 `/` 的代理,内容一样,只是不再缓存
-            note(&mut s, format!("缓存 location {path} 没有迁入(请求仍转发到后端,只是不缓存)"));
-            continue;
-        }
-        if regex {
+        if regex && pass.is_none() {
             issue(&mut s, format!("正则 location {path}"));
             continue;
         }
+        if regex && !valid_loc_regex(path) {
+            issue(&mut s, format!("正则 location {path} 无法还原"));
+            continue;
+        }
+        if regex && mods.contains(&"~") {
+            note(&mut s, format!("正则 location {path} 原来区分大小写,迁入后不区分"));
+        }
         if cache_on && !regex {
-            note(&mut s, format!("location {path} 的缓存配置没有迁入"));
+            note(&mut s, format!("location {path} 的缓存配置没有迁入(缓存只对正则路径迁入)"));
         }
         if let Some(r) = loc_redirect {
             if path == "/" {
@@ -526,7 +508,11 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 issue(&mut s, format!("proxy_pass 使用了 upstream {host_part}"));
                 continue;
             }
-            if !valid_url(&url) || !valid_loc_path(path) {
+            if regex && strip {
+                issue(&mut s, format!("正则 location {path} 的 proxy_pass 带有路径 {p}"));
+                continue;
+            }
+            if !valid_url(&url) || (!regex && !valid_loc_path(path)) {
                 issue(&mut s, format!("location {path} 的代理地址 {p} 无法还原"));
                 continue;
             }
@@ -534,7 +520,13 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
                 issue(&mut s, format!("location {path} 的去前缀转发写法无法还原"));
                 continue;
             }
-            proxies.push(Location { path: path.to_string(), exact, backend: Backend::Url(url), ws, host, timeout, strip: strip && path != "/" });
+            let cache = (regex && cache_on).then(|| {
+                if pc.valid.is_empty() {
+                    pc.valid.push(("200 301 302".into(), "10m".into()));
+                }
+                pc.clone()
+            });
+            proxies.push(Location { path: path.to_string(), exact, regex, backend: Backend::Url(url), ws, host, timeout, strip: strip && path != "/", cache });
         } else if path != "/" || !kids.is_empty() {
             // 没有 proxy_pass 的普通 location(静态目录、别名等)
             if path != "/" {
@@ -544,15 +536,8 @@ fn convert(body: &[NgxNode], upstreams: &[String]) -> MigSite {
     }
     // 站点类型
     let kind = if !proxies.is_empty() {
-        if !proxies.iter().any(|l| l.path == "/") {
+        if !proxies.iter().any(|l| l.path == "/" && !l.regex) {
             issue(&mut s, "没有 `/` 的代理 location".into());
-        }
-        if let Some((pc, pass)) = cache_loc.take() {
-            if proxies.iter().any(|l| l.path == "/" && l.backend == Backend::Url(pass.clone())) {
-                adv.proxy_cache = Some(pc);
-            } else {
-                issue(&mut s, format!("缓存 location 的后端 {pass} 和 `/` 的不一样"));
-            }
         }
         Some(SiteKind::Proxy { locations: proxies, upstreams: Vec::new() })
     } else if let Some((code, to)) = redirect.clone() {
@@ -1260,8 +1245,10 @@ server { listen 80; server_name a.example.com; client_body_timeout 60s; proxy_re
         let s = &sc.sites[0];
         assert!(s.issues.is_empty(), "{:?}", s.issues);
         assert_eq!(s.spec.as_ref().unwrap().adv.read_timeout, Some(600));
-        let pc = s.spec.as_ref().unwrap().adv.proxy_cache.clone().expect("缓存应迁入");
-        assert_eq!(pc.exts, "jpg png css");
+        let SiteKind::Proxy { locations, .. } = &s.spec.as_ref().unwrap().kind else { panic!() };
+        assert_eq!(locations.len(), 2);
+        let (re, pc) = (&locations[1], locations[1].cache.clone().expect("缓存应迁入"));
+        assert!(re.regex && re.path == "\\.(jpg|png|css)$" && locations[0].cache.is_none());
         assert_eq!(pc.key.as_deref(), Some("$host$uri"));
         assert_eq!(pc.ignore, ["Set-Cookie"]);
         assert_eq!(pc.expires.as_deref(), Some("1d"));
@@ -1277,7 +1264,7 @@ server { listen 80; server_name a.example.com; client_body_timeout 60s; proxy_re
         assert!(text.contains("proxy_cache_path /var/cache/otter_") && text.contains("location ~* \\.(jpg|png|css)$ {") && text.contains("proxy_cache_key $host$uri;") && text.contains("proxy_ignore_headers Set-Cookie;") && text.contains("client_body_timeout 60s;"), "{text}");
         let (back, edited) = parse_site(&text).unwrap();
         assert!(!edited);
-        assert_eq!(back.adv.proxy_cache, spec.adv.proxy_cache);
+        assert_eq!(back.kind, spec.kind);
         assert_eq!(back.adv.client_body_timeout, Some(60));
         assert!(spec.check().is_ok());
     }

@@ -13,11 +13,6 @@ pub(super) struct Extra {
     cache_exts: Entity<InputState>,
     cache_time: Entity<InputState>,
     hot_exts: Entity<InputState>,
-    pub(super) pc_exts: Entity<InputState>,
-    pub(super) pc_valid: Entity<InputState>,
-    pub(super) pc_key: Entity<InputState>,
-    pub(super) pc_ignore: Entity<InputState>,
-    pub(super) pc_expires: Entity<InputState>,
     cbt: Entity<InputState>,
     cht: Entity<InputState>,
     ka: Entity<InputState>,
@@ -68,11 +63,6 @@ impl Extra {
             idx: mk_in("index.html index.htm", adv.index_files.as_deref().unwrap_or(""), window, cx),
             cache_exts: mk_in("js css png jpg", adv.cache_exts.as_deref().unwrap_or(""), window, cx),
             cache_time: mk_in("30d", adv.cache_time.as_deref().unwrap_or(""), window, cx),
-            pc_exts: mk_in("js css png jpg;留空不缓存", adv.proxy_cache.as_ref().map(|p| p.exts.as_str()).unwrap_or(""), window, cx),
-            pc_valid: mk_in("200 301 302 10m; 404 1m", &adv.proxy_cache.as_ref().map(|p| p.valid.iter().map(|(c, t)| format!("{c} {t}")).collect::<Vec<_>>().join("; ")).unwrap_or_default(), window, cx),
-            pc_key: mk_in(web::DEFAULT_CACHE_KEY, adv.proxy_cache.as_ref().and_then(|p| p.key.as_deref()).unwrap_or(""), window, cx),
-            pc_ignore: mk_in("如 Set-Cookie Cache-Control", &adv.proxy_cache.as_ref().map(|p| p.ignore.join(" ")).unwrap_or_default(), window, cx),
-            pc_expires: mk_in("如 10m、7d;留空不加", adv.proxy_cache.as_ref().and_then(|p| p.expires.as_deref()).unwrap_or(""), window, cx),
             cbt: mk_in("沿用全局(60)", &num_text(adv.client_body_timeout), window, cx),
             cht: mk_in("沿用全局(60)", &num_text(adv.client_header_timeout), window, cx),
             ka: mk_in("沿用全局(65)", &num_text(adv.keepalive), window, cx),
@@ -102,19 +92,6 @@ impl Extra {
         a.client_body_timeout = opt_num(&self.cbt, "读请求体超时", cx)?;
         a.client_header_timeout = opt_num(&self.cht, "读请求头超时", cx)?;
         a.keepalive = opt_num(&self.ka, "keep-alive 超时", cx)?;
-        a.proxy_cache = None;
-        if is_proxy && !val(&self.pc_exts, cx).is_empty() {
-            let mut valid = Vec::new();
-            for part in val(&self.pc_valid, cx).split([';', ',', '\n']).map(str::trim).filter(|x| !x.is_empty()) {
-                let w: Vec<&str> = part.split_whitespace().collect();
-                let (time, codes) = w.split_last().map(|(t, c)| (t.to_string(), c.join(" "))).unwrap_or_default();
-                valid.push((if codes.is_empty() { "200 301 302".to_string() } else { codes }, time));
-            }
-            if valid.is_empty() {
-                valid.push(("200 301 302".into(), "10m".into()));
-            }
-            a.proxy_cache = Some(web::ProxyCache { exts: val(&self.pc_exts, cx).split_whitespace().collect::<Vec<_>>().join(" "), valid, key: some(&self.pc_key), ignore: val(&self.pc_ignore, cx).split_whitespace().map(str::to_string).collect(), expires: some(&self.pc_expires) });
-        }
         a.real_ip = lines_of(&self.real_ip, cx);
         if a.real_ip.is_empty() {
             a.real_ip_header = None;

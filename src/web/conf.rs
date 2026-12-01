@@ -94,9 +94,10 @@ fn secs(v: &str) -> Option<u32> {
 }
 
 fn parse_location(site: &str, l: &NgxNode, ups: &[Upstream]) -> Option<(Location, Option<u32>)> {
-    let (exact, path) = match args(l) {
-        [p] => (false, p.clone()),
-        [m, p] if m == "=" => (true, p.clone()),
+    let (exact, regex, path) = match args(l) {
+        [p] => (false, false, p.clone()),
+        [m, p] if m == "=" => (true, false, p.clone()),
+        [m, p] if m == "~*" => (false, true, p.clone()),
         _ => return None,
     };
     let c = kids(l);
@@ -115,7 +116,21 @@ fn parse_location(site: &str, l: &NgxNode, ups: &[Upstream]) -> Option<(Location
     let host = c.iter().any(|n| name_of(n) == "proxy_set_header" && args(n).first().map(String::as_str) == Some("Host") && args(n).get(1).map(String::as_str) == Some("$host"));
     let ws = c.iter().any(|n| name_of(n) == "proxy_set_header" && args(n).first().map(String::as_str) == Some("Upgrade"));
     let timeout = arg0(c, "proxy_read_timeout").and_then(secs);
-    Some((Location { path, exact, backend, ws, host, timeout: None, strip }, timeout))
+    // 这条路径自己的缓存
+    let cache = one(c, "proxy_cache").filter(|n| args(n).first().is_some_and(|z| z != "off")).map(|_| ProxyCache {
+        valid: c
+            .iter()
+            .filter(|n| n.words.first().map(String::as_str) == Some("proxy_cache_valid"))
+            .filter_map(|n| {
+                let (t, codes) = n.words[1..].split_last()?;
+                Some((codes.join(" "), t.clone()))
+            })
+            .collect(),
+        key: arg0(c, "proxy_cache_key").map(str::to_string).filter(|k| k != DEFAULT_CACHE_KEY),
+        ignore: one(c, "proxy_ignore_headers").map(|n| args(n).to_vec()).unwrap_or_default(),
+        expires: arg0(c, "expires").map(str::to_string),
+    });
+    Some((Location { path, exact, regex, backend, ws, host, timeout: None, strip: strip && !regex, cache }, timeout))
 }
 
 fn parse_upstreams(site: &str, top: &[NgxNode]) -> Vec<Upstream> {
@@ -326,32 +341,6 @@ pub fn parse_conf(text: &str, site: &str, hint: Option<&SiteSpec>) -> Option<Par
             adv.connect_timeout = arg0(kids(first), "proxy_connect_timeout").and_then(secs);
             adv.send_timeout = arg0(kids(first), "proxy_send_timeout").and_then(secs);
         }
-        // 缓存 location:按扩展名匹配、带 proxy_cache 的正则
-        for l in locs.iter().filter(|l| arg0(kids(l), "proxy_pass").is_some() && args(l).first().map(String::as_str) == Some("~*")) {
-            let c = kids(l);
-            let Some(re) = args(l).get(1) else { continue };
-            let Some(exts) = re.strip_prefix("\\.(").and_then(|r| r.strip_suffix(")$")) else { continue };
-            if one(c, "proxy_cache").is_none() {
-                continue;
-            }
-            let valid = c
-                .iter()
-                .filter(|n| n.words.first().map(String::as_str) == Some("proxy_cache_valid"))
-                .filter_map(|n| {
-                    let w = &n.words[1..];
-                    let (t, codes) = w.split_last()?;
-                    Some((codes.join(" "), t.clone()))
-                })
-                .collect();
-            adv.proxy_cache = Some(ProxyCache {
-                exts: exts.replace('|', " "),
-                valid,
-                key: arg0(c, "proxy_cache_key").map(str::to_string).filter(|k| k != DEFAULT_CACHE_KEY),
-                ignore: one(c, "proxy_ignore_headers").map(|n| args(n).to_vec()).unwrap_or_default(),
-                expires: arg0(c, "expires").map(str::to_string),
-            });
-            break;
-        }
         SiteKind::Proxy { locations, upstreams }
     } else if one(pc, "root").is_some() {
         let main = locs.iter().find(|l| args(l) == ["/"]).copied()?;
@@ -442,13 +431,14 @@ mod tests {
                     Location { strip: true, ws: false, host: false, ..Location::new("/files/", Backend::Url("http://127.0.0.1:9000".into())) },
                     Location { exact: true, ..Location::new("/health", Backend::Url("https://10.0.0.5:8443".into())) },
                     Location::new("/", Backend::Url("http://127.0.0.1:3000".into())),
+                    Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304".into(), "10m".into()), ("404".into(), "1m".into())], key: Some("$host$uri".into()), ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) }), ..Location::new("\\.(js|css)$", Backend::Url("http://127.0.0.1:9100".into())) },
                 ],
                 upstreams: vec![Upstream { name: "pool".into(), policy: Policy::LeastConn, servers: vec![UServer { addr: "10.0.0.1:80".into(), weight: 3, backup: false }, UServer { addr: "10.0.0.2:80".into(), weight: 1, backup: true }], max_fails: Some(3), fail_timeout: Some(20) }],
             },
             listeners: vec![ls(&["a.com", "www.a.com"], 80, None, true), ls(&["a.com", "www.a.com"], 443, Some("a.com"), false)],
             ipv6: true,
             hsts: true,
-            adv: Advanced { max_body: Some("50m".into()), read_timeout: Some(120), http3: true, ocsp: true, tls_protocols: Some(vec!["TLSv1.3".into()]), hsts_age: Some(63072000), hsts_sub: true, hsts_preload: true, client_body_timeout: Some(30), keepalive: Some(20), proxy_cache: Some(ProxyCache { exts: "js css".into(), valid: vec![("200 304".into(), "10m".into()), ("404".into(), "1m".into())], key: Some("$host$uri".into()), ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) }), ..Default::default() },
+            adv: Advanced { max_body: Some("50m".into()), read_timeout: Some(120), http3: true, ocsp: true, tls_protocols: Some(vec!["TLSv1.3".into()]), hsts_age: Some(63072000), hsts_sub: true, hsts_preload: true, client_body_timeout: Some(30), keepalive: Some(20), ..Default::default() },
         }
     }
 
@@ -466,8 +456,9 @@ mod tests {
 
     #[test]
     fn roundtrip_https_backend_with_wide_cache() {
-        let mut s = SiteSpec { name: "z".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("https://127.0.0.1:1443".into()))], upstreams: vec![] }, listeners: vec![ls(&["z.com"], 80, None, false)], ipv6: false, hsts: false, adv: Advanced::default() };
-        s.adv.proxy_cache = Some(ProxyCache { exts: "jpg jpeg gif png svg webp ico xml woff woff2 ttf otf eot js css txt".into(), valid: vec![("200 304 301 302".into(), "3d".into())], key: None, ignore: vec!["Set-Cookie".into(), "Cache-Control".into(), "expires".into()], expires: None });
+        // 缓存规则是独立的一条正则路径,有自己的后端
+        let cached = Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304 301 302".into(), "3d".into())], key: None, ignore: vec!["Set-Cookie".into(), "Cache-Control".into(), "expires".into()], expires: None }), ..Location::new("\\.(jpg|jpeg|woff2|js|css|txt)$", Backend::Url("https://127.0.0.1:1443".into())) };
+        let s = SiteSpec { name: "z".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("https://127.0.0.1:1443".into())), cached], upstreams: vec![] }, listeners: vec![ls(&["z.com"], 80, None, false)], ipv6: false, hsts: false, adv: Advanced::default() };
         assert_roundtrip(&s);
     }
 
@@ -522,7 +513,7 @@ mod tests {
         assert_eq!(p.spec.adv.max_body.as_deref(), Some("8m"));
         assert_eq!(p.spec.adv.gzip, Some(true));
         let SiteKind::Proxy { locations, .. } = &p.spec.kind else { panic!() };
-        assert_eq!(locations.last().unwrap().backend, Backend::Url("http://127.0.0.1:4000".into()));
+        assert_eq!(locations[3].backend, Backend::Url("http://127.0.0.1:4000".into()));
         // 不支持的指令被列出(两个 server 各一条),注释被计数
         assert!(p.unknown.iter().any(|u| u.contains("proxy_buffering off")), "{:?}", p.unknown);
         assert_eq!(p.comments, 2);

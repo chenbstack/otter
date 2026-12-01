@@ -414,13 +414,15 @@ mod tests {
         let hand = render_site(&spec, &t).replace("    location / {\n        proxy_pass", "    # 我的注释\n    location / {\n        proxy_pass");
         let mut new = spec.clone();
         new.adv.client_body_timeout = Some(30);
-        new.adv.proxy_cache = Some(ProxyCache { exts: "js css".into(), valid: vec![("200 304".into(), "10m".into())], key: None, ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) });
+        let SiteKind::Proxy { locations, .. } = &mut new.kind else { panic!() };
+        locations.push(Location { regex: true, cache: Some(ProxyCache { valid: vec![("200 304".into(), "10m".into())], key: None, ignore: vec!["Set-Cookie".into()], expires: Some("1d".into()) }), ..Location::new("\\.(js|css)$", Backend::Url("http://127.0.0.1:3000".into())) });
         let out = patch_text(&hand, &new, &t).unwrap();
         assert!(out.contains("# 我的注释") && out.contains("proxy_cache_path /var/cache/otter_") && out.contains("location ~* \\.(js|css)$ {") && out.contains("client_body_timeout 30s;"), "{out}");
         let (back, _) = parse_site(&out).unwrap();
-        assert_eq!(back.adv.proxy_cache, new.adv.proxy_cache);
+        assert_eq!(back.kind, new.kind);
         let mut off = new.clone();
-        off.adv.proxy_cache = None;
+        let SiteKind::Proxy { locations, .. } = &mut off.kind else { panic!() };
+        locations.pop();
         off.adv.client_body_timeout = None;
         let out2 = patch_text(&out, &off, &t).unwrap();
         assert!(out2.contains("# 我的注释") && !out2.contains("proxy_cache") && !out2.contains("client_body_timeout"), "{out2}");

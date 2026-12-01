@@ -1266,7 +1266,7 @@ impl Home {
                 .enumerate()
                 .map(|(i, s)| {
                     let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
-                    let kept = if s.spec.adv.proxy_cache.is_some() { "缓存已迁入" } else { "无" };
+                    let kept = if matches!(&s.spec.kind, web::SiteKind::Proxy { locations, .. } if locations.iter().any(|l| l.cache.is_some())) { "缓存已迁入" } else { "无" };
                     let skipped = if s.notes.is_empty() { kept.to_string() } else { format!("{};另有 {} 项调优配置不迁", kept, s.notes.len()) };
                     row(("wmig-row", i))
                         .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))

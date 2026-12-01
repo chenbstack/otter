@@ -179,6 +179,8 @@ pub struct Location {
     /// 以 `/` 开头;`exact` 为 true 时精确匹配(`location = /path`),否则前缀匹配
     pub path: String,
     pub exact: bool,
+    /// 正则匹配(`location ~* 正则`,不区分大小写);为 true 时 `path` 是正则,`exact`、`strip` 不用
+    pub regex: bool,
     pub backend: Backend,
     pub ws: bool,
     /// 透传原始 Host
@@ -187,11 +189,13 @@ pub struct Location {
     pub timeout: Option<u32>,
     /// 去掉路径前缀再转发(`/api/x` → 后端的 `/x`);只对前缀匹配且路径不是 `/` 时有意义
     pub strip: bool,
+    /// 这条路径自己的响应缓存(`proxy_cache`);各条路径独立配置,缓存区是站点共用的一块
+    pub cache: Option<ProxyCache>,
 }
 
 impl Location {
     pub fn new(path: &str, backend: Backend) -> Location {
-        Location { path: path.into(), exact: false, backend, ws: true, host: true, timeout: None, strip: false }
+        Location { path: path.into(), exact: false, regex: false, backend, ws: true, host: true, timeout: None, strip: false, cache: None }
     }
 }
 
@@ -257,6 +261,11 @@ pub fn valid_loc_path(p: &str) -> bool {
     p.starts_with('/') && p.len() <= 200 && !p.contains("//") && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '~' | '-'))
 }
 
+/// 正则 location 的内容:`\.(js|css)$` 这类;不让空白、引号、分号、花括号和反引号进来,免得写坏配置
+pub fn valid_loc_regex(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 200 && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '~' | '-' | '\\' | '(' | ')' | '|' | '$' | '^' | '+' | '*' | '?' | '[' | ']' | '%'))
+}
+
 /// 后端组成员 `host:port`(域名、IPv4 或 `[IPv6]`)
 pub fn valid_server_addr(a: &str) -> bool {
     let Some((h, port)) = a.rsplit_once(':') else { return false };
@@ -319,8 +328,6 @@ pub struct Advanced {
     pub client_body_timeout: Option<u32>,
     pub client_header_timeout: Option<u32>,
     pub keepalive: Option<u32>,
-    /// 反向代理站的静态资源缓存(按扩展名匹配的 location 走 proxy_cache)
-    pub proxy_cache: Option<ProxyCache>,
     /// 上传大小上限,如 `100m`、`2g`、`0`(不限);None 沿用全局设置
     pub max_body: Option<String>,
     /// 反向代理读取超时(秒);None 不写,沿用全局默认(OpenResty 全局设置)
@@ -377,10 +384,9 @@ pub struct Advanced {
     pub limits: Limits,
 }
 
-/// 反向代理缓存:`exts` 是缓存的扩展名(空格分隔),后端用 `/` 那条规则的;缓存区由站点自己的 `proxy_cache_path` 提供
+/// 一条反向代理路径的缓存设置;缓存区由站点自己的 `proxy_cache_path` 提供
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ProxyCache {
-    pub exts: String,
     /// `proxy_cache_valid`:(状态码列表如 `200 304`,时长如 `10m`)
     pub valid: Vec<(String, String)>,
     pub key: Option<String>,
@@ -398,9 +404,6 @@ pub fn valid_cache_time(v: &str) -> bool {
 
 impl ProxyCache {
     fn check(&self) -> Result<(), String> {
-        if !word_list_ok(&self.exts, |x| x.chars().all(|c| c.is_ascii_alphanumeric())) {
-            return Err("代理缓存:扩展名只能写字母和数字,空格分隔".into());
-        }
         if self.valid.is_empty() || self.valid.len() > 8 {
             return Err("代理缓存:要写 1–8 条缓存时长".into());
         }
@@ -587,12 +590,6 @@ impl SiteSpec {
         {
             return Err("上传大小要写成 100m、512k、2g 这样,0 表示不限".into());
         }
-        if let Some(pc) = &self.adv.proxy_cache {
-            if !matches!(self.kind, SiteKind::Proxy { .. }) {
-                return Err("代理缓存只用于反向代理站点".into());
-            }
-            pc.check()?;
-        }
         for (v, what) in [(self.adv.client_body_timeout, "读请求体超时"), (self.adv.client_header_timeout, "读请求头超时"), (self.adv.keepalive, "keep-alive 超时")] {
             if v.is_some_and(|t| t == 0 || t > 86400) {
                 return Err(format!("{what}要在 1–86400 秒之间"));
@@ -758,15 +755,25 @@ fn check_proxy(locations: &[Location], upstreams: &[Upstream]) -> Result<(), Str
     if locations.is_empty() {
         return Err("反向代理至少要有一个 location".into());
     }
-    let mut seen: Vec<(&str, bool)> = Vec::new();
+    let mut seen: Vec<(&str, bool, bool)> = Vec::new();
     for l in locations {
-        if !valid_loc_path(&l.path) {
+        if l.regex {
+            if l.exact || l.strip {
+                return Err(format!("{}:正则匹配不能同时选精确匹配或去掉前缀", l.path));
+            }
+            if !valid_loc_regex(&l.path) {
+                return Err(format!("location 正则不合法:{}(不能有空格、引号、分号和花括号)", l.path));
+            }
+        } else if !valid_loc_path(&l.path) {
             return Err(format!("location 路径不合法:{}(以 / 开头,只能含字母、数字和 / . _ ~ -)", l.path));
         }
-        if seen.contains(&(l.path.as_str(), l.exact)) {
+        if seen.contains(&(l.path.as_str(), l.exact, l.regex)) {
             return Err(format!("location {} 重复了", l.path));
         }
-        seen.push((&l.path, l.exact));
+        seen.push((&l.path, l.exact, l.regex));
+        if let Some(pc) = &l.cache {
+            pc.check().map_err(|e| format!("{}:{e}", l.path))?;
+        }
         if l.timeout.is_some_and(|t| t == 0 || t > 86400) {
             return Err(format!("{} 的读取超时要在 1–86400 秒之间", l.path));
         }
@@ -843,10 +850,29 @@ fn encode_locs(ls: &[Location]) -> String {
                 Backend::Url(u) => format!("u~{}", fesc(u)),
                 Backend::Group { https, name } => format!("g~{}~{}", if *https { "https" } else { "http" }, fesc(name)),
             };
-            format!("{}|{}|{}|{}|{}|{}|{}", fesc(&l.path), b(l.exact), be, b(l.ws), b(l.host), l.timeout.map(|t| t.to_string()).unwrap_or_default(), b(l.strip))
+            let cache = l.cache.as_ref().map(enc_cache).unwrap_or_default();
+            format!("{}|{}|{}|{}|{}|{}|{}|{}|{}", fesc(&l.path), b(l.exact), be, b(l.ws), b(l.host), l.timeout.map(|t| t.to_string()).unwrap_or_default(), b(l.strip), b(l.regex), cache)
         })
         .collect::<Vec<_>>()
         .join(";")
+}
+
+/// 路径缓存的头部编码:`状态码@时长,…~键~头,…~expires`(各项已转义,空缓存是空串)
+fn enc_cache(c: &ProxyCache) -> String {
+    let valid = c.valid.iter().map(|(codes, t)| format!("{}@{}", fesc(codes), fesc(t))).collect::<Vec<_>>().join(",");
+    format!("{valid}~{}~{}~{}", fesc(c.key.as_deref().unwrap_or("")), enc_list(&c.ignore), fesc(c.expires.as_deref().unwrap_or("")))
+}
+
+fn dec_cache(v: &str) -> Option<ProxyCache> {
+    let f: Vec<&str> = v.split('~').collect();
+    let [valid, key, ignore, expires] = f[..] else { return None };
+    let some = |x: &str| Some(funesc(x)).filter(|x| !x.is_empty());
+    Some(ProxyCache {
+        valid: valid.split(',').filter_map(|x| x.split_once('@')).map(|(c, t)| (funesc(c), funesc(t))).collect(),
+        key: some(key),
+        ignore: dec_list(ignore),
+        expires: some(expires),
+    })
 }
 
 fn decode_locs(v: &str) -> Vec<Location> {
@@ -854,14 +880,19 @@ fn decode_locs(v: &str) -> Vec<Location> {
         .filter(|x| !x.is_empty())
         .filter_map(|x| {
             let f: Vec<&str> = x.split('|').collect();
-            let [path, exact, be, ws, host, timeout, strip] = f[..] else { return None };
+            // 老格式只有前 7 项
+            let (path, exact, be, ws, host, timeout, strip) = match f[..] {
+                [a, b, c, d, e, g, h] | [a, b, c, d, e, g, h, _, _] => (a, b, c, d, e, g, h),
+                _ => return None,
+            };
+            let (regex, cache) = if f.len() == 9 { (f[7] == "1", dec_cache(f[8])) } else { (false, None) };
             let parts: Vec<&str> = be.split('~').collect();
             let backend = match parts[..] {
                 ["u", u] => Backend::Url(funesc(u)),
                 ["g", scheme, name] => Backend::Group { https: scheme == "https", name: funesc(name) },
                 _ => return None,
             };
-            Some(Location { path: funesc(path), exact: exact == "1", backend, ws: ws == "1", host: host == "1", timeout: timeout.parse().ok(), strip: strip == "1" })
+            Some(Location { path: funesc(path), exact: exact == "1", regex, backend, ws: ws == "1", host: host == "1", timeout: timeout.parse().ok(), strip: strip == "1", cache })
         })
         .collect()
 }
@@ -949,18 +980,6 @@ fn header_line(s: &SiteSpec) -> String {
     for (k, v) in [("cbt", s.adv.client_body_timeout), ("cht", s.adv.client_header_timeout), ("ka", s.adv.keepalive)] {
         if let Some(v) = v {
             h += &format!(" {k}={v}");
-        }
-    }
-    if let Some(pc) = &s.adv.proxy_cache {
-        h += &format!(" pcx={} pcv={}", esc(&pc.exts), esc(&pc.valid.iter().map(|(c, t)| format!("{}|{}", fesc(c), fesc(t))).collect::<Vec<_>>().join(";")));
-        if let Some(k) = &pc.key {
-            h += &format!(" pck={}", esc(k));
-        }
-        if !pc.ignore.is_empty() {
-            h += &format!(" pci={}", esc(&enc_list(&pc.ignore)));
-        }
-        if let Some(e) = &pc.expires {
-            h += &format!(" pce={}", esc(e));
         }
     }
     h += &extras_header(&s.adv);
@@ -1085,15 +1104,6 @@ fn extras_parse(g: &dyn Fn(&str) -> String, flag: &dyn Fn(&str) -> bool, adv: &m
     adv.client_body_timeout = g("cbt").parse().ok();
     adv.client_header_timeout = g("cht").parse().ok();
     adv.keepalive = g("ka").parse().ok();
-    if let Some(exts) = some("pcx") {
-        adv.proxy_cache = Some(ProxyCache {
-            exts,
-            valid: g("pcv").split(';').filter_map(|x| x.split_once('|')).map(|(c, t)| (funesc(c), funesc(t))).collect(),
-            key: some("pck"),
-            ignore: dec_list(&g("pci")),
-            expires: some("pce"),
-        });
-    }
     adv.index_files = some("idx");
     adv.cache_exts = some("cexts");
     adv.cache_time = some("ctime");
@@ -1138,7 +1148,7 @@ fn proxy_location(s: &SiteSpec, l: &Location, tg: &Target) -> String {
     };
     // 去掉前缀:proxy_pass 带 URI(`/`),nginx 会把匹配到的前缀换成它
     let pass = if l.strip { format!("{}/", target.trim_end_matches('/')) } else { target };
-    let mut t = format!("    location {}{} {{\n", if l.exact { "= " } else { "" }, l.path);
+    let mut t = format!("    location {}{} {{\n", if l.exact { "= " } else if l.regex { "~* " } else { "" }, l.path);
     t += &format!("        proxy_pass {pass};\n        proxy_http_version 1.1;\n");
     t += &format!("        proxy_set_header Host {};\n", if l.host { "$host" } else { "$proxy_host" });
     t += "        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n";
@@ -1157,6 +1167,18 @@ fn proxy_location(s: &SiteSpec, l: &Location, tg: &Target) -> String {
     }
     if let Some(v) = l.timeout.or(s.adv.read_timeout) {
         t += &format!("        proxy_read_timeout {v}s;\n");
+    }
+    if let Some(pc) = &l.cache {
+        t += &format!("        proxy_cache {}_cache;\n        proxy_cache_key {};\n", zone_id(s), pc.key.as_deref().unwrap_or(DEFAULT_CACHE_KEY));
+        for (codes, time) in &pc.valid {
+            t += &format!("        proxy_cache_valid {codes} {time};\n");
+        }
+        if !pc.ignore.is_empty() {
+            t += &format!("        proxy_ignore_headers {};\n", pc.ignore.join(" "));
+        }
+        if let Some(e) = &pc.expires {
+            t += &format!("        expires {e};\n");
+        }
     }
     t += "    }\n";
     t
@@ -1196,7 +1218,7 @@ fn upstream_blocks(s: &SiteSpec) -> String {
 
 fn locations(s: &SiteSpec, t: &Target) -> String {
     match &s.kind {
-        SiteKind::Proxy { locations, .. } => locations.iter().map(|l| proxy_location(s, l, t)).collect::<String>() + &cache_location(s, locations, t),
+        SiteKind::Proxy { locations, .. } => locations.iter().map(|l| proxy_location(s, l, t)).collect::<String>(),
         SiteKind::Static { spa, index } => {
             let fallback = if *spa { "/index.html" } else { "=404" };
             format!("    root {}/{};\n    index {};\n    location / {{\n        try_files $uri $uri/ {fallback};\n{}    }}\n{}", t.sites_mount(), s.name, s.adv.index_files.as_deref().unwrap_or("index.html index.htm"), if *index { "        autoindex on;\n" } else { "" }, static_asset_locations(s))
@@ -1223,37 +1245,15 @@ pub fn cache_clear_script(name: &str) -> Result<String, String> {
     Ok(fill(&format!("@PRE@\no=$(docker exec $N sh -c 'rm -rf /var/cache/{z}/*' 2>&1) && echo OK || echo \"ERR:$o\"")))
 }
 
-/// 反向代理缓存区(站点文件在 http 块里,`proxy_cache_path` 可以直接写在这里;目录 nginx 自己建)
+/// 反向代理缓存区(站点文件在 http 块里,`proxy_cache_path` 可以直接写在这里;目录 nginx 自己建):有路径开了缓存才写,站点共用一块
 fn cache_blocks(s: &SiteSpec) -> String {
-    match (&s.kind, &s.adv.proxy_cache) {
-        (SiteKind::Proxy { .. }, Some(_)) => {
+    match &s.kind {
+        SiteKind::Proxy { locations, .. } if locations.iter().any(|l| l.cache.is_some()) => {
             let z = zone_id(s);
             format!("proxy_cache_path /var/cache/{z} levels=1:2 keys_zone={z}_cache:20m max_size=1g inactive=7d use_temp_path=off;\n")
         }
         _ => String::new(),
     }
-}
-
-/// 缓存静态资源的 location:正则优先于 `/`,后端沿用 `/` 那条规则
-fn cache_location(s: &SiteSpec, locs: &[Location], t: &Target) -> String {
-    let Some(pc) = &s.adv.proxy_cache else { return String::new() };
-    let Some(root) = locs.iter().find(|l| l.path == "/" && !l.exact) else { return String::new() };
-    let base = proxy_location(s, &Location { strip: false, ..root.clone() }, t);
-    let re = format!("~* \\.({})$", pc.exts.split_whitespace().collect::<Vec<_>>().join("|"));
-    let mut body = base.replacen("location / {", &format!("location {re} {{"), 1);
-    let tail = body.rfind("    }\n").unwrap_or(body.len());
-    body.truncate(tail);
-    body += &format!("        proxy_cache {}_cache;\n        proxy_cache_key {};\n", zone_id(s), pc.key.as_deref().unwrap_or(DEFAULT_CACHE_KEY));
-    for (codes, time) in &pc.valid {
-        body += &format!("        proxy_cache_valid {codes} {time};\n");
-    }
-    if !pc.ignore.is_empty() {
-        body += &format!("        proxy_ignore_headers {};\n", pc.ignore.join(" "));
-    }
-    if let Some(e) = &pc.expires {
-        body += &format!("        expires {e};\n");
-    }
-    body + "    }\n"
 }
 
 /// 流量限制要用的 zone 和变量,写在站点文件里 server 之前(站点文件在 http 块里)
@@ -1466,13 +1466,25 @@ pub fn parse_site(text: &str) -> Option<(SiteSpec, bool)> {
     let kv: std::collections::HashMap<&str, String> = head.split(' ').filter_map(|p| p.split_once('=')).map(|(k, v)| (k, unesc(v))).collect();
     let g = |k: &str| kv.get(k).cloned().unwrap_or_default();
     let flag = |k: &str| kv.get(k).is_some_and(|v| v == "1");
-    let kind = match g("type").as_str() {
+    let mut kind = match g("type").as_str() {
         "proxy" if kv.contains_key("locs") => SiteKind::Proxy { locations: decode_locs(&g("locs")), upstreams: decode_ups(&g("ups")) },
         "proxy" => SiteKind::Proxy { locations: vec![Location { ws: flag("ws"), host: flag("host"), ..Location::new("/", Backend::Url(g("target"))) }], upstreams: Vec::new() },
         "static" => SiteKind::Static { spa: flag("spa"), index: flag("index") },
         "redirect" => SiteKind::Redirect { to: g("to"), code: g("code").parse().unwrap_or(301) },
         _ => return None,
     };
+    // 老版本把缓存写成站点级(pcx 等):转成一条独立的正则路径,后端抄「/」的
+    if let (SiteKind::Proxy { locations, .. }, Some(exts)) = (&mut kind, kv.get("pcx").filter(|v| !v.is_empty())) {
+        if let Some(root) = locations.iter().find(|l| l.path == "/" && !l.exact && !l.regex).cloned() {
+            let cache = ProxyCache {
+                valid: g("pcv").split(';').filter_map(|x| x.split_once('|')).map(|(c, t)| (funesc(c), funesc(t))).collect(),
+                key: kv.get("pck").cloned().filter(|v| !v.is_empty()),
+                ignore: dec_list(&g("pci")),
+                expires: kv.get("pce").cloned().filter(|v| !v.is_empty()),
+            };
+            locations.push(Location { path: format!("\\.({})$", exts.split_whitespace().collect::<Vec<_>>().join("|")), regex: true, strip: false, cache: Some(cache), ..root });
+        }
+    }
     let listeners: Vec<Listener> = if v2 {
         g("ls")
             .split(';')
@@ -3240,6 +3252,20 @@ mod tests {
         ws.exact = true;
         let ups = vec![Upstream { name: "api".into(), policy: Policy::LeastConn, servers: vec![UServer { addr: "10.0.0.1:8080".into(), weight: 3, backup: false }, UServer { addr: "10.0.0.2:8080".into(), weight: 1, backup: true }], max_fails: Some(3), fail_timeout: Some(20) }];
         SiteSpec { name: "multi-loc".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("http://127.0.0.1:3000".into())), api, ws], upstreams: ups }, listeners: vec![ls(&d, 80, None, false)], ipv6: false, hsts: false, adv: Advanced::default() }
+    }
+
+    #[test]
+    fn legacy_site_level_cache_becomes_its_own_location() {
+        let spec = SiteSpec { name: "old".into(), kind: SiteKind::Proxy { locations: vec![Location::new("/", Backend::Url("http://127.0.0.1:3000".into()))], upstreams: vec![] }, listeners: vec![Listener { domains: vec!["a.com".into()], port: 80, cert: None, force_https: false }], ipv6: false, hsts: false, adv: Advanced::default() };
+        let text = render_site(&spec, &Target::own());
+        let old = text.replacen(" hsts=", " pcx=js%20css pcv=200|10m hsts=", 1);
+        let old = if old == text { text.replacen("\n", " pcx=js%20css pcv=200|10m\n", 1) } else { old };
+        let (back, _) = parse_site(&old).expect("老格式能读");
+        let SiteKind::Proxy { locations, .. } = &back.kind else { panic!() };
+        assert_eq!(locations.len(), 2, "{old}");
+        assert!(locations[1].regex && locations[1].path == "\\.(js|css)$" && locations[1].backend == locations[0].backend);
+        assert_eq!(locations[1].cache.as_ref().unwrap().valid, [("200".to_string(), "10m".to_string())]);
+        assert!(back.check().is_ok());
     }
 
     #[test]
