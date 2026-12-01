@@ -364,10 +364,10 @@ impl Home {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(4.0))
             // 减去卡片上下边框,保证实际高度 == stack_height()
             .h(px(STACK_HEADER_H - 2.0))
-            .pl(px(14.0))
+            .pl(px(8.0))
             .pr(px(10.0))
             .cursor_pointer()
             .when(s.expanded, |d| d.rounded_t(px(t::RADIUS_XL - 1.0)))
@@ -378,17 +378,6 @@ impl Home {
                 14.0,
                 c::ghost(),
             ))
-            .child(
-                div()
-                    .size(px(28.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(t::RADIUS_MD))
-                    .bg(bg)
-                    .child(icon(IconName::Layers, 14.0, fg)),
-            )
             .child(
                 div()
                     .flex_1()
