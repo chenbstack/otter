@@ -136,7 +136,7 @@ pub(crate) fn table(id: &'static str, header: Div, rows: Vec<Stateful<Div>>) -> 
 /// 表格只是页面或抽屉里的一块、要和其它内容分开时传 true
 /// 吸顶条里的表头:和表格里的表头同列宽同内边距,自带上半截外框(下面接着滚动的表格)
 pub(crate) fn sticky_table_head(header: Div) -> Div {
-    div().px(px(CONTENT_PAD)).child(header.h(px(34.0)).flex().flex_row().items_center().gap(px(12.0)).px(px(16.0)).border_1().border_color(c::dialog_border()).rounded_t(px(t::RADIUS_LG)).bg(c::bg()))
+    div().px(px(CONTENT_PAD)).child(header.h(px(34.0)).flex().flex_row().items_center().gap(px(12.0)).px(px(16.0)).border_1().border_color(c::dialog_border()).rounded_t(px(t::RADIUS_LG)))
 }
 
 pub(crate) fn table_flow(header: Div, rows: Vec<Stateful<Div>>, bordered: bool) -> Div {
@@ -1072,6 +1072,7 @@ impl Home {
             Page::Images if !snap.images.is_empty() => Some(Self::img_header()),
             Page::Volumes if !snap.volumes.is_empty() => Some(Self::vol_header()),
             Page::Registry => self.reg_header(),
+            Page::Processes | Page::Services | Page::Cron => self.sys_list_header(),
             _ => None,
         }
     }

@@ -452,11 +452,24 @@ impl Home {
     pub(crate) fn sys_subtitle(&self) -> Option<String> {
         let n = &self.node().name;
         match self.page {
-            Page::Processes => Some(format!("{n} 上正在运行的进程,每 {} 秒刷新", crate::prefs::proc_secs())),
-            Page::Services => Some(format!("{n} 上的服务")),
+            Page::Processes => Some(match &self.dock.sys.procs {
+                Some(Ok(l)) => format!("{n} 上 {} 个进程,每 {} 秒刷新", l.len(), crate::prefs::proc_secs()),
+                _ => format!("{n} 上正在运行的进程,每 {} 秒刷新", crate::prefs::proc_secs()),
+            }),
+            Page::Services => Some(match &self.dock.sys.services {
+                Some(Ok(l)) => {
+                    let failed = l.iter().filter(|s| s.failed()).count();
+                    let run = l.iter().filter(|s| s.running()).count();
+                    format!("{n} 上 {} 个服务,{run} 个运行中{}", l.len(), if failed > 0 { format!(",{failed} 个失败") } else { String::new() })
+                }
+                _ => format!("{n} 上的服务"),
+            }),
             Page::Storage => Some(format!("{n} 的磁盘和挂载点,点一行看里面最大的目录")),
             Page::Websites => Some(self.web_subtitle()),
-            Page::Cron => Some(format!("{n} 上的 crontab 和 systemd 定时器;只能改自己的 crontab")),
+            Page::Cron => Some(match &self.dock.sys.cron {
+                Some(Ok(i)) => format!("{n} 上 {} 个计划任务、{} 个 systemd 定时器;只能改自己的 crontab", i.jobs.len(), i.timers.len()),
+                _ => format!("{n} 上的 crontab 和 systemd 定时器;只能改自己的 crontab"),
+            }),
             Page::Firewall => Some(self.fw_subtitle()),
             Page::Toolbox => Some(format!("{n} 上的常用小工具:端口检查、网络诊断、时间与时区、Swap、主机名、内核参数、SSH 与用户安全、fail2ban")),
             _ => None,
@@ -477,6 +490,54 @@ impl Home {
 
     // ---- 进程 ----
 
+    fn cron_jobs_header() -> Div {
+        div().child(head("来源").w(px(170.0))).child(head("计划").w(px(190.0))).child(head("用户").w(px(72.0))).child(head("命令").flex_1().min_w_0()).child(div().w(px(68.0)))
+    }
+
+    fn cron_timers_header() -> Div {
+        div().child(head("定时器").w(px(280.0))).child(head("触发").flex_1().min_w_0()).child(head("下次运行").w(px(220.0)))
+    }
+
+    /// 计划任务页有两张表:滚到第二张的表头碰到吸顶条时,吸顶的表头换成第二张的。
+    /// 表头位置按固定行高估算(卡片标题 + 间距 30,外框 2,表头 34,行 44,空表 56,卡片间隔 18)
+    fn cron_list_header(&self) -> Option<Div> {
+        let Some(Ok(info)) = &self.dock.sys.cron else { return None };
+        let body = |n: usize| if n == 0 { 56.0 } else { n as f32 * 44.0 };
+        let card1 = 30.0 + 2.0 + 34.0 + body(info.jobs.len());
+        let timers_head_top = crate::ui::DOCK_HEAD_H + card1 + 18.0 + 30.0 + 1.0;
+        let off = (-f32::from(self.page_scroll.offset().y)).min(f32::from(self.page_scroll.max_offset().y));
+        // 吸顶条里表头槽的顶边离视口顶 10 + 32 + 8
+        let slot = 10.0 + crate::ui::SEARCH_H + crate::ui::TABS_GAP;
+        let second = !info.timers.is_empty() && timers_head_top - off <= slot;
+        if second {
+            Some(Self::cron_timers_header())
+        } else if info.jobs.is_empty() {
+            None
+        } else {
+            Some(Self::cron_jobs_header())
+        }
+    }
+
+    /// 进程、服务页吸顶用的表头(列表读到了才有)
+    pub(crate) fn sys_list_header(&self) -> Option<Div> {
+        let narrow = self.dock.view_w < 900.0;
+        match self.page {
+            Page::Processes if matches!(self.dock.sys.procs, Some(Ok(_))) => Some(Self::procs_header(narrow)),
+            Page::Services if matches!(self.dock.sys.services, Some(Ok(_))) => Some(Self::services_header(narrow)),
+            Page::Cron => self.cron_list_header(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn procs_header(narrow: bool) -> Div {
+        let mut header = div().child(head("PID").w(px(64.0))).child(head("程序").w(px(120.0))).child(head("命令").flex_1().min_w_0()).child(head("用户").w(px(80.0))).child(head("内存").w(px(72.0)).text_right()).child(head("CPU").w(px(56.0)).text_right());
+        if !narrow {
+            header = header.child(head("运行时长").w(px(88.0)).text_right());
+        }
+        header = header.child(div().w(px(40.0)));
+        header
+    }
+
     fn procs_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = match &self.dock.sys.procs {
             None => return reading("读取服务器上的进程"),
@@ -494,11 +555,7 @@ impl Home {
         v.truncate(200);
         let narrow = self.dock.view_w < 900.0;
         // 列:PID | 程序 | 命令(撑满) | 用户 | 内存 | CPU | 运行时长 | 操作;行内一条淡色占比条表示当前排序依据(CPU 或内存)的相对大小
-        let mut header = div().child(head("PID").w(px(64.0))).child(head("程序").w(px(120.0))).child(head("命令").flex_1().min_w_0()).child(head("用户").w(px(80.0))).child(head("内存").w(px(72.0))).child(head("CPU").w(px(56.0)));
-        if !narrow {
-            header = header.child(head("运行时长").w(px(88.0)));
-        }
-        header = header.child(div().w(px(60.0)));
+        let header = Self::procs_header(narrow);
         let by_mem = self.dock.sys.sort == ProcSort::Mem;
         let max_cpu = v.iter().map(|p| p.cpu).fold(1.0_f32, f32::max);
         let max_rss = v.iter().map(|p| p.rss_kb).max().unwrap_or(1).max(1) as f32;
@@ -506,7 +563,7 @@ impl Home {
         for (i, p) in v.iter().enumerate() {
             let name = p.cmd.split_whitespace().next().map(|s| s.rsplit('/').next().unwrap_or(s).trim_end_matches(':')).unwrap_or("进程").to_string();
             let target = p.pid.to_string();
-            let mut act = div().w(px(60.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
+            let mut act = div().w(px(40.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
             let pending = self.dock.sys.killed.get(&p.pid).map(|t| t.elapsed());
             if self.op_busy(&target).is_some() || pending.is_some_and(|e| e < FORCE_AFTER) {
                 act = act.child(tip(icon_btn_busy(("pk", i), IconName::Square, c::danger(), true), "结束中"));
@@ -519,10 +576,10 @@ impl Home {
                 })));
             } else {
                 let (pid, n1) = (p.pid, name.clone());
-                act = act.child(tip(icon_btn(("pk", i), IconName::Square, c::danger()), "结束").on_click(cx.listener(move |this, _, _, cx| {
+                act = act.child(self.row_more(format!("ps:{pid}"), "ps-more", i, vec![crate::ui::MenuItem::new("结束进程").icon(IconName::Square).color(0xFF5C6C)], false, move |_, this, cx| {
                     let j = job("结束进程", &pid.to_string(), format!("kill -TERM {pid}"), (Kind::Procs, sysops::PROCS_SCRIPT));
                     this.ask(DockAsk { title: "结束进程", tile: IconName::Cpu, name: format!("{n1} · PID {pid}"), detail: "进程", body: "向进程发送 SIGTERM,让它正常退出", label: "结束进程", action: Action::Sys(j), list: Vec::new() }, cx);
-                })));
+                }, cx));
             }
             let cpu_color = if p.cpu >= 80.0 { c::danger() } else if p.cpu >= 40.0 { c::warn() } else { c::text() };
             let idle = p.cpu < 0.05;
@@ -537,10 +594,10 @@ impl Home {
                 .child(div().w(px(120.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(dim(c::text())).child(name.clone()))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(dim(c::muted())).child(p.cmd.clone()))
                 .child(div().w(px(80.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(dim(user_color)).child(p.user.clone()))
-                .child(mono_cell(72.0, sysops::fmt_kb(p.rss_kb), dim(c::secondary())))
-                .child(mono_cell(56.0, format!("{:.1}", p.cpu), dim(cpu_color)));
+                .child(mono_cell(72.0, sysops::fmt_kb(p.rss_kb), dim(c::secondary())).text_right())
+                .child(mono_cell(56.0, format!("{:.1}", p.cpu), dim(cpu_color)).text_right());
             if !narrow {
-                r = r.child(mono_cell(88.0, p.etime.clone(), c::muted()));
+                r = r.child(mono_cell(88.0, p.etime.clone(), c::muted()).text_right());
             }
             rows.push(r.child(act));
         }
@@ -552,6 +609,17 @@ impl Home {
     }
 
     // ---- 服务 ----
+
+    pub(crate) fn services_header(narrow: bool) -> Div {
+        let mut header = div().child(head("名称").w(px(230.0))).child(head("状态").w(px(80.0))).child(head("开机自启").w(px(72.0)));
+        if !narrow {
+            header = header.child(head("描述").flex_1().min_w_0());
+        } else {
+            header = header.child(div().flex_1());
+        }
+        header = header.child(div().w(px(68.0)));
+        header
+    }
 
     fn services_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = match &self.dock.sys.services {
@@ -576,84 +644,83 @@ impl Home {
             return empty_state(IconName::Search, "没有匹配的服务", "换个关键字或筛选条件试试").into_any_element();
         }
         let narrow = self.dock.view_w < 900.0;
-        let mut header = div().child(head("名称").w(px(230.0))).child(head("状态").w(px(80.0))).child(head("开机自启").w(px(72.0)));
-        if !narrow {
-            header = header.child(head("描述").flex_1().min_w_0());
-        } else {
-            header = header.child(div().flex_1());
-        }
-        header = header.child(div().w(px(92.0)));
+        let header = Self::services_header(narrow);
         let reload = (Kind::Services, sysops::SERVICES_SCRIPT);
         let mut rows = Vec::new();
         for (i, s) in v.iter().enumerate() {
             let unit = format!("{}.service", s.name);
-            let (label, fg, bg) = if s.running() {
-                ("运行中", c::online(), c::online_soft())
+            // 状态是纯文字,只有异常才上色(规范 5.7)
+            let (label, fg) = if s.running() {
+                ("运行中", c::text())
             } else if s.failed() {
-                ("失败", c::danger(), c::danger().opacity(0.17))
+                ("失败", c::danger())
             } else if s.active == "activating" {
-                ("启动中", c::warn(), c::warn_soft())
+                ("启动中", c::warn())
             } else if s.active == "active" {
-                ("已完成", c::muted(), c::idle_soft())
+                ("已完成", c::muted())
             } else {
-                ("已停止", c::muted(), c::idle_soft())
+                ("已停止", c::muted())
             };
             let (en_text, en_color) = match s.enabled.as_str() {
-                "enabled" | "enabled-runtime" => ("已启用", c::online()),
+                "enabled" | "enabled-runtime" => ("已启用", c::text()),
                 "disabled" => ("未启用", c::muted()),
                 "static" => ("静态", c::ghost()),
                 "masked" | "masked-runtime" => ("已屏蔽", c::warn()),
                 "" => ("—", c::ghost()),
                 _ => ("其他", c::ghost()),
             };
-            let mut act = div().w(px(92.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
+            // 常用的「启动 / 重启」直接摆出来;开关自启、停止进 ⋯(规范 5.8)
+            let mut act = div().w(px(68.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
             if sysops::safe_unit(&unit) {
                 let name = s.name.clone();
                 let busy = self.op_busy(&name).unwrap_or_default();
-                match s.enabled.as_str() {
-                    "enabled" => {
-                        let n = name.clone();
-                        let spin = busy == "关闭自启";
-                        let b = tip(icon_btn_busy(("sv-en", i), IconName::Power, c::online(), spin), "关闭开机自启");
-                        act = act.child(if spin { b } else { b.on_click(cx.listener(move |this, _, _, cx| {
-                            this.ask(svc_ask("关闭开机自启", "服务当前的运行状态不变,下次开机时不再自动启动", "关闭自启", "disable", IconName::Power, n.clone()), cx);
-                        })) });
-                    }
-                    "disabled" => {
-                        let n = name.clone();
-                        let spin = busy == "启用自启";
-                        let b = tip(icon_btn_busy(("sv-en", i), IconName::Power, c::ghost(), spin), "设为开机自启");
-                        act = act.child(if spin { b } else { b.on_click(cx.listener(move |this, _, _, cx| {
-                            let j = job("启用自启", &n, sysops::svc_cmd("enable", &n), reload);
-                            this.sys_run(j, cx);
-                        })) });
-                    }
-                    _ => {}
-                }
-                if s.running() || s.active == "activating" {
+                let live = s.running() || s.active == "activating";
+                if live {
                     let n = name.clone();
                     let spin = busy == "重启服务";
                     let b = tip(icon_btn_busy(("sv-rs", i), IconName::RotateCw, c::secondary(), spin), "重启");
                     act = act.child(if spin { b } else { b.on_click(cx.listener(move |this, _, _, cx| {
                         this.ask(svc_ask("重启服务", "服务会短暂中断,正在处理的请求可能失败", "重启服务", "restart", IconName::RotateCw, n.clone()), cx);
                     })) });
-                    let n = name.clone();
-                    let spin = busy == "停止服务";
-                    let b = tip(icon_btn_busy(("sv-st", i), IconName::Square, c::danger(), spin), "停止");
-                    act = act.child(if spin { b } else { b.on_click(cx.listener(move |this, _, _, cx| {
-                        this.ask(svc_ask("停止服务", "服务会停止运行,依赖它的程序可能受影响", "停止服务", "stop", IconName::Square, n.clone()), cx);
-                    })) });
                 } else {
                     let n = name.clone();
                     let spin = busy == "启动服务";
-                    let b = tip(icon_btn_busy(("sv-go", i), IconName::Play, c::online(), spin), "启动");
+                    let b = tip(icon_btn_busy(("sv-go", i), IconName::Play, c::secondary(), spin), "启动");
                     act = act.child(if spin { b } else { b.on_click(cx.listener(move |this, _, _, cx| {
                         let j = job("启动服务", &n, sysops::svc_cmd("start", &n), reload);
                         this.sys_run(j, cx);
                     })) });
                 }
+                let mut items: Vec<crate::ui::MenuItem> = Vec::new();
+                let mut kinds: Vec<&'static str> = Vec::new();
+                match s.enabled.as_str() {
+                    "enabled" => {
+                        items.push(crate::ui::MenuItem::new("关闭开机自启").icon(IconName::Power));
+                        kinds.push("disable");
+                    }
+                    "disabled" => {
+                        items.push(crate::ui::MenuItem::new("设为开机自启").icon(IconName::Power));
+                        kinds.push("enable");
+                    }
+                    _ => {}
+                }
+                if live {
+                    items.push(crate::ui::MenuItem::new("停止服务").icon(IconName::Square).color(0xFF5C6C));
+                    kinds.push("stop");
+                }
+                if !items.is_empty() {
+                    let n = name.clone();
+                    act = act.child(self.row_more(format!("sv:{name}"), "sv-more", i, items, false, move |k, this, cx| match kinds[k] {
+                        "disable" => this.ask(svc_ask("关闭开机自启", "服务当前的运行状态不变,下次开机时不再自动启动", "关闭自启", "disable", IconName::Power, n.clone()), cx),
+                        "enable" => {
+                            let j = job("启用自启", &n, sysops::svc_cmd("enable", &n), reload);
+                            this.sys_run(j, cx);
+                        }
+                        _ => this.ask(svc_ask("停止服务", "服务会停止运行,依赖它的程序可能受影响", "停止服务", "stop", IconName::Square, n.clone()), cx),
+                    }, cx));
+                }
             }
-            let mut r = row(("sv", i)).child(div().w(px(230.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(s.name.clone())).child(div().w(px(80.0)).flex_shrink_0().flex().flex_row().child(pill(label, fg, bg))).child(cell(72.0, en_text).text_color(en_color));
+            let mut r = row(("sv", i)).child(div().w(px(230.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(s.name.clone())).child(cell(80.0, label).text_color(fg)).child(cell(72.0, en_text).text_color(en_color));
             r = if narrow { r.child(div().flex_1()) } else { r.child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(s.desc.clone())) };
             rows.push(r.child(act));
         }
@@ -751,7 +818,7 @@ impl Home {
                         .child(body),
                 )
         };
-        let jobs_header = div().child(head("来源").w(px(170.0))).child(head("计划").w(px(190.0))).child(head("用户").w(px(72.0))).child(head("命令").flex_1().min_w_0()).child(div().w(px(60.0)));
+        let jobs_header = Self::cron_jobs_header();
         let busy = self.op_busy("crontab").is_some();
         let busy_row = self.dock.sys.cron_row;
         let job_rows: Vec<Stateful<Div>> = info
@@ -759,7 +826,7 @@ impl Home {
             .iter()
             .enumerate()
             .map(|(i, j)| {
-                let mut act = div().w(px(60.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
+                let mut act = div().w(px(68.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
                 if let Some(line) = j.line {
                     if busy {
                         if busy_row == Some(line) {
@@ -769,13 +836,13 @@ impl Home {
                         let (sc, cm) = (j.schedule.clone(), j.cmd.clone());
                         act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open(Some(line), &sc, &cm, window, cx))));
                         let cm = j.cmd.clone();
-                        act = act.child(tip(icon_btn(("cj-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                        act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).color(0xFF5C6C)], false, move |_, this, cx| {
                             let Some(Ok(info)) = &this.dock.sys.cron else { return };
                             this.dock.sys.cron_row = Some(line);
                             let text = sysops::crontab_replace(&info.user_text, Some(line), None);
                             let j = Job { label: "删除任务".into(), target: "crontab".into(), script: "crontab -".into(), root: false, input: Some(text), reload: Some((Kind::Cron, sysops::CRON_SCRIPT.to_string(), false)), guard: None, secs: 0, calm: false };
                             this.ask(DockAsk { title: "删除计划任务", tile: IconName::CalendarClock, name: cm.chars().take(40).collect(), detail: "我的 crontab", body: "从 crontab 里删除这一行,之后不会再自动执行", label: "删除任务", action: Action::Sys(j), list: Vec::new() }, cx);
-                        })));
+                        }, cx));
                     }
                 }
                 // root 装的任务(/etc/cron.d 里 Otter 生成的):定时备份、Docker 清理、网站证书续期,都能编辑、删除
@@ -794,7 +861,7 @@ impl Home {
                     } else {
                         (None, "删除证书续期", "证书续期".to_string(), "删除后已签发的证书不再自动续期,到期前要手动续期;网站里再申请证书时会重新装上")
                     };
-                    act = act.child(tip(icon_btn(("cj-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                    act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).color(0xFF5C6C)], false, move |_, this, cx| {
                         let rm = match &script {
                             Some(sc) if sc.starts_with(crate::crontasks::BIN) || sc.starts_with(crate::srvdata::DB) => {
                                 if sc.contains(['\'', '\n']) || file.contains(['\'', '\n']) {
@@ -807,7 +874,7 @@ impl Home {
                         };
                         let j = Job { label: "删除任务".into(), target: "crontab".into(), script: rm, root: true, input: None, reload: Some((Kind::Cron, sysops::CRON_SCRIPT.to_string(), false)), guard: None, secs: 0, calm: false };
                         this.ask(DockAsk { title, tile: IconName::CalendarClock, name: name.clone(), detail: "/etc/cron.d", body, label: "删除任务", action: Action::Sys(j), list: Vec::new() }, cx);
-                    })));
+                    }, cx));
                 }
                 let tag = |label: &'static str, bg: Rgba, fg: Rgba| div().flex_shrink_0().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(bg).text_size(px(t::TYPE_CAPTION)).text_color(fg).child(label);
                 let two = |tg: Div, name: String, sub: String| div().flex_1().min_w_0().flex().flex_col().child(div().flex().flex_row().items_center().gap(px(8.0)).child(tg).child(div().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).child(SharedString::from(name)))).child(div().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(sub)));
@@ -828,7 +895,7 @@ impl Home {
                     .child(act)
             })
             .collect();
-        let timer_header = div().child(head("定时器").w(px(280.0))).child(head("触发").flex_1().min_w_0()).child(head("下次运行").w(px(220.0)));
+        let timer_header = Self::cron_timers_header();
         let timer_rows: Vec<Stateful<Div>> = info
             .timers
             .iter()

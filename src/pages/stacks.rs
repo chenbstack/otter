@@ -299,7 +299,7 @@ impl Home {
                         div().flex_1().min_w_0().child(self.docker_tabs(window, cx))
                     } else {
                         // 没有页签的页面(进程、服务等):吸顶条左边放页面图标和名字
-                        div().h(px(30.0)).mb(px(10.0)).flex().flex_row().items_center().gap(px(8.0)).child(icon(self.page.icon(), 16.0, c::secondary())).child(div().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::BOLD).child(self.page.label()))
+                        div().h(px(crate::ui::SEARCH_H)).flex().flex_row().items_center().gap(px(8.0)).child(icon(self.page.icon(), 14.0, c::secondary())).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(self.page.label()))
                     })
                     .child(div().flex_1())
                     .children(self.dock_header_actions(cx)),
