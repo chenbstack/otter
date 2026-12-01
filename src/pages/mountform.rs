@@ -1,6 +1,7 @@
 //! 存储页的挂载管理:「挂载」按钮、行内编辑/卸载、挂载表单。
 //! 逻辑(校验、脚本)在 `crate::mounts`,这里只管界面和把表单交给后台任务。
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
@@ -318,47 +319,78 @@ impl Home {
         let untouched = ins[SRC].read(cx).value().trim().is_empty() && (editing || ins[MNT].read(cx).value().trim().is_empty());
         let warn = !can && !untouched;
 
-        let mut sections: Vec<AnyElement> = Vec::new();
-        if editing {
-            sections.push(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(format!("{} · 挂载点 {}", kind.label(), editing_mount.clone().unwrap_or_default()))).into_any_element());
-        } else {
-            let row = div().flex().flex_row().gap(px(6.0)).children([MountKind::Local, MountKind::Nfs, MountKind::Cifs].into_iter().enumerate().map(|(i, k)| {
-                chip(("mt-kind", i), k.label(), kind == k).on_click(cx.listener(move |this, _, window, cx| this.mount_set_kind(k, window, cx)))
-            }));
-            sections.push(labeled("类型", "", row).into_any_element());
-        }
-        let src_label = match kind {
-            MountKind::Local => "设备",
-            MountKind::Nfs => "NFS 共享",
-            MountKind::Cifs => "SMB 共享",
+        // 一组设置:淡底色的圆角块,行与行之间一条细线,不画边框
+        let group = |rows: Vec<AnyElement>| {
+            div().flex_shrink_0().flex().flex_col().rounded(px(t::RADIUS_MD)).bg(c::field_hover()).children(rows.into_iter().enumerate().map(|(i, r)| div().px(px(14.0)).py(px(10.0)).when(i > 0, |d| d.border_t_1().border_color(c::line())).child(r)))
         };
-        sections.push(field(src_label, kind.source_hint(), &ins[SRC]).into_any_element());
-        if !editing {
-            sections.push(field("挂载点", "服务器上的目录,不存在会自动创建;写绝对路径,例如 /mnt/data", &ins[MNT]).into_any_element());
-        }
-        if kind == MountKind::Cifs {
-            sections.push(field("用户名", if mt.had_cred { "这个挂载用过账号,请重新填写用户名;留空是匿名访问" } else { "留空是匿名访问(guest)" }, &ins[USR]).into_any_element());
-            sections.push(field("密码", if editing { "留空沿用以前保存的密码。密码保存在服务器 /root 下的凭据文件里,权限 600,不会出现在命令行里" } else { "保存在服务器 /root 下的凭据文件里,权限 600,不会出现在命令行里" }, &ins[PWD]).into_any_element());
-        }
-        let persist = mt.persist;
-        sections.push(
+        // 一行:左边标签,右边直接是输入(没有自己的框);说明在输入下面
+        let irow = |label: &'static str, i: &Entity<InputState>, hint: &'static str| {
             div()
-                .id("mt-persist")
                 .flex()
                 .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .cursor_pointer()
-                .child(switch("mt-persist-sw", persist))
+                .gap(px(12.0))
+                .child(div().w(px(72.0)).flex_shrink_0().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("开机自动挂载(写入 /etc/fstab)"))
-                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if editing { "关掉会把 fstab 里这一行去掉,当前挂载保持,重启后不再挂" } else { "关掉只做临时挂载,重启后消失" })),
+                        .child(div().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).child(div().flex_1().min_w_0().child(gpui_kit::component::input::Input::new(i).appearance(false).with_size(px(12.0 / 0.875)))))
+                        .when(!hint.is_empty(), |d| d.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(hint))),
                 )
+                .into_any_element()
+        };
+        let mut sections: Vec<AnyElement> = Vec::new();
+        let src_label = match kind {
+            MountKind::Local => "设备",
+            MountKind::Nfs => "NFS 共享",
+            MountKind::Cifs => "SMB 共享",
+        };
+        let mut src_rows: Vec<AnyElement> = Vec::new();
+        if editing {
+            src_rows.push(div().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(format!("{} · 挂载点 {}", kind.label(), editing_mount.clone().unwrap_or_default()))).into_any_element());
+        } else {
+            let row = div().flex().flex_row().gap(px(6.0)).children([MountKind::Local, MountKind::Nfs, MountKind::Cifs].into_iter().enumerate().map(|(i, k)| {
+                chip(("mt-kind", i), k.label(), kind == k).on_click(cx.listener(move |this, _, window, cx| this.mount_set_kind(k, window, cx)))
+            }));
+            src_rows.push(div().flex().flex_row().gap(px(12.0)).child(div().w(px(72.0)).flex_shrink_0().h(px(28.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("类型")).child(row).into_any_element());
+        }
+        src_rows.push(irow(src_label, &ins[SRC], kind.source_hint()));
+        if !editing {
+            src_rows.push(irow("挂载点", &ins[MNT], "服务器上的目录,不存在会自动创建;写绝对路径"));
+        }
+        sections.push(group(src_rows).into_any_element());
+        if kind == MountKind::Cifs {
+            sections.push(
+                group(vec![
+                    irow("用户名", &ins[USR], if mt.had_cred { "这个挂载用过账号,请重新填写用户名;留空是匿名访问" } else { "留空是匿名访问(guest)" }),
+                    irow("密码", &ins[PWD], if editing { "留空沿用以前保存的密码;保存在服务器 /root 下的凭据文件里,权限 600" } else { "保存在服务器 /root 下的凭据文件里,权限 600,不会出现在命令行里" }),
+                ])
+                .into_any_element(),
+            );
+        }
+        let persist = mt.persist;
+        let mut opt_rows: Vec<AnyElement> = Vec::new();
+        // 标题和说明在左,开关在右
+        opt_rows.push(
+            div()
+                .id("mt-persist")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("开机自动挂载"))
+                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if editing { "写入 /etc/fstab;关掉会去掉这一行,当前挂载保持,重启后不再挂" } else { "写入 /etc/fstab;关掉只做临时挂载,重启后消失" })),
+                )
+                .child(switch("mt-persist-sw", persist))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.mount_refocus(window, cx);
                     this.dock.sys.mt.persist = !this.dock.sys.mt.persist;
@@ -374,20 +406,16 @@ impl Home {
             MountKind::Cifs => "挂载选项",
         };
         let adv = mt.adv;
-        sections.push(
+        opt_rows.push(
             div()
                 .id("mt-adv")
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(12.0))
                 .cursor_pointer()
-                .text_size(px(t::TYPE_CONTROL))
-                .text_color(c::secondary())
-                .hover(|s| s.text_color(c::text()))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("高级")).child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(adv_note)))
                 .child(icon(if adv { IconName::ChevronDown } else { IconName::ChevronRight }, 14.0, c::ghost()))
-                .child("高级")
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(adv_note))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.mount_refocus(window, cx);
                     this.dock.sys.mt.adv = !this.dock.sys.mt.adv;
@@ -506,8 +534,9 @@ impl Home {
             if !other.is_empty() {
                 a = a.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("其他选项(原样保留):{}", other.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(",")))));
             }
-            sections.push(a.into_any_element());
+            opt_rows.push(a.into_any_element());
         }
+        sections.push(group(opt_rows).into_any_element());
         let title = div()
             .flex()
             .flex_col()
@@ -517,7 +546,7 @@ impl Home {
             .pb(px(14.0))
             .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(if editing { "编辑挂载" } else { "挂载存储" }))
             .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(if editing { "先卸载再按新参数挂载;失败会自动恢复原来的挂载" } else { "用服务器自带的 mount 挂载,先试挂,成功了才改 /etc/fstab" }));
-        let body = div().id("mt-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(16.0)).px(px(24.0)).pb(px(20.0)).children(sections);
+        let body = div().id("mt-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(12.0)).px(px(24.0)).pb(px(20.0)).children(sections);
         let cancel = crate::node_form::ctl_btn("mt-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.dock.sys.mt.form = None;
             cx.notify();
