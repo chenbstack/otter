@@ -353,6 +353,34 @@ impl DbKind {
         })
     }
 
+    /// 删库并一起删「只属于这个库」的用户:删库前先记下这个库的所有者和被授权的用户(不含超级用户 / root),
+    /// 删库后,只删那些没有别的库的所有权或权限的用户。其他库还在用的用户保留
+    pub fn drop_db_with_users_sql(self, name: &str) -> Result<String, String> {
+        let mut q = String::new();
+        match self {
+            DbKind::Postgres => {
+                if !valid_ident(name) {
+                    return Err("库名里有不支持的字符,请到终端里处理".into());
+                }
+                q += &format!("CREATE TEMP TABLE otter_del AS SELECT oid AS id FROM pg_roles WHERE NOT rolsuper AND rolname !~ '^pg_' AND (oid = (SELECT datdba FROM pg_database WHERE datname = '{name}') OR oid IN (SELECT (aclexplode(datacl)).grantee FROM pg_database WHERE datname = '{name}'));\n");
+                q += &self.drop_db_sql(name)?;
+                q += "SELECT format('DROP ROLE %I', r.rolname) FROM pg_roles r JOIN otter_del d ON d.id = r.oid WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datdba = r.oid) AND NOT EXISTS (SELECT 1 FROM pg_database x, aclexplode(x.datacl) a WHERE a.grantee = r.oid) \\gexec\n";
+            }
+            DbKind::Mysql | DbKind::Mariadb => {
+                if !valid_ident(name) {
+                    return Err("库名里有不支持的字符,请到终端里处理".into());
+                }
+                let esc = name.replace('_', "\\_");
+                // 先在删库前算出要删的用户(只有这个库的权限、不是 root/系统用户),存进变量;删库后再执行(MySQL 删库不会清授权)
+                q += &format!("SELECT CONCAT('DROP USER ', GROUP_CONCAT(DISTINCT CONCAT(QUOTE(d.User), '@', QUOTE(d.Host)))) INTO @otter_s FROM mysql.db d WHERE (d.Db = '{name}' OR d.Db = '{esc}') AND d.User <> '' AND d.User NOT IN ('root', 'mysql.sys', 'mysql.session', 'mysql.infoschema', 'mariadb.sys') AND NOT EXISTS (SELECT 1 FROM mysql.db x WHERE x.User = d.User AND x.Host = d.Host AND x.Db NOT IN ('{name}', '{esc}'));\n");
+                q += &self.drop_db_sql(name)?;
+                q += "SET @otter_s = IFNULL(@otter_s, 'DO 0');\nPREPARE otter_p FROM @otter_s;\nEXECUTE otter_p;\nDEALLOCATE PREPARE otter_p;\n";
+            }
+            DbKind::Redis => return Err("Redis 没有库的概念".into()),
+        }
+        Ok(q)
+    }
+
     /// 建用户;`host` 只对 MySQL/MariaDB 有意义(默认 `%`);`grant_db` 非空时授予该库的全部权限
     pub fn create_user_sql(self, name: &str, host: &str, password: &str, grant_db: &str) -> Result<String, String> {
         if !valid_ident(name) {
@@ -853,7 +881,17 @@ pub fn friendly_error(kind: DbKind, msg: &str) -> String {
         format!("容器里没有 {} 的命令行客户端,没法管理", kind.label())
     } else if m.contains("password authentication failed") || m.contains("access denied") || m.contains("noauth") || m.contains("wrong password") || m.contains("authentication required") {
         "登录失败:容器的环境变量里没有可用的管理员密码(比如密码是用文件或其他方式配置的)".into()
-    } else if m.contains("already exists") || m.contains("database exists") || m.contains("operation create user failed") {
+    } else if m.contains("role \"") && m.contains("already exists") {
+        let who = msg.split("role \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+        format!("用户「{who}」已经存在(删除数据库不会删用户):到「用户」页签删掉它,或把用户名换一个")
+    } else if m.contains("operation create user failed") {
+        "用户已经存在(删除数据库不会删用户):到「用户」页签删掉它,或把用户名换一个".into()
+    } else if m.contains("database \"") && m.contains("already exists") {
+        let who = msg.split("database \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+        format!("数据库「{who}」已经存在,换一个名字")
+    } else if m.contains("database exists") {
+        "数据库已经存在,换一个名字".into()
+    } else if m.contains("already exists") {
         "已经存在同名的对象".into()
     } else if m.contains("is being accessed by other users") {
         "这个库正在被连接使用,先断开应用再删除".into()
@@ -1455,6 +1493,20 @@ mod tests {
         assert!(friendly_error(DbKind::Mysql, "ERROR 1045 (28000): Access denied for user 'root'@'localhost'").contains("登录失败"));
         assert!(friendly_error(DbKind::Postgres, "ERROR:  database \"x\" already exists").contains("已经存在"));
         assert!(friendly_error(DbKind::Postgres, "Error response from daemon: container abc is not running").contains("没有运行"));
+    }
+
+    #[test]
+    fn drop_db_with_users() {
+        let pg = DbKind::Postgres.drop_db_with_users_sql("app").unwrap();
+        assert!(pg.contains("DROP DATABASE \"app\";") && pg.contains("\\gexec") && pg.contains("NOT rolsuper"));
+        let my = DbKind::Mysql.drop_db_with_users_sql("my_app").unwrap();
+        assert!(my.contains("DROP DATABASE `my_app`;") && my.contains("'my\\_app'") && my.contains("'root'"));
+        assert!(DbKind::Postgres.drop_db_with_users_sql("a\"b").is_err());
+        assert!(DbKind::Redis.drop_db_with_users_sql("x").is_err());
+        if let Ok(dir) = std::env::var("OTTER_DUMP_SQL") {
+            std::fs::write(format!("{dir}/pg.sql"), DbKind::Postgres.drop_db_with_users_sql("shop").unwrap()).unwrap();
+            std::fs::write(format!("{dir}/my.sql"), DbKind::Mysql.drop_db_with_users_sql("shop").unwrap()).unwrap();
+        }
     }
 
     #[test]

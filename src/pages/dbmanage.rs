@@ -41,6 +41,8 @@ pub(crate) struct DbMgr {
     reset_err: Option<String>,
     /// 等用户确认删除的库名
     drop_ask: Option<String>,
+    /// 删库时一起删只属于它的用户(默认勾上)
+    drop_users: bool,
     /// 备份与恢复弹窗(见 `dbbackup`)
     pub(super) bk: Option<super::dbbackup::BackupDlg>,
     /// 新建用户弹窗、等用户确认删除的用户 (用户名, 主机)
@@ -399,7 +401,10 @@ impl Home {
             if tag.starts_with("dbm:drop:") {
                 m.busy = false;
                 match r {
-                    Ok(_) => m.dbs = None,
+                    Ok(_) => {
+                        m.dbs = None;
+                        m.users = None;
+                    }
                     Err(e) => m.reset_err = Some(e),
                 }
                 continue;
@@ -898,7 +903,8 @@ impl Home {
     fn dbm_drop_run(&mut self, name: String, cx: &mut Context<Self>) {
         self.dock.dbm.drop_ask = None;
         let Some(inst) = self.dbm_inst() else { return };
-        let sql = match inst.kind.drop_db_sql(&name) {
+        let drop_users = self.dock.dbm.drop_users;
+        let sql = match if drop_users { inst.kind.drop_db_with_users_sql(&name) } else { inst.kind.drop_db_sql(&name) } {
             Ok(q) => q,
             Err(e) => {
                 self.dock.dbm.reset_err = Some(e);
@@ -926,6 +932,7 @@ impl Home {
 
     fn dbm_drop_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let name = self.dock.dbm.drop_ask.clone()?;
+        let drop_users = self.dock.dbm.drop_users;
         let inst = self.dbm_inst()?;
         let spec = crate::confirm::Confirm {
             ids: ["dbm-drop-cancel", "dbm-drop-ok"],
@@ -935,11 +942,14 @@ impl Home {
             detail: inst.kind.label().into(),
             points: vec![
                 (IconName::Database, c::danger(), "库里的所有表和数据一并删除,无法恢复".into()),
-                (IconName::Users, c::accent(), "所属用户不会被删除,可到「用户」里另行处理".into()),
+                (IconName::Users, c::accent(), if drop_users { "只属于这个库的用户一起删除;还有别的库在用的用户保留" } else { "所属用户不会被删除,可到「用户」里另行处理" }.into()),
             ],
             ok_label: "删除数据库",
             kind: crate::confirm::ConfirmKind::Danger,
-            extra: None,
+            extra: Some(crate::ui::form_check("dbm-drop-users", drop_users, "同时删除它的用户", "建库时一起建的用户;只删没有别的库权限的").on_click(cx.listener(|this, _, _, cx| {
+                this.dock.dbm.drop_users = !this.dock.dbm.drop_users;
+                cx.notify();
+            })).into_any_element()),
         };
         Some(self.delete_confirm("dbm-drop-dialog", spec, |this| this.dock.dbm.drop_ask = None, move |this, cx| this.dbm_drop_run(name.clone(), cx), cx).into_any_element())
     }
@@ -2126,6 +2136,7 @@ impl Home {
                         }))
                         .child(tip(icon_btn_c(("dbm-db-drop", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
                             this.dock.dbm.drop_ask = Some(name.clone());
+                            this.dock.dbm.drop_users = true;
                             cx.notify();
                         }))),
                 )

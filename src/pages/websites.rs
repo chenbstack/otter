@@ -55,6 +55,8 @@ pub(crate) enum Dlg {
     /// 账号列表(true = DNS 账号,false = 证书账号)
     Accounts(bool),
     Logs,
+    /// 后台任务(申请证书、安装)的进度和日志,状态在 `WebUi.job`
+    Job,
     /// 站点管理抽屉(编辑已有站点),状态在 `WebUi.sd`
     Drawer,
     /// 整体配置(nginx.conf)抽屉,编辑器在 `WebUi.conf_ed`
@@ -135,6 +137,9 @@ pub(crate) struct JobView {
     /// 证书申请任务的证书名(成功后提示去站点里启用)
     cert: Option<String>,
 }
+
+/// 任务日志窗口保留的行数
+const JOB_KEEP: usize = 100;
 
 /// 站点表单里的一组监听
 #[derive(Clone)]
@@ -232,6 +237,7 @@ pub(crate) struct WebUi {
     log_site: Option<String>,
     log_err: bool,
     job: Option<JobView>,
+    job_scroll: ScrollHandle,
     job_checked: bool,
     confirm: Option<WebConfirm>,
     demo_filled: bool,
@@ -477,7 +483,8 @@ impl Home {
                 OpTag::MigScan => self.web_migrate_review(&out, cx),
                 OpTag::DnsSecret => self.web_mut().d_secret = Some(out),
                 OpTag::JobStart => {
-                    self.web_mut().dlg = None;
+                    // 启动后直接打开任务窗口看进度和日志(关掉后页面上的任务卡片里可再打开)
+                    self.web_mut().dlg = Some(Dlg::Job);
                     self.web_mut().job.get_or_insert_with(|| JobView { title: label.into(), offset: 0, log: String::new(), last: Instant::now() - POLL_EVERY, started: Instant::now(), done: None, cert: None });
                 }
                 OpTag::Save | OpTag::Plain => {
@@ -507,6 +514,10 @@ impl Home {
         let Some(j) = w.job.as_mut() else { return };
         j.offset += p.log.len();
         j.log.push_str(&p.log);
+        let n = j.log.lines().count();
+        if n > JOB_KEEP {
+            j.log = j.log.lines().skip(n - JOB_KEEP).collect::<Vec<_>>().join("\n") + "\n";
+        }
         j.last = Instant::now();
         if let Some(code) = p.status {
             j.done = Some(code);
@@ -987,7 +998,7 @@ impl Home {
             }
         }
         let w = self.web_mut();
-        if w.busy.is_some() && !matches!(w.dlg, Some(Dlg::Logs)) {
+        if w.busy.is_some() && !matches!(w.dlg, Some(Dlg::Logs) | Some(Dlg::Job)) {
             return;
         }
         self.web_leave();
@@ -1086,7 +1097,7 @@ impl Home {
                 web::acme_account_script(ca, &email, &all).map(|s| ("注册证书账号", s))
             }
             Dlg::Issue => return self.web_issue(cx),
-            Dlg::Accounts(_) | Dlg::Logs => return,
+            Dlg::Accounts(_) | Dlg::Logs | Dlg::Job => return,
         };
         match res {
             // 注册 ACME 账号要用服务器上的 otter-helper:先确认装好、版本对得上
@@ -1911,9 +1922,11 @@ impl Home {
             Some(-1) => "任务被中断(服务器重启或被结束)".into(),
             Some(c) => format!("失败(退出码 {c}){}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default()),
         };
-        let lines: Vec<&str> = j.log.lines().collect();
-        let tail = lines[lines.len().saturating_sub(JOB_LINES)..].join("\n");
         let mut right = div().flex().flex_row().gap(px(6.0));
+        right = right.child(crate::node_form::ctl_btn("web-job-view", None, "查看日志", 28.0).on_click(cx.listener(|this, _, _, cx| {
+            this.web_mut().dlg = Some(Dlg::Job);
+            cx.notify();
+        })));
         if running {
             right = right.child(crate::node_form::ctl_btn("web-job-cancel", None, "取消", 28.0).on_click(cx.listener(|this, _, _, cx| {
                 this.web_run("取消任务", web::job_cancel_script(), OpTag::Plain, cx);
@@ -1947,9 +1960,6 @@ impl Home {
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if j.done.is_some_and(|c| c != 0) { c::danger() } else { c::muted() }).child(SharedString::from(status)))
                         .child(right),
                 )
-                .when(!tail.is_empty(), |d| {
-                    d.child(div().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).p(px(10.0)).font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(tail)))
-                })
                 .when(!hint.is_empty(), |d| d.child(small(hint, c::ghost()))),
         )
     }
@@ -2547,7 +2557,7 @@ impl Home {
                     this.web_close(cx);
                     cx.stop_propagation();
                 }
-                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::Logs) | Some(Dlg::Accounts(_))) => {
+                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::Logs) | Some(Dlg::Job) | Some(Dlg::Accounts(_))) => {
                     this.web_submit(cx);
                     cx.stop_propagation();
                 }
@@ -2594,6 +2604,7 @@ impl Home {
                 Dlg::Acme => self.web_dlg_acme(window, cx),
                 Dlg::Accounts(dns) => self.web_dlg_accounts(dns, cx),
                 Dlg::Logs => self.web_dlg_logs(cx),
+                Dlg::Job => self.web_dlg_job(cx),
             };
             v.push(m.into_any_element());
         }
@@ -3352,6 +3363,54 @@ impl Home {
         w.err = None;
         w.dlg = Some(Dlg::Conf);
         cx.notify();
+    }
+
+    /// 任务窗口:状态 + 最近 100 行日志(跟随最新);关掉只是收起窗口,任务照跑,页面上的任务卡片里可再打开
+    fn web_dlg_job(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(j) = self.web_ui().job.as_ref() else { return div().id("web-dlg-empty") };
+        let running = j.done.is_none();
+        let step = j.log.lines().rev().find(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string());
+        let (status, color) = match j.done {
+            None => (step.unwrap_or_else(|| "正在启动…".into()), c::muted()),
+            Some(0) => ("已完成".to_string(), c::online()),
+            Some(-1) => ("任务被中断(服务器重启或被结束)".to_string(), c::danger()),
+            Some(code) => (format!("失败(退出码 {code}){}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default()), c::danger()),
+        };
+        if running {
+            self.web_ui().job_scroll.scroll_to_bottom();
+        }
+        let text = if j.log.trim().is_empty() { "等待输出…".to_string() } else { j.log.trim_end().to_string() };
+        let body = self.web_body().child(
+            div()
+                .id("web-job-log")
+                .h(px(LOG_H))
+                .overflow_y_scroll()
+                .track_scroll(&self.web_ui().job_scroll)
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .p(px(10.0))
+                .font_family(MONO)
+                .text_size(px(t::TYPE_CAPTION))
+                .text_color(c::muted())
+                .child(SharedString::from(text)),
+        );
+        let left = match (j.done, &j.cert) {
+            (Some(0), Some(n)) => Some((format!("证书「{n}」已签发,到「站点」里编辑站点并选择它即可启用 HTTPS"), c::online())),
+            (None, _) => Some((format!("已运行 {} 秒;任务在服务器上独立运行,关掉窗口或 Otter 都不会中断", j.started.elapsed().as_secs()), c::ghost())),
+            _ => None,
+        };
+        let mut btns: Vec<AnyElement> = Vec::new();
+        if running {
+            btns.push(crate::node_form::ctl_btn("web-job-cancel2", None, "取消任务", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_run("取消任务", web::job_cancel_script(), OpTag::Plain, cx))).into_any_element());
+        }
+        btns.push(crate::node_form::ctl_btn("web-job-hide", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))).into_any_element());
+        let foot = crate::ui::form_foot(left.map(|(t, c)| (SharedString::from(t), c)), btns);
+        let title = j.title.clone();
+        let sub = SharedString::from(format!("{status} · 最近 {JOB_KEEP} 行日志"));
+        let _ = color;
+        self.web_modal("web-dlg-job", DLG_W_LOG, [crate::ui::form_head(SharedString::from(title), sub, cx.listener(|this, _, _, cx| this.web_close(cx))).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     fn web_dlg_logs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
