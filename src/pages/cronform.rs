@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::Sizable as _;
 
 use super::super::*;
 use crate::crontasks::{self, PruneOpts};
@@ -48,6 +49,8 @@ pub(crate) struct CronUi {
     id: String,
     /// 编辑的是 `/etc/cron.d` 里的任务(root 装的)
     file: Option<String>,
+    /// 编辑的是别的软件写在系统 cron 文件里的一行:(文件, 原整行, 用户字段)
+    sys: Option<(String, String, String)>,
     /// Docker 清理的选项
     prune: PruneOpts,
     /// 开着的下拉
@@ -96,6 +99,11 @@ impl Home {
                 .collect();
             self.dock.sys.cron_inputs = Some(v);
         }
+        if self.dock.sys.cron_cmd.is_none() {
+            let e = cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx).placeholder("/usr/local/bin/backup.sh").rows(4));
+            cx.observe(&e, |_, _, cx| cx.notify()).detach();
+            self.dock.sys.cron_cmd = Some(e);
+        }
         let insts = self.cron_insts();
         let mut cf = CronUi { keep: 7, id: new_task_id(), ..Default::default() };
         let task = dbinst::parse_sched(cmd).filter(|t| insts.iter().any(|d| d.container.name == t.ctr));
@@ -135,7 +143,9 @@ impl Home {
         self.dock.sys.cf = cf;
         if let Some(ins) = &self.dock.sys.cron_inputs {
             ins[0].update(cx, |s, cx| s.set_value(&adv, window, cx));
-            ins[1].update(cx, |s, cx| s.set_value(&cmd_text, window, cx));
+            if let Some(e) = &self.dock.sys.cron_cmd {
+                e.update(cx, |s, cx| s.set_value(&cmd_text, window, cx));
+            }
             ins[2].update(cx, |s, cx| s.set_value(&hhmm(freq.hour, freq.minute), window, cx));
             ins[3].update(cx, |s, cx| s.set_value(&freq.day.to_string(), window, cx));
         }
@@ -158,6 +168,17 @@ impl Home {
                 self.dock.sys.cf.freq.minute = m;
                 ins[2].update(cx, |s, cx| s.set_value(&hhmm(h, m), window, cx));
             }
+        }
+    }
+
+    /// 编辑系统 cron 文件里别的软件写的任务:只能当「自定义命令」改,保存时按原整行替换,用户字段保留
+    pub(super) fn cron_open_sys(&mut self, file: &str, raw: &str, user: &str, sched: &str, cmd: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.cron_open(None, sched, cmd, window, cx);
+        let cf = &mut self.dock.sys.cf;
+        cf.ty = TaskType::Custom;
+        cf.sys = Some((file.to_string(), raw.to_string(), user.to_string()));
+        if let Some(e) = &self.dock.sys.cron_cmd {
+            e.update(cx, |s, cx| s.set_value(cmd, window, cx));
         }
     }
 
@@ -198,6 +219,64 @@ impl Home {
         }
     }
 
+    /// 打开运行日志窗口并去服务器读最近 80 行(没有日志文件就说还没有运行记录)
+    pub(super) fn cron_log_open(&mut self, name: &str, path: &str) {
+        let script = format!("f='{path}'; if [ -f \"$f\" ]; then echo \"$f\"; tail -n 80 \"$f\"; else echo '(还没有运行记录)'; fi");
+        self.dock.sys.cron_log = Some((name.to_string(), None));
+        self.sys_ask(Kind::CronLog, &script, true);
+    }
+
+    /// 运行日志窗口:只读内容版式(只换头尾),最多 80 行,超高在框里滚动
+    pub(crate) fn cron_log_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.page != Page::Cron {
+            return None;
+        }
+        let (name, text) = self.dock.sys.cron_log.as_ref()?;
+        let (body_text, color) = match text {
+            None => ("正在读取…".to_string(), c::ghost()),
+            Some(Ok(t)) => (t.trim_end().to_string(), c::secondary()),
+            Some(Err(e)) => (format!("读取失败:{e}"), c::danger()),
+        };
+        let close = |this: &mut Home, cx: &mut Context<Home>| {
+            this.dock.sys.cron_log = None;
+            cx.notify();
+        };
+        let body = crate::ui::form_body().child(
+            div()
+                .id("cron-log-text")
+                .max_h(px(400.0))
+                .overflow_y_scroll()
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .p(px(12.0))
+                .font_family(MONO)
+                .text_size(px(t::TYPE_CAPTION))
+                .text_color(color)
+                .child(SharedString::from(body_text)),
+        );
+        let btn = crate::node_form::ctl_btn("cron-log-close", None, "关闭", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let foot = crate::ui::form_foot(Some(("最近 80 行,每次运行都会追加".into(), c::ghost())), [btn.into_any_element()]);
+        Some(crate::ui::modal(
+            "cron-log-dlg",
+            760.0,
+            cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    close(this, cx);
+                    cx.stop_propagation();
+                }
+            }),
+            [crate::ui::form_head(format!("运行日志 · {name}"), "任务上一次运行留下的记录", cx.listener(move |this, _, _, cx| close(this, cx))).into_any_element(), body.into_any_element(), foot.into_any_element()],
+        ))
+    }
+
+    /// 命令框里的内容:每行去掉首尾空白,空行丢掉,多行按顺序用 `; ` 连成一行(crontab 一行只能放一条)
+    fn cron_cmd_text(&self, cx: &App) -> String {
+        let Some(e) = &self.dock.sys.cron_cmd else { return String::new() };
+        e.read(cx).value().lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ")
+    }
+
     /// 表单里选的运行时间:cron 表达式
     fn cron_sched(&self, cx: &App) -> Result<String, String> {
         let ins = self.dock.sys.cron_inputs.as_ref().ok_or("")?;
@@ -231,9 +310,14 @@ impl Home {
         };
         let Some(Ok(info)) = &self.dock.sys.cron else { return };
         if self.dock.sys.cf.ty == TaskType::Custom {
-            let cmd = ins[1].read(cx).value().trim().to_string();
-            if cmd.is_empty() || cmd.contains(['\n', '\r']) {
-                return self.cron_notice("命令不能为空,也不能换行", cx);
+            let cmd = self.cron_cmd_text(cx);
+            if cmd.is_empty() {
+                return self.cron_notice("命令不能为空", cx);
+            }
+            if let Some((file, raw, user)) = self.dock.sys.cf.sys.clone() {
+                let Some(job) = sysops::cron_file_replace_job("修改任务", &file, &raw, &format!("{sched} {user} {cmd}")) else { return self.cron_notice("这个文件不能改", cx) };
+                self.dock.sys.cron_form = None;
+                return self.sys_run(job, cx);
             }
             let text = sysops::crontab_replace(&info.user_text, line, Some(&format!("{sched} {cmd}")));
             self.dock.sys.cron_form = None;
@@ -378,7 +462,7 @@ impl Home {
         let ins = self.dock.sys.cron_inputs.clone()?;
         let cf = &self.dock.sys;
         let cf = &cf.cf;
-        let editing = line.is_some() || cf.file.is_some();
+        let editing = line.is_some() || cf.file.is_some() || cf.sys.is_some();
         let insts = self.cron_insts();
         let sched = self.cron_sched(cx);
         let backup = cf.ty == TaskType::Backup;
@@ -409,7 +493,7 @@ impl Home {
             }
         } else {
             match &sched {
-                Ok(s) if ins[1].read(cx).value().trim().is_empty() => (false, format!("含义:{}", sysops::describe(s))),
+                Ok(s) if self.cron_cmd_text(cx).is_empty() => (false, format!("含义:{}", sysops::describe(s))),
                 Ok(s) => (true, format!("含义:{}", sysops::describe(s))),
                 Err(e) => (false, e.clone()),
             }
@@ -552,7 +636,17 @@ impl Home {
             let days_el = self.cron_select("cron-pdays", IconName::CalendarClock, PRUNE_DAYS.iter().map(|n| if *n == 0 { "不限".to_string() } else { format!("{n} 天以前") }).collect(), sel, |h, i, _| h.dock.sys.cf.prune.days = PRUNE_DAYS[i], cx);
             body = body.child(form_pair(form_field("只清理多久以前的").hint("刚更新留下的旧镜像先留几天,方便回退").child(days_el), div()));
         } else if cf.ty == TaskType::Custom {
-            body = body.child(form_field("命令").required().hint("用登录用户的身份执行,路径写绝对路径更稳妥").child(text_field(&ins[1]).mono(true)));
+            let area = div()
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .px(px(4.0))
+                .py(px(4.0))
+                .font_family(MONO)
+                .text_size(px(t::TYPE_CONTROL))
+                .children(self.dock.sys.cron_cmd.as_ref().map(|e| gpui_kit::component::input::Textarea::new(e).appearance(false).with_size(px(12.0 / 0.875))));
+            body = body.child(form_field("命令").required().hint("可以分多行写,每行一条,保存时按顺序用分号连起来;用登录用户的身份执行,路径写绝对路径更稳妥").child(area));
         }
 
         // ---- 运行时间 ----

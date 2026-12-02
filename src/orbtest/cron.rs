@@ -74,6 +74,46 @@ fn cert_renew(d: Distro) {
 }
 per_distro!(cert_renew_task, cert_renew);
 
+/// 别的软件写在 /etc/cron.d 里的任务:改一行、删一行(整行定位,只动那一行)、行变了报错不写;以那一行的用户立即运行
+fn sys_edit(d: Distro) {
+    let vm = vm(d);
+    let file = "/etc/cron.d/orbtest-cron-foreign";
+    vm.exec("造文件", &format!("printf '# 别人的\\nSHELL=/bin/sh\\n0 1 * * * root echo a\\\\%% b >/dev/null\\n30 2 * * * nobody id -un > /tmp/orbtest-cron-who\\n' > {file}; chmod 644 {file}"));
+    let jobs = parse_cron(&vm.sh(CRON_SCRIPT)).jobs;
+    let a = jobs.iter().find(|j| j.source == file && j.user == "root").unwrap_or_else(|| panic!("{jobs:?}")).clone();
+    let b = jobs.iter().find(|j| j.source == file && j.user == "nobody").unwrap().clone();
+    // 以 job 的方式执行:脚本写文件,输入走标准输入(和界面里 Job 的执行方式一致)
+    let run = |j: &crate::sysops::Job| -> (i32, String) {
+        let inp = j.input.clone().unwrap_or_default();
+        vm.run(&format!("cat > /tmp/orbtest-cron-job.sh <<'OTTER_EOF'\n{}\nOTTER_EOF\ncat > /tmp/orbtest-cron-in <<'OTTER_EOF'\n{}OTTER_EOF\nsh /tmp/orbtest-cron-job.sh < /tmp/orbtest-cron-in", j.script, inp))
+    };
+    // 改:第一行的时间,用户字段保留,别的行不动
+    let j = crate::sysops::cron_file_replace_job("修改任务", file, &a.raw, &format!("5 6 * * * {} {}", a.user, a.cmd)).unwrap();
+    assert_eq!(run(&j).0, 0);
+    let text = vm.sh(&format!("cat {file}"));
+    assert!(text.contains("5 6 * * * root echo a\\% b") && text.contains("# 别人的") && text.contains("SHELL=/bin/sh") && text.contains("30 2 * * * nobody"), "{text}");
+    assert_eq!(vm.sh(&format!("stat -c %a {file}")).trim(), "644");
+    // 旧行已经不在:再按旧内容改要报错,文件不变
+    let before = vm.sh(&format!("cat {file}"));
+    let (c, o) = run(&j);
+    assert_ne!(c, 0, "{o}");
+    assert_eq!(vm.sh(&format!("cat {file}")), before);
+    // 立即运行:以 nobody 身份
+    let r = crate::sysops::cron_run_job(&b.cmd, true, Some(&b.user));
+    let (c, o) = run(&r);
+    assert_eq!(c, 0, "{o}");
+    assert_eq!(vm.sh("cat /tmp/orbtest-cron-who").trim(), "nobody");
+    // 删:只少一行
+    let a2 = parse_cron(&vm.sh(CRON_SCRIPT)).jobs.into_iter().find(|j| j.source == file && j.user == "root").unwrap();
+    let j = crate::sysops::cron_file_replace_job("删除任务", file, &a2.raw, "").unwrap();
+    assert_eq!(run(&j).0, 0);
+    let left = parse_cron(&vm.sh(CRON_SCRIPT)).jobs.into_iter().filter(|j| j.source == file).collect::<Vec<_>>();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].user, "nobody");
+    vm.exec("清理", &format!("rm -f {file} /tmp/orbtest-cron-*"));
+}
+per_distro!(system_cron_edit, sys_edit);
+
 /// cron 守护进程真的在跑、真的会执行 /etc/cron.d 里的文件(等一分钟,慢用例)
 fn cron_fires(d: Distro) {
     let vm = vm(d);

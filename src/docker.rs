@@ -410,13 +410,13 @@ impl Series {
     }
 }
 
-/// 把快照转成堆栈页现有界面用的 `Stack`/`Service`。没有 Compose 标签的容器归到「独立容器」。
+/// 把快照转成堆栈页现有界面用的 `Stack`/`Service`。没有 Compose 标签的独立容器不算堆栈,不在这里出现(容器页里看)。
 /// `expanded`:上一次各堆栈的展开状态,刷新时保留。
 pub fn to_stacks(snap: &Snapshot, expanded: &HashMap<String, bool>) -> Vec<Stack> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, Vec<Service>> = HashMap::new();
     for c in &snap.containers {
-        let key = c.project.clone().unwrap_or_else(|| "独立容器".into());
+        let Some(key) = c.project.clone() else { continue };
         if !groups.contains_key(&key) {
             order.push(key.clone());
         }
@@ -447,7 +447,7 @@ pub fn to_stacks(snap: &Snapshot, expanded: &HashMap<String, bool>) -> Vec<Stack
             order.push(n.clone());
         }
     }
-    order.sort_by(|a, b| (a == "独立容器").cmp(&(b == "独立容器")).then(a.cmp(b)));
+    order.sort();
     order
         .into_iter()
         .map(|name| {
@@ -526,6 +526,8 @@ pub enum Action {
     PruneImages,
     /// 清理所有没被容器用到的存储卷(`docker volume prune`)
     PruneVolumes,
+    /// 清理构建缓存(`docker builder prune -a`)
+    PruneBuildCache,
     /// 把内容写进 `/etc/docker/daemon.json`(先备份,校验通过才替换)
     SaveDaemon(String),
     /// 同上,写完重启 Docker 让配置生效
@@ -563,6 +565,7 @@ impl Action {
             Action::PruneImages => ["image", "prune", "-a", "-f"].iter().map(|s| s.to_string()).collect(),
             // Docker 23+ 的 `volume prune` 默认只清匿名卷;确认框列的是所有没被容器用的卷,所以要带 `-a`
             Action::PruneVolumes => ["volume", "prune", "-a", "-f"].iter().map(|s| s.to_string()).collect(),
+            Action::PruneBuildCache => ["builder", "prune", "-a", "-f"].iter().map(|s| s.to_string()).collect(),
             // 走 `run_daemon`,不经过 docker 命令
             Action::SaveDaemon(_) | Action::SaveRestartDaemon(_) => Vec::new(),
             Action::Logout(h) => v(&["logout"], h),
@@ -591,6 +594,7 @@ impl Action {
             Action::ComposeUp { project, .. } | Action::ComposeCreate { project, .. } => project,
             Action::PruneImages => "未使用的镜像",
             Action::PruneVolumes => "未使用的存储卷",
+            Action::PruneBuildCache => "构建缓存",
             Action::SaveDaemon(_) | Action::SaveRestartDaemon(_) => "daemon.json",
             Action::InstallDocker { .. } => "docker",
         }
@@ -606,6 +610,7 @@ impl Action {
             Action::RemoveVolume(_) => "删除存储卷",
             Action::PruneImages => "清理镜像",
             Action::PruneVolumes => "清理存储卷",
+            Action::PruneBuildCache => "清理构建缓存",
             Action::SaveDaemon(_) => "保存配置",
             Action::SaveRestartDaemon(_) => "保存并重启 Docker",
             Action::Logout(_) => "退出登录",
@@ -1197,10 +1202,24 @@ impl Runner {
                 let data = format!("{pw}\n{}", input.unwrap_or(""));
                 exec(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then read -r _pw; sh -c {q}; else sudo -k; sudo -S -p '' sh -c {q}; fi"), Some(data.as_bytes()), timeout).await
             }
-            _ => exec(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q}; fi"), input.map(str::as_bytes), timeout).await,
+            _ => {
+                let first = exec(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q}; fi"), input.map(str::as_bytes), timeout).await;
+                // docker 能直接跑(用户在 docker 组)或免密 sudo 时,Runner 不是「带密码」模式;但 daemon.json 这类要 root 的操作免密 sudo 不一定有:
+                // 节点里存了密码就用它再来一次(`sudo -n` 没有任何副作用,失败才重试)
+                match (&first, self.password.as_deref()) {
+                    (Ok(o), Some(pw)) if o.code != 0 && (o.stderr.contains("interactive authentication is required") || o.stderr.contains("a password is required")) => {
+                        let data = format!("{pw}\n{}", input.unwrap_or(""));
+                        exec(&self.session, &format!("sudo -k; sudo -S -p '' sh -c {q}"), Some(data.as_bytes()), timeout).await
+                    }
+                    _ => first,
+                }
+            }
         };
         // 精简系统(Alpine、最小化镜像)没有 sudo:别只丢一句 shell 报错,告诉用户怎么办
         r.map(|mut o| {
+            if o.stderr.contains("interactive authentication is required") || o.stderr.contains("a password is required") {
+                o.stderr = "当前用户没有免密 sudo,节点里也没有保存密码:请在节点的「编辑」里保存登录密码,或给这个用户配置免密 sudo".into();
+            }
             if o.stderr.contains("sudo: command not found") || o.stderr.contains("sudo: not found") {
                 o.stderr = "服务器上没有 sudo,当前用户又不是 root:请改用 root 登录,或先在服务器上安装 sudo 并给当前用户授权".into();
             }
@@ -2314,9 +2333,10 @@ fn classify(stderr: &str) -> Problem {
 async fn probe(session: &Arc<SshHandle<Client>>, conn: &Conn) -> Result<Runner, Problem> {
     let ver: Vec<String> = ["version", "--format", "{{.Server.Version}}"].iter().map(|s| s.to_string()).collect();
     let t = Duration::from_secs(15);
-    let r = Runner { session: session.clone(), sudo: Sudo::No, password: None };
+    // 直接跑和免密 sudo 的 Runner 也带上保存的密码:docker 用不到它,但 `root()`(daemon.json 等)免密 sudo 不行时要用
+    let r = Runner { session: session.clone(), sudo: Sudo::No, password: conn.auth.password.clone() };
     let saved = conn.auth.password.is_some();
-    let r_nopw = Runner { session: session.clone(), sudo: Sudo::Passwordless, password: None };
+    let r_nopw = Runner { session: session.clone(), sudo: Sudo::Passwordless, password: conn.auth.password.clone() };
     let r_pw = conn.auth.password.as_ref().map(|pw| Runner { session: session.clone(), sudo: Sudo::WithPassword, password: Some(pw.clone()) });
     // 非 root 登录:直接、免密 sudo、带密码 sudo 三路同时试(各一个来回),按这个优先级取第一个成功的,不用一路失败了再试下一路。
     // root 登录基本不会用到 sudo,只试直接这一路
@@ -3040,7 +3060,7 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
         run_create(r, sh, project, dir, text, env, *overwrite).await;
         return;
     }
-    let prune = matches!(a, Action::PruneImages | Action::PruneVolumes);
+    let prune = matches!(a, Action::PruneImages | Action::PruneVolumes | Action::PruneBuildCache);
     if !prune && !safe_name(a.target()) {
         set_notice(sh, format!("{}失败:名称「{}」含有不支持的字符", a.verb(), a.target()));
         sh.bump();
@@ -3049,7 +3069,7 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
     let key = format!("{}:{}", a.verb(), a.target());
     sh.busy.lock().unwrap().insert(key.clone());
     sh.bump();
-    let timeout = if matches!(a, Action::Pull(_) | Action::PruneImages | Action::ComposeDown(_) | Action::ComposeUp { .. } | Action::ComposeCreate { .. }) { Duration::from_secs(600) } else { Duration::from_secs(60) };
+    let timeout = if matches!(a, Action::Pull(_) | Action::PruneImages | Action::PruneBuildCache | Action::ComposeDown(_) | Action::ComposeUp { .. } | Action::ComposeCreate { .. }) { Duration::from_secs(600) } else { Duration::from_secs(60) };
     let mut res = r.docker(&a.args(), timeout).await;
     // Docker 23 以前没有 `-a`(那时 prune 本来就清所有没被用的卷):去掉再来一次
     if matches!(a, Action::PruneVolumes) && matches!(&res, Ok(o) if o.code != 0 && o.stderr.contains("unknown shorthand flag")) {
@@ -3061,7 +3081,8 @@ async fn run_action(r: &Runner, sh: &Shared, a: Action) {
     let msg = match res {
         Ok(o) if o.code == 0 && prune => {
             // docker 会在最后一行报「Total reclaimed space: 1.2GB」,带上这个数
-            let freed = o.stdout.lines().rev().find_map(|l| l.split_once("reclaimed space:").map(|(_, v)| v.trim().to_string()));
+            // (构建缓存清理的最后一行是「Total:  1.2GB」)
+            let freed = o.stdout.lines().rev().find_map(|l| l.split_once("reclaimed space:").or_else(|| l.split_once("Total:")).map(|(_, v)| v.trim().to_string()));
             match freed {
                 Some(f) => format!("已{},释放 {f}", a.verb()),
                 None => format!("已{}", a.verb()),
@@ -3270,10 +3291,11 @@ mod tests {
         ex.insert("demo".to_string(), true);
         let stacks = to_stacks(&snap, &ex);
         let names: Vec<_> = stacks.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["1panel-app", "demo", "独立容器"]);
+        assert_eq!(names, vec!["1panel-app", "demo"]);
         assert!(stacks[1].expanded && !stacks[0].expanded);
         assert_eq!(stacks[1].services[0].cpu, "2.5%");
-        assert_eq!(stacks[2].services[0].cpu, "—");
+        // 没有 compose 标签的独立容器不出现在堆栈里
+        assert!(stacks.iter().all(|s| s.name != "独立容器"));
     }
 
     #[::core::prelude::v1::test]

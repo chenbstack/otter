@@ -24,6 +24,12 @@ pub(crate) enum SortKey {
 }
 
 /// 等用户确认的危险操作(弹窗用删除确认框 `Home::delete_confirm` 渲染)
+/// 清理窗口(清理镜像 / 存储卷)的尺寸:宽取「内容」档 760;表格行高 36、大小列 90、表格最高 360 后在里面滚动
+const PRUNE_DLG_W: f32 = 760.0;
+const PRUNE_ROW_H: f32 = 36.0;
+const PRUNE_SIZE_W: f32 = 90.0;
+const PRUNE_TABLE_MAX: f32 = 360.0;
+
 pub(crate) struct DockAsk {
     pub(super) title: &'static str,
     pub(super) tile: IconName,
@@ -755,6 +761,15 @@ impl Home {
                     .into_any_element(),
             );
         }
+        if self.page == Page::Images {
+            v.push(
+                button_busy("dock-prune-cache", IconName::Trash, "清理构建缓存", self.verb_busy("清理构建缓存"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ask(DockAsk { title: "清理构建缓存", tile: IconName::Trash, name: "构建缓存".into(), detail: "Docker 构建缓存", body: "删除 docker build 留下的全部构建缓存,下次构建会从头开始;不影响镜像和容器", label: "清理构建缓存", action: Action::PruneBuildCache, list: Vec::new() }, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         if self.page == Page::Registry {
             v.push(
                 button("reg-add", IconName::Plus, "添加仓库")
@@ -777,7 +792,7 @@ impl Home {
                             cx.notify();
                             return;
                         }
-                        let list = unused.iter().map(|v| match &v.size { Some(sz) => format!("{}  ·  {}", v.name, sz), None => v.name.clone() }).collect();
+                        let list = unused.iter().map(|v| match &v.size { Some(sz) => format!("{}  ·  {}", v.name, sz), None => format!("{}  ·  …", v.name) }).collect();
                         this.ask(DockAsk { title: "清理存储卷", tile: IconName::HardDrive, name: format!("{} 个未使用的存储卷", unused.len()), detail: "Docker 存储卷", body: "删除下面这些没有被任何容器使用的存储卷,里面的数据无法恢复", label: "清理存储卷", action: Action::PruneVolumes, list }, cx);
                     }))
                     .into_any_element(),
@@ -883,6 +898,9 @@ impl Home {
         if let Some(m) = self.cron_dialog(cx) {
             v.push(m.into_any_element());
         }
+        if let Some(m) = self.cron_log_dialog(cx) {
+            v.push(m.into_any_element());
+        }
         if let Some(m) = self.mount_dialog(cx) {
             v.push(m.into_any_element());
         }
@@ -909,7 +927,9 @@ impl Home {
         if let Some(m) = self.comp_dialog(window, cx) {
             v.push(m.into_any_element());
         }
-        if let Some(cf) = &self.dock.confirm {
+        if let Some(cf) = self.dock.confirm.as_ref().filter(|c| matches!(c.action, Action::PruneImages | Action::PruneVolumes)) {
+            v.push(self.dock_prune_dialog(cf.action.clone(), cf.list.clone(), cx).into_any_element());
+        } else if let Some(cf) = &self.dock.confirm {
             let mut action = cf.action.clone();
             let install = matches!(action, Action::InstallDocker { .. });
             let calm = matches!(&action, Action::Sys(j) if j.calm);
@@ -963,6 +983,67 @@ impl Home {
             );
         }
         v
+    }
+
+    /// 清理镜像 / 清理存储卷的确认窗口(新窗口版式):头部 + 可滚动的表格(名称 / 大小)+ 底栏(左侧红字提醒,右侧取消和红色确认)。
+    /// 清单每项是「名称  ·  大小」,没有大小的卷只有名称
+    fn dock_prune_dialog(&self, action: Action, list: Vec<String>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let images = matches!(action, Action::PruneImages);
+        let (title, sub, first, label) = if images {
+            (format!("清理镜像 · {} 个", list.len()), "删除没有被任何容器使用的镜像,需要时可以重新拉取", "镜像", "清理镜像")
+        } else {
+            (format!("清理存储卷 · {} 个", list.len()), "删除没有被任何容器使用的存储卷,里面的数据无法恢复", "存储卷", "清理存储卷")
+        };
+        let rows: Vec<Stateful<Div>> = list
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let (name, size) = x.rsplit_once("  ·  ").unwrap_or((x.as_str(), ""));
+                div()
+                    .id(("dock-prune-row", i))
+                    .h(px(PRUNE_ROW_H))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(16.0))
+                    .border_b_1()
+                    .border_color(c::border())
+                    .hover(|s| s.bg(c::field_hover()))
+                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child(SharedString::from(name.to_string())))
+                    .child(div().w(px(PRUNE_SIZE_W)).flex_shrink_0().flex().justify_end().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(size.to_string())))
+            })
+            .collect();
+        let header = div().child(head(first).flex_1().min_w_0()).child(div().w(px(PRUNE_SIZE_W)).flex().justify_end().child(head("大小")));
+        // 行数少时表格随内容,多了封顶 PRUNE_TABLE_MAX 在里面滚动
+        let h = (34.0 + PRUNE_ROW_H * list.len() as f32 + 2.0).min(PRUNE_TABLE_MAX);
+        let body = crate::ui::form_body().child(div().h(px(h)).flex().flex_col().child(table("dock-prune-table", header, rows)));
+        let cancel = crate::node_form::ctl_btn("dock-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            this.dock.confirm = None;
+            cx.notify();
+        }));
+        let ok = crate::ui::alert_solid_btn("dock-ok", Some(IconName::Trash), label, None, c::danger()).h(px(34.0)).px(px(16.0)).w_auto().on_click(cx.listener(move |this, _, _, cx| {
+            this.dock.confirm = None;
+            this.dock_act(action.clone(), cx);
+        }));
+        let head_el = crate::ui::form_head(title, sub, cx.listener(|this, _, _, cx| {
+            this.dock.confirm = None;
+            cx.notify();
+        }));
+        let foot = crate::ui::form_foot(Some(("此操作无法撤销".into(), c::danger())), [cancel.into_any_element(), ok.into_any_element()]);
+        crate::ui::modal(
+            "dock-confirm",
+            PRUNE_DLG_W,
+            cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.dock.confirm = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }),
+            [head_el.into_any_element(), body.into_any_element(), foot.into_any_element()],
+        )
     }
 
     /// 安装确认框里的「配置镜像加速」勾选项:默认值取决于 Docker Hub 实测是否慢

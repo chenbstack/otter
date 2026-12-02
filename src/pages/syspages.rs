@@ -64,12 +64,16 @@ pub(crate) struct SysUi {
     filter: SvcFilter,
     /// 计划任务的新增/编辑表单:None 是没打开,Some(None) 是新增,Some(Some(行号)) 是编辑 crontab 里的那一行
     pub(super) cron_form: Option<Option<usize>>,
+    /// 运行日志窗口:(标题, 读到的内容;None 是还在读)
+    pub(super) cron_log: Option<(String, Option<Result<String, String>>)>,
     /// 保存定时备份前,正在把备份存储配到服务器上:(进度, 要装的任务, 要迁移的旧 crontab 文本)
     pub(super) cron_ens: Option<(crate::backupstore_ui::Ensure, Job, Option<String>)>,
     /// 存储页的挂载表单
     pub(super) mt: super::mountform::MountUi,
     /// 计划、命令两个输入框
     pub(super) cron_inputs: Option<Vec<Entity<InputState>>>,
+    /// 自定义命令的多行输入框
+    pub(super) cron_cmd: Option<Entity<gpui_kit::component::input::TextareaState>>,
     /// 表单里输入框以外的状态(任务类型、运行时间、备份的实例和库)
     pub(super) cf: super::cronform::CronUi,
     demo_filled: bool,
@@ -265,6 +269,11 @@ impl Home {
             Kind::Services => keep_old(&mut s.services, res.and_then(|t| sysops::parse_services(&t))),
             Kind::Storage => keep_old(&mut s.storage, res.and_then(|t| sysops::parse_storage(&t))),
             Kind::Cron => keep_old(&mut s.cron, res.map(|t| sysops::parse_cron(&t))),
+            Kind::CronLog => {
+                if let Some(l) = &mut s.cron_log {
+                    l.1 = Some(res);
+                }
+            }
             Kind::Firewall => keep_old(&mut s.fw, res.map(|t| crate::firewall::parse(&t))),
             Kind::ToolPorts | Kind::ToolNet | Kind::ToolTime | Kind::ToolSwap | Kind::ToolHost | Kind::ToolSysctl | Kind::ToolSsh | Kind::ToolUsers | Kind::ToolF2b => self.tool_loaded(kind, res),
             Kind::Web => self.web_loaded(res, cx),
@@ -346,7 +355,7 @@ impl Home {
             return;
         }
         let got: Vec<(Kind, Result<String, String>)> = match self.sys_docker() {
-            Some(d) => [kind, Kind::Probe, Kind::ProbeRoot, Kind::Remove, Kind::WebOp, Kind::WebPoll].into_iter().filter_map(|k| d.sys_take(k).map(|r| (k, r))).collect(),
+            Some(d) => [kind, Kind::CronLog, Kind::Probe, Kind::ProbeRoot, Kind::Remove, Kind::WebOp, Kind::WebPoll].into_iter().filter_map(|k| d.sys_take(k).map(|r| (k, r))).collect(),
             None => return,
         };
         self.lens_pump();
@@ -821,13 +830,26 @@ impl Home {
         let jobs_header = Self::cron_jobs_header();
         let busy = self.op_busy("crontab").is_some();
         let busy_row = self.dock.sys.cron_row;
-        let job_rows: Vec<Stateful<Div>> = info
-            .jobs
-            .iter()
+        // 排序:Otter 建的(定时备份、Docker 清理、证书续期)在最上面,然后是我的 crontab,最后是系统里别人写的;同组保持原顺序
+        let rank = |j: &sysops::CronJob| -> u8 {
+            let ours = j.line.is_none()
+                && (crate::dbinst::parse_sched(&j.cmd).is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND) || crate::crontasks::parse_prune(&j.cmd).is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND) || crate::crontasks::is_cert_renew(&j.source, &j.cmd));
+            if ours { 0 } else if j.line.is_some() { 1 } else { 2 }
+        };
+        let mut ordered: Vec<&sysops::CronJob> = info.jobs.iter().collect();
+        ordered.sort_by_key(|j| rank(j));
+        let job_rows: Vec<Stateful<Div>> = ordered
+            .into_iter()
             .enumerate()
             .map(|(i, j)| {
                 let mut act = div().w(px(68.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
-                if let Some(line) = j.line {
+                // 这一行正在「立即运行一次」:只显示转圈,运行完恢复
+                let running = self.op_busy(&sysops::cron_run_target(&j.cmd)).is_some();
+                if running {
+                    act = act.child(icon_btn_busy(("cj-run", i), IconName::Play, c::muted(), true));
+                }
+                if running {
+                } else if let Some(line) = j.line {
                     if busy {
                         if busy_row == Some(line) {
                             act = act.child(icon_btn_busy(("cj-del", i), IconName::Trash, c::danger(), true));
@@ -836,7 +858,11 @@ impl Home {
                         let (sc, cm) = (j.schedule.clone(), j.cmd.clone());
                         act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open(Some(line), &sc, &cm, window, cx))));
                         let cm = j.cmd.clone();
-                        act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger()], false, move |_, this, cx| {
+                        act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("立即运行一次").icon(IconName::Play), crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger()], false, move |k, this, cx| {
+                            if k == 0 {
+                                this.ask(DockAsk { title: "立即运行", tile: IconName::Play, name: cm.chars().take(40).collect(), detail: "我的 crontab", body: "现在按计划任务的方式执行一遍这条命令,不影响之后的定时执行", label: "立即运行", action: Action::Sys(sysops::cron_run_job(&cm, false, None)), list: Vec::new() }, cx);
+                                return;
+                            }
                             let Some(Ok(info)) = &this.dock.sys.cron else { return };
                             this.dock.sys.cron_row = Some(line);
                             let text = sysops::crontab_replace(&info.user_text, Some(line), None);
@@ -850,10 +876,18 @@ impl Home {
                 let ptask = crate::crontasks::parse_prune(&j.cmd);
                 let cert = crate::crontasks::is_cert_renew(&j.source, &j.cmd);
                 let managed = j.line.is_none() && (task.is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND) || ptask.is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND) || cert);
-                if managed {
+                if managed && !running {
                     let (file, sc, cm) = (j.source.clone(), j.schedule.clone(), j.cmd.clone());
                     act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open_file(&file, &sc, &cm, window, cx))));
                     let file = j.source.clone();
+                    // 运行日志的位置:备份在备份目录的 .schedule.log,清理在 prune.log,证书续期在 renew.log
+                    let log_target: Option<(String, String)> = if let Some(tk) = &task {
+                        crate::dbinst::valid_container(&tk.ctr).then(|| (format!("定时备份 · {}", tk.ctr), format!("{}/backups/{}/.schedule.log", crate::srvdata::DB, tk.ctr)))
+                    } else if ptask.is_some() {
+                        Some(("Docker 清理".to_string(), format!("{}/prune.log", crate::crontasks::LOGS)))
+                    } else {
+                        Some(("证书续期".to_string(), format!("{}/logs/renew.log", crate::srvdata::WEB)))
+                    };
                     let (script, title, name, body) = if let Some(tk) = &task {
                         (Some(tk.script.clone()), "删除定时备份", tk.ctr.clone(), "删除这个定时备份任务和它的脚本,之后不会再自动备份;已有的备份文件保留")
                     } else if let Some(tk) = &ptask {
@@ -861,7 +895,18 @@ impl Home {
                     } else {
                         (None, "删除证书续期", "证书续期".to_string(), "删除后已签发的证书不再自动续期,到期前要手动续期;网站里再申请证书时会重新装上")
                     };
-                    act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger()], false, move |_, this, cx| {
+                    let run_cmd = j.cmd.clone();
+                    act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, vec![crate::ui::MenuItem::new("立即运行一次").icon(IconName::Play), crate::ui::MenuItem::new("查看运行日志").icon(IconName::FileText), crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger()], false, move |k, this, cx| {
+                        if k == 0 {
+                            this.ask(DockAsk { title: "立即运行", tile: IconName::Play, name: run_cmd.chars().take(40).collect(), detail: "/etc/cron.d", body: "现在以 root 按计划任务的方式执行一遍,不影响之后的定时执行", label: "立即运行", action: Action::Sys(sysops::cron_run_job(&run_cmd, true, None)), list: Vec::new() }, cx);
+                            return;
+                        }
+                        if k == 1 {
+                            if let Some((name, path)) = &log_target {
+                                this.cron_log_open(name, path);
+                            }
+                            return;
+                        }
                         let rm = match &script {
                             Some(sc) if sc.starts_with(crate::crontasks::BIN) || sc.starts_with(crate::srvdata::DB) => {
                                 if sc.contains(['\'', '\n']) || file.contains(['\'', '\n']) {
@@ -874,6 +919,27 @@ impl Home {
                         };
                         let j = Job { label: "删除任务".into(), target: "crontab".into(), script: rm, root: true, input: None, reload: Some((Kind::Cron, sysops::CRON_SCRIPT.to_string(), false)), guard: None, secs: 0, calm: false };
                         this.ask(DockAsk { title, tile: IconName::CalendarClock, name: name.clone(), detail: "/etc/cron.d", body, label: "删除任务", action: Action::Sys(j), list: Vec::new() }, cx);
+                    }, cx));
+                }
+                // 其他软件写在 /etc/crontab、/etc/cron.d 里的任务:也能运行一次;不是面板建的就能编辑、删除(按整行定位,改之前文件变了会报错不写)
+                if !managed && j.line.is_none() && !running && sysops::cron_sys_file_ok(&j.source) {
+                    let (file, raw, user, sc, cm) = (j.source.clone(), j.raw.clone(), j.user.clone(), j.schedule.clone(), j.cmd.clone());
+                    let editable = !sysops::cron_panel_owned(&j.cmd);
+                    if editable {
+                        let (f2, r2, u2, s2, c2) = (file.clone(), raw.clone(), user.clone(), sc.clone(), cm.clone());
+                        act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open_sys(&f2, &r2, &u2, &s2, &c2, window, cx))));
+                    }
+                    let mut items = vec![crate::ui::MenuItem::new("立即运行一次").icon(IconName::Play)];
+                    if editable {
+                        items.push(crate::ui::MenuItem::new("删除任务").icon(IconName::Trash).danger());
+                    }
+                    act = act.child(self.row_more(format!("cj:{i}"), "cj-more", i, items, false, move |k, this, cx| {
+                        if k == 0 {
+                            this.ask(DockAsk { title: "立即运行", tile: IconName::Play, name: cm.chars().take(40).collect(), detail: "系统计划任务", body: "现在以 root 身份、按这行里写的用户跑一遍,不影响之后的定时执行", label: "立即运行", action: Action::Sys(sysops::cron_run_job(&cm, true, Some(&user))), list: Vec::new() }, cx);
+                            return;
+                        }
+                        let Some(j) = sysops::cron_file_replace_job("删除任务", &file, &raw, "") else { return };
+                        this.ask(DockAsk { title: "删除计划任务", tile: IconName::CalendarClock, name: cm.chars().take(40).collect(), detail: "系统计划任务", body: "从这个文件里删掉这一行,之后不会再自动执行。这个任务不是 Otter 建的,删除后无法自动恢复", label: "删除任务", action: Action::Sys(j), list: Vec::new() }, cx);
                     }, cx));
                 }
                 let tag = |label: &'static str, bg: Rgba, fg: Rgba| div().flex_shrink_0().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(bg).text_size(px(t::TYPE_CAPTION)).text_color(fg).child(label);

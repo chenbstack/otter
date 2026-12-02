@@ -94,6 +94,8 @@ fn docker(d: Distro) {
     assert!(o.contains("reclaimed space"), "{o}");
     assert!(!imgs().iter().any(|i| i.repo == "busybox"), "未使用的镜像应被清掉");
     vm.pull("openresty/openresty:alpine");
+    // 构建缓存清理(没有缓存也应成功)
+    ok(&vm, &Action::PruneBuildCache);
 
     // compose 堆栈:写文件 → up → 按项目分组 → 重新部署 → down
     let dir = "/tmp/orbtest-stack";

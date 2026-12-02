@@ -246,7 +246,8 @@ impl Home {
                     ),
             )
             .child(div().flex_1())
-            .when(!gated, |d| {
+            // 容器相关页的操作在页签行右侧,页头不画
+            .when(!gated && !self.page.is_docker(), |d| {
                 d.gap(px(8.0))
                     .children(self.dock_header_actions(cx))
             })
@@ -302,7 +303,7 @@ impl Home {
                         div().h(px(crate::ui::SEARCH_H)).flex().flex_row().items_center().gap(px(8.0)).child(icon(self.page.icon(), 14.0, c::secondary())).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(self.page.label()))
                     })
                     .child(div().flex_1())
-                    .children(self.dock_header_actions(cx)),
+                    .children((!self.page.is_docker()).then(|| self.dock_header_actions(cx)).into_iter().flatten()),
             )
             .children(self.list_header(cx).map(|h| div().relative().mt(px(crate::ui::TABS_GAP)).child(crate::pages::dockerpages::sticky_table_head(h))))
     }
@@ -329,8 +330,12 @@ impl Home {
             }))
         });
         let mut row = crate::ui::page_tabs_row(tabs.collect::<Vec<_>>());
+        // 右侧:作用于当前页签的工具(和网站页一致)——容器页是搜索框,其余页是新建/拉取/清理等按钮
+        row = row.child(div().flex_1());
         if self.page == Page::Containers {
-            row = row.child(div().flex_1()).children(self.dock_search());
+            row = row.children(self.dock_search());
+        } else {
+            row = row.child(div().flex().flex_row().items_center().gap(px(8.0)).children(self.dock_header_actions(cx)));
         }
         row
     }

@@ -9,6 +9,8 @@ pub enum Kind {
     Services,
     Storage,
     Cron,
+    /// 计划任务页:读某个任务的运行日志(最近几十行)
+    CronLog,
     /// 防火墙页:读取全部状态(root)
     Firewall,
     /// 空间透镜扫描前的访问检查
@@ -51,6 +53,80 @@ pub struct Guard {
     pub cancel: String,
     /// 回滚的是什么,用在提示里:「防火墙」「SSH 设置」
     pub what: String,
+}
+
+/// 系统 cron 文件(`/etc/crontab`、`/etc/cron.d/*`)是不是可以由我们改:只认这两处,路径里不能有引号和换行
+pub fn cron_sys_file_ok(file: &str) -> bool {
+    (file == "/etc/crontab" || file.strip_prefix("/etc/cron.d/").is_some_and(|n| !n.is_empty() && !n.contains('/'))) && !file.contains(['\'', '\n', '\r', '"', '\\', '$', '`'])
+}
+
+/// 面板(1Panel、宝塔)自己建的任务:只读,不给改、删
+pub fn cron_panel_owned(cmd: &str) -> bool {
+    let l = cmd.to_lowercase();
+    l.contains("1panel") || l.contains("/www/server/panel")
+}
+
+/// 在系统 cron 文件里把 `old` 那一行换成 `new`(`new` 为空就是删掉)。两行经标准输入传进去,不拼进脚本;
+/// 用 ENVIRON 取值(awk -v 会处理反斜杠);按整行精确匹配第一处,找不到就报错不写;原地写回,保留属主和权限
+pub fn cron_file_replace_job(label: &str, file: &str, old: &str, new: &str) -> Option<Job> {
+    if !cron_sys_file_ok(file) || old.contains(['\n', '\r']) || new.contains(['\n', '\r']) {
+        return None;
+    }
+    let script = format!(
+        "f='{file}'; IFS= read -r OLD; IFS= read -r NEW; export OLD NEW; [ -f \"$f\" ] || {{ echo '文件不存在' >&2; exit 1; }}; tmp=$(mktemp) || exit 1; \
+         awk 'BEGIN{{d=0}} {{l=$0; sub(/^[ \\t]+/,\"\",l); sub(/[ \\t]+$/,\"\",l); if(!d && l==ENVIRON[\"OLD\"]){{d=1; if(ENVIRON[\"NEW\"]!=\"\") print ENVIRON[\"NEW\"]; next}} print}} END{{exit d?0:3}}' \"$f\" > \"$tmp\" || {{ rm -f \"$tmp\"; echo '这一行已经变了,请刷新后再试' >&2; exit 1; }}; cat \"$tmp\" > \"$f\"; rm -f \"$tmp\""
+    );
+    Some(Job { label: label.into(), target: "crontab".into(), script, root: true, input: Some(format!("{old}\n{new}\n")), reload: Some((Kind::Cron, CRON_SCRIPT.to_string(), false)), guard: None, secs: 0, calm: false })
+}
+
+/// 「立即运行一次」任务的对象名(前 40 个字符),界面用它判断这一行是不是正在运行
+pub fn cron_run_target(cmd: &str) -> String {
+    cmd.chars().take(40).collect()
+}
+
+/// 「立即运行一次」:把 crontab 里的命令按 cron 的方式跑一遍(sh -c,家目录起步;
+/// 第一个没转义的 `%` 起,后面的内容按 cron 的规矩当标准输入,`\%` 还原成 `%`)。最多等 10 分钟
+pub fn cron_run_job(cmd: &str, root: bool, as_user: Option<&str>) -> Job {
+    let (mut body, mut input, mut inp, mut esc) = (String::new(), String::new(), false, false);
+    for ch in cmd.chars() {
+        let dst = if inp { &mut input } else { &mut body };
+        if esc {
+            if ch != '%' {
+                dst.push('\\');
+            }
+            dst.push(ch);
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else if ch == '%' {
+            if inp {
+                input.push('\n');
+            } else {
+                inp = true;
+            }
+        } else {
+            dst.push(ch);
+        }
+    }
+    let q = body.replace('\'', "'\\''");
+    Job {
+        label: "立即运行".into(),
+        target: cron_run_target(cmd),
+        script: match as_user.filter(|u| *u != "root") {
+            None => format!("cd \"$HOME\" 2>/dev/null; sh -c '{q}' 2>&1"),
+            // 系统文件里的任务带用户字段:以那个用户身份跑(runuser 或 su)
+            Some(u) if !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) => {
+                format!("q='{q}'; cd / ; if command -v runuser >/dev/null 2>&1; then runuser -u {u} -- sh -c \"$q\" 2>&1; else su -s /bin/sh {u} -c \"$q\" 2>&1; fi")
+            }
+            Some(_) => "echo '用户名不合法,不能运行' >&2; exit 1".to_string(),
+        },
+        root,
+        input: inp.then(|| input + "\n"),
+        reload: None,
+        guard: None,
+        secs: 600,
+        calm: true,
+    }
 }
 
 /// 一次要在服务器上执行的操作(结束进程、重启服务、保存 crontab……),完成后可以顺带重读一份数据
@@ -415,6 +491,8 @@ pub struct CronJob {
     pub cmd: String,
     /// 在「我的 crontab」原文里的行号(从 0 起);系统任务是 None,只能看不能改
     pub line: Option<usize>,
+    /// 原文这一行(去掉首尾空白),改系统文件里的任务时按它定位
+    pub raw: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -456,7 +534,7 @@ fn parse_cron_line(line: &str, source: &str, with_user: bool, me: &str) -> Optio
     } else {
         (me.to_string(), rest.join(" "))
     };
-    (!cmd.is_empty()).then(|| CronJob { source: source.to_string(), schedule, user, cmd, line: None })
+    (!cmd.is_empty()).then(|| CronJob { source: source.to_string(), schedule, user, cmd, line: None, raw: l.to_string() })
 }
 
 pub fn parse_cron(text: &str) -> CronInfo {
@@ -719,6 +797,29 @@ pub fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cron_sys_edit_guards() {
+        assert!(cron_sys_file_ok("/etc/crontab") && cron_sys_file_ok("/etc/cron.d/foo"));
+        assert!(!cron_sys_file_ok("/etc/cron.d/../passwd") && !cron_sys_file_ok("/etc/cron.d/a'b") && !cron_sys_file_ok("/etc/passwd"));
+        assert!(cron_panel_owned("/opt/1panel/resource/x.sh") && !cron_panel_owned("/usr/bin/certbot renew"));
+        let j = cron_file_replace_job("删除任务", "/etc/cron.d/foo", "0 1 * * * root x", "").unwrap();
+        assert_eq!(j.input.as_deref(), Some("0 1 * * * root x\n\n"));
+        assert!(cron_file_replace_job("x", "/etc/passwd", "a", "b").is_none());
+        let u = cron_run_job("id", true, Some("www-data"));
+        assert!(u.script.contains("runuser -u www-data"));
+        assert!(cron_run_job("id", true, Some("a b")).script.contains("不合法"));
+    }
+
+    #[test]
+    fn cron_run_percent_and_quote() {
+        let j = cron_run_job("echo 'a b' \\% x", false, None);
+        assert!(j.script.contains(r"sh -c 'echo '\''a b'\'' % x'"), "{}", j.script);
+        assert!(j.input.is_none());
+        let j = cron_run_job("cat%line1%line2", true, None);
+        assert!(j.script.contains("sh -c 'cat'"));
+        assert_eq!(j.input.as_deref(), Some("line1\nline2\n"));
+    }
 
     #[test]
     fn parses_procs() {
