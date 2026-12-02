@@ -286,6 +286,8 @@ impl Home {
             .right_0()
             .overflow_hidden()
             .bg(c::bg())
+            // 吸顶条盖在列表上:点击、悬停不能透到下面的行(滚轮还要能滚动页面)
+            .block_mouse_except_scroll()
             .child(bg)
             .child(
                 div()
@@ -297,12 +299,13 @@ impl Home {
                     .px(px(CONTENT_PAD))
                     .pt(px(10.0))
                     .child(if self.has_page_tabs() {
-                        div().flex_1().min_w_0().child(self.docker_tabs(window, cx))
+                        div().flex_1().min_w_0().flex().child(self.docker_tabs(window, cx).w_full())
                     } else {
                         // 没有页签的页面(进程、服务等):吸顶条左边放页面图标和名字
                         div().h(px(crate::ui::SEARCH_H)).flex().flex_row().items_center().gap(px(8.0)).child(icon(self.page.icon(), 14.0, c::secondary())).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(self.page.label()))
                     })
-                    .child(div().flex_1())
+                    // 有页签时左边那块自己 flex_1,再放一个 flex_1 会把它挤成一半宽,右侧的搜索、按钮就跑到中间
+                    .children((!self.has_page_tabs()).then(|| div().flex_1()))
                     .children((!self.page.is_docker()).then(|| self.dock_header_actions(cx)).into_iter().flatten()),
             )
             .children(self.list_header(cx).map(|h| div().relative().mt(px(crate::ui::TABS_GAP)).child(crate::pages::dockerpages::sticky_table_head(h))))
