@@ -30,12 +30,15 @@ echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k
 pub const STREAM_CMD: &str = r#"export LC_ALL=C
 [ -r /proc/stat ] || { echo '##unsupported'; exit 0; }
 # 有 otter-helper(API 6 起有 sample)就用它一次读完 /proc,少十几次 fork;没有或旧版本就用下面的 grep/cat/ps/awk(决策 0020)
-H=/opt/otter/bin/otter-helper; U=; [ -x $H ] && $H sample >/dev/null 2>&1 && U=1
+H=/opt/otter/bin/otter-helper; U=; [ -x $H ] && $H sample --host --temp >/dev/null 2>&1 && U=1
 i=0
 while :; do
 slow=; if [ "$i" -eq 1 ] || [ $((i % 2)) -eq 0 ]; then slow=1; fi
+# 流开着时 helper 才装好或升级了:慢帧上重新探一次(没装时 [ -x ] 是内建,不 fork)
+[ -z "$U" ] && [ -n "$slow" ] && [ "$i" -gt 0 ] && [ -x $H ] && $H sample --host --temp >/dev/null 2>&1 && U=1
 if [ -n "$U" ]; then
-if [ -n "$slow" ]; then $H sample --procs; else $H sample; fi
+# helper 中途被删或坏了:这一帧缺段(解析按段名找,缺了就跳过),下一帧起退回 shell
+if [ -n "$slow" ]; then if [ "$i" -eq 0 ]; then $H sample --procs --host --temp || U=; else $H sample --procs --temp || U=; fi; else $H sample || U=; fi
 else
 echo '##stat'; grep '^cpu' /proc/stat
 echo '##mem'; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo
@@ -44,10 +47,10 @@ echo '##disk'; cat /proc/diskstats
 echo '##load'; cat /proc/loadavg /proc/uptime
 fi
 if [ -n "$slow" ]; then
-[ "$i" -eq 0 ] && { echo '##host'; hostname 2>/dev/null; uname -sr 2>/dev/null; uname -m 2>/dev/null; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"); grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2; }
 echo '##df'; (df -P -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null || df -P 2>/dev/null)
-echo '##temp'; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
 if [ -z "$U" ]; then
+[ "$i" -eq 0 ] && { echo '##host'; hostname 2>/dev/null; uname -sr 2>/dev/null; uname -m 2>/dev/null; (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME"); grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2; }
+echo '##temp'; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null
 echo '##pinfo'; ps -eo pid=,user:20=,nlwp=,args= 2>/dev/null | cut -c1-260
 echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k=length($0);k>0;k--)if(substr($0,k,1)==")"){j=k;break};if(j==0)next;n=split(substr($0,j+2),a," ");print substr($0,1,i-2)"\t"substr($0,i+1,j-i-1)"\t"(a[12]+a[13])"\t"a[22]}'
 fi

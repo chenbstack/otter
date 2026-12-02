@@ -41,8 +41,46 @@ fn proc_row(dir: &Path, pid: u32, us: &HashMap<u32, String>) -> Option<(u32, Str
     Some((pid, user, nlwp, args, comm, ticks, rss))
 }
 
+/// 主机信息(第一帧用):主机名、`uname -sr`、架构、系统名、CPU 型号,各占一行,缺的留空行(App 按行号取)。
+/// 架构取自这个二进制自己的编译目标(推给服务器的 helper 本来就按服务器架构选)
+fn host(proc: &Path, os_release: &Path) -> String {
+    let one = |p: &str| read(&proc.join(p)).trim().to_string();
+    let pretty = read(os_release)
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        .unwrap_or_default();
+    let model = read(&proc.join("cpuinfo")).lines().find(|l| l.starts_with("model name")).and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    format!("##host\n{}\n{} {}\n{}\n{pretty}\n{model}\n", one("sys/kernel/hostname"), one("sys/kernel/ostype"), one("sys/kernel/osrelease"), std::env::consts::ARCH)
+}
+
+/// 温度:第一个热区的毫摄氏度(没有就是空段,和原来的 `cat` 一致)
+fn temp(sys: &Path) -> String {
+    format!("##temp\n{}", read(&sys.join("class/thermal/thermal_zone0/temp")))
+}
+
+/// `host`/`temp`:要不要带主机信息、温度(`sys` 是 /sys 的位置,`os_release` 是 /etc/os-release)
+pub struct Extra<'a> {
+    pub host: bool,
+    pub temp: bool,
+    pub sys: &'a Path,
+    pub os_release: &'a Path,
+}
+
 pub fn sample(proc: &Path, passwd: &Path, procs: bool) -> String {
+    sample_with(proc, passwd, procs, None)
+}
+
+pub fn sample_with(proc: &Path, passwd: &Path, procs: bool, extra: Option<&Extra>) -> String {
     let mut o = String::new();
+    if let Some(x) = extra {
+        if x.host {
+            o.push_str(&host(proc, x.os_release));
+        }
+        if x.temp {
+            o.push_str(&temp(x.sys));
+        }
+    }
     o.push_str("##stat\n");
     for l in read(&proc.join("stat")).lines().filter(|l| l.starts_with("cpu")) {
         let _ = writeln!(o, "{l}");
@@ -107,6 +145,30 @@ mod tests {
         // 不带 --procs 就没有进程段
         let fast = sample(&d, &d.join("passwd"), false);
         assert!(!fast.contains("##ps") && !fast.contains("##pinfo"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn host_and_temp() {
+        let d = std::env::temp_dir().join(format!("otter-sample-h-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sys/kernel")).unwrap();
+        std::fs::create_dir_all(d.join("sysfs/class/thermal/thermal_zone0")).unwrap();
+        std::fs::write(d.join("sys/kernel/hostname"), "box\n").unwrap();
+        std::fs::write(d.join("sys/kernel/ostype"), "Linux\n").unwrap();
+        std::fs::write(d.join("sys/kernel/osrelease"), "6.1.0-x\n").unwrap();
+        std::fs::write(d.join("cpuinfo"), "processor\t: 0\nmodel name\t: Fancy CPU @ 3GHz\n").unwrap();
+        std::fs::write(d.join("os-release"), "NAME=Debian\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n").unwrap();
+        std::fs::write(d.join("sysfs/class/thermal/thermal_zone0/temp"), "60000\n").unwrap();
+        let x = Extra { host: true, temp: true, sys: &d.join("sysfs"), os_release: &d.join("os-release") };
+        let out = sample_with(&d, &d.join("none"), false, Some(&x));
+        assert!(out.starts_with(&format!("##host\nbox\nLinux 6.1.0-x\n{}\nDebian GNU/Linux 13 (trixie)\nFancy CPU @ 3GHz\n##temp\n60000\n", std::env::consts::ARCH)), "{out}");
+        // 缺 os-release、cpuinfo:留空行,位置不变
+        std::fs::remove_file(d.join("os-release")).unwrap();
+        std::fs::remove_file(d.join("cpuinfo")).unwrap();
+        let out = sample_with(&d, &d.join("none"), false, Some(&Extra { host: true, temp: false, ..x }));
+        assert!(out.starts_with(&format!("##host\nbox\nLinux 6.1.0-x\n{}\n\n\n##stat", std::env::consts::ARCH)), "{out}");
+        assert!(!out.contains("##temp"));
         std::fs::remove_dir_all(&d).ok();
     }
 

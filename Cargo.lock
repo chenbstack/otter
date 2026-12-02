@@ -5863,7 +5863,7 @@ dependencies = [
 
 [[package]]
 name = "otter-helper"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "hmac 0.12.1",
  "ring",

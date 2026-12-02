@@ -40,7 +40,7 @@ const USAGE: &str = "用法:
   otter-helper cert check --cert 文件 [--key 文件]           检查证书能否解析、是否过期、和私钥是否配对(不依赖 openssl)
   otter-helper cert dump                                      标准输入读 PEM,输出 notAfterUnix/issuerName/san 三行
   otter-helper cert selfsign --domains a.com,b.com --days N --out 目录   生成 P-256 自签证书
-  otter-helper sample [--procs]                              读 /proc 输出监控采样的分段文本(--procs 加进程两段)
+  otter-helper sample [--procs] [--host] [--temp]            读 /proc 输出监控采样的分段文本(--procs 加进程两段,--host 主机信息,--temp 温度)
   otter-helper htpasswd                                      从标准输入读密码,输出 apr1 哈希(nginx 基本认证用)
   otter-helper panel1 scan [--db 文件]                      读 1Panel 的账号和证书元数据(JSON,不含密钥)
   otter-helper panel1 dns-env --id N --out 文件 [--db 文件]  把 1Panel 的 DNS 账号写成 Otter 的密钥文件(0600)
@@ -50,7 +50,7 @@ const USAGE: &str = "用法:
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
-const FLAGS: &[&str] = &["staging", "procs"];
+const FLAGS: &[&str] = &["staging", "procs", "host", "temp"];
 /// 网站模块的数据目录(账号、DNS 密钥、索引都在它下面)
 const WORK: &str = "/opt/otter/websites";
 
@@ -187,11 +187,12 @@ fn run(args: &[String]) -> R {
         "panel1" => panel1_cmd(rest),
         "state" => state_cmd(rest),
         "sample" => {
-            let (o, p) = split_args(rest, &known(&["procs"]))?;
+            let (o, p) = split_args(rest, &known(&["procs", "host", "temp"]))?;
             if !p.is_empty() {
                 return Err(usage("sample 不需要位置参数"));
             }
-            print!("{}", sample::sample(Path::new("/proc"), Path::new("/etc/passwd"), opt(&o, "procs").is_some()));
+            let x = sample::Extra { host: opt(&o, "host").is_some(), temp: opt(&o, "temp").is_some(), sys: Path::new("/sys"), os_release: Path::new("/etc/os-release") };
+            print!("{}", sample::sample_with(Path::new("/proc"), Path::new("/etc/passwd"), opt(&o, "procs").is_some(), Some(&x)));
             Ok(())
         }
         "htpasswd" => {

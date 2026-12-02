@@ -2553,6 +2553,27 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         let (r, sh2) = (sys.clone(), sh.clone());
                         tokio::spawn(async move { sys_load(&r, &sh2, kind, &script, root).await });
                     }
+                    // 没装 Docker 也要能给服务器放 otter-helper(进入服务器管理界面就同步,防火墙、网站等页面用得上)
+                    Cmd::HostSh { tag, script, secs, input } => {
+                        crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
+                        let (r, sh2) = (sys.clone(), sh.clone());
+                        tokio::spawn(async move {
+                            let t = Duration::from_secs(secs);
+                            let inp = input.as_ref().map(|i| i.as_str());
+                            let res = if matches!(r.sudo, Sudo::No) { sys_exec(&r, &script, false, inp, t).await } else { r.root(&script, inp, t).await };
+                            let res = match res {
+                                Ok(o) if o.code == 0 => Ok(o.stdout),
+                                Ok(o) => Err(last_line(&o)),
+                                Err(e) => Err(e),
+                            };
+                            match &res {
+                                Ok(_) => crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成")),
+                                Err(e) => crate::logs::push(crate::logs::Level::Warn, "任务", format!("{tag} 失败:{}", crate::logs::redact(e))),
+                            }
+                            sh2.db.lock().unwrap().insert(tag, res);
+                            sh2.bump();
+                        });
+                    }
                     Cmd::Lens { path, depth, scan, files, root } => {
                         let (r, sh2) = (sys.clone(), sh.clone());
                         tokio::spawn(async move { lens_run(&r, &sh2, &path, depth, scan, files, root).await });
