@@ -12,6 +12,7 @@ mod http;
 mod keys;
 mod md5crypt;
 mod panel1;
+mod sample;
 mod sqlite;
 mod state;
 mod util;
@@ -21,7 +22,7 @@ use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 5;
+const API: u32 = 6;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -37,16 +38,19 @@ const USAGE: &str = "用法:
   otter-helper cert renew --certs 目录 --webroot 目录 [--within 天数] [--only 名字] [--work 目录]
   otter-helper cert info  <fullchain.pem>
   otter-helper cert check --cert 文件 [--key 文件]           检查证书能否解析、是否过期、和私钥是否配对(不依赖 openssl)
+  otter-helper cert dump                                      标准输入读 PEM,输出 notAfterUnix/issuerName/san 三行
   otter-helper cert selfsign --domains a.com,b.com --days N --out 目录   生成 P-256 自签证书
+  otter-helper sample [--procs]                              读 /proc 输出监控采样的分段文本(--procs 加进程两段)
   otter-helper htpasswd                                      从标准输入读密码,输出 apr1 哈希(nginx 基本认证用)
   otter-helper panel1 scan [--db 文件]                      读 1Panel 的账号和证书元数据(JSON,不含密钥)
   otter-helper panel1 dns-env --id N --out 文件 [--db 文件]  把 1Panel 的 DNS 账号写成 Otter 的密钥文件(0600)
   otter-helper state read 种类...                            按白名单读 /opt/otter 下的配置(JSON,秘密只报存在)
+  otter-helper state hash 文件                              白名单内文件的 sha256(不存在输出 none),写前校验用
   otter-helper state write 种类 文件 --expect 哈希|none       从标准输入写白名单里的文件,哈希不符退出码 7
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
-const FLAGS: &[&str] = &["staging"];
+const FLAGS: &[&str] = &["staging", "procs"];
 /// 网站模块的数据目录(账号、DNS 密钥、索引都在它下面)
 const WORK: &str = "/opt/otter/websites";
 
@@ -182,6 +186,14 @@ fn run(args: &[String]) -> R {
         "cert" => cert_cmd(rest),
         "panel1" => panel1_cmd(rest),
         "state" => state_cmd(rest),
+        "sample" => {
+            let (o, p) = split_args(rest, &known(&["procs"]))?;
+            if !p.is_empty() {
+                return Err(usage("sample 不需要位置参数"));
+            }
+            print!("{}", sample::sample(Path::new("/proc"), Path::new("/etc/passwd"), opt(&o, "procs").is_some()));
+            Ok(())
+        }
         "htpasswd" => {
             let mut pw = vec![];
             std::io::Read::read_to_end(&mut std::io::Read::take(std::io::stdin().lock(), 4096), &mut pw).map_err(|e| (4, format!("读标准输入失败: {e}")))?;
@@ -228,6 +240,12 @@ fn state_cmd(args: &[String]) -> R {
                 return Err(usage("state read 需要至少一个种类"));
             }
             println!("{}", state::read(&env, API, &p));
+            Ok(())
+        }
+        "hash" => {
+            let (_, p) = split_args(rest, &[])?;
+            let [file] = p[..] else { return Err(usage("state hash 需要 <文件>")) };
+            println!("{}", state::hash(&env, file)?);
             Ok(())
         }
         "write" => {
@@ -353,6 +371,15 @@ fn cert_cmd(args: &[String]) -> R {
             };
             let expired = if r.not_after <= util::now() { "yes" } else { "no" };
             println!("OK {} {paired} {expired} {}", r.not_after, r.names.join(","));
+            Ok(())
+        }
+        "dump" => {
+            // 标准输入读 PEM,按 App 解析证书用的行格式输出(扫描容器里的外部证书用,不依赖 openssl)
+            let mut t = String::new();
+            std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin().lock(), 1 << 20), &mut t).map_err(|e| (4, format!("读标准输入失败: {e}")))?;
+            let i = x509::check(&t, None)?;
+            let issuer = keys::pem_decode(&t, "CERTIFICATE").and_then(|d| der::cert_info(&d)).map(|c| c.issuer).unwrap_or_default();
+            println!("notAfterUnix={}\nissuerName={issuer}\nsan={}", i.not_after, i.names.join(","));
             Ok(())
         }
         "selfsign" => {

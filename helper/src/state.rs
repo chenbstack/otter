@@ -377,6 +377,29 @@ fn writable(env: &Env, kind: &str, file: &str) -> Result<(PathBuf, u32), String>
     Err(format!("不允许写 {k} 的 {file}"))
 }
 
+/// `state hash`:白名单内某个文件现在的 sha256,不存在是 `none`。给 App 脚本的写前校验用(和 `state read` 的哈希同口径)。
+/// 路径可以写成 `/opt/otter/...` 的绝对路径或相对 `/opt/otter` 的路径;只认 [`writable`] 允许写的那些文件
+pub fn hash(env: &Env, file: &str) -> R<String> {
+    let rel = file.strip_prefix(&format!("{}/", env.root.display())).unwrap_or(file);
+    let segs: Vec<&str> = rel.split('/').collect();
+    let kind = match segs.as_slice() {
+        ["websites", "target.env"] => "websites.target".to_string(),
+        ["websites", "accounts", _] => "websites.accounts".into(),
+        ["websites", "certs", _, _] => "websites.certs".into(),
+        ["websites", "conf", ..] => "websites.conf".into(),
+        ["firewall", _] => "firewall".into(),
+        ["databases", "backups", i, _] => format!("databases.dests:{i}"),
+        _ if file == env.cron.to_string_lossy() => "websites.cron".into(),
+        _ => return Err((2, format!("不允许读 {file} 的哈希"))),
+    };
+    let key = if kind == "websites.cron" { file } else { rel };
+    let (path, _) = writable(env, &kind, key).map_err(|e| (2, e))?;
+    match read_regular(&path).map_err(|e| op(format!("{file}: {e}")))? {
+        Some((d, _)) => Ok(hex(&Sha256::digest(&d))),
+        None => Ok("none".into()),
+    }
+}
+
 /// `state write`:`expect` 是读到时的 sha256,或 `none`(要求文件还不存在)。成功返回新哈希
 pub fn write(env: &Env, kind: &str, file: &str, expect: &str, data: &[u8]) -> R<String> {
     use std::io::Write;
@@ -557,6 +580,23 @@ mod tests {
         assert_eq!(v["firewall"]["files"].as_array().unwrap().len(), 2);
         assert_eq!(v["databases.dests:db1"]["files"].as_array().unwrap().len(), 1);
         assert!(!out.contains("SQL"));
+    }
+
+    #[test]
+    fn hash_whitelist_and_values() {
+        let (e, d) = env();
+        let p = d.join("websites/conf/conf.d/a.conf");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "one").unwrap();
+        let want = hex(&Sha256::digest(b"one"));
+        assert_eq!(hash(&e, "websites/conf/conf.d/a.conf").unwrap(), want);
+        assert_eq!(hash(&e, &format!("{}/websites/conf/conf.d/a.conf", d.display())).unwrap(), want);
+        assert_eq!(hash(&e, "websites/conf/conf.d/none.conf").unwrap(), "none");
+        // 白名单外、秘密文件、路径穿越都拒绝
+        for bad in ["websites/secrets/dns/cf.env", "/etc/passwd", "websites/conf/conf.d/../../secrets/x", "websites/conf/conf.d/evil.sh", "secrets/storage-1.env"] {
+            assert_eq!(hash(&e, bad).unwrap_err().0, 2, "{bad}");
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

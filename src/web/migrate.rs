@@ -26,13 +26,14 @@ echo '@@EC-BEGIN'
 for p in $(echo "$T" | sed -n 's/^[[:space:]]*ssl_certificate[[:space:]][[:space:]]*\([^;]*\);.*/\1/p' | sort -u | head -n 60); do
   echo "@@EC $p"
   c=$(docker exec "$C" cat "$p" 2>/dev/null)
-  [ -n "$c" ] && {{ echo "$c" | openssl x509 -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || echo "$c" | openssl x509 -noout -enddate -issuer -subject 2>/dev/null || true; }}
+  [ -n "$c" ] && {{ {dump}; }}
 done
 echo '@@P1'
 H={h}; if [ -x $H ]; then $H panel1 scan 2>&1 | head -c 400000; else echo 'ERR 服务器上没有 otter-helper'; fi
 echo OK
 "#,
         c = quote(container),
+        dump = srvdata::ext_cert_dump(),
         h = srvdata::HELPER
     ))
 }
@@ -906,9 +907,10 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
                 _ => meta_json(&CertMeta { source: "upload".into(), auto: false, domains, ..Default::default() }),
             };
             copy += &format!(
-                "echo '  证书 {n}'\nD={w}/certs/{n}; mkdir -p $D\ncp -L {c} $D/fullchain.pem && cp -L {k} $D/privkey.pem || {{ echo '读不了证书文件'; exit 1; }}\nchmod 600 $D/privkey.pem; chmod 644 $D/fullchain.pem\nopenssl x509 -in $D/fullchain.pem -noout 2>/dev/null || {{ echo '证书 {n} 无法解析'; exit 1; }}\na=$(openssl x509 -in $D/fullchain.pem -noout -pubkey 2>/dev/null | openssl sha256 2>/dev/null); b=$(openssl pkey -in $D/privkey.pem -pubout 2>/dev/null | openssl sha256 2>/dev/null)\n[ -n \"$a\" ] && [ \"$a\" = \"$b\" ] || {{ echo '证书 {n} 和私钥不匹配'; exit 1; }}\n{meta}\n",
+                "echo '  证书 {n}'\nD={w}/certs/{n}; mkdir -p $D\ncp -L {c} $D/fullchain.pem && cp -L {k} $D/privkey.pem || {{ echo '读不了证书文件'; exit 1; }}\nchmod 600 $D/privkey.pem; chmod 644 $D/fullchain.pem\n{check}\n{meta}\n",
                 c = quote(c),
                 k = quote(k),
+                check = super::cert_check_snippet_with(&format!("{w}/certs/{n}/fullchain.pem"), &format!("{w}/certs/{n}/privkey.pem"), false, |why| format!("echo '证书 {n} {}'; exit 1", match why { super::CertBad::Parse => "无法解析", super::CertBad::Mismatch => "和私钥不匹配", super::CertBad::Expired => "已过期", super::CertBad::Unknown => "无法确认和私钥是否匹配(服务器上没有可用的 otter-helper,也没有 openssl)" })),
                 meta = write_file_cmd(&format!("{w}/certs/{n}/meta.json"), &meta, "640"),
             );
         }
@@ -978,7 +980,7 @@ if docker ps -a --format '{{.Names}}' | grep -qx $N; then
   docker inspect -f '{{index .Config.Labels "otter.managed"}}' $N 2>/dev/null | grep -qx websites || { echo "容器名 $N 已被别的容器占用"; exit 1; }
   echo "清理上次迁入留下的 $N"; docker rm -f $N >/dev/null 2>&1
 fi
-command -v openssl >/dev/null 2>&1 || { echo "服务器上没有 openssl"; exit 1; }
+[ -x @H@ ] || command -v openssl >/dev/null 2>&1 || { echo "服务器上既没有 otter-helper 也没有 openssl,没法校验证书"; exit 1; }
 need=0; for p in @ROOTS@; do k=$(du -sk "$p" 2>/dev/null | cut -f1); need=$((need + ${k:-0})); done
 mkdir -p @R@; avail=$(df -Pk @R@ | awk 'NR==2{print $4}')
 [ "${avail:-0}" -gt $((need + need / 10 + 102400)) ] || { echo "磁盘空间不够:站点文件需要约 $((need / 1024)) MB,可用 $((${avail:-0} / 1024)) MB"; exit 1; }
@@ -1039,6 +1041,7 @@ echo "==> 迁入完成:@COUNT@ 个站点已由 Otter 的 OpenResty 接管,旧容
     .replace("@OLD@", old)
     .replace("@N@", CONTAINER)
     .replace("@RP@", restart)
+    .replace("@H@", srvdata::HELPER)
     .replace("@ROOTS@", roots.trim_end())
     .replace("@INIT@", &srvdata::init_script())
     .replace("@COPY@", &copy)

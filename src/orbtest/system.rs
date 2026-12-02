@@ -126,8 +126,20 @@ per_distro!(lock, srvdata_lock);
 
 /// 流式采样脚本:跑 5 秒,按 ##end 切帧喂给真实的解析和 State,检查帧数、慢帧节奏、读数
 fn monitor_stream(d: Distro) {
-    use crate::monitor::{STREAM_CMD, State, parse_sample};
     let vm = vm(d);
+    // 先不带 helper(退回 grep/cat/ps/awk),再装上 helper 跑一遍(sample 子命令),两条路读数都要对
+    vm.sh("rm -f /opt/otter/bin/otter-helper");
+    check_stream(&vm, "无 helper");
+    let arch = vm.sh("uname -m").trim().to_string();
+    let gz = crate::srvdata::b64(&super::acme::helper_binary(&arch));
+    vm.exec("推送 helper", &format!("mkdir -p /opt/otter/bin && printf %s '{gz}' | base64 -d | gunzip > /opt/otter/bin/otter-helper && chmod 755 /opt/otter/bin/otter-helper"));
+    let out = check_stream(&vm, "有 helper");
+    assert!(!out.contains("ps -eo"), "有 helper 时不该走 ps");
+    vm.sh("rm -f /opt/otter/bin/otter-helper");
+}
+
+fn check_stream(vm: &Vm, label: &str) -> String {
+    use crate::monitor::{STREAM_CMD, State, parse_sample};
     let out = vm.sh(&format!("timeout 5 sh -c {}", format!("'{}'", STREAM_CMD.replace('\'', "'\\''"))));
     let frames: Vec<&str> = out.split("##end\n").filter(|f| f.contains("##stat")).collect();
     assert!(frames.len() >= 4, "5 秒应有至少 4 帧,实际 {}:\n{out}", frames.len());
@@ -142,6 +154,7 @@ fn monitor_stream(d: Distro) {
     }
     let m = snap.expect("喂完应该有读数").now;
     assert!(m.cpu >= 0.0 && m.cpu <= 100.0 && !m.cores.is_empty(), "{m:?}");
-    assert!(!m.procs.is_empty() && !m.disks.is_empty() && !m.host.name.is_empty(), "快帧要沿用慢帧的进程、磁盘、主机名");
+    assert!(!m.procs.is_empty() && !m.disks.is_empty() && !m.host.name.is_empty(), "{label}:快帧要沿用慢帧的进程、磁盘、主机名");
+    out
 }
 per_distro!(monitor_stream_read, monitor_stream);

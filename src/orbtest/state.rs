@@ -15,7 +15,7 @@ fn flow(d: Distro) {
     let gz = crate::srvdata::b64(&super::acme::helper_binary(&arch));
     vm.exec("推送 helper", &format!("mkdir -p /opt/otter/bin && printf %s '{gz}' | base64 -d | gunzip > {H} && chmod 755 {H} && {H} version"));
     let v = vm.sh(&format!("{H} version"));
-    assert!(v.contains("api=5"), "{v}");
+    assert!(v.contains("api=6"), "{v}");
 
     // 铺数据:账号索引、秘密、证书(真 openssl 生成)、站点配置、防火墙配置
     vm.exec(
@@ -157,6 +157,14 @@ fn tools(vm: &Vm) {
     assert!(ec.contains("OK") || !ec.contains("ERR:"), "{ec}");
     assert!(vm.sh("ls /opt/otter/websites/certs").contains("up1"));
     assert!(!vm.sh("ls /opt/otter/websites/certs").contains("up2"));
+
+    // 4b. state hash:和 sha256sum 同值,不存在是 none,白名单外退出码 2
+    vm.exec("铺文件", &format!("mkdir -p {W}/conf/conf.d; echo hi > {W}/conf/conf.d/h.conf"));
+    let a = vm.sh(&format!("{H} state hash {W}/conf/conf.d/h.conf")).trim().to_string();
+    assert_eq!(a, vm.sh(&format!("sha256sum {W}/conf/conf.d/h.conf | cut -d' ' -f1")).trim());
+    assert_eq!(vm.sh(&format!("{H} state hash {W}/conf/conf.d/nope.conf")).trim(), "none");
+    let (c, _) = vm.run(&format!("{H} state hash /etc/passwd 2>&1"));
+    assert_eq!(c, 2);
 
     // 5. 备份清单:和 shell 循环列出的内容一致
     vm.exec("备份目录", "D=/opt/otter/databases/backups/db1; mkdir -p $D && cd $D && echo xx > shop_20260101-101010.dump && echo y > shop_20260102-101010.dump.part && printf 'a\\nboom\\n' > shop_20260103-101010.dump.fail && echo running > .restore-shop && echo s3:1:2 > .upload-shop_20260101-101010.dump && echo none > .dest-shop");

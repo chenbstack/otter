@@ -1892,7 +1892,7 @@ ext_one() {
   for p in $(echo "$T" | sed -n 's/^[[:space:]]*ssl_certificate[[:space:]][[:space:]]*\([^;]*\);.*/\1/p' | sort -u | head -n 30); do
     echo "@@EC $p"
     c=$($X cat "$p" 2>/dev/null)
-    [ -n "$c" ] && { echo "$c" | openssl x509 -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || echo "$c" | openssl x509 -noout -enddate -issuer -subject 2>/dev/null || true; }
+    [ -n "$c" ] && { @CERTDUMP@; }
   done
 }
 for n in $(echo "$PS" | awk -v me="$N" '$2 ~ /(openresty|nginx)/ && $1 != me {print $1}'); do
@@ -1915,6 +1915,7 @@ echo '@@END'
     )
     .replace("@STATE@", &srvdata::state_read_snippet(&["layout", "websites.target", "websites.accounts", "websites.certs", "websites.conf", "websites.cron"], "[ \"$CONF\" = \"$W/conf/conf.d\" ] && [ \"$CERTS\" = \"$W/certs\" ]"))
     .replace("@INDEXCHK@", &srvdata::index_perm_check())
+    .replace("@CERTDUMP@", &srvdata::ext_cert_dump())
     .replace("@CRON@", CRON_FILE)
     .replace("@RENEWSH@", RENEW_SH)
 }
@@ -2777,23 +2778,46 @@ fn reload_cmd() -> String {
     "docker exec $N $B -s reload >/dev/null 2>&1 || true".to_string()
 }
 
-/// 校验一对证书和私钥(格式、配对、未过期),不合格输出 `ERR:…` 并退出。
-/// 优先用 otter-helper 的 `cert check`(不依赖 openssl,决策 0020);helper 不在、版本太旧(退出码 2)或认不出这种私钥(`unknown`)时退回 openssl
-fn cert_check_snippet(cert: &str, key: &str) -> String {
+#[derive(Clone, Copy)]
+enum CertBad {
+    Parse,
+    Mismatch,
+    Expired,
+    Unknown,
+}
+
+/// 校验一对证书和私钥(格式、配对、`expiry` 为真时还查未过期),不合格时执行 `fail` 给出的那条命令。
+/// 优先用 otter-helper 的 `cert check`(不依赖 openssl,决策 0020);helper 不在、版本旧(退出码 2)或认不出私钥(`unknown`)时退回 openssl
+fn cert_check_snippet_with(cert: &str, key: &str, expiry: bool, fail: impl Fn(CertBad) -> String) -> String {
+    let (parse, mis, exp, unk) = (fail(CertBad::Parse), fail(CertBad::Mismatch), fail(CertBad::Expired), fail(CertBad::Unknown));
+    let exp_h = if expiry { format!(r#" [ "$4" = yes ] && {{ {exp}; }};"#) } else { String::new() };
+    let exp_o = if expiry { format!(r#"
+[ -n "$ck" ] || openssl x509 -in "{cert}" -noout -checkend 0 >/dev/null 2>&1 || {{ {exp}; }}"#) } else { String::new() };
     format!(
-        r#"ck=; if [ -x {h} ]; then ck=$({h} cert check --cert "{cert}" --key "{key}" 2>/dev/null); case $? in 0) ;; 2|126|127) ck=;; *) echo 'ERR:证书文件无法解析'; exit 0;; esac; fi
+        r#"ck=; if [ -x {h} ]; then ck=$({h} cert check --cert "{cert}" --key "{key}" 2>/dev/null); case $? in 0) ;; 2|126|127) ck=;; *) {parse};; esac; fi
 need_ssl=1
-if [ -n "$ck" ]; then set -- $ck; [ "$3" = no ] && {{ echo 'ERR:私钥和证书不匹配'; exit 0; }}; [ "$4" = yes ] && {{ echo 'ERR:这个证书已经过期'; exit 0; }}; [ "$3" = yes ] && need_ssl=; fi
+if [ -n "$ck" ]; then set -- $ck; [ "$3" = no ] && {{ {mis}; }};{exp_h} [ "$3" = yes ] && need_ssl=; fi
 if [ -n "$need_ssl" ]; then
-command -v openssl >/dev/null 2>&1 || {{ echo 'ERR:无法确认私钥和证书是否匹配(服务器上没有可用的 otter-helper,也没有 openssl)'; exit 0; }}
-[ -n "$ck" ] || openssl x509 -in "{cert}" -noout 2>/dev/null || {{ echo 'ERR:证书文件无法解析'; exit 0; }}
+command -v openssl >/dev/null 2>&1 || {{ {unk}; }}
+[ -n "$ck" ] || openssl x509 -in "{cert}" -noout 2>/dev/null || {{ {parse}; }}
 a=$(openssl x509 -in "{cert}" -noout -pubkey 2>/dev/null | openssl sha256 2>/dev/null)
 b=$(openssl pkey -in "{key}" -pubout 2>/dev/null | openssl sha256 2>/dev/null)
-[ -n "$a" ] && [ "$a" = "$b" ] || {{ echo 'ERR:私钥和证书不匹配'; exit 0; }}
-[ -n "$ck" ] || openssl x509 -in "{cert}" -noout -checkend 0 >/dev/null 2>&1 || {{ echo 'ERR:这个证书已经过期'; exit 0; }}
+[ -n "$a" ] && [ "$a" = "$b" ] || {{ {mis}; }}{exp_o}
 fi"#,
         h = srvdata::HELPER
     )
+}
+
+fn cert_check_snippet(cert: &str, key: &str) -> String {
+    cert_check_snippet_with(cert, key, true, |w| {
+        let m = match w {
+            CertBad::Parse => "证书文件无法解析",
+            CertBad::Mismatch => "私钥和证书不匹配",
+            CertBad::Expired => "这个证书已经过期",
+            CertBad::Unknown => "无法确认私钥和证书是否匹配(服务器上没有可用的 otter-helper,也没有 openssl)",
+        };
+        format!("echo 'ERR:{m}'; exit 0")
+    })
 }
 
 /// 上传证书:校验格式、私钥匹配、未过期,再落盘
@@ -2856,7 +2880,8 @@ pub fn cert_self_script(name: &str, domains: &[String], days: u32) -> Result<Str
 mkdir -p @T@; T=$(mktemp -d @T@/c.XXXXXX) || { echo 'ERR:建不了临时目录'; exit 0; }
 trap 'rm -rf $T' EXIT
 @CNF@
-o=$(openssl req -x509 -newkey rsa:2048 -nodes -days @DAYS@ -keyout $T/privkey.pem -out $T/fullchain.pem -config $T/o.cnf 2>&1) || { echo "ERR:$o"; exit 0; }
+ok=; [ -x @H@ ] && @H@ cert selfsign --domains @DOMAINS@ --days @DAYS@ --out $T >/dev/null 2>&1 && ok=1
+[ -n "$ok" ] || { o=$(openssl req -x509 -newkey rsa:2048 -nodes -days @DAYS@ -keyout $T/privkey.pem -out $T/fullchain.pem -config $T/o.cnf 2>&1) || { echo "ERR:$o"; exit 0; }; }
 mkdir -p $D; mv $T/fullchain.pem $D/fullchain.pem; mv $T/privkey.pem $D/privkey.pem; chmod 600 $D/privkey.pem; chmod 644 $D/fullchain.pem
 @META@
 echo OK
@@ -2864,6 +2889,8 @@ echo OK
         )
         .replace("@NAME@", name)
         .replace("@DAYS@", &days.clamp(1, 3650).to_string())
+        .replace("@H@", srvdata::HELPER)
+        .replace("@DOMAINS@", &domains.join(","))
         .replace("@CNF@", &write_file_cmd("$T/o.cnf", &cnf, "600").replace("'$T/o.cnf'", "\"$T/o.cnf\""))
         .replace("@META@", &write_file_cmd("$D/meta.json", &meta, "640").replace("'$D/meta.json'", "\"$D/meta.json\""))
     ))

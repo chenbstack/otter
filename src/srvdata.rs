@@ -14,6 +14,15 @@ pub const TMP: &str = "/opt/otter/tmp";
 pub const LOCK: &str = "/opt/otter/.lock";
 /// otter-helper 所在目录(决策 0016):只放 App 推送的那个二进制
 pub const BIN: &str = "/opt/otter/bin";
+/// 扫描外部证书:变量 `$c` 是证书 PEM,输出 App 能解析的几行(到期、颁发者、SAN)。
+/// 优先用 helper 的 `cert dump`(不依赖 openssl,决策 0020),没有或旧版本时退回 openssl
+pub fn ext_cert_dump() -> String {
+    format!(
+        r#"d=; [ -x {h} ] && d=$(printf '%s\n' "$c" | {h} cert dump 2>/dev/null); if [ -n "$d" ]; then printf '%s\n' "$d"; else echo "$c" | openssl x509 -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || echo "$c" | openssl x509 -noout -enddate -issuer -subject 2>/dev/null || true; fi"#,
+        h = HELPER
+    )
+}
+
 pub const HELPER: &str = "/opt/otter/bin/otter-helper";
 /// 备份存储的凭据目录(root 0700),每个存储一个 `storage-<编号>.env`(0600)
 pub const SECRETS: &str = "/opt/otter/secrets";
@@ -165,7 +174,8 @@ pub fn with_guards_as(script: String, guards: &[(String, String)], plain: bool) 
     if guards.is_empty() {
         return script;
     }
-    let mut g = String::from("sha() { c=$(sha256sum \"$1\" 2>/dev/null | cut -d' ' -f1); [ -n \"$c\" ] || c=$(shasum -a 256 \"$1\" 2>/dev/null | cut -d' ' -f1); [ -n \"$c\" ] || c=none; echo $c; }\n");
+    // 优先用 helper 的 `state hash`(和读文件时同一口径,白名单内);没有、旧版本或白名单外就退回 sha256sum / shasum
+    let mut g = format!("sha() {{ c=; [ -x {h} ] && c=$({h} state hash \"$1\" 2>/dev/null); [ -n \"$c\" ] || c=$(sha256sum \"$1\" 2>/dev/null | cut -d' ' -f1); [ -n \"$c\" ] || c=$(shasum -a 256 \"$1\" 2>/dev/null | cut -d' ' -f1); [ -n \"$c\" ] || c=none; echo $c; }}\n", h = HELPER);
     for (p, h) in guards {
         let name = p.rsplit('/').next().unwrap_or(p);
         let fail = if plain { format!("echo '{name} 已被他人修改,请刷新后再试' >&2; exit 1") } else { format!("echo 'ERR:CONFLICT:{name}'; exit 0") };
