@@ -676,7 +676,7 @@ impl Home {
             .map(|w| (w, c::warn()));
         let err = self.web_ui().err.clone().map(|e| (e, c::danger())).or(warn);
         let foot = self.web_footer(err, "保存", true, cx);
-        let mut v = vec![crate::ui::drawer("web-sd", 860.0, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element()];
+        let mut v = vec![crate::ui::drawer("web-sd", 860.0, false, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element()];
         v.extend(self.sd_edit_dialog(window, cx));
         v
     }

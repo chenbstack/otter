@@ -35,7 +35,9 @@ pub(crate) struct CtUi {
     /// 不再跟随最新日志
     paused: bool,
     search: Option<Entity<InputState>>,
-    scroll: ScrollHandle,
+    log_view: Option<crate::logview::LogView>,
+    /// 上一次显示日志时的搜索词(变了要重设文本)
+    log_q: String,
     log_asked: Option<Instant>,
     log_inflight: bool,
     demo_opened: bool,
@@ -168,6 +170,7 @@ impl Home {
             if self.dock.ct.lines.is_none() {
                 self.dock.ct.lines = Some(Ok(ctfiles::parse_logs(&demo_logs())));
             }
+            self.ct_sync_text(window, cx);
             return;
         }
         let got = self.ct_docker().and_then(|d| d.ct_take(CtKind::Logs));
@@ -184,6 +187,28 @@ impl Home {
             if let Some(d) = self.ct_docker() {
                 d.ct_load(CtKind::Logs, &name, args, true);
             }
+        }
+        self.ct_sync_text(window, cx);
+    }
+
+    /// 把(按搜索词过滤后的)日志放进只读文本区,这样才能用鼠标选中复制。
+    /// 暂停时文本冻结,正在选的内容不会被刷新冲掉;搜索词变了、还没显示过时照常更新
+    fn ct_sync_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock.ct.log_view.is_none() {
+            self.dock.ct.log_view = Some(crate::logview::LogView::new(window, cx));
+        }
+        let q = self.dock.ct.search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default();
+        let typing = self.dock.ct.search.as_ref().is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window));
+        let ct = &mut self.dock.ct;
+        let Some(Ok(lines)) = &ct.lines else { return };
+        if ct.paused && q == ct.log_q && ct.log_view.as_ref().is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let text = lines.iter().filter(|l| q.is_empty() || l.msg.to_lowercase().contains(&q)).map(|l| l.msg.as_str()).collect::<Vec<_>>().join("\n");
+        ct.log_q = q;
+        let follow = !ct.paused && !typing;
+        if let Some(v) = ct.log_view.as_mut() {
+            v.set(&text, follow, window, cx);
         }
     }
 
@@ -276,7 +301,7 @@ impl Home {
             CtTab::Files => self.files_embedded(window, cx, w),
             CtTab::Term => self.ct_term(cx),
         };
-        Some(crate::ui::drawer("ct-drawer", w, cx.listener(|this, _, _, cx| this.ct_close(cx)), [header.into_any_element(), body]).into_any_element())
+        Some(crate::ui::drawer("ct-drawer", w, true, cx.listener(|this, _, _, cx| this.ct_close(cx)), [header.into_any_element(), body]).into_any_element())
     }
 
     fn ct_term(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -330,6 +355,7 @@ impl Home {
             .child(tip(
                 icon_btn(("ct-log-refresh", 0), IconName::RefreshCw, c::muted()).on_click(cx.listener(|this, _, _, cx| {
                     this.dock.ct.log_asked = None;
+                    this.dock.ct.paused = false;
                     cx.notify();
                 })),
                 "刷新",
@@ -342,53 +368,30 @@ impl Home {
                 if shown.is_empty() {
                     ct_note_view(IconName::ScrollText, if lines.is_empty() { "还没有日志" } else { "没有匹配的日志" }, if lines.is_empty() { "容器没有输出任何内容" } else { "换个关键字试试" })
                 } else {
-                    if follow {
-                        ct.scroll.scroll_to_bottom();
-                    }
-                    let list = div()
-                        .id("ct-log-scroll")
-                        .absolute()
-                        .inset_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&ct.scroll)
-                        // 用户自己滚动就停止跟随,否则每次重绘都会被拉回底部
-                        // 滚回到最底下就自动恢复跟随(等这次滚动生效后再看位置)
-                        .on_scroll_wheel(cx.listener(|this, _, window, cx| {
-                            this.dock.ct.paused = true;
-                            cx.defer_in(window, |this, _, cx| {
-                                let h = &this.dock.ct.scroll;
-                                let (off, max) = (-f32::from(h.offset().y), f32::from(h.max_offset().y));
-                                if off >= max - 2.0 {
-                                    this.dock.ct.paused = false;
-                                }
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }))
-                        .px(px(20.0))
-                        .py(px(10.0))
-                        .flex()
-                        .flex_col()
-                        // 不显示时间列:很多程序自己的日志里已经带时间
-                        .children(shown.into_iter().map(|l| {
-                            let color = match l.level {
-                                Level::Error => c::danger(),
-                                Level::Warn => c::warn(),
-                                Level::Info => c::secondary(),
-                            };
-                            div().py(px(1.0)).text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(color).child(l.msg.clone())
-                        }));
-                    // 滚动条叠在列表上面,和列表一样大(放在列表里面会跟着内容一起滚走)
-                    // 日志区是一块下沉的「控制台」,和上面的工具栏分开
+                    // 日志区是一块下沉的「控制台」,和上面的工具栏分开;里面是只读文本区(可选中复制),
+                    // 点一下或滚动就暂停跟随,免得刷新冲掉选区
                     div()
+                        .id("ct-log-box")
                         .relative()
                         .flex_1()
                         .min_h_0()
+                        .overflow_hidden()
                         .bg(c::sunken().opacity(0.5))
                         .border_t_1()
                         .border_color(c::border())
-                        .child(list)
-                        .child(div().absolute().inset_0().child(Scrollbar::new(&ct.scroll).id("ct-log-bar").axis(ScrollbarAxis::Vertical).viewport_from_layout()))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .font_family(MONO)
+                        .text_size(px(t::TYPE_CAPTION))
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            this.dock.ct.paused = true;
+                            cx.notify();
+                        }))
+                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                            this.dock.ct.paused = true;
+                            cx.notify();
+                        }))
+                        .children(ct.log_view.as_ref().map(|v| v.view()))
                         .into_any_element()
                 }
             }

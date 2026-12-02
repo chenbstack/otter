@@ -660,6 +660,7 @@ impl Home {
             .border_color(c::border())
             .child(pull)
             .child(div().flex_1())
+            .child(save)
             .child(
                 crate::node_form::ctl_btn("comp-redeploy", None, if applying { "应用中…" } else { "应用" }, 34.0)
                     .when(applying, |d| d.opacity(0.6))
@@ -669,9 +670,9 @@ impl Home {
                         }
                     })),
             )
-            .child(save);
+            ;
         Some(
-            crate::ui::drawer("comp-drawer", w, cx.listener(|this, _, _, cx| this.comp_close(cx)), [head.into_any_element(), info.into_any_element()].into_iter().chain(hint.map(|h| h.into_any_element())).chain([body, foot.into_any_element()]).chain(status.map(|s| s.into_any_element()))).on_key_down(
+            crate::ui::drawer("comp-drawer", w, false, cx.listener(|this, _, _, cx| this.comp_close(cx)), [head.into_any_element(), info.into_any_element()].into_iter().chain(hint.map(|h| h.into_any_element())).chain([body, foot.into_any_element()]).chain(status.map(|s| s.into_any_element()))).on_key_down(
                 cx.listener(|this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         this.comp_close(cx);
@@ -985,7 +986,7 @@ impl Home {
             .border_color(c::border())
             .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(hint))
             .child(create);
-        Some(crate::ui::drawer("create-drawer", w, cx.listener(|this, _, _, cx| this.create_close(cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+        Some(crate::ui::drawer("create-drawer", w, true, cx.listener(|this, _, _, cx| this.create_close(cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.create_close(cx);
                 cx.stop_propagation();

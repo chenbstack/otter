@@ -784,7 +784,7 @@ impl Home {
             .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(title)))
             .child(super::syspages::tip(super::dockerpages::icon_btn(("api-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))), "关闭"));
         let (body, foot) = if u.job.is_some() { (self.api_job_body(cx), self.api_job_foot(cx)) } else { (self.api_form_body(&app, cx), self.api_form_foot(cx)) };
-        Some(crate::ui::drawer("api-drawer", w, cx.listener(|this, _, _, cx| this.api_close(cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+        Some(crate::ui::drawer("api-drawer", w, true, cx.listener(|this, _, _, cx| this.api_close(cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.api_close(cx);
                 cx.stop_propagation();

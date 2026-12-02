@@ -124,6 +124,29 @@ fn web(d: Distro) {
     let r = get(&vm, "https", HTTPS, "a.test", "/");
     assert!(r.starts_with("200") && r.contains("a.test"), "HTTPS 不通:{r}");
 
+    // 编辑证书:重命名后站点配置同步、HTTPS 仍通;被占用的名字拒绝;替换文件(不配对的拒绝,配对的生效)
+    let st = parse_state(&vm.sh(&state_script()));
+    let o = vm.exec("改名撞名", &cert_self_script("other.test", &["other.test".to_string()], 30).unwrap());
+    assert!(parse_op(&o).is_ok(), "{o}");
+    let o = vm.exec("重命名到已有名字", &cert_rename_script("a.test", "other.test", &st.sites, &t).unwrap());
+    assert!(parse_op(&o).unwrap_err().contains("已经有"), "{o}");
+    let o = vm.exec("重命名证书", &cert_rename_script("a.test", "a-cert.test", &st.sites, &t).unwrap());
+    assert!(parse_op(&o).is_ok(), "{o}");
+    let r = get(&vm, "https", HTTPS, "a.test", "/");
+    assert!(r.starts_with("200"), "改名后 HTTPS 不通:{r}");
+    let st = parse_state(&vm.sh(&state_script()));
+    assert!(st.certs.iter().all(|c| c.name != "a.test") && st.certs.iter().any(|c| c.name == "a-cert.test"));
+    let e = st.sites.iter().find(|e| e.file == "a.test.conf").unwrap();
+    assert!(!e.modified && e.spec.as_ref().unwrap().uses_cert("a-cert.test"), "改名后站点应仍是 Otter 生成的并指向新名字");
+    let cert = vm.sh("cat /opt/otter/websites/certs/a-cert.test/fullchain.pem");
+    let key = vm.sh("cat /opt/otter/websites/certs/a-cert.test/privkey.pem");
+    let bad_key = vm.sh("openssl genrsa 2048 2>/dev/null");
+    let o = vm.exec("替换成不配对的私钥", &cert_upload_script("a-cert.test", &cert, &bad_key, true).unwrap());
+    assert!(parse_op(&o).unwrap_err().contains("不匹配"), "{o}");
+    let o = vm.exec("替换文件", &cert_upload_script("a-cert.test", &cert, &key, true).unwrap());
+    assert!(parse_op(&o).is_ok(), "{o}");
+    assert!(get(&vm, "https", HTTPS, "a.test", "/").starts_with("200"), "替换文件后 HTTPS 不通");
+
     // 停用 → 访问不到;启用 → 恢复
     let o = vm.exec("停用", &site_toggle_script("b.test.conf", false).unwrap());
     assert!(parse_op(&o).is_ok(), "{o}");

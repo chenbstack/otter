@@ -657,7 +657,7 @@ impl Home {
                 })),
         );
         Some(
-            crate::ui::drawer("st-detail", 520.0, cx.listener(move |this, _, _, cx| close(this, cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()])
+            crate::ui::drawer("st-detail", 520.0, true, cx.listener(move |this, _, _, cx| close(this, cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()])
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         this.dock.api.st.detail = None;

@@ -175,6 +175,20 @@ thread_local! {
     static TOP_MODAL_KEY: std::cell::RefCell<Option<ModalKey>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    static ACTIVATED_AT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// 窗口刚被激活时调用
+pub fn mark_window_activated() {
+    ACTIVATED_AT.with(|a| a.set(Some(std::time::Instant::now())));
+}
+
+/// 窗口是不是刚刚(300ms 内)从失焦回到前台:这时的点击只是把窗口点回来,不该当成操作
+pub fn just_activated() -> bool {
+    ACTIVATED_AT.with(|a| a.get().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300)))
+}
+
 /// 每帧渲染开头调用,清掉上一帧的弹窗按键处理(弹窗关了就不再转发)
 pub fn modal_key_reset() {
     TOP_MODAL_KEY.with(|k| *k.borrow_mut() = None);
@@ -407,12 +421,13 @@ fn modal_panel(
 
 /// 抽屉组件:铺满整个窗口(含标题栏)的遮罩 + 靠右的整高面板。
 /// - 面板底色是不透明的深墨紫 `surface.drawer`,纯色、不铺光团;左边不画描边,只靠 `shadow.drawer`(偏移 -14,0,模糊 36,黑 45%)和遮罩区分;
-/// - 点遮罩调用 `on_close`,点面板本身不会关闭;
+/// - `close_on_scrim` 为 true 时点遮罩调用 `on_close`(false 则点遮罩没反应,如编辑中的抽屉)(窗口刚从失焦点回来的那一下点击除外),点面板本身不会关闭;
 /// - 面板宽 `width`,内容用 flex 纵向排(`content` 里自己的区域用 `flex_1().min_h_0()` 撑满、自己滚动)。
 /// 必须作为根元素靠后的子元素渲染,盖在最上层。
 pub fn drawer(
     id: &'static str,
     width: f32,
+    close_on_scrim: bool,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     content: impl IntoIterator<Item = AnyElement>,
 ) -> Stateful<Div> {
@@ -428,7 +443,11 @@ pub fn drawer(
         .justify_end()
         .bg(c::scrim_dialog())
         .occlude()
-        .on_click(on_close)
+        .on_click(move |e, w, cx| {
+            if close_on_scrim && !just_activated() {
+                on_close(e, w, cx);
+            }
+        })
         .child(
             div()
                 .id((id, 1usize))

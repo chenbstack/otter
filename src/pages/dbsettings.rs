@@ -453,6 +453,6 @@ impl Home {
             cx.notify();
         }));
         let foot = div().px(px(24.0)).py(px(14.0)).border_t_1().border_color(c::line()).flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(color).child(SharedString::from(text))).child(cancel).child(ok);
-        Some(crate::ui::drawer("dbm-conf", 860.0, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element())
+        Some(crate::ui::drawer("dbm-conf", 860.0, false, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element())
     }
 }

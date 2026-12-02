@@ -2916,6 +2916,87 @@ echo OK
     ))
 }
 
+/// 改 ACME 证书的续期设置(只改 `meta.json`,不动证书和私钥):自动续期、验证方式、证书账号、DNS 账号。
+/// `m` 以现有元数据为底(主域名、域名、测试环境标记沿用),调用方改完要改的字段再传进来
+pub fn cert_meta_script(name: &str, m: &CertMeta) -> Result<String, String> {
+    if !valid_name(name) {
+        return Err("证书名不合法".into());
+    }
+    if m.source != "acme" {
+        return Err("只有 ACME 证书有续期设置".into());
+    }
+    let method = m.method.as_deref().unwrap_or("");
+    if !matches!(method, "http" | "dns") {
+        return Err("验证方式只能是 HTTP 或 DNS".into());
+    }
+    if method == "dns" && !m.dns.as_deref().is_some_and(valid_name) {
+        return Err("DNS 验证要选一个 DNS 账号".into());
+    }
+    if !m.acct.as_deref().is_some_and(valid_name) {
+        return Err("要选一个证书账号".into());
+    }
+    let meta = meta_json(m);
+    Ok(format!(
+        "{}\n{}",
+        srvdata::lock_prelude(),
+        fill(
+            r#"@PRE@; D=$CERTS/@NAME@
+@GC@
+[ -d $D ] || { echo 'ERR:证书不存在'; exit 0; }
+@GHTTP@
+@META@
+@CRON@
+echo OK
+"#,
+        )
+        .replace("@NAME@", name)
+        .replace("@GHTTP@", if method == "http" { "[ \"$ACME\" = NONE ] && { echo 'ERR:这个 OpenResty 没有挂载验证目录,不能用 HTTP 验证;请改用 DNS 验证'; exit 0; }" } else { "" })
+        .replace("@META@", &write_file_cmd("$D/meta.json", &meta, "640").replace("'$D/meta.json'", "\"$D/meta.json\""))
+        .replace("@CRON@", &if m.auto { cron_ensure_cmd(name) } else { String::new() })
+    ))
+}
+
+/// 重命名证书:引用它的站点配置一起改(用站点现有的正文就地修改),`nginx -t` 不过就整体回滚(包括证书目录改回去)。
+/// 还有别的配置(外部配置、手改后 Otter 读不懂的站点)引用旧名时拒绝
+pub fn cert_rename_script(old: &str, new: &str, sites: &[SiteEntry], t: &Target) -> Result<String, String> {
+    if !valid_name(old) || !valid_name(new) {
+        return Err("证书名只能用小写字母、数字、点、下划线和短横线".into());
+    }
+    if old == new {
+        return Err("名字没有变化".into());
+    }
+    if t.certs.is_none() {
+        return Err("这个 OpenResty 没有挂载证书目录".into());
+    }
+    let mut a = String::new();
+    for e in sites {
+        let Some(spec) = e.spec.as_ref().filter(|s| s.uses_cert(old)) else { continue };
+        if e.modified && !e.from_conf {
+            return Err(format!("站点 {} 的配置被手工改过且 Otter 读不懂,先在「配置原文」里把证书路径改成新名字,或还原手工改动", spec.name));
+        }
+        let mut sp = spec.clone();
+        for l in &mut sp.listeners {
+            if l.cert.as_deref() == Some(old) {
+                l.cert = Some(new.to_string());
+            }
+        }
+        a += &site_save_actions(&sp, e.enabled, t, (e.modified && e.from_conf).then_some(e.text.as_str()))?;
+    }
+    a += &format!(
+        r#"O={o}; NW={n}
+[ -d "$CERTS/$O" ] || fail "证书不存在"
+[ -e "$CERTS/$NW" ] && fail "已经有叫这个名字的证书"
+rb() {{ [ -d "$CERTS/$NW" ] && [ ! -e "$CERTS/$O" ] && mv "$CERTS/$NW" "$CERTS/$O"; rm -rf $C/* $C/.[!.]* 2>/dev/null; cp -a $S/. $C/ 2>/dev/null; rm -rf $S; }}
+mv "$CERTS/$O" "$CERTS/$NW"
+u=$(grep -l "$CM/$O/" $C/*.conf $C/*.conf.off 2>/dev/null | head -n1)
+[ -n "$u" ] && fail "还有配置在用旧名字($(basename $u)),请先改掉它"
+"#,
+        o = quote(old),
+        n = quote(new)
+    );
+    Ok(tx_script(&a))
+}
+
 // ---------------------------------------------------------------- 账号
 
 /// 支持的 DNS 服务商:(id, 名称, 密钥文件变量, 输入框提示)。变量名要和 helper 的 `dns.rs` 对得上
@@ -4275,6 +4356,67 @@ mod tests {
         std::fs::remove_file(root.join("websites/conf/conf.d/s.conf")).unwrap();
         assert!(parse_op(&run(&cert_delete_script("self1").unwrap())).is_ok());
         assert!(!d.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cert_edit_scripts_work() {
+        if Command::new("openssl").arg("version").output().is_err() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("otter-certedit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("opt");
+        std::fs::create_dir_all(root.join("websites/conf/conf.d")).unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // 假 docker:inspect 说在运行,其余都成功
+        std::fs::write(bin.join("docker"), "#!/bin/sh\ncase \"$1\" in inspect) echo true;; esac\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |script: &str| -> String {
+            let s = script.replace("/opt/otter", root.to_str().unwrap());
+            let o = Command::new("sh").arg("-c").arg(&s).env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())).output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+        };
+        let t = Target::own();
+        assert_eq!(parse_op(&run(&cert_self_script("c1", &["a.example.com".into()], 30).unwrap())), Ok(String::new()));
+        let d = root.join("websites/certs/c1");
+        let (cert, key) = (std::fs::read_to_string(d.join("fullchain.pem")).unwrap(), std::fs::read_to_string(d.join("privkey.pem")).unwrap());
+        let site = simple("a.test", "a.example.com", SiteKind::proxy("http://127.0.0.1:9", true, true), Some("c1"));
+        assert_eq!(parse_op(&run(&site_save_script(&site, true, &t).unwrap())), Ok(String::new()));
+        let st = parse_state(&run(&state_script()));
+        // 名字不合法、重名、没变化都拒绝
+        assert!(cert_rename_script("c1", "A b", &st.sites, &t).is_err() && cert_rename_script("c1", "c1", &st.sites, &t).is_err());
+        assert_eq!(parse_op(&run(&cert_upload_script("c2", &cert, &key, false).unwrap())), Ok(String::new()));
+        let err = parse_op(&run(&cert_rename_script("c1", "c2", &st.sites, &t).unwrap())).unwrap_err();
+        assert!(err.contains("已经有"), "{err}");
+        assert!(d.exists());
+        // 改名:目录、站点配置里的路径一起变
+        let out = run(&cert_rename_script("c1", "renamed.test", &st.sites, &t).unwrap());
+        assert_eq!(parse_op(&out), Ok(String::new()), "{out}");
+        assert!(!d.exists() && root.join("websites/certs/renamed.test/fullchain.pem").exists());
+        let conf = std::fs::read_to_string(root.join("websites/conf/conf.d/a.test.conf")).unwrap();
+        assert!(conf.contains("/etc/otter/certs/renamed.test/fullchain.pem") && !conf.contains("certs/c1/"), "{conf}");
+        let st2 = parse_state(&run(&state_script()));
+        assert!(st2.sites.iter().any(|e| e.spec.as_ref().is_some_and(|s| s.uses_cert("renamed.test"))), "改名后站点还是 Otter 生成的");
+        assert!(st2.sites.iter().all(|e| !e.modified), "改名不应让站点变成手改过");
+        // 续期设置:非 ACME 证书拒绝;ACME 的只改 meta.json
+        assert!(cert_meta_script("c2", &CertMeta { source: "upload".into(), ..Default::default() }).is_err());
+        let m = CertMeta { source: "acme".into(), main: "x.test".into(), domains: vec!["x.test".into()], acct: Some("letsencrypt-a-at-b.com".into()), ca: Some("letsencrypt".into()), method: Some("dns".into()), dns: Some("cf".into()), auto: false, staging: false };
+        assert!(cert_meta_script("c2", &CertMeta { dns: None, ..m.clone() }).is_err());
+        assert!(cert_meta_script("c2", &CertMeta { method: Some("x".into()), ..m.clone() }).is_err());
+        let before = std::fs::read(root.join("websites/certs/c2/fullchain.pem")).unwrap();
+        let out = run(&cert_meta_script("c2", &m).unwrap());
+        assert_eq!(parse_op(&out), Ok(String::new()), "{out}");
+        let meta = std::fs::read_to_string(root.join("websites/certs/c2/meta.json")).unwrap();
+        assert!(meta.contains("\"method\": \"dns\"") && meta.contains("\"dns\": \"cf\"") && meta.contains("\"auto\": false"), "{meta}");
+        assert_eq!(before, std::fs::read(root.join("websites/certs/c2/fullchain.pem")).unwrap());
+        assert!(parse_op(&run(&cert_meta_script("nope", &m).unwrap())).unwrap_err().contains("不存在"));
+        // 替换文件:配对的成功,不配对的被拒且原文件不变
+        let other_key = run("openssl genrsa 2048 2>/dev/null");
+        assert!(parse_op(&run(&cert_upload_script("c2", &cert, &other_key, true).unwrap())).unwrap_err().contains("不匹配"));
+        assert_eq!(parse_op(&run(&cert_upload_script("c2", &cert, &key, true).unwrap())), Ok(String::new()));
         let _ = std::fs::remove_dir_all(&base);
     }
 

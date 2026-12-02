@@ -37,7 +37,7 @@ const COL_CERT_NAME: f32 = 210.0;
 const COL_CERT_SRC: f32 = 150.0;
 const COL_CERT_EXP: f32 = 150.0;
 const COL_CERT_USE: f32 = 70.0;
-const COL_CERT_ACT: f32 = 60.0;
+const COL_CERT_ACT: f32 = 92.0;
 
 /// 后台任务的轮询间隔
 const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -49,6 +49,8 @@ pub(crate) enum Dlg {
     /// 新建(None)或编辑(Some(配置文件名))站点
     Site(Option<String>),
     CertUpload,
+    /// 编辑证书(名字是编辑前的名字):重命名、ACME 续期设置、替换上传证书的文件
+    CertEdit(String),
     Issue,
     Dns,
     Acme,
@@ -208,6 +210,8 @@ pub(crate) struct WebUi {
     i_dns: bool,
     i_acct: Option<String>,
     i_staging: bool,
+    /// 编辑证书:自动续期
+    c_auto: bool,
     /// 申请证书里证书账号 / DNS 账号下拉是否展开
     i_ca_open: bool,
     i_acct_open: bool,
@@ -234,6 +238,8 @@ pub(crate) struct WebUi {
     d_loading: bool,
     // 日志窗口
     log_text: String,
+    /// 日志窗口的只读文本区(可选中复制)
+    log_view: Option<crate::logview::LogView>,
     log_site: Option<String>,
     log_err: bool,
     job: Option<JobView>,
@@ -813,6 +819,63 @@ impl Home {
         cx.notify();
     }
 
+    /// 打开证书编辑:名字都能改;ACME 证书带续期设置;上传证书带替换文件的两个文本框(留空不替换)
+    fn web_open_cert_edit(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ce) = self.web_state().and_then(|s| s.certs.iter().find(|c| c.name == name).cloned()) else { return };
+        self.web_inputs(&["证书名"], &[], window, cx);
+        if let Some(e) = self.web_ui().ins.first().cloned() {
+            e.update(cx, |s, cx| s.set_value(name, window, cx));
+        }
+        if ce.meta.source == "upload" {
+            self.web_areas(&[(6, "留空表示不替换"), (6, "留空表示不替换")], window, cx);
+        }
+        let w = self.web_mut();
+        (w.c_auto, w.i_dns, w.i_ca, w.i_acct, w.i_ca_open, w.i_acct_open) = (ce.meta.auto, ce.meta.method.as_deref() == Some("dns"), ce.meta.acct.clone(), ce.meta.dns.clone(), false, false);
+        w.stack.clear();
+        w.dlg = Some(Dlg::CertEdit(name.to_string()));
+        cx.notify();
+    }
+
+    /// 保存证书编辑:改名和别的改动不同时做(改名要重写站点配置,单独一个事务)
+    fn web_cert_edit_script(&mut self, old: &str, cx: &mut Context<Self>) -> Result<(&'static str, String), String> {
+        let (st, tg) = (self.web_state().ok_or("还没有读到服务器状态")?.clone(), self.web_target());
+        let ce = st.certs.iter().find(|c| c.name == old).cloned().ok_or("证书已经不存在")?;
+        let new = self.web_val(0, cx);
+        let (cert, key) = (self.web_area_val(0, cx), self.web_area_val(1, cx));
+        let replace = !cert.trim().is_empty() || !key.trim().is_empty();
+        let mut meta = ce.meta.clone();
+        if ce.meta.source == "acme" {
+            let w = self.web_ui();
+            meta.auto = w.c_auto;
+            meta.method = Some(if w.i_dns { "dns" } else { "http" }.into());
+            meta.dns = if w.i_dns { w.i_acct.clone() } else { None };
+            if let Some(a) = w.i_ca.as_ref().and_then(|id| st.acme.iter().find(|a| &a.id == id)) {
+                meta.acct = Some(a.id.clone());
+                meta.ca = Some(a.ca.clone());
+            }
+        }
+        let meta_changed = meta != ce.meta;
+        if new != old {
+            if meta_changed || replace {
+                return Err("改名和其他改动请分开保存:先改名保存,再改其他的".into());
+            }
+            crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:证书重命名 {old} → {new}"));
+            return web::cert_rename_script(old, &new, &st.sites, &tg).map(|s| ("重命名证书", s));
+        }
+        if replace {
+            if ce.meta.source != "upload" {
+                return Err("只有上传的证书能替换文件".into());
+            }
+            crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:替换证书文件 {old}"));
+            return web::cert_upload_script(old, &cert, &key, true).map(|s| ("替换证书文件", s));
+        }
+        if meta_changed {
+            crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:修改证书续期设置 {old}"));
+            return web::cert_meta_script(old, &meta).map(|s| ("保存续期设置", s));
+        }
+        Err("没有改动".into())
+    }
+
     /// 拖入的证书/私钥文件:按内容分辨后填进两个文本框;证书名为空时用文件名(去扩展名)
     fn web_drop_certs(&mut self, paths: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let (mut cert, mut key, mut stem) = (None, None, None);
@@ -1104,6 +1167,7 @@ impl Home {
                 self.web_mut().i_ca = Some(web::acme_acct_id(ca, &email));
                 web::acme_account_script(ca, &email, &all).map(|s| ("注册证书账号", self.web_state().map(|st| st.guard(s.clone(), &[web::ACME_INDEX.to_string()])).unwrap_or(s)))
             }
+            Dlg::CertEdit(old) => self.web_cert_edit_script(&old, cx),
             Dlg::Issue => return self.web_issue(cx),
             Dlg::Accounts(_) | Dlg::Logs | Dlg::Job => return,
         };
@@ -1355,7 +1419,7 @@ impl Home {
                     row(("wmig-row", i))
                         .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
                         .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
-                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => c::online(), web::migrate::CertPlan::Acme(_) => c::secondary(), web::migrate::CertPlan::Upload { .. } => c::warn(), web::migrate::CertPlan::None => c::ghost() }).child(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => "自动续期", web::migrate::CertPlan::Acme(_) => "ACME · 手动续期", web::migrate::CertPlan::Upload { .. } => "上传证书 · 不续期", web::migrate::CertPlan::None => "无" }))
+                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => c::online(), web::migrate::CertPlan::Acme(_) => c::secondary(), web::migrate::CertPlan::Upload { .. } => c::warn(), web::migrate::CertPlan::None => c::ghost() }).child(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => "自动续期".to_string(), web::migrate::CertPlan::Acme(_) => "ACME · 手动续期".to_string(), web::migrate::CertPlan::Upload { .. } => "上传证书 · 不续期".to_string(), web::migrate::CertPlan::None if !s.cert_name.is_empty() && s.cert_name != s.spec.name => format!("共用 {}", s.cert_name), web::migrate::CertPlan::None => "无".to_string() }))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if s.notes.is_empty() { c::ghost() } else { c::warn() }).child(SharedString::from(skipped)))
                 })
                 .collect();
@@ -2148,6 +2212,8 @@ impl Home {
             if ce.meta.source == "acme" && ce.meta.auto {
                 act = act.child(tip(icon_btn(("wc-rn", i), IconName::RefreshCw, c::secondary()), "立即检查续期").on_click(cx.listener(|this, _, _, cx| this.web_run("检查续期", web::renew_now_script(), OpTag::Plain, cx))));
             }
+            let n_edit = ce.name.clone();
+            act = act.child(tip(icon_btn(("wc-ed", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.web_open_cert_edit(&n_edit, window, cx))));
             let (n2, u2) = (ce.name.clone(), users.clone());
             act = act.child(tip(icon_btn(("wc-dl", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
                 if !u2.is_empty() {
@@ -2565,7 +2631,7 @@ impl Home {
                     this.web_close(cx);
                     cx.stop_propagation();
                 }
-                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::Logs) | Some(Dlg::Job) | Some(Dlg::Accounts(_))) => {
+                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::CertEdit(_)) | Some(Dlg::Logs) | Some(Dlg::Job) | Some(Dlg::Accounts(_))) => {
                     this.web_submit(cx);
                     cx.stop_propagation();
                 }
@@ -2583,6 +2649,17 @@ impl Home {
         }
         if self.demo {
             self.web_demo_dialog(window, cx);
+        }
+        if matches!(self.web_ui().dlg, Some(Dlg::Logs)) {
+            let w = self.web_ui();
+            let text = if w.busy.is_some() { "读取中…".to_string() } else if w.log_text.trim().is_empty() { "(没有内容)".to_string() } else { w.log_text.clone() };
+            if self.web_ui().log_view.is_none() {
+                let v = crate::logview::LogView::new(window, cx);
+                self.web_mut().log_view = Some(v);
+            }
+            if let Some(v) = self.web_mut().log_view.as_mut() {
+                v.set(&text, true, window, cx);
+            }
         }
         if let Some(txt) = self.web_mut().d_secret.take() {
             let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
@@ -2607,6 +2684,7 @@ impl Home {
                 Dlg::Conf => unreachable!(),
                 Dlg::Site(edit) => self.web_dlg_site(edit.is_some(), window, cx),
                 Dlg::CertUpload => self.web_dlg_upload(window, cx),
+                Dlg::CertEdit(n) => self.web_dlg_cert_edit(&n, window, cx),
                 Dlg::Issue => self.web_dlg_issue(window, cx),
                 Dlg::Dns => self.web_dlg_dns(window, cx),
                 Dlg::Acme => self.web_dlg_acme(window, cx),
@@ -3009,6 +3087,141 @@ impl Home {
         self.web_modal("web-dlg-up", DLG_W_SITE, [self.web_title("上传证书", "已有的证书文件", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
+    fn web_dlg_cert_edit(&self, old: &str, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let w = self.web_ui();
+        let Some(ce) = self.web_state().and_then(|s| s.certs.iter().find(|c| c.name == old).cloned()) else { return div().id("web-dlg-empty") };
+        if w.ins.is_empty() {
+            return div().id("web-dlg-empty");
+        }
+        let new_name = self.web_val(0, cx);
+        let renamed = new_name != old;
+        let name_err = (!new_name.is_empty() && !crate::srvdata::valid_name(&new_name)).then_some("只能用小写字母、数字、点、下划线和短横线");
+        let users = self.web_state().map(|s| s.cert_users(old)).unwrap_or_default();
+        let mut name_field = crate::ui::form_field("证书名").required().err(name_err).child(self.web_in(0, name_err.is_some(), true));
+        name_field = name_field.hint(if users.is_empty() { "没有站点在用它".to_string() } else { format!("{} 会同步改成新名字", users.join("、")) });
+        let mut body = self.web_body().child(name_field);
+        let area = |e: Option<&Entity<TextareaState>>, h: f32| {
+            div()
+                .h(px(h))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .px(px(4.0))
+                .py(px(4.0))
+                .font_family(MONO)
+                .text_size(px(t::TYPE_CONTROL))
+                .children(e.map(|e| Textarea::new(e).appearance(false).with_size(px(12.0 / 0.875)).h_full()))
+        };
+        match ce.meta.source.as_str() {
+            "acme" => {
+                let dns_list: Vec<DnsAcct> = self.web_state().map(|s| s.dns.clone()).unwrap_or_default();
+                let acme_list: Vec<web::AcmeAcct> = self.web_state().map(|s| s.acme.clone()).unwrap_or_default();
+                let cards = |ids: [&'static str; 2], items: [(IconName, &'static str, &'static str, bool); 2], on: [bool; 2], set: fn(&mut WebUi, bool)| {
+                    let v: Vec<Stateful<Div>> = items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (ic, title, desc, val))| {
+                            crate::ui::option_card(ids[i], ic, title, desc, on[i]).on_click(cx.listener(move |this, _, _, cx| {
+                                set(this.web_mut(), val);
+                                cx.notify();
+                            }))
+                        })
+                        .collect();
+                    crate::ui::option_cards(v)
+                };
+                let auto = cards(["wce-a0", "wce-a1"], [(IconName::RefreshCw, "自动续期", "到期前由服务器上的定时任务续期", true), (IconName::Hand, "手动续期", "只在你点续期时更新", false)], [w.c_auto, !w.c_auto], |w, v| w.c_auto = v);
+                let method = cards(["wce-m0", "wce-m1"], [(IconName::Globe, "HTTP 验证", "80 端口能从外网访问", false), (IconName::Server, "DNS 验证", "在 DNS 里加临时记录,泛域名必须用它", true)], [!w.i_dns, w.i_dns], |w, v| w.i_dns = v);
+                body = body.child(crate::ui::form_field("续期").child(auto)).child(crate::ui::form_field("验证方式").child(method));
+                let ca_pick: AnyElement = if acme_list.is_empty() {
+                    Self::web_empty_pick(IconName::Mail, "还没有证书账号").into_any_element()
+                } else {
+                    let items: Vec<crate::ui::MenuItem> = acme_list.iter().map(|a| crate::ui::MenuItem::new(a.email.clone()).sub(if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })).collect();
+                    let sel = w.i_ca.as_ref().and_then(|id| acme_list.iter().position(|a| &a.id == id)).unwrap_or(0);
+                    let ids: Vec<String> = acme_list.iter().map(|a| a.id.clone()).collect();
+                    let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+                    crate::ui::select_sized(
+                        crate::ui::FIELD_H,
+                        "wce-ca",
+                        IconName::Mail,
+                        items,
+                        sel,
+                        w.i_ca_open,
+                        move |_, cx| e1.update(cx, |h, cx| {
+                            let v = &mut h.web_mut().i_ca_open;
+                            *v = !*v;
+                            cx.notify();
+                        }),
+                        move |i, _, cx| e2.update(cx, |h, cx| {
+                            let w = h.web_mut();
+                            w.i_ca = ids.get(i).cloned();
+                            w.i_ca_open = false;
+                            cx.notify();
+                        }),
+                        move |_, cx| e3.update(cx, |h, cx| {
+                            h.web_mut().i_ca_open = false;
+                            cx.notify();
+                        }),
+                        None,
+                    )
+                    .into_any_element()
+                };
+                body = body.child(crate::ui::form_field("证书账号").hint("在哪个颁发机构、用哪个邮箱续期").child(ca_pick));
+                if w.i_dns {
+                    let pick: AnyElement = if dns_list.is_empty() {
+                        Self::web_empty_pick(IconName::Cloud, "还没有 DNS 账号").into_any_element()
+                    } else {
+                        let provs = web::dns_providers();
+                        let items: Vec<crate::ui::MenuItem> = dns_list.iter().map(|d| crate::ui::MenuItem::new(d.name.clone()).sub(provs.iter().find(|p| p.0 == d.provider).map_or(d.provider.clone(), |p| p.1.to_string()))).collect();
+                        let sel = w.i_acct.as_ref().and_then(|id| dns_list.iter().position(|d| &d.id == id)).unwrap_or(0);
+                        let ids: Vec<String> = dns_list.iter().map(|d| d.id.clone()).collect();
+                        let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+                        crate::ui::select_sized(
+                            crate::ui::FIELD_H,
+                            "wce-d",
+                            IconName::Cloud,
+                            items,
+                            sel,
+                            w.i_acct_open,
+                            move |_, cx| e1.update(cx, |h, cx| {
+                                let v = &mut h.web_mut().i_acct_open;
+                                *v = !*v;
+                                cx.notify();
+                            }),
+                            move |i, _, cx| e2.update(cx, |h, cx| {
+                                let w = h.web_mut();
+                                w.i_acct = ids.get(i).cloned();
+                                w.i_acct_open = false;
+                                cx.notify();
+                            }),
+                            move |_, cx| e3.update(cx, |h, cx| {
+                                h.web_mut().i_acct_open = false;
+                                cx.notify();
+                            }),
+                            None,
+                        )
+                        .into_any_element()
+                    };
+                    body = body.child(crate::ui::form_field("DNS 账号").hint("在哪个 DNS 服务商里添加验证记录").child(pick));
+                }
+            }
+            "upload" => {
+                body = body
+                    .child(crate::ui::form_field("替换证书").note("含中间证书链;不换就留空").child(area(w.area.first(), 120.0)))
+                    .child(crate::ui::form_field("替换私钥").hint("上传后不再显示").child(area(w.area.get(1), 120.0)));
+            }
+            _ => {}
+        }
+        let replacing = !self.web_area_val(0, cx).trim().is_empty() || !self.web_area_val(1, cx).trim().is_empty();
+        let hint = if renamed { "改名会同步改站点配置,nginx -t 不通过自动还原;请单独保存".to_string() } else if replacing { "会检查证书格式、私钥是否匹配、是否过期".to_string() } else { "改完点保存".to_string() };
+        let left = match &w.err {
+            Some(e) => Some((e.clone(), c::danger())),
+            None => Some((hint, c::ghost())),
+        };
+        let foot = self.web_footer(left, "保存", !new_name.is_empty() && name_err.is_none(), cx);
+        self.web_modal("web-dlg-cert-edit", DLG_W_SITE, [self.web_title("编辑证书", SharedString::from(format!("{} · {}", crate::srvdata::display_name(old), ce.domains.join(" "))), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+    }
+
     fn web_dlg_issue(&self, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
         if w.ins.len() < 2 {
@@ -3357,7 +3570,7 @@ impl Home {
         let body = div().flex_1().min_h_0().overflow_hidden().children(ed.map(|e| gpui_kit::component::input::Editor::new(&e).appearance(false).h_full()));
         let err = self.web_ui().err.clone().map(|e| (e, c::danger()));
         let foot = self.web_footer(err, "保存", true, cx);
-        crate::ui::drawer("web-conf", 860.0, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element()
+        crate::ui::drawer("web-conf", 860.0, false, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element()
     }
 
     /// 打开整体配置抽屉:编辑器预填服务器上现在的 nginx.conf
@@ -3428,21 +3641,20 @@ impl Home {
             (None, true) => "OpenResty 错误日志".to_string(),
             _ => "OpenResty 访问日志".to_string(),
         };
-        let text = if w.busy.is_some() { "读取中…".to_string() } else if w.log_text.trim().is_empty() { "(没有内容)".to_string() } else { w.log_text.clone() };
         let body = self.web_body().child(
             div()
                 .id("web-log-box")
                 .h(px(LOG_H))
-                .overflow_y_scroll()
+                .overflow_hidden()
                 .rounded(px(t::RADIUS_MD))
                 .bg(c::field())
                 .border_1()
                 .border_color(c::field_border())
-                .p(px(10.0))
+                .px(px(6.0))
+                .py(px(4.0))
                 .font_family(MONO)
                 .text_size(px(t::TYPE_CAPTION))
-                .text_color(c::muted())
-                .child(SharedString::from(text)),
+                .children(w.log_view.as_ref().map(|v| v.view())),
         );
         let site = w.log_site.clone();
         let toggle_btn = crate::node_form::ctl_btn("web-log-flip", None, if w.log_err { "看访问日志" } else { "看错误日志" }, 34.0).on_click(cx.listener(move |this, _, _, cx| {

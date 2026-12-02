@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod confirm;
+mod logview;
 mod helper_sync;
 mod ctl;
 mod ipc;
@@ -591,6 +592,13 @@ fn main() {
                             });
                         }
                         app.stop_propagation();
+                    }
+                })
+                .detach();
+                // 记下窗口最近一次被激活的时刻:抽屉遮罩据此忽略「点回窗口」的那一下点击
+                cx.observe_window_activation(window, |_, window, _| {
+                    if window.is_window_active() {
+                        ui::mark_window_activated();
                     }
                 })
                 .detach();

@@ -1220,16 +1220,11 @@ impl Home {
             let (fg, _) = state_color(ct);
             let busy = self.ct_busy_name(&ct.name);
             let name = ct.name.clone();
-            // 常驻:日志、终端、⋯;悬停这一行才出现:文件、停止/启动;重启和删除在 ⋯ 菜单里
+            // 顺序:停止/启动、文件、日志、终端、⋯;悬停这一行才出现前两个,日志、终端、⋯常驻;重启和删除在 ⋯ 菜单里
             // 点操作列不触发整行的「打开详情」
             let mut acts = div().id(("ct-acts", i)).w(px(ACTS_W)).flex().flex_row().justify_end().items_center().gap(px(2.0)).on_click(|_, _, cx| cx.stop_propagation());
             if ct.panel.is_none() {
                 let hov = |b: Stateful<Div>, keep: bool| if keep { b } else { b.opacity(0.0).group_hover("ct-row", |s| s.opacity(1.0)) };
-                let n = name.clone();
-                acts = acts.child(hov(
-                    icon_btn_c(("ct-files", i), IconName::FolderOpen, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Files, window, cx))),
-                    false,
-                ));
                 // 正在执行的那个按钮换成加载动画,其余照常
                 let slot = |id: &'static str, ic: IconName, color: Rgba, verb: &'static str| {
                     if busy == Some(verb) {
@@ -1247,6 +1242,11 @@ impl Home {
                     if busy == Some("启动") { b } else { b.on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n.clone()), cx))) }
                 };
                 acts = acts.child(hov(power, busy.is_some()));
+                let n = name.clone();
+                acts = acts.child(hov(
+                    icon_btn_c(("ct-files", i), IconName::FolderOpen, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Files, window, cx))),
+                    false,
+                ));
                 let n = name.clone();
                 acts = acts.child(icon_btn_c(("ct-logs", i), IconName::ScrollText, c::muted()).on_click(cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Logs, window, cx))));
                 let n = name.clone();

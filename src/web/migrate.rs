@@ -669,6 +669,9 @@ pub struct PlanSite {
     pub spec: SiteSpec,
     /// 宿主机上的证书和私钥
     pub cert: Option<(String, String)>,
+    /// 这个站点用的证书在 Otter 里叫什么(`certs/<名>/`)。和别的站点是同一张证书(域名、颁发者、到期时间都相同)时
+    /// 共用先出现的那个站点的证书,只复制、续期一份;没有证书时为空
+    pub cert_name: String,
     /// 证书迁入后怎么管:没有证书、按上传证书、按 ACME 证书(自带账号和续期)
     pub renew: CertPlan,
     /// 宿主机上的静态站点目录
@@ -799,7 +802,9 @@ pub fn plan(sc: &MigScan) -> Result<MigPlan, Vec<String>> {
         }
     }
     let mut taken: Vec<String> = Vec::new();
-    let mut sites = Vec::new();
+    let mut sites: Vec<PlanSite> = Vec::new();
+    // 已迁的证书:(域名集合, 颁发者, 到期时间) → 归属站点名;1Panel 每个站点各存一份,同一张证书会重复出现
+    let mut cert_owner: Vec<((std::collections::BTreeSet<String>, String, i64), String)> = Vec::new();
     for s in &sc.sites {
         let Some(spec) = s.spec.clone() else { continue };
         let base = srvdata::name_of_domain(s.names.first().map(String::as_str).unwrap_or("site"));
@@ -816,11 +821,6 @@ pub fn plan(sc: &MigScan) -> Result<MigPlan, Vec<String>> {
         taken.push(name.clone());
         let mut spec = spec;
         spec.name = name.clone();
-        for l in &mut spec.listeners {
-            if l.cert.is_some() {
-                l.cert = Some(name.clone());
-            }
-        }
         let cert = match &s.cert {
             Some((c, k)) => match (host_path(&sc.mounts, c), host_path(&sc.mounts, k)) {
                 (Some(c), Some(k)) if path_ok(&c) && path_ok(&k) => Some((c, k)),
@@ -845,7 +845,27 @@ pub fn plan(sc: &MigScan) -> Result<MigPlan, Vec<String>> {
             (Some(_), Some((c, _))) => cert_plan(sc, sc.certs.iter().find(|x| &x.path == c).map(|x| x.domains.as_slice()).unwrap_or(&[])),
             _ => CertPlan::None,
         };
-        sites.push(PlanSite { spec, cert, renew, root, notes: s.notes.clone() });
+        let mut cert_name = String::new();
+        let mut renew = renew;
+        if cert.is_some() {
+            cert_name = name.clone();
+            let key = s.cert.as_ref().and_then(|(c, _)| sc.certs.iter().find(|x| &x.path == c)).and_then(|x| x.not_after.map(|t| (x.domains.iter().cloned().collect::<std::collections::BTreeSet<_>>(), x.issuer.clone(), t)));
+            if let Some(key) = key.filter(|k| !k.0.is_empty()) {
+                match cert_owner.iter().find(|(k, _)| *k == key) {
+                    Some((_, owner)) => {
+                        cert_name = owner.clone();
+                        renew = CertPlan::None;
+                    }
+                    None => cert_owner.push((key, name.clone())),
+                }
+            }
+        }
+        for l in &mut spec.listeners {
+            if l.cert.is_some() {
+                l.cert = Some(cert_name.clone());
+            }
+        }
+        sites.push(PlanSite { spec, cert, cert_name, renew, root, notes: s.notes.clone() });
     }
     if !why.is_empty() {
         return Err(why);
@@ -900,7 +920,10 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
         if !valid_name(n) {
             return Err(format!("站点名 {n} 不合法"));
         }
-        if let Some((c, k)) = &s.cert {
+        if let (Some((c, k)), true) = (&s.cert, !s.cert_name.is_empty() && s.cert_name != s.spec.name) {
+            // 和 {owner} 是同一张证书:不再复制一份,只确认文件内容确实一样
+            copy += &format!("echo '  证书 {n} 与 {o} 相同,共用'\ncmp -s {c} {oc} && cmp -s {k} {ok} || {{ echo '证书 {n} 和 {o} 的文件内容不一致,没法合并'; exit 1; }}\n", o = s.cert_name, oc = quote(&p.sites.iter().find(|x| x.spec.name == s.cert_name).and_then(|x| x.cert.as_ref()).map(|x| x.0.clone()).unwrap_or_default()), ok = quote(&p.sites.iter().find(|x| x.spec.name == s.cert_name).and_then(|x| x.cert.as_ref()).map(|x| x.1.clone()).unwrap_or_default()), c = quote(c), k = quote(k));
+        } else if let Some((c, k)) = &s.cert {
             let domains: Vec<String> = s.spec.listeners.iter().flat_map(|l| l.domains.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
             let meta = match &s.renew {
                 CertPlan::Acme(a) => meta_json(&CertMeta { source: "acme".into(), main: a.main.clone(), domains: a.domains.clone(), acct: Some(a.acct_id()), ca: Some(a.ca.clone()), method: Some(a.method.clone()), dns: a.dns.as_ref().map(|d| d.id.clone()), auto: a.auto, staging: false }),
@@ -1295,5 +1318,26 @@ server { listen 80; server_name a.example.com; client_body_timeout 60s; proxy_re
         assert!(glob_match("/a/*.conf", "/a/x.conf"));
         assert!(!glob_match("/a/*.conf", "/a/b/x.conf"));
         assert!(glob_match("/www/sites/p/proxy/*.conf", "/www/sites/p/proxy/root.conf"));
+    }
+
+    #[test]
+    fn same_cert_on_two_sites_is_merged() {
+        let mut sc = parse_scan("1Panel-openresty-hxrk", &scan_text());
+        // 复制 static.test 成第二个站点,证书是另一份文件但域名、颁发者、到期时间都相同
+        let mut dup = sc.sites.iter().find(|s| s.names == ["static.test"]).unwrap().clone();
+        dup.names = vec!["static2.test".into()];
+        dup.cert = Some(("/www/sites/static2.test/ssl/fullchain.pem".into(), "/www/sites/static2.test/ssl/privkey.pem".into()));
+        let mut c = sc.certs[0].clone();
+        c.path = "/www/sites/static2.test/ssl/fullchain.pem".into();
+        sc.certs.push(c);
+        sc.sites.push(dup);
+        let p = plan(&sc).unwrap();
+        let owner = p.sites.iter().find(|s| s.spec.name == "static.test").unwrap();
+        let other = p.sites.iter().find(|s| s.spec.name == "static2.test").unwrap();
+        assert_eq!((owner.cert_name.as_str(), other.cert_name.as_str()), ("static.test", "static.test"));
+        assert!(other.spec.listeners.iter().filter_map(|l| l.cert.as_deref()).all(|c| c == "static.test"));
+        let script = job_script(&p).unwrap();
+        assert_eq!(script.matches("cp -L").count() / 2, 1, "{script}");
+        assert!(script.contains("相同,共用"), "{script}");
     }
 }
