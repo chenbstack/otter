@@ -50,7 +50,7 @@ pub fn name_of_domain(d: &str) -> String {
 pub fn init_script() -> String {
     format!(
         "set -e; mkdir -p {r}/docker/compose {r}/jobs {r}/tmp {r}/bin {r}/secrets {w}/conf/conf.d {w}/conf/backup {w}/sites {w}/acme-webroot {w}/certs {w}/accounts {w}/secrets/acme {w}/secrets/dns {w}/bin {w}/logs; \
-         chmod 755 {r} {w}; chmod 700 {w}/secrets {r}/secrets; \
+         chmod 755 {r} {w}; chmod 700 {w}/secrets {r}/secrets; chmod 750 {w}/accounts {w}/certs; \
          [ -f {r}/otter.json ] || printf '{{\"layout\":{l},\"created\":\"%s\",\"by\":\"otter\"}}\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > {r}/otter.json",
         r = ROOT,
         w = WEB,
@@ -58,9 +58,123 @@ pub fn init_script() -> String {
     )
 }
 
+/// 要收紧的索引目录(0750 root):账号索引、证书(含 meta)、防火墙配置。`conf/` 和 `conf.d/` 不收紧——
+/// 容器里非 root 的 nginx 工作进程要读里面的 htpasswd,目录得保持可穿过;里面的站点配置文件改成 0640
+pub const TIGHT_DIRS: &[&str] = &["/opt/otter/websites/accounts", "/opt/otter/websites/certs", "/opt/otter/firewall"];
+
+/// 体检脚本片段:找出权限过宽的索引文件和目录,每个输出一行 `index <路径>`
+pub fn index_perm_check() -> String {
+    let dirs = TIGHT_DIRS.join(" ");
+    format!(
+        "for d in {dirs}; do [ -d $d ] && find $d -maxdepth 0 -perm /007 2>/dev/null | sed 's/^/index /'; done\n\
+         find {w}/accounts {w}/target.env {w}/conf/nginx.conf -type f -perm /004 2>/dev/null | sed 's/^/index /'\n\
+         find {w}/certs -name meta.json -perm /004 2>/dev/null | sed 's/^/index /'\n\
+         find {w}/conf/conf.d -type f -name '*.conf*' -perm /004 2>/dev/null | head -n 50 | sed 's/^/index /'",
+        w = WEB
+    )
+}
+
+/// 修复索引权限的脚本片段(幂等):目录 0750,索引和配置文件 0640。htpasswd 等 nginx 工作进程要读的文件不动
+pub fn fix_index_perms() -> String {
+    let dirs = TIGHT_DIRS.join(" ");
+    format!(
+        "for d in {dirs}; do [ -d $d ] && chmod 750 $d; done; find {w}/accounts -type f -exec chmod 640 {{}} + 2>/dev/null; chmod 640 {w}/target.env {w}/conf/nginx.conf 2>/dev/null; find {w}/certs -name meta.json -exec chmod 640 {{}} + 2>/dev/null; find {w}/conf/conf.d -type f -name '*.conf*' -exec chmod 640 {{}} + 2>/dev/null; ",
+        w = WEB
+    )
+}
+
 /// 多步操作的开头:拿 `.lock` 上的锁(最多等 30 秒);没有 `flock` 就跳过。拿不到输出 `ERR:…` 并退出
 pub fn lock_prelude() -> String {
     format!("mkdir -p {ROOT}; exec 9>{LOCK} 2>/dev/null; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo 'ERR:另一个操作正在进行,请稍后再试'; exit 0; }}; fi")
+}
+
+/// 脚本片段:用 helper 的 `state read` 读多个种类到变量 `ST`(JSON 一行)。helper 不在、版本太旧(没有 `state`)、
+/// 读失败都让 `ST` 为空,调用方据此退回旧的 shell 读法。`cond` 是额外的 shell 条件(如 `[ "$CONF" = ... ]`),不满足也不用 helper
+pub fn state_read_snippet(kinds: &[&str], cond: &str) -> String {
+    format!("ST=; if {cond} && [ -x {HELPER} ]; then ST=$({HELPER} state read {} 2>/dev/null | head -n1); case \"$ST\" in '{{\"api\":'*) ;; *) ST= ;; esac; fi", kinds.join(" "))
+}
+
+/// `state read` 输出里的一个文件
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateFile {
+    /// 相对 `/opt/otter` 的路径(cron 是绝对路径)
+    pub path: String,
+    pub sha256: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// `state read` 的输出
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateDoc(pub serde_json::Value);
+
+impl StateDoc {
+    pub fn parse(s: &str) -> Option<StateDoc> {
+        let v: serde_json::Value = serde_json::from_str(s.trim()).ok()?;
+        v.get("api")?.as_u64().filter(|a| *a >= 4)?;
+        Some(StateDoc(v))
+    }
+    /// helper 自己统计的 `state read` 耗时(微秒);包含读文件、算哈希、解析证书,不含进程启动和 SSH
+    pub fn elapsed_us(&self) -> Option<u64> {
+        self.0.get("elapsed_us")?.as_u64()
+    }
+    /// 写一行日志:谁读的、读了几个文件、helper 内部耗时(排查慢的时候看)
+    pub fn log(&self, who: &str) {
+        let n: usize = self.0.get("items").and_then(|i| i.as_object()).map(|m| m.keys().map(|k| self.files(k).len()).sum()).unwrap_or(0);
+        crate::logs::push(crate::logs::Level::Debug, "helper", format!("state read({who}):{n} 个文件,helper 内部 {} µs", self.elapsed_us().map(|u| u.to_string()).unwrap_or_else(|| "?".into())));
+    }
+    pub fn item(&self, kind: &str) -> Option<&serde_json::Value> {
+        self.0.get("items")?.get(kind)
+    }
+    pub fn files(&self, kind: &str) -> Vec<StateFile> {
+        let Some(a) = self.item(kind).and_then(|i| i.get("files")).and_then(|f| f.as_array()) else { return vec![] };
+        a.iter()
+            .filter_map(|f| {
+                Some(StateFile {
+                    path: f.get("path")?.as_str()?.to_string(),
+                    sha256: f.get("sha256")?.as_str()?.to_string(),
+                    text: f.get("text")?.as_str()?.to_string(),
+                    truncated: f.get("truncated").and_then(|t| t.as_bool()).unwrap_or(false),
+                })
+            })
+            .collect()
+    }
+    /// 名字以 `prefix` 开头的种类里的所有文件(带参数的种类如 `databases.dests:<容器>`)
+    pub fn files_with_prefix(&self, prefix: &str) -> Vec<StateFile> {
+        let Some(m) = self.0.get("items").and_then(|i| i.as_object()) else { return vec![] };
+        m.keys().filter(|k| k.starts_with(prefix)).flat_map(|k| self.files(k)).collect()
+    }
+    /// 种类的 `certs` 数组
+    pub fn certs(&self, kind: &str) -> Vec<serde_json::Value> {
+        self.item(kind).and_then(|i| i.get("certs")).and_then(|c| c.as_array()).cloned().unwrap_or_default()
+    }
+    /// 某个种类整体读失败的原因
+    pub fn err(&self, kind: &str) -> Option<String> {
+        self.item(kind)?.get("err")?.as_str().map(str::to_string)
+    }
+}
+
+/// 写前校验(乐观并发,决策 0002/0019):在脚本拿到锁之后(第一行是 `lock_prelude`)插入,文件现在的 sha256 和读到时不同就输出
+/// `ERR:CONFLICT:<路径>` 并退出。`guards` 是(路径, 读到时的哈希或 `none`);空则原样返回
+pub fn with_guards(script: String, guards: &[(String, String)]) -> String {
+    with_guards_as(script, guards, false)
+}
+
+/// 同 [`with_guards`];`plain` 为真时冲突写到 stderr 并以 1 退出(给按退出码判断成败的普通任务用)
+pub fn with_guards_as(script: String, guards: &[(String, String)], plain: bool) -> String {
+    if guards.is_empty() {
+        return script;
+    }
+    let mut g = String::from("sha() { c=$(sha256sum \"$1\" 2>/dev/null | cut -d' ' -f1); [ -n \"$c\" ] || c=$(shasum -a 256 \"$1\" 2>/dev/null | cut -d' ' -f1); [ -n \"$c\" ] || c=none; echo $c; }\n");
+    for (p, h) in guards {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        let fail = if plain { format!("echo '{name} 已被他人修改,请刷新后再试' >&2; exit 1") } else { format!("echo 'ERR:CONFLICT:{name}'; exit 0") };
+        g += &format!("[ \"$(sha {})\" = {} ] || {{ {fail}; }}\n", quote(p), quote(h));
+    }
+    match script.split_once('\n') {
+        Some((first, rest)) if first.contains("flock") => format!("{first}\n{g}{rest}"),
+        _ => format!("{g}{script}"),
+    }
 }
 
 /// 把一段文本写到服务器上的路径(原子:先写同目录临时文件再 `mv`),内容用 base64 带进脚本,免去转义

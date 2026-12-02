@@ -1015,9 +1015,9 @@ fn profile_pre(a: &App, plan: &Plan) -> String {
         "echo \"==> 初始化数据目录 {r}\"\n{init}\n[ -f {w}/conf/nginx.conf ] || {{ {nginx}; }}\n{default}\n{target}\n",
         r = srvdata::ROOT,
         init = srvdata::init_script(),
-        nginx = write_file_cmd(&format!("{w}/conf/nginx.conf"), &crate::web::nginx_conf(), "644"),
-        default = write_file_cmd(&format!("{w}/conf/conf.d/00-default.conf"), &crate::web::default_conf(http, https), "644"),
-        target = write_file_cmd(&format!("{w}/target.env"), &target, "644"),
+        nginx = write_file_cmd(&format!("{w}/conf/nginx.conf"), &crate::web::nginx_conf(), "640"),
+        default = write_file_cmd(&format!("{w}/conf/conf.d/00-default.conf"), &crate::web::default_conf(http, https), "640"),
+        target = write_file_cmd(&format!("{w}/target.env"), &target, "640"),
     )
 }
 

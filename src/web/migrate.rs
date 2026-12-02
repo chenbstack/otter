@@ -909,14 +909,14 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
                 "echo '  证书 {n}'\nD={w}/certs/{n}; mkdir -p $D\ncp -L {c} $D/fullchain.pem && cp -L {k} $D/privkey.pem || {{ echo '读不了证书文件'; exit 1; }}\nchmod 600 $D/privkey.pem; chmod 644 $D/fullchain.pem\nopenssl x509 -in $D/fullchain.pem -noout 2>/dev/null || {{ echo '证书 {n} 无法解析'; exit 1; }}\na=$(openssl x509 -in $D/fullchain.pem -noout -pubkey 2>/dev/null | openssl sha256 2>/dev/null); b=$(openssl pkey -in $D/privkey.pem -pubout 2>/dev/null | openssl sha256 2>/dev/null)\n[ -n \"$a\" ] && [ \"$a\" = \"$b\" ] || {{ echo '证书 {n} 和私钥不匹配'; exit 1; }}\n{meta}\n",
                 c = quote(c),
                 k = quote(k),
-                meta = write_file_cmd(&format!("{w}/certs/{n}/meta.json"), &meta, "644"),
+                meta = write_file_cmd(&format!("{w}/certs/{n}/meta.json"), &meta, "640"),
             );
         }
         if let Some(r) = &s.root {
             roots += &format!("{} ", quote(r));
             copy += &format!("echo '  站点文件 {n}'\nmkdir -p {w}/sites/{n}; cp -a {}/. {w}/sites/{n}/ || {{ echo '复制站点文件失败'; exit 1; }}\n", quote(r));
         }
-        copy += &write_file_cmd(&format!("{w}/conf/conf.d/{n}.conf"), &render_site(&s.spec, &tg), "644");
+        copy += &write_file_cmd(&format!("{w}/conf/conf.d/{n}.conf"), &render_site(&s.spec, &tg), "640");
         copy.push('\n');
         let host = s.spec.listeners.iter().flat_map(|l| l.domains.iter()).next().map(|d| d.replace('*', "otter-probe")).unwrap_or_default();
         for l in &s.spec.listeners {
@@ -940,7 +940,7 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
     }
     if !dns_done.is_empty() {
         let idx: Vec<Value> = p.dns_index.iter().map(|a| json!({"id": a.id, "name": a.name, "provider": a.provider})).collect();
-        accts = format!("umask 077; mkdir -p {w}/secrets/dns {w}/accounts; chmod 700 {w}/secrets\n{accts}umask 022\n{}\n", write_file_cmd(&format!("{w}/accounts/dns.json"), &(serde_json::to_string_pretty(&idx).unwrap_or_default() + "\n"), "644"));
+        accts = format!("umask 077; mkdir -p {w}/secrets/dns {w}/accounts; chmod 700 {w}/secrets\n{accts}umask 022\n{}\n", write_file_cmd(&format!("{w}/accounts/dns.json"), &(serde_json::to_string_pretty(&idx).unwrap_or_default() + "\n"), "640"));
     }
     copy += &accts;
     // 切换成功后:注册 ACME 账号(失败只提示,续期时 helper 会按索引里的邮箱重新注册)、写索引、装续期任务
@@ -960,7 +960,7 @@ pub fn job_script(p: &MigPlan) -> Result<String, String> {
             );
         }
         let idx: Vec<Value> = p.acme_index.iter().map(|a| json!({"id": a.id, "ca": a.ca, "email": a.email, "created": if p.new_acme.iter().any(|n| n.id == a.id) { chrono::Utc::now().format("%Y-%m-%d").to_string() } else { String::new() }})).collect();
-        post += &write_file_cmd(&format!("{w}/accounts/acme.json"), &(serde_json::to_string_pretty(&idx).unwrap_or_default() + "\n"), "644");
+        post += &write_file_cmd(&format!("{w}/accounts/acme.json"), &(serde_json::to_string_pretty(&idx).unwrap_or_default() + "\n"), "640");
         post.push('\n');
         let first = p.sites.iter().find(|s| matches!(s.renew, CertPlan::Acme(_))).map(|s| s.spec.name.clone()).unwrap_or_default();
         post += &cron_ensure_cmd(&first);
@@ -1043,10 +1043,10 @@ echo "==> 迁入完成:@COUNT@ 个站点已由 Otter 的 OpenResty 接管,旧容
     .replace("@INIT@", &srvdata::init_script())
     .replace("@COPY@", &copy)
     .replace("@POST@", &post)
-    .replace("@NGINX@", &write_file_cmd(&format!("{w}/conf/nginx.conf"), &nginx_conf(), "644"))
-    .replace("@DEFAULT@", &write_file_cmd(&format!("{w}/conf/conf.d/00-default.conf"), &default_conf(80, 443), "644"))
-    .replace("@COMPOSE@", &write_file_cmd(&format!("{}/compose.yml", spec.dir()), &spec.compose(), "644"))
-    .replace("@TARGET@", &write_file_cmd(&format!("{w}/target.env"), &spec.target().env_text()?, "644"))
+    .replace("@NGINX@", &write_file_cmd(&format!("{w}/conf/nginx.conf"), &nginx_conf(), "640"))
+    .replace("@DEFAULT@", &write_file_cmd(&format!("{w}/conf/conf.d/00-default.conf"), &default_conf(80, 443), "640"))
+    .replace("@COMPOSE@", &write_file_cmd(&format!("{}/compose.yml", spec.dir()), &spec.compose(), "640"))
+    .replace("@TARGET@", &write_file_cmd(&format!("{w}/target.env"), &spec.target().env_text()?, "640"))
     .replace("@DIR@", &quote(&spec.dir()))
     .replace("@IMAGE@", &image)
     .replace("@VOLS@", &vols)

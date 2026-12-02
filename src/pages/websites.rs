@@ -451,6 +451,9 @@ impl Home {
                 self.web_mut().mig_err = Some(e);
             }
             Err(e) => {
+                if e.contains("已被他人修改") {
+                    self.web_refresh();
+                }
                 if tag == OpTag::JobStart {
                     self.web_mut().job = None;
                     self.web_mut().mig_started = false;
@@ -1065,7 +1068,12 @@ impl Home {
                     Ok(("保存全局配置", web::global::write_script(&text)))
                 }
             }
-            Dlg::Site(_) => self.web_site_spec(cx).and_then(|(s, en)| web::site_save_script(&s, en, &tg).map(|sc| ("保存站点", sc))),
+            Dlg::Site(_) => self.web_site_spec(cx).and_then(|(s, en)| {
+                web::site_save_script(&s, en, &tg).map(|sc| {
+                    let paths: Vec<String> = [true, false].iter().map(|e| web::site_path(&if *e { format!("{}.conf", s.name) } else { format!("{}.conf.off", s.name) })).collect();
+                    ("保存站点", self.web_state().map(|st| st.guard(sc.clone(), &paths)).unwrap_or(sc))
+                })
+            }),
             Dlg::CertUpload => {
                 let (n, cert, key) = (self.web_val(0, cx), self.web_area_val(0, cx), self.web_area_val(1, cx));
                 web::cert_upload_script(&n, &cert, &key, false).map(|s| ("上传证书", s))
@@ -1078,15 +1086,15 @@ impl Home {
                 } else if let Some(id) = self.web_ui().d_edit.clone() {
                     let Some(cur) = all.iter().find(|a| a.id == id) else { return };
                     if k1.is_empty() && k2.is_empty() {
-                        web::dns_account_rename_script(&id, &name, &all).map(|s| ("保存 DNS 账号", s))
+                        web::dns_account_rename_script(&id, &name, &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                     } else {
-                        web::dns_account_script(&id, &cur.provider.clone(), &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", s))
+                        web::dns_account_script(&id, &cur.provider.clone(), &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                     }
                 } else {
                     let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
                     let id = crate::srvdata::name_of_domain(&format!("{}-{}", prov.0, name));
                     self.web_mut().i_acct = Some(id.clone());
-                    web::dns_account_script(&id, prov.0, &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", s))
+                    web::dns_account_script(&id, prov.0, &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                 }
             }
             Dlg::Acme => {
@@ -1094,7 +1102,7 @@ impl Home {
                 let all = self.web_state().map(|s| s.acme.clone()).unwrap_or_default();
                 let email = self.web_val(0, cx);
                 self.web_mut().i_ca = Some(web::acme_acct_id(ca, &email));
-                web::acme_account_script(ca, &email, &all).map(|s| ("注册证书账号", s))
+                web::acme_account_script(ca, &email, &all).map(|s| ("注册证书账号", self.web_state().map(|st| st.guard(s.clone(), &[web::ACME_INDEX.to_string()])).unwrap_or(s)))
             }
             Dlg::Issue => return self.web_issue(cx),
             Dlg::Accounts(_) | Dlg::Logs | Dlg::Job => return,

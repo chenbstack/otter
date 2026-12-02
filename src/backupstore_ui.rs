@@ -147,6 +147,7 @@ impl Home {
         self.dbm_bk_pump();
         self.cron_ens_pump(cx);
         self.web_helper_pump(cx);
+        self.helper_sync_pump(cx);
     }
 
     // ---- 弹窗状态 ----

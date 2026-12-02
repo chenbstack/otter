@@ -1676,12 +1676,13 @@ pub fn default_conf_script(http: u16, https: u16, guard: bool, reject: bool, cov
 
 fn default_conf_actions(http: u16, https: u16, guard: bool, reject: bool, covered: &[u16]) -> String {
     let f = "00-default.conf";
-    let mut a = format!("bk {f}; {}\n", write_file_cmd(&format!("$C/{f}"), &default_conf_with(http, https, guard, reject, covered), "644").replace(&format!("'$C/{f}'"), &format!("\"$C/{f}\"")));
+    let mut a = format!("bk {f}; {}\n", write_file_cmd(&format!("$C/{f}"), &default_conf_with(http, https, guard, reject, covered), "640").replace(&format!("'$C/{f}'"), &format!("\"$C/{f}\"")));
     if guard && !reject {
         a += &format!(
-            "[ -f \"$C/{k}\" ] || {{ openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -subj /CN=localhost -keyout \"$C/{k}\" -out \"$C/{p}\" >/dev/null 2>&1 || fail '生成自签证书失败(服务器上要有 openssl)'; chmod 600 \"$C/{k}\"; }}\n",
+            "[ -f \"$C/{k}\" ] || {{ ok=; if [ -x {h} ]; then t=$(mktemp -d \"$C/.ss.XXXXXX\") && {h} cert selfsign --domains localhost --days 3650 --out \"$t\" >/dev/null 2>&1 && mv \"$t/privkey.pem\" \"$C/{k}\" && mv \"$t/fullchain.pem\" \"$C/{p}\" && ok=1; rm -rf \"$t\"; fi; [ -n \"$ok\" ] || {{ openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -subj /CN=localhost -keyout \"$C/{k}\" -out \"$C/{p}\" >/dev/null 2>&1 || fail '生成自签证书失败(服务器上没有 otter-helper 也没有 openssl)'; }}; chmod 600 \"$C/{k}\"; }}\n",
             k = DEFAULT_KEY,
-            p = DEFAULT_PEM
+            p = DEFAULT_PEM,
+            h = srvdata::HELPER
         );
     }
     a
@@ -1860,8 +1861,10 @@ pub fn state_script() -> String {
         r#"@PRE@
 echo '@@DOCKER'
 PS=; if command -v docker >/dev/null 2>&1; then if PS=$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null); then echo ok; else echo down; fi; else echo none; fi
-echo '@@LAYOUT'; cat @R@/otter.json 2>/dev/null
-echo '@@TARGET'; cat $W/target.env 2>/dev/null
+@STATE@
+echo '@@STATE'; printf '%s\n' "$ST"
+echo '@@LAYOUT'; [ -n "$ST" ] || cat @R@/otter.json 2>/dev/null
+echo '@@TARGET'; [ -n "$ST" ] || cat $W/target.env 2>/dev/null
 echo '@@PORTS'
 for p in 80 443; do
   l=$(ss -ltnpH "sport = :$p" 2>/dev/null | head -n1)
@@ -1873,11 +1876,11 @@ echo "$PS" | awk '{print $1}' | grep -qi 1panel && echo 1panel
 [ -d /www/server/panel ] && echo baota
 echo '@@CONTAINER'; docker inspect -f '{{.State.Status}} {{.Config.Image}}' $N 2>/dev/null
 echo '@@VERSION'; docker exec $N $B -v 2>&1 | head -n1
-echo '@@NGINXCONF'; cat $W/conf/nginx.conf 2>/dev/null | head -c 200000
+echo '@@NGINXCONF'; [ -n "$ST" ] || cat $W/conf/nginx.conf 2>/dev/null | head -c 200000
 echo '@@SITES'
-for f in $CONF/*.conf $CONF/*.conf.off; do [ -f "$f" ] || continue; echo "@@F $(basename "$f")"; head -c 30000 "$f"; echo; done
+if [ -z "$ST" ]; then for f in $CONF/*.conf $CONF/*.conf.off; do [ -f "$f" ] || continue; echo "@@F $(basename "$f")"; head -c 30000 "$f"; echo; done; fi
 echo '@@CERTS'
-for d in $CERTS/*/; do [ -d "$d" ] || continue; n=$(basename "$d"); echo "@@C $n"; cat "$d/meta.json" 2>/dev/null; echo '@@X'; openssl x509 -in "$d/fullchain.pem" -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || openssl x509 -in "$d/fullchain.pem" -noout -enddate -issuer -subject 2>/dev/null; done
+if [ -z "$ST" ]; then for d in $CERTS/*/; do [ -d "$d" ] || continue; n=$(basename "$d"); echo "@@C $n"; cat "$d/meta.json" 2>/dev/null; echo '@@X'; openssl x509 -in "$d/fullchain.pem" -noout -enddate -issuer -subject -ext subjectAltName 2>/dev/null || openssl x509 -in "$d/fullchain.pem" -noout -enddate -issuer -subject 2>/dev/null; done; fi
 echo '@@EXT'
 ext_one() {
   echo "@@EN $1 $2"
@@ -1897,18 +1900,21 @@ for n in $(echo "$PS" | awk -v me="$N" '$2 ~ /(openresty|nginx)/ && $1 != me {pr
   X="docker exec $n" ext_one "$n" "$(docker inspect -f '{{.Config.Image}}' $n 2>/dev/null)"
 done
 if [ "$N" != host-nginx ] && command -v nginx >/dev/null 2>&1 && pgrep -x nginx >/dev/null 2>&1; then B=nginx X="" ext_one host-nginx "$(nginx -v 2>&1 | head -n1)"; fi
-echo '@@ACME'; cat $W/accounts/acme.json 2>/dev/null
-echo '@@DNS'; cat $W/accounts/dns.json 2>/dev/null
-echo '@@CRON'; cat @CRON@ 2>/dev/null
+echo '@@ACME'; [ -n "$ST" ] || cat $W/accounts/acme.json 2>/dev/null
+echo '@@DNS'; [ -n "$ST" ] || cat $W/accounts/dns.json 2>/dev/null
+echo '@@CRON'; [ -n "$ST" ] || cat @CRON@ 2>/dev/null
 echo '@@RENEWSH'; sed -n 2p @RENEWSH@ 2>/dev/null
 echo '@@RENEW'; tail -n 30 $W/logs/renew.log 2>/dev/null
 echo '@@HEALTH'
 [ -d $W/secrets ] && echo "secrets $(stat -c %a $W/secrets 2>/dev/null || stat -f %Lp $W/secrets 2>/dev/null)"
 find $W/certs -name privkey.pem ! -perm 600 2>/dev/null | sed 's/^/key /'
 find $W/secrets -type f -perm /077 2>/dev/null | sed 's/^/loose /'
+@INDEXCHK@
 echo '@@END'
 "#,
     )
+    .replace("@STATE@", &srvdata::state_read_snippet(&["layout", "websites.target", "websites.accounts", "websites.certs", "websites.conf", "websites.cron"], "[ \"$CONF\" = \"$W/conf/conf.d\" ] && [ \"$CERTS\" = \"$W/certs\" ]"))
+    .replace("@INDEXCHK@", &srvdata::index_perm_check())
     .replace("@CRON@", CRON_FILE)
     .replace("@RENEWSH@", RENEW_SH)
 }
@@ -1964,6 +1970,27 @@ pub struct SiteEntry {
     /// 手改过时,保存重新生成后会丢失的内容(Otter 不管理的指令、注释)
     pub lost: Vec<String>,
     pub text: String,
+    /// 文件内容的 sha256(经 helper 读到时才有);保存时用来发现别人先改了
+    pub sha256: Option<String>,
+}
+
+impl WebState {
+    /// 给改文件的脚本加写前校验:这些文件(相对 `/opt/otter`)现在的哈希必须和读到时一致,否则输出 `ERR:CONFLICT:…`。
+    /// 没经 helper 读的(旧脚本兜底)不检查
+    pub fn guard(&self, script: String, paths: &[String]) -> String {
+        if !self.via_helper {
+            return script;
+        }
+        let g: Vec<(String, String)> = paths.iter().map(|p| (if p.starts_with('/') { p.clone() } else { format!("{}/{p}", srvdata::ROOT) }, self.hashes.get(p).cloned().unwrap_or_else(|| "none".into()))).collect();
+        srvdata::with_guards(script, &g)
+    }
+}
+
+pub const ACME_INDEX: &str = "websites/accounts/acme.json";
+pub const DNS_INDEX: &str = "websites/accounts/dns.json";
+
+pub fn site_path(file: &str) -> String {
+    format!("websites/conf/conf.d/{file}")
 }
 
 impl SiteEntry {
@@ -2065,6 +2092,10 @@ pub struct WebState {
     pub target: Target,
     /// 服务器上已有的、没有被接管的 nginx/OpenResty(容器或本机进程)
     pub ext: Vec<ExtNginx>,
+    /// 经 helper `state read` 读到的文件:相对路径 → sha256。空表示用的是旧的 shell 读法(不做冲突检查)
+    pub hashes: std::collections::BTreeMap<String, String>,
+    /// 经 helper 读取时,这些文件是否整体读成功(没有的文件哈希按 `none`)
+    pub via_helper: bool,
 }
 
 impl WebState {
@@ -2149,6 +2180,43 @@ fn parse_meta(text: &str) -> CertMeta {
     }
 }
 
+/// 把 `state read` 的结果还原成旧脚本输出的分段(LAYOUT、TARGET、NGINXCONF、SITES、CERTS、ACME、DNS、CRON),并记哈希
+fn state_sections(doc: &srvdata::StateDoc, hashes: &mut std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    let all: Vec<srvdata::StateFile> = ["layout", "websites.target", "websites.accounts", "websites.certs", "websites.conf", "websites.cron"].iter().flat_map(|k| doc.files(k)).collect();
+    for f in &all {
+        hashes.insert(f.path.clone(), f.sha256.clone());
+    }
+    let text_of = |p: &str| all.iter().find(|f| f.path == p).map(|f| f.text.clone()).unwrap_or_default();
+    out.push(("LAYOUT".into(), text_of("otter.json")));
+    out.push(("TARGET".into(), text_of("websites/target.env")));
+    out.push(("NGINXCONF".into(), text_of("websites/conf/nginx.conf")));
+    out.push(("ACME".into(), text_of("websites/accounts/acme.json")));
+    out.push(("DNS".into(), text_of("websites/accounts/dns.json")));
+    out.push(("CRON".into(), text_of("/etc/cron.d/otter-websites")));
+    let mut sites = String::new();
+    for f in all.iter().filter(|f| f.path.starts_with("websites/conf/conf.d/")) {
+        sites += &format!("@@F {}\n{}\n", f.path.rsplit('/').next().unwrap_or(""), f.text);
+    }
+    out.push(("SITES".into(), sites));
+    let mut certs = String::new();
+    for c in doc.certs("websites.certs") {
+        let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        certs += &format!("@@C {name}\n{}\n@@X\n", text_of(&format!("websites/certs/{name}/meta.json")));
+        if let Some(t) = c.get("not_after").and_then(|t| t.as_i64()) {
+            certs += &format!("notAfterUnix={t}\n");
+        }
+        if let Some(i) = c.get("issuer").and_then(|t| t.as_str()) {
+            certs += &format!("issuerName={i}\n");
+        }
+        if let Some(a) = c.get("san").and_then(|t| t.as_array()) {
+            certs += &format!("san={}\n", a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","));
+        }
+    }
+    out.push(("CERTS".into(), certs));
+    out
+}
+
 fn parse_cert(name: &str, block: &str) -> CertEntry {
     let (meta_text, x) = block.split_once("@@X\n").unwrap_or((block, ""));
     let meta = parse_meta(meta_text);
@@ -2156,7 +2224,16 @@ fn parse_cert(name: &str, block: &str) -> CertEntry {
     let lines: Vec<&str> = x.lines().collect();
     let mut san_next = false;
     for l in &lines {
-        if l.starts_with("notAfter=") {
+        if let Some(t) = l.strip_prefix("notAfterUnix=") {
+            e.not_after = t.trim().parse().ok();
+        } else if let Some(i) = l.strip_prefix("issuerName=") {
+            e.issuer = i.trim().to_string();
+        } else if let Some(sans) = l.strip_prefix("san=") {
+            let v: Vec<String> = sans.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect();
+            if !v.is_empty() {
+                e.domains = v;
+            }
+        } else if l.starts_with("notAfter=") {
             e.not_after = parse_end_date(l);
         } else if let Some(i) = l.strip_prefix("issuer=") {
             e.issuer = cn_of(i);
@@ -2206,6 +2283,14 @@ pub fn parse_state(out: &str) -> WebState {
             t.push('\n');
         }
     }
+    // helper 的 `state read` 读到了:换成和旧脚本同样形状的分段,后面一套解析照用;同时记下每个文件的哈希
+    let mut hashes = std::collections::BTreeMap::new();
+    if let Some(doc) = sections.iter().find(|(n, _)| n == "STATE").and_then(|(_, t)| srvdata::StateDoc::parse(t)) {
+        st.via_helper = true;
+        doc.log("网站扫描");
+        sections.extend(state_sections(&doc, &mut hashes));
+        st.hashes = hashes.clone();
+    }
     for (name, text) in sections {
         match name.as_str() {
             "DOCKER" => st.docker = text.trim().to_string(),
@@ -2250,7 +2335,8 @@ pub fn parse_state(out: &str) -> WebState {
                             spec = Some(p.spec);
                         }
                     }
-                    st.sites.push(SiteEntry { enabled: !file.ends_with(".off"), file, modified, from_conf, lost, spec, text: content.trim_end_matches('\n').to_string() + "\n" });
+                    let sha256 = hashes.get(&format!("websites/conf/conf.d/{file}")).cloned();
+                    st.sites.push(SiteEntry { enabled: !file.ends_with(".off"), file, modified, from_conf, lost, spec, text: content.trim_end_matches('\n').to_string() + "\n", sha256 });
                 }
             }
             "CERTS" => {
@@ -2281,6 +2367,12 @@ pub fn parse_state(out: &str) -> WebState {
                         st.health.push(format!("密钥目录权限是 {},应为 700", m.trim()));
                     } else if let Some(f) = l.strip_prefix("key ") {
                         st.health.push(format!("私钥权限过宽:{f}"));
+                    } else if let Some(f) = l.strip_prefix("index ") {
+                        let msg = "配置文件或目录对其他用户可读(域名、账号信息会被看到)".to_string();
+                        let _ = f;
+                        if !st.health.contains(&msg) {
+                            st.health.push(msg);
+                        }
                     } else if let Some(f) = l.strip_prefix("loose ") {
                         st.health.push(format!("密钥文件权限过宽:{f}"));
                     }
@@ -2534,6 +2626,9 @@ pub fn parse_op(out: &str) -> Result<String, String> {
     let t = out.trim();
     if let Some(i) = t.find("ERR:") {
         let m = t[i + 4..].trim();
+        if let Some(f) = m.strip_prefix("CONFLICT:") {
+            return Err(format!("「{}」已被他人修改,已为你刷新页面;请确认最新内容后再改一次", f.lines().next().unwrap_or("").trim()));
+        }
         return Err(if m.is_empty() { "未知错误".into() } else { m.to_string() });
     }
     match t.lines().last() {
@@ -2582,7 +2677,14 @@ fn htpasswd_actions(spec: &SiteSpec) -> String {
     let mut s = format!("bk {q}; : > \"{new}\"\n", q = quote(&f));
     for u in &au.users {
         match &u.pass {
-            Some(p) => s += &format!("h=$(printf %s {} | openssl passwd -apr1 -stdin) || fail \"生成 {n} 的密码失败(服务器上要有 openssl)\"; printf '%s:%s\\n' {} \"$h\" >> \"{new}\"\n", quote(p), quote(&u.name), n = u.name),
+            Some(p) => s += &format!(
+                "h=; [ -x {hp} ] && h=$(printf %s {} | {hp} htpasswd 2>/dev/null); [ -n \"$h\" ] || h=$(printf %s {} | openssl passwd -apr1 -stdin) || fail \"生成 {n} 的密码失败(服务器上没有 otter-helper 也没有 openssl)\"; printf '%s:%s\\n' {} \"$h\" >> \"{new}\"\n",
+                quote(p),
+                quote(p),
+                quote(&u.name),
+                n = u.name,
+                hp = srvdata::HELPER
+            ),
             None => s += &format!("l=$(grep -m1 {} \"$S/{f}\" 2>/dev/null) || fail \"用户 {n} 在服务器上没有密码,请重新设置\"; printf '%s\\n' \"$l\" >> \"{new}\"\n", quote(&format!("^{}:", u.name)), n = u.name),
         }
     }
@@ -2620,7 +2722,7 @@ fn site_save_actions(spec: &SiteSpec, enabled: bool, t: &Target, old: Option<&st
     let other = site_file(&spec.name, !enabled);
     let mut a = String::new();
     a += &htpasswd_actions(spec);
-    a += &format!("bk {f}; bk {o}; rm -f \"$C/{o}\"; {w}\n", f = quote(&file), o = quote(&other), w = write_file_cmd(&format!("$C/{file}"), &text, "644").replace(&format!("'$C/{file}'"), &format!("\"$C/{file}\"")));
+    a += &format!("bk {f}; bk {o}; rm -f \"$C/{o}\"; {w}\n", f = quote(&file), o = quote(&other), w = write_file_cmd(&format!("$C/{file}"), &text, "640").replace(&format!("'$C/{file}'"), &format!("\"$C/{file}\"")));
     if matches!(spec.kind, SiteKind::Static { .. }) {
         let d = format!("$SITES/{}", spec.name);
         a += &format!("mkdir -p \"{d}\"; [ -e \"{d}/index.html\" ] || printf '<!doctype html><meta charset=utf-8><title>{n}</title><h1>{n}</h1>' > \"{d}/index.html\"\n", n = spec.name);
@@ -2633,7 +2735,7 @@ pub fn site_raw_script(file: &str, text: &str) -> Result<String, String> {
     if !valid_conf_file(file) {
         return Err("配置文件名不合法".into());
     }
-    let a = format!("bk {f}; {w}\n", f = quote(file), w = write_file_cmd(&format!("$C/{file}"), text, "644").replace(&format!("'$C/{file}'"), &format!("\"$C/{file}\"")));
+    let a = format!("bk {f}; {w}\n", f = quote(file), w = write_file_cmd(&format!("$C/{file}"), text, "640").replace(&format!("'$C/{file}'"), &format!("\"$C/{file}\"")));
     Ok(tx_script(&a))
 }
 
@@ -2675,6 +2777,25 @@ fn reload_cmd() -> String {
     "docker exec $N $B -s reload >/dev/null 2>&1 || true".to_string()
 }
 
+/// 校验一对证书和私钥(格式、配对、未过期),不合格输出 `ERR:…` 并退出。
+/// 优先用 otter-helper 的 `cert check`(不依赖 openssl,决策 0020);helper 不在、版本太旧(退出码 2)或认不出这种私钥(`unknown`)时退回 openssl
+fn cert_check_snippet(cert: &str, key: &str) -> String {
+    format!(
+        r#"ck=; if [ -x {h} ]; then ck=$({h} cert check --cert "{cert}" --key "{key}" 2>/dev/null); case $? in 0) ;; 2|126|127) ck=;; *) echo 'ERR:证书文件无法解析'; exit 0;; esac; fi
+need_ssl=1
+if [ -n "$ck" ]; then set -- $ck; [ "$3" = no ] && {{ echo 'ERR:私钥和证书不匹配'; exit 0; }}; [ "$4" = yes ] && {{ echo 'ERR:这个证书已经过期'; exit 0; }}; [ "$3" = yes ] && need_ssl=; fi
+if [ -n "$need_ssl" ]; then
+command -v openssl >/dev/null 2>&1 || {{ echo 'ERR:无法确认私钥和证书是否匹配(服务器上没有可用的 otter-helper,也没有 openssl)'; exit 0; }}
+[ -n "$ck" ] || openssl x509 -in "{cert}" -noout 2>/dev/null || {{ echo 'ERR:证书文件无法解析'; exit 0; }}
+a=$(openssl x509 -in "{cert}" -noout -pubkey 2>/dev/null | openssl sha256 2>/dev/null)
+b=$(openssl pkey -in "{key}" -pubout 2>/dev/null | openssl sha256 2>/dev/null)
+[ -n "$a" ] && [ "$a" = "$b" ] || {{ echo 'ERR:私钥和证书不匹配'; exit 0; }}
+[ -n "$ck" ] || openssl x509 -in "{cert}" -noout -checkend 0 >/dev/null 2>&1 || {{ echo 'ERR:这个证书已经过期'; exit 0; }}
+fi"#,
+        h = srvdata::HELPER
+    )
+}
+
 /// 上传证书:校验格式、私钥匹配、未过期,再落盘
 pub fn cert_upload_script(name: &str, cert_pem: &str, key_pem: &str, replace: bool) -> Result<String, String> {
     if !valid_name(name) {
@@ -2696,22 +2817,19 @@ trap 'rm -rf $T' EXIT
 @CERT@
 @KEY@
 chmod 600 $T/privkey.pem
-openssl x509 -in $T/fullchain.pem -noout 2>/dev/null || { echo 'ERR:证书文件无法解析'; exit 0; }
-a=$(openssl x509 -in $T/fullchain.pem -noout -pubkey 2>/dev/null | openssl sha256 2>/dev/null)
-b=$(openssl pkey -in $T/privkey.pem -pubout 2>/dev/null | openssl sha256 2>/dev/null)
-[ -n "$a" ] && [ "$a" = "$b" ] || { echo 'ERR:私钥和证书不匹配'; exit 0; }
-openssl x509 -in $T/fullchain.pem -noout -checkend 0 >/dev/null 2>&1 || { echo 'ERR:这个证书已经过期'; exit 0; }
+@CHECK@
 mkdir -p $D; mv -f $T/fullchain.pem $D/fullchain.pem; mv -f $T/privkey.pem $D/privkey.pem; chmod 600 $D/privkey.pem; chmod 644 $D/fullchain.pem
 @META@
 @RELOAD@
 echo OK
 "#,
         )
+        .replace("@CHECK@", &cert_check_snippet("$T/fullchain.pem", "$T/privkey.pem"))
         .replace("@NAME@", name)
         .replace("@EXISTS@", if replace { "" } else { "[ -e $D ] && { echo 'ERR:已经有同名证书'; exit 0; }" })
         .replace("@CERT@", &write_file_cmd("$T/fullchain.pem", cert_pem, "644").replace("'$T/fullchain.pem'", "\"$T/fullchain.pem\""))
         .replace("@KEY@", &write_file_cmd("$T/privkey.pem", key_pem, "600").replace("'$T/privkey.pem'", "\"$T/privkey.pem\""))
-        .replace("@META@", &write_file_cmd("$D/meta.json", &meta, "644").replace("'$D/meta.json'", "\"$D/meta.json\""))
+        .replace("@META@", &write_file_cmd("$D/meta.json", &meta, "640").replace("'$D/meta.json'", "\"$D/meta.json\""))
         .replace("@RELOAD@", &reload_cmd())
     ))
 }
@@ -2747,7 +2865,7 @@ echo OK
         .replace("@NAME@", name)
         .replace("@DAYS@", &days.clamp(1, 3650).to_string())
         .replace("@CNF@", &write_file_cmd("$T/o.cnf", &cnf, "600").replace("'$T/o.cnf'", "\"$T/o.cnf\""))
-        .replace("@META@", &write_file_cmd("$D/meta.json", &meta, "644").replace("'$D/meta.json'", "\"$D/meta.json\""))
+        .replace("@META@", &write_file_cmd("$D/meta.json", &meta, "640").replace("'$D/meta.json'", "\"$D/meta.json\""))
     ))
 }
 
@@ -2815,7 +2933,7 @@ pub fn dns_account_script(id: &str, provider: &str, name: &str, values: [&str; 2
         srvdata::lock_prelude(),
         fill("W=@W@; umask 077; mkdir -p $W/secrets/dns $W/accounts; chmod 700 $W/secrets\n@ENV@\n@IDX@\necho OK\n")
             .replace("@ENV@", &write_file_cmd(&format!("{}/secrets/dns/{id}.env", srvdata::WEB), &env, "600"))
-            .replace("@IDX@", &write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "644"))
+            .replace("@IDX@", &write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640"))
     ))
 }
 
@@ -2837,7 +2955,7 @@ pub fn dns_account_rename_script(id: &str, name: &str, all: &[DnsAcct]) -> Resul
     }
     let list: Vec<Value> = all.iter().map(|a| json!({"id": a.id, "name": if a.id == id { name.trim() } else { a.name.as_str() }, "provider": a.provider})).collect();
     let idx = serde_json::to_string_pretty(&list).unwrap_or_default() + "\n";
-    Ok(format!("{}\n{}\necho OK\n", srvdata::lock_prelude(), write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "644")))
+    Ok(format!("{}\n{}\necho OK\n", srvdata::lock_prelude(), write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640")))
 }
 
 pub fn dns_account_delete_script(id: &str, all: &[DnsAcct]) -> Result<String, String> {
@@ -2850,7 +2968,7 @@ pub fn dns_account_delete_script(id: &str, all: &[DnsAcct]) -> Result<String, St
         "{}\nrm -f {}/secrets/dns/{id}.env\n{}\necho OK\n",
         srvdata::lock_prelude(),
         srvdata::WEB,
-        write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "644")
+        write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640")
     ))
 }
 
@@ -2941,8 +3059,8 @@ echo "==> 证书已签发"
     .replace("@CA@", &r.ca)
     .replace("@EMAIL@", &quote(&r.email))
     .replace("@STAGING@", if r.staging { "--staging" } else { "" })
-    .replace("@META@", &write_file_cmd("$CERTS/$CN/meta.json", &meta, "644").replace("'$CERTS/$CN/meta.json'", "\"$CERTS/$CN/meta.json\""))
-    .replace("@ACCTJSON@", &write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &acct_json, "644"))
+    .replace("@META@", &write_file_cmd("$CERTS/$CN/meta.json", &meta, "640").replace("'$CERTS/$CN/meta.json'", "\"$CERTS/$CN/meta.json\""))
+    .replace("@ACCTJSON@", &write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &acct_json, "640"))
     .replace("@RELOAD@", &reload_cmd())
     .replace("@CRON@", &if r.auto { cron_ensure_cmd(&r.name) } else { String::new() });
     Ok(body)
@@ -2993,7 +3111,7 @@ fi
         .replace("@CA@", ca)
         .replace("@CAN@", if ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })
         .replace("@EMAIL@", &quote(email))
-        .replace("@IDX@", &write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &idx, "644"))
+        .replace("@IDX@", &write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &idx, "640"))
     ))
 }
 
@@ -3011,7 +3129,7 @@ pub fn acme_account_delete_script(id: &str, all: &[AcmeAcct], certs: &[CertEntry
         "{}\nrm -rf {}/secrets/acme/{id}\n{}\necho OK\n",
         srvdata::lock_prelude(),
         srvdata::WEB,
-        write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &idx, "644")
+        write_file_cmd(&format!("{}/accounts/acme.json", srvdata::WEB), &idx, "640")
     ))
 }
 
@@ -3159,10 +3277,10 @@ echo "==> OpenResty 已启动"
 "#,
     )
     .replace("@INIT@", &srvdata::init_script())
-    .replace("@NGINX@", &write_file_cmd(&format!("{}/conf/nginx.conf", srvdata::WEB), &nginx_conf(), "644"))
-    .replace("@DEFAULT@", &write_file_cmd(&format!("{}/conf/conf.d/00-default.conf", srvdata::WEB), &default_conf(spec.http, spec.https), "644"))
-    .replace("@TARGET@", &write_file_cmd(&format!("{}/target.env", srvdata::WEB), &target, "644"))
-    .replace("@COMPOSE@", &write_file_cmd(&format!("{}/compose.yml", spec.dir()), &spec.compose(), "644"))
+    .replace("@NGINX@", &write_file_cmd(&format!("{}/conf/nginx.conf", srvdata::WEB), &nginx_conf(), "640"))
+    .replace("@DEFAULT@", &write_file_cmd(&format!("{}/conf/conf.d/00-default.conf", srvdata::WEB), &default_conf(spec.http, spec.https), "640"))
+    .replace("@TARGET@", &write_file_cmd(&format!("{}/target.env", srvdata::WEB), &target, "640"))
+    .replace("@COMPOSE@", &write_file_cmd(&format!("{}/compose.yml", spec.dir()), &spec.compose(), "640"))
     .replace("@DIR@", &quote(&spec.dir()))
     .replace("@NAME@", &spec.container)
     .replace("@HTTP@", &spec.http.to_string())
@@ -3180,7 +3298,7 @@ pub fn adopt_script(t: &Target) -> Result<String, String> {
         srvdata::init_script(),
         quote(&t.container),
         quote(&t.conf),
-        write_file_cmd(&format!("{}/target.env", srvdata::WEB), &env, "644")
+        write_file_cmd(&format!("{}/target.env", srvdata::WEB), &env, "640")
     )))
 }
 
@@ -3215,7 +3333,11 @@ pub fn log_script(name: Option<&str>, err: bool, n: u32) -> Result<String, Strin
 
 /// 修复权限(体检发现问题时,用户确认后执行)
 pub fn fix_perms_script() -> String {
-    format!("chmod 700 {w}/secrets; find {w}/secrets -type d -exec chmod 700 {{}} + 2>/dev/null; find {w}/secrets -type f -exec chmod 600 {{}} + 2>/dev/null; find {w}/certs -name privkey.pem -exec chmod 600 {{}} + 2>/dev/null; echo OK", w = srvdata::WEB)
+    format!(
+        "chmod 700 {w}/secrets; find {w}/secrets -type d -exec chmod 700 {{}} + 2>/dev/null; find {w}/secrets -type f -exec chmod 600 {{}} + 2>/dev/null; find {w}/certs -name privkey.pem -exec chmod 600 {{}} + 2>/dev/null; {idx}echo OK",
+        w = srvdata::WEB,
+        idx = srvdata::fix_index_perms()
+    )
 }
 
 // ---------------------------------------------------------------- 脱离运行的长任务
@@ -3811,6 +3933,56 @@ mod tests {
         assert_eq!(parse_state(STATE).renew_layout, None);
         let st = parse_state(&STATE.replace("@@RENEW\n", "@@RENEWSH\n# managed by otter (layout 2) —— x\n@@RENEW\n"));
         assert_eq!(st.renew_layout, Some(RENEW_LAYOUT));
+    }
+
+    #[test]
+    fn parse_state_from_helper_json() {
+        let json = serde_json::json!({"api":4,"items":{
+            "layout":{"files":[{"path":"otter.json","sha256":"h0","text":"{\"layout\":1,\"by\":\"otter\"}","truncated":false}]},
+            "websites.accounts":{"files":[
+                {"path":"websites/accounts/acme.json","sha256":"h1","text":"[{\"id\":\"le\",\"ca\":\"letsencrypt\",\"email\":\"me@x.com\"}]","truncated":false}]},
+            "websites.certs":{"files":[{"path":"websites/certs/a.example.com/meta.json","sha256":"h2","text":"{\"source\":\"acme\",\"main\":\"a.example.com\",\"domains\":[\"a.example.com\"],\"auto\":true}","truncated":false}],
+                "certs":[{"name":"a.example.com","not_after":1800000000,"san":["a.example.com","*.b.example.com"],"issuer":"R11"}]},
+            "websites.conf":{"files":[{"path":"websites/conf/conf.d/x.conf","sha256":"h3","text":"server { listen 81; }\n","truncated":false}]},
+            "websites.cron":{"files":[{"path":"/etc/cron.d/otter-websites","sha256":"h4","text":"17 3 * * * root /opt/otter/websites/bin/renew.sh\n","truncated":false}]}}});
+        let out = format!("@@DOCKER\nok\n@@STATE\n{json}\n@@LAYOUT\n@@TARGET\n@@NGINXCONF\n@@SITES\n@@CERTS\n@@ACME\n@@DNS\n@@CRON\n@@END\n");
+        let st = parse_state(&out);
+        assert!(st.via_helper);
+        assert_eq!(st.layout, Some(1));
+        assert_eq!(st.acme.len(), 1);
+        assert_eq!(st.cron.as_deref(), Some("17 3 * * *"));
+        assert_eq!(st.certs.len(), 1);
+        assert_eq!(st.certs[0].issuer, "R11");
+        assert_eq!(st.certs[0].not_after, Some(1_800_000_000));
+        assert_eq!(st.certs[0].domains, vec!["a.example.com".to_string(), "*.b.example.com".to_string()]);
+        assert!(st.certs[0].meta.auto);
+        assert_eq!(st.sites.len(), 1);
+        assert_eq!(st.sites[0].sha256.as_deref(), Some("h3"));
+        assert_eq!(st.hashes.get("websites/accounts/acme.json").map(String::as_str), Some("h1"));
+        // 带守卫的脚本里有这个哈希;没经 helper 读的不加
+        let g = st.guard("flock\nbody\n".into(), &[site_path("x.conf"), site_path("none.conf")]);
+        assert!(g.contains("'h3'") && g.contains("'none'") && g.starts_with("flock\n") && g.contains("ERR:CONFLICT:x.conf"), "{g}");
+        assert_eq!(parse_state(STATE).guard("s".into(), &[site_path("x.conf")]), "s");
+    }
+
+    #[test]
+    fn conflict_guard_blocks_changed_file() {
+        let d = std::env::temp_dir().join(format!("otter-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.conf");
+        std::fs::write(&f, "one").unwrap();
+        let h = String::from_utf8(std::process::Command::new("sh").arg("-c").arg(format!("sha256sum {0} 2>/dev/null || shasum -a 256 {0}", f.display())).output().unwrap().stdout).unwrap();
+        let h = h.split_whitespace().next().unwrap().to_string();
+        let run = |hash: &str| {
+            let sc = srvdata::with_guards("echo first\necho OK\n".into(), &[(f.display().to_string(), hash.to_string())]);
+            String::from_utf8(std::process::Command::new("sh").arg("-c").arg(sc).output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(parse_op(&run(&h)).unwrap(), "first");
+        std::fs::write(&f, "two").unwrap();
+        let e = parse_op(&run(&h)).unwrap_err();
+        assert!(e.contains("a.conf") && e.contains("已被他人修改"), "{e}");
+        assert!(run("none").contains("CONFLICT"));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

@@ -171,13 +171,14 @@ pub fn issue(r: &Issue) -> R<i64> {
 pub struct Info {
     pub not_after: i64,
     pub names: Vec<String>,
+    pub issuer: String,
 }
 
 pub fn info(fullchain: &Path) -> R<Info> {
     let t = std::fs::read_to_string(fullchain).map_err(|e| op(format!("读不了 {}: {e}", fullchain.display())))?;
     let leaf = pem_decode(&t, "CERTIFICATE").ok_or_else(|| op("文件里没有 PEM 证书"))?;
     let i = der::cert_info(&leaf).ok_or_else(|| op("读不懂证书"))?;
-    Ok(Info { not_after: i.not_after, names: i.names })
+    Ok(Info { not_after: i.not_after, names: i.names, issuer: i.issuer })
 }
 
 #[derive(Debug, PartialEq)]

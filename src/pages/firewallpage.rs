@@ -91,7 +91,8 @@ impl Home {
         self.fw_progress().is_some() || self.op_busy("防火墙").is_some()
     }
 
-    fn fw_job(label: &str, target: &str, script: String) -> Job {
+    fn fw_job(&self, label: &str, target: &str, script: String) -> Job {
+        let script = self.fw_info().map(|i| i.guard(script.clone())).unwrap_or(script);
         let script = firewall::with_progress(&format!("正在{label}"), &script);
         Job { label: label.into(), target: target.into(), script, root: true, input: None, reload: Some((Kind::Firewall, firewall::READ_SCRIPT.to_string(), true)), guard: None, secs: 0, calm: false }
     }
@@ -285,7 +286,7 @@ impl Home {
         match script {
             Ok(s) => {
                 self.dock.sys.fwf.open = false;
-                self.sys_run(Self::fw_job("添加规则", &fw_describe(&ns), s), cx);
+                self.sys_run(self.fw_job("添加规则", &fw_describe(&ns), s), cx);
             }
             Err(e) => self.fw_notice(e, cx),
         }
@@ -298,7 +299,7 @@ impl Home {
     fn fw_ask_list(&mut self, title: &'static str, body: &'static str, verb: &'static str, name: String, script: Result<String, String>, list: Vec<String>, cx: &mut Context<Self>) {
         match script {
             Ok(s) => {
-                let mut job = Self::fw_job(verb, &name, s);
+                let mut job = self.fw_job(verb, &name, s);
                 // 脚本里排了定时回滚:做完后由本机检查新连接,连得上才取消回滚
                 if job.script.contains(firewall::GUARD_MARK) {
                     let (_, host, port) = crate::ctl::split_user_host(&self.node().user_host);
@@ -346,7 +347,7 @@ impl Home {
         };
         let name = format!("{who} · {port}/{proto}");
         match script {
-            Ok(s) => self.ask(DockAsk { title, tile: IconName::Shield, name: name.clone(), detail: "防火墙", body, label, action: DockAction::Sys(Self::fw_job(label, &name, s)), list }, cx),
+            Ok(s) => self.ask(DockAsk { title, tile: IconName::Shield, name: name.clone(), detail: "防火墙", body, label, action: DockAction::Sys(self.fw_job(label, &name, s)), list }, cx),
             Err(e) => self.fw_notice(e, cx),
         }
     }
@@ -358,7 +359,7 @@ impl Home {
         match firewall::du_set(&proto, port, Some(&PortMode::Only(src.clone())), &info.du, &self.fw_ssh(&info), info.du_nft) {
             Ok(s) => {
                 self.dock.sys.fwf.du = None;
-                self.sys_run(Self::fw_job("限制来源", &format!("{who} · {port}/{proto}"), s), cx);
+                self.sys_run(self.fw_job("限制来源", &format!("{who} · {port}/{proto}"), s), cx);
             }
             Err(e) => self.fw_notice(e, cx),
         }

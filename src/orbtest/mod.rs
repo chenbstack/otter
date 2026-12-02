@@ -64,6 +64,7 @@ mod harness;
 mod mounts;
 mod provision;
 mod sftpsudo;
+mod state;
 mod system;
 mod toolbox;
 mod toolmore;

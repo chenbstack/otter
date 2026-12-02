@@ -54,6 +54,11 @@ impl Key {
         b64::url(ring::digest::digest(&ring::digest::SHA256, self.jwk().as_bytes()).as_ref())
     }
 
+    /// ASN.1 DER 格式的 ECDSA 签名(X.509 用)
+    pub fn sign_asn1(&self, msg: &[u8]) -> R<Vec<u8>> {
+        self.asn1.sign(&SystemRandom::new(), msg).map(|s| s.as_ref().to_vec()).map_err(|_| op("签名失败"))
+    }
+
     /// 给定域名生成 DER 格式的 CSR
     pub fn csr(&self, domains: &[String]) -> R<Vec<u8>> {
         let info = der::csr_info(domains, self.public());

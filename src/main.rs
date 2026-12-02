@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod confirm;
+mod helper_sync;
 mod ctl;
 mod ipc;
 mod ipc_server;
@@ -208,6 +209,8 @@ struct Home {
     key_modal: Option<keychain::KeyModal>,
     /// 备份存储(对象存储账号)和它的弹窗
     bstores: Vec<store::BackupStoreRow>,
+    /// 连上服务器后自动检查/更新 otter-helper 的进度
+    helper_sync: helper_sync::HelperSync,
     bs_modal: Option<backupstore_ui::BsModal>,
     bs_browse: Option<backupstore_browse::BsBrowse>,
     /// 节点导入预览弹窗
@@ -340,6 +343,7 @@ impl Home {
             keys,
             key_modal: None,
             bstores,
+            helper_sync: Default::default(),
             bs_modal: None,
             bs_browse: None,
             import: None,

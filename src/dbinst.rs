@@ -958,6 +958,9 @@ pub struct Backups {
     pub failed: Vec<(String, String)>,
     /// 这个库的恢复状态:`running` / `ok` / `fail <原因>`
     pub restore: Option<String>,
+    /// 经 helper 读到备份目的地时为真;`dest_sha` 是 `.dest-<库>` 的 sha256(没有文件是 None),保存目的地前用来发现被别人改过
+    pub via_helper: bool,
+    pub dest_sha: Option<String>,
     /// 服务器上记住的备份目的地(`.dest-<库>`):`none` 只留在服务器,或备份存储编号
     pub dest: Option<String>,
 }
@@ -1220,9 +1223,10 @@ pub fn backup_list_script(ctr: &str) -> Result<String, String> {
         return Err("容器名里有不支持的字符".into());
     }
     Ok(format!(
-        r#"D="{bk}/{ctr}"; printf 'H\t%s\n' "$D"; cd "$D" 2>/dev/null || exit 0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .dest-*; do [ -f "$f" ] && printf 'D\t%s\t%s\n' "${{f#.dest-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; true
+        r#"D="{bk}/{ctr}"; printf 'H\t%s\n' "$D"; cd "$D" 2>/dev/null || exit 0; ST=; if [ -x {h} ]; then ST=$({h} state read 'databases.dests:{ctr}' 'databases.backups:{ctr}' 2>/dev/null | head -n1); case "$ST" in '{{"api":'*) ;; *) ST= ;; esac; case "$ST" in *'"err"'*) ST= ;; esac; fi; [ -n "$ST" ] && printf 'J\t%s\n' "$ST"; if [ -z "$ST" ]; then for f in *; do [ -f "$f" ] || continue; case "$f" in *.part) printf 'P\t%s\t%s\n' "$f" "$(stat -c %s "$f")";; *.fail) printf 'E\t%s\t%s\n' "$f" "$(tail -n1 "$f" | tr '\t' ' ')";; *.err|*.rc) ;; *) printf 'F\t%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(stat -c %Y "$f")";; esac; done; for f in .restore-*; do [ -f "$f" ] && printf 'R\t%s\t%s\n' "${{f#.restore-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; for f in .upload-*; do [ -f "$f" ] && printf 'U\t%s\t%s\n' "${{f#.upload-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; fi; if [ -z "$ST" ]; then for f in .dest-*; do [ -f "$f" ] && printf 'D\t%s\t%s\n' "${{f#.dest-}}" "$(head -n1 "$f" | tr '\t' ' ')"; done; fi; true
 "#,
-        bk = format!("{}/backups", crate::srvdata::DB)
+        bk = format!("{}/backups", crate::srvdata::DB),
+        h = crate::srvdata::HELPER
     ))
 }
 
@@ -1303,9 +1307,35 @@ pub fn backup_remote_path(dir: &str, file: &str) -> Option<String> {
     (valid_backup_file(file) && dir.starts_with('/') && !dir.contains(['\'', '\n'])).then(|| format!("{}/{file}", dir.trim_end_matches('/')))
 }
 
+fn expand_helper_entries(out: &str) -> String {
+    let mut all = out.to_string();
+    let ctr = out.lines().find_map(|l| l.strip_prefix("H\t")).and_then(|h| h.rsplit('/').next()).unwrap_or("").to_string();
+    for l in out.lines() {
+        let Some(json) = l.strip_prefix("J\t") else { continue };
+        let Some(doc) = crate::srvdata::StateDoc::parse(json) else { continue };
+        let Some(en) = doc.item(&format!("databases.backups:{ctr}")).and_then(|i| i.get("entries")).and_then(|e| e.as_array()) else { continue };
+        for e in en {
+            let g = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let n = |k: &str| e.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+            let line = match g("k").as_str() {
+                "F" => format!("F\t{}\t{}\t{}", g("n"), n("size"), n("mtime")),
+                "P" => format!("P\t{}\t{}", g("n"), n("size")),
+                k @ ("E" | "R" | "U") => format!("{k}\t{}\t{}", g("n"), g("text")),
+                _ => continue,
+            };
+            all.push('\n');
+            all.push_str(&line);
+        }
+    }
+    all
+}
+
 /// 解析 `backup_list_script` 的输出,只留属于 `db` 的
 pub fn parse_backups(out: &str, db: &str) -> Backups {
     let mut b = Backups::default();
+    // helper 给的备份清单(J 行里的 databases.backups:<容器>)先转成和 shell 循环相同的行,走下面同一套解析
+    let expanded = expand_helper_entries(out);
+    let out = expanded.as_str();
     let mine = |name: &str| name.strip_prefix(db).is_some_and(|r| r.starts_with('_'));
     let mut ups: Vec<(String, crate::backupstore::UpState)> = Vec::new();
     // 文件名 = <库名>_<时间戳>[-pre].<扩展名>;库名里可以有下划线,所以从右边切
@@ -1328,6 +1358,19 @@ pub fn parse_backups(out: &str, db: &str) -> Backups {
             ["E", name, msg] if mine(name) && owner(name).is_some_and(|(d, _, _)| d == db) => b.failed.push((name.to_string(), msg.to_string())),
             ["R", d, state] if *d == db => b.restore = Some(state.to_string()),
             ["D", d, v] if *d == db => b.dest = Some(v.trim().to_string()),
+            // helper 的 `state read databases.dests:<容器>`:每个 `.dest-<库>` 一个文件,内容第一行是目的地
+            ["J", json] => {
+                if let Some(doc) = crate::srvdata::StateDoc::parse(json) {
+                    b.via_helper = true;
+                    doc.log("备份目的地");
+                    for f in doc.files_with_prefix("databases.dests:") {
+                        if f.path.rsplit('/').next().and_then(|n| n.strip_prefix(".dest-")) == Some(db) {
+                            b.dest = f.text.lines().next().map(|v| v.trim().to_string());
+                            b.dest_sha = Some(f.sha256.clone());
+                        }
+                    }
+                }
+            }
             ["U", name, state] if mine(name) => {
                 if let Some(u) = crate::backupstore::parse_upload(state) {
                     ups.push((name.to_string(), u));

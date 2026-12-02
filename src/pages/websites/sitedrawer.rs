@@ -567,6 +567,7 @@ impl Home {
             let (file, text) = (sd.file.clone(), raw.read(cx).value().to_string());
             match web::site_raw_script(&file, &text) {
                 Ok(script) => {
+                    let script = self.web_state().map(|st| st.guard(script.clone(), &[web::site_path(&file)])).unwrap_or(script);
                     self.web_mut().err = None;
                     self.web_run("保存配置", script, OpTag::Save, cx);
                 }
@@ -575,8 +576,15 @@ impl Home {
             cx.notify();
             return;
         }
-        match sd.to_spec(cx).and_then(|s| web::site_save_script_from(&s, enabled, &tg, sd.old_text.as_deref())) {
+        let spec_name = std::cell::RefCell::new(String::new());
+        match sd.to_spec(cx).and_then(|s| {
+            *spec_name.borrow_mut() = s.name.clone();
+            web::site_save_script_from(&s, enabled, &tg, sd.old_text.as_deref())
+        }) {
             Ok(script) => {
+                let n = spec_name.into_inner();
+                let paths = [web::site_path(&format!("{n}.conf")), web::site_path(&format!("{n}.conf.off"))];
+                let script = self.web_state().map(|st| st.guard(script.clone(), &paths)).unwrap_or(script);
                 self.web_mut().err = None;
                 self.web_run("保存站点", script, OpTag::Save, cx);
             }

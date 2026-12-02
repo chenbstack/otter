@@ -10,15 +10,18 @@ mod dns;
 mod dns_more;
 mod http;
 mod keys;
+mod md5crypt;
 mod panel1;
 mod sqlite;
+mod state;
 mod util;
+mod x509;
 
 use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 3;
+const API: u32 = 5;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -33,8 +36,13 @@ const USAGE: &str = "用法:
                           (--dns DNS账号 | --webroot 目录) [--staging] [--work 目录] [--dns-wait 秒]
   otter-helper cert renew --certs 目录 --webroot 目录 [--within 天数] [--only 名字] [--work 目录]
   otter-helper cert info  <fullchain.pem>
+  otter-helper cert check --cert 文件 [--key 文件]           检查证书能否解析、是否过期、和私钥是否配对(不依赖 openssl)
+  otter-helper cert selfsign --domains a.com,b.com --days N --out 目录   生成 P-256 自签证书
+  otter-helper htpasswd                                      从标准输入读密码,输出 apr1 哈希(nginx 基本认证用)
   otter-helper panel1 scan [--db 文件]                      读 1Panel 的账号和证书元数据(JSON,不含密钥)
   otter-helper panel1 dns-env --id N --out 文件 [--db 文件]  把 1Panel 的 DNS 账号写成 Otter 的密钥文件(0600)
+  otter-helper state read 种类...                            按白名单读 /opt/otter 下的配置(JSON,秘密只报存在)
+  otter-helper state write 种类 文件 --expect 哈希|none       从标准输入写白名单里的文件,哈希不符退出码 7
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
@@ -173,6 +181,16 @@ fn run(args: &[String]) -> R {
         "acme" => acme_cmd(rest),
         "cert" => cert_cmd(rest),
         "panel1" => panel1_cmd(rest),
+        "state" => state_cmd(rest),
+        "htpasswd" => {
+            let mut pw = vec![];
+            std::io::Read::read_to_end(&mut std::io::Read::take(std::io::stdin().lock(), 4096), &mut pw).map_err(|e| (4, format!("读标准输入失败: {e}")))?;
+            if pw.last() == Some(&b'\n') {
+                pw.pop();
+            }
+            println!("{}", md5crypt::apr1(&pw, &md5crypt::random_salt()));
+            Ok(())
+        }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             Ok(())
@@ -197,6 +215,32 @@ fn known(extra: &[&'static str]) -> Vec<&'static str> {
 
 fn check_ca(ca: &str) -> R {
     acme::directory_url(ca, false).map(|_| ())
+}
+
+fn state_cmd(args: &[String]) -> R {
+    let Some(sub) = args.first() else { return Err(usage("state 需要 read 或 write")) };
+    let rest = &args[1..];
+    let env = state::Env::real();
+    match sub.as_str() {
+        "read" => {
+            let (_, p) = split_args(rest, &[])?;
+            if p.is_empty() {
+                return Err(usage("state read 需要至少一个种类"));
+            }
+            println!("{}", state::read(&env, API, &p));
+            Ok(())
+        }
+        "write" => {
+            let (o, p) = split_args(rest, &["expect"])?;
+            let [kind, file] = p[..] else { return Err(usage("state write 需要 <种类> <文件>")) };
+            let mut data = vec![];
+            std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut data).map_err(|e| (4, format!("读标准输入失败: {e}")))?;
+            let h = state::write(&env, kind, file, need(&o, "expect")?, &data)?;
+            println!("OK {h}");
+            Ok(())
+        }
+        other => Err(usage(format!("不认识的 state 子命令 {other}"))),
+    }
 }
 
 fn panel1_cmd(args: &[String]) -> R {
@@ -294,6 +338,36 @@ fn cert_cmd(args: &[String]) -> R {
                 }
             }
             println!("OK renewed={ok} failed={bad} skipped={skip}");
+            Ok(())
+        }
+        "check" => {
+            let (o, p) = split_args(rest, &["cert", "key"])?;
+            if !p.is_empty() {
+                return Err(usage("check 不需要位置参数"));
+            }
+            let r = x509::check_files(Path::new(need(&o, "cert")?), opt(&o, "key").map(Path::new))?;
+            let paired = match r.paired {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            };
+            let expired = if r.not_after <= util::now() { "yes" } else { "no" };
+            println!("OK {} {paired} {expired} {}", r.not_after, r.names.join(","));
+            Ok(())
+        }
+        "selfsign" => {
+            let (o, p) = split_args(rest, &["domains", "days", "out"])?;
+            if !p.is_empty() {
+                return Err(usage("selfsign 不需要位置参数"));
+            }
+            let domains: Vec<String> = need(&o, "domains")?.split(',').map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty()).collect();
+            if domains.is_empty() || domains.iter().any(|d| !valid_domain(d) && d != "localhost") {
+                return Err(usage("--domains 里有不合法的域名"));
+            }
+            let days: i64 = opt(&o, "days").map(|v| v.parse().map_err(|_| usage("--days 要是天数"))).transpose()?.unwrap_or(365);
+            let out = Path::new(need(&o, "out")?);
+            let na = x509::selfsign(&domains, days, out)?;
+            println!("OK {} {}", util::iso8601(na), out.join("fullchain.pem").display());
             Ok(())
         }
         "info" => {

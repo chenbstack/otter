@@ -27,8 +27,10 @@ case "$on" in *ufw*|*firewalld*) ;; *)
   echo "@@RAW"; if command -v nft >/dev/null 2>&1; then nft list ruleset 2>&1 | head -n 300; elif command -v iptables >/dev/null 2>&1; then iptables -S 2>&1 | head -n 300; fi;;
 esac
 command -v nft >/dev/null 2>&1 && nft list table inet otter >/dev/null 2>&1 && echo "@@NFTON"
-echo "@@NFT"; cat /opt/otter/firewall/nftables.conf 2>/dev/null
-echo "@@IPT"; cat /opt/otter/firewall/iptables.conf 2>/dev/null
+ST=; if [ -x /opt/otter/bin/otter-helper ]; then ST=$(/opt/otter/bin/otter-helper state read firewall 2>/dev/null | head -n1); case "$ST" in '{"api":'*) ;; *) ST= ;; esac; fi
+echo "@@STATE"; printf '%s\n' "$ST"
+echo "@@NFT"; [ -n "$ST" ] || cat /opt/otter/firewall/nftables.conf 2>/dev/null
+echo "@@IPT"; [ -n "$ST" ] || cat /opt/otter/firewall/iptables.conf 2>/dev/null
 echo "@@POL $(iptables -w -S INPUT 2>/dev/null | sed -n 's/^-P INPUT //p')"
 iptables -w -C INPUT -j OTTER-INPUT >/dev/null 2>&1 && echo "@@IPTON"
 case "$on" in *ufw*|*firewalld*) ;; *)
@@ -50,7 +52,7 @@ case "$on" in *ufw*|*firewalld*) ;; *)
     done
   fi;;
 esac
-echo "@@DU"; cat /opt/otter/firewall/docker-ports.conf 2>/dev/null
+echo "@@DU"; [ -n "$ST" ] || cat /opt/otter/firewall/docker-ports.conf 2>/dev/null
 dbe=$(cat /opt/otter/firewall/docker-backend 2>/dev/null)
 echo "@@DBE $dbe"
 command -v nft >/dev/null 2>&1 && nft list table ip docker-bridges >/dev/null 2>&1 && echo "@@DNFT"
@@ -241,6 +243,9 @@ pub fn parse_ipt_live(text: &str) -> (Vec<LiveRule>, usize) {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FwInfo {
+    /// 经 helper `state read` 读到的 Otter 配置文件:相对路径 → sha256;`via_helper` 为假时(旧脚本兜底)不做冲突检查
+    pub hashes: std::collections::BTreeMap<String, String>,
+    pub via_helper: bool,
     pub ufw_installed: bool,
     pub firewalld_installed: bool,
     pub ufw_active: bool,
@@ -318,12 +323,28 @@ impl FwInfo {
     }
 }
 
+impl FwInfo {
+    /// 给改配置文件的脚本加写前校验:只检查脚本里提到的 Otter 配置文件,读到时的哈希和现在不同就拒绝(退出码 1)
+    pub fn guard(&self, script: String) -> String {
+        if !self.via_helper {
+            return script;
+        }
+        let g: Vec<(String, String)> = [IPT_CONF, NFT_CONF, DU_CONF]
+            .iter()
+            .filter(|p| script.contains(**p))
+            .map(|p| (p.to_string(), self.hashes.get(p.trim_start_matches("/opt/otter/")).cloned().unwrap_or_else(|| "none".into())))
+            .collect();
+        crate::srvdata::with_guards_as(script, &g, true)
+    }
+}
+
 pub fn parse(out: &str) -> FwInfo {
     let mut info = FwInfo::default();
     let (mut sec, mut zone) = ("", String::new());
     let mut ufw_verbose = String::new();
     let mut ufw_num = String::new();
     let mut zone_text: Vec<(String, String)> = Vec::new();
+    let mut state_json = String::new();
     let (mut du_conf, mut du_live, mut ipt_conf, mut ipt_ext, mut nft_conf) = (String::new(), String::new(), String::new(), String::new(), String::new());
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("@@") {
@@ -382,6 +403,7 @@ pub fn parse(out: &str) -> FwInfo {
                 info.raw.push_str(line);
                 info.raw.push('\n');
             }
+            "STATE" => state_json.push_str(line),
             "NFT" => {
                 nft_conf.push_str(line);
                 nft_conf.push('\n');
@@ -403,6 +425,19 @@ pub fn parse(out: &str) -> FwInfo {
                 du_live.push('\n');
             }
             _ => {}
+        }
+    }
+    if let Some(doc) = crate::srvdata::StateDoc::parse(&state_json) {
+        info.via_helper = true;
+        doc.log("防火墙");
+        for f in doc.files("firewall") {
+            info.hashes.insert(f.path.clone(), f.sha256.clone());
+            match f.path.as_str() {
+                "firewall/nftables.conf" => nft_conf = f.text,
+                "firewall/iptables.conf" => ipt_conf = f.text,
+                "firewall/docker-ports.conf" => du_conf = f.text,
+                _ => {}
+            }
         }
     }
     if let Some(l) = ufw_verbose.lines().find_map(|l| l.strip_prefix("Default:")) {
@@ -1087,7 +1122,7 @@ fn ipt_install(lines: &[String]) -> String {
 set -e
 command -v iptables >/dev/null 2>&1 || {{ echo '服务器上没有 iptables 命令' >&2; exit 1; }}
 command -v systemctl >/dev/null 2>&1 || {{ echo '服务器没有 systemd,没法让规则在重启后保留,所以没有改动' >&2; exit 1; }}
-mkdir -p {DU_DIR}
+mkdir -p {DU_DIR}; chmod 750 {DU_DIR}
 cat >{IPT_CONF} <<'OTTER_EOF'
 {conf}OTTER_EOF
 cat >{IPT_SH} <<'OTTER_EOF'
@@ -1222,7 +1257,7 @@ fn nft_install(lines: &[String]) -> String {
 set -e
 command -v nft >/dev/null 2>&1 || {{ echo '服务器上没有 nft 命令' >&2; exit 1; }}
 command -v systemctl >/dev/null 2>&1 || {{ echo '服务器没有 systemd,没法让规则在重启后保留,所以没有改动' >&2; exit 1; }}
-mkdir -p {DU_DIR}
+mkdir -p {DU_DIR}; chmod 750 {DU_DIR}
 cat >{NFT_CONF} <<'OTTER_EOF'
 {conf}OTTER_EOF
 cat >{NFT_SH} <<'OTTER_EOF'
@@ -1493,7 +1528,7 @@ fn du_install(list: &[PortLimit], nft: bool) -> String {
 set -e
 command -v {cmd} >/dev/null 2>&1 || {{ echo '服务器上没有 {cmd} 命令' >&2; exit 1; }}
 command -v systemctl >/dev/null 2>&1 || {{ echo '服务器没有 systemd,没法让规则在重启后保留,所以没有改动' >&2; exit 1; }}
-mkdir -p {DU_DIR}
+mkdir -p {DU_DIR}; chmod 750 {DU_DIR}
 echo {backend} >{DU_DIR}/docker-backend
 cat >{DU_CONF} <<'OTTER_EOF'
 {conf}OTTER_EOF
