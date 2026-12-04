@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod confirm;
+mod log_hl;
 mod logview;
 mod helper_sync;
 mod scriptsync;

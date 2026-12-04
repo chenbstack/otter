@@ -4,6 +4,7 @@
 //! 备份数据库:选实例、选库、选保留份数;脚本生成在服务器上(`dbinst::sched_script`),cron 行用行尾注释记录选择,见 `docs/modules/pages.md`。
 //! 备份任务一律以 root 运行:脚本放 `/opt/otter/databases/bin/`,计划写 `/etc/cron.d/otter-db-backup-<容器>-<编号>`;需要登录用户能 sudo(免密或节点里保存了密码)。
 
+use super::logpane::{drawer_close, drawer_head, drawer_width};
 use std::time::Instant;
 
 use gpui_kit::component::input::InputState;
@@ -219,56 +220,62 @@ impl Home {
         }
     }
 
-    /// 打开运行日志窗口并去服务器读最近 80 行(没有日志文件就说还没有运行记录)
+    /// 打开运行日志抽屉
     pub(super) fn cron_log_open(&mut self, name: &str, path: &str) {
-        let script = format!("f='{path}'; if [ -f \"$f\" ]; then echo \"$f\"; tail -n 80 \"$f\"; else echo '(还没有运行记录)'; fi");
-        self.dock.sys.cron_log = Some((name.to_string(), None));
-        self.sys_ask(Kind::CronLog, &script, true);
+        crate::logs::push(crate::logs::Level::Info, "计划任务", format!("查看{name}的运行日志"));
+        self.dock.sys.cron_log = Some((name.to_string(), path.to_string()));
+        self.dock.sys.cron_logs.reset();
     }
 
-    /// 运行日志窗口:只读内容版式(只换头尾),最多 80 行,超高在框里滚动
-    pub(crate) fn cron_log_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn cron_log_loaded(&mut self, res: Result<String, String>) {
+        let sys = &mut self.dock.sys;
+        if sys.cron_log_pending.take() != sys.cron_log.as_ref().map(|(_, p)| p.clone()) {
+            // 换过任务:丢掉旧结果,马上读现在这份
+            sys.cron_logs.reset();
+            return;
+        }
+        sys.cron_logs.got(res.map(|t| t.lines().map(String::from).collect()));
+    }
+
+    /// 日志抽屉开着、需要靠重绘来触发下一次读取
+    pub(super) fn cron_log_due(&self) -> bool {
+        self.page == Page::Cron && !self.demo && self.dock.sys.cron_log.is_some() && self.dock.sys.cron_logs.wants_redraw()
+    }
+
+    fn cron_log_close(&mut self, cx: &mut Context<Self>) {
+        self.dock.sys.cron_log = None;
+        cx.notify();
+    }
+
+    /// 运行日志抽屉:和容器日志、网站日志同一套(`logpane`)
+    pub(crate) fn cron_log_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if self.page != Page::Cron {
             return None;
         }
-        let (name, text) = self.dock.sys.cron_log.as_ref()?;
-        let (body_text, color) = match text {
-            None => ("正在读取…".to_string(), c::ghost()),
-            Some(Ok(t)) => (t.trim_end().to_string(), c::secondary()),
-            Some(Err(e)) => (format!("读取失败:{e}"), c::danger()),
-        };
-        let close = |this: &mut Home, cx: &mut Context<Home>| {
-            this.dock.sys.cron_log = None;
-            cx.notify();
-        };
-        let body = crate::ui::form_body().child(
-            div()
-                .id("cron-log-text")
-                .max_h(px(400.0))
-                .overflow_y_scroll()
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .p(px(12.0))
-                .font_family(MONO)
-                .text_size(px(t::TYPE_CAPTION))
-                .text_color(color)
-                .child(SharedString::from(body_text)),
-        );
-        let btn = crate::node_form::ctl_btn("cron-log-close", None, "关闭", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
-        let foot = crate::ui::form_foot(Some(("最近 80 行,每次运行都会追加".into(), c::ghost())), [btn.into_any_element()]);
-        Some(crate::ui::modal(
-            "cron-log-dlg",
-            760.0,
-            cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    close(this, cx);
-                    cx.stop_propagation();
-                }
-            }),
-            [crate::ui::form_head(format!("运行日志 · {name}"), "任务上一次运行留下的记录", cx.listener(move |this, _, _, cx| close(this, cx))).into_any_element(), body.into_any_element(), foot.into_any_element()],
-        ))
+        let (name, path) = self.dock.sys.cron_log.clone()?;
+        if self.demo {
+            if self.dock.sys.cron_logs.lines.is_none() {
+                self.dock.sys.cron_logs.got(Ok((1..=12).map(|d| format!("2026-11-{d:02} 03:00:04 备份 shop 完成,12.4 MB")).collect()));
+            }
+        } else if self.dock.sys.cron_logs.due() {
+            // 文件还没有(任务没跑过)就什么都不输出,界面显示「还没有日志」
+            let n = self.dock.sys.cron_logs.tail();
+            let script = format!("f='{path}'; [ ! -f \"$f\" ] || tail -n {n} \"$f\"");
+            self.dock.sys.cron_logs.sent();
+            self.dock.sys.cron_log_pending = Some(path.clone());
+            self.sys_ask(Kind::CronLog, &script, true);
+        }
+        self.dock.sys.cron_logs.sync(window, cx);
+        let sub = div().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(path));
+        let close = drawer_close("cron-log-close").on_click(cx.listener(|this, _, _, cx| this.cron_log_close(cx)));
+        let head = drawer_head(IconName::ScrollText, name, sub, [], close);
+        let body = self.log_pane("cron-log", &self.dock.sys.cron_logs, |h| &mut h.dock.sys.cron_logs, "任务还没有运行记录", cx);
+        Some(crate::ui::drawer("cron-log-drawer", drawer_width(window), true, cx.listener(|this, _, _, cx| this.cron_log_close(cx)), [head.into_any_element(), body]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            if e.keystroke.key == "escape" {
+                this.cron_log_close(cx);
+                cx.stop_propagation();
+            }
+        })))
     }
 
     /// 命令框里的内容:每行去掉首尾空白,空行丢掉,多行按顺序用 `; ` 连成一行(crontab 一行只能放一条)

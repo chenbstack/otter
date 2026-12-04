@@ -60,8 +60,8 @@ pub(crate) struct DockUi {
     inst_src_open: bool,
     /// 安装确认框里「配置镜像加速」的勾选;打开确认框时按 Docker Hub 实测速度给默认值
     inst_accel: bool,
-    /// 安装页是否展开日志(默认收起)
-    inst_log_open: bool,
+    /// 后台任务的日志抽屉
+    pub(super) out: super::logpane::OutputDrawer,
     /// 拉取时选的仓库地址(None 是不选,走默认的 Docker Hub)
     pull_reg: Option<String>,
     pull_reg_open: bool,
@@ -101,7 +101,7 @@ const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, inst_log_open: false, conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -467,71 +467,24 @@ impl Home {
         }
     }
 
+    pub(super) fn docker_install_output(&self) -> Option<(String, String, Vec<String>)> {
+        let d = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref())?;
+        let log = d.install_view().log;
+        (!log.is_empty()).then(|| ("安装 Docker".to_string(), crate::docker_install::progress(&log).1.to_string(), log))
+    }
+
     /// 「没有安装 Docker」页上的一键安装:探测结果、安装源选择、按钮、安装日志
     fn install_section(&self, cx: &mut Context<Self>) -> Div {
         use crate::docker_install::Source;
         let Some(d) = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) else { return div() };
         let v = d.install_view();
         let note = |text: String, color: Rgba| div().max_w(px(520.0)).text_size(px(t::TYPE_CONTROL)).text_color(color).child(text);
-        // 日志框固定高度(不随行数跳动);不满一屏时从上往下排,满了贴底滚动。"==>" 开头的是步骤标题,报错行标橙
-        const LOG_ROWS: usize = 10;
-        let log_box = |lines: &[String]| {
-            let full = lines.len() >= LOG_ROWS;
-            let tail = lines.iter().rev().take(LOG_ROWS).rev().cloned().collect::<Vec<_>>();
-            let bad = |l: &str| {
-                let low = l.to_lowercase();
-                l.starts_with("E:") || l.contains("失败") || low.contains("timed out") || low.contains("error") || low.contains("could not")
-            };
-            div()
-                .w(px(520.0))
-                .h(px(LOG_ROWS as f32 * 20.0 + 24.0))
-                .px(px(14.0))
-                .py(px(12.0))
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::sunken())
-                .border_1()
-                .border_color(c::border())
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .when(full, |d| d.justify_end())
-                .text_size(px(t::TYPE_CAPTION))
-                .font_family(MONO)
-                .children(tail.into_iter().map(|l| {
-                    let (color, weight) = if l.starts_with("==>") {
-                        (c::secondary(), FontWeight::SEMIBOLD)
-                    } else if bad(&l) {
-                        (c::warn(), FontWeight::NORMAL)
-                    } else {
-                        (c::muted(), FontWeight::NORMAL)
-                    };
-                    div().h(px(20.0)).flex_shrink_0().truncate().text_color(color).font_weight(weight).child(l)
-                }))
-        };
-        // 日志默认收起,用户点「查看日志」再展开;有日志才给入口
-        let log_open = self.dock.inst_log_open;
+        // 有日志才给入口
         let log_part = |cx: &mut Context<Self>| -> Div {
             if v.log.is_empty() {
                 return div();
             }
-            div().flex().flex_col().items_center().gap(px(10.0)).child(
-                div()
-                    .id("inst-log-toggle")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .cursor_pointer()
-                    .text_size(px(t::TYPE_CAPTION))
-                    .text_color(c::ghost())
-                    .hover(|s| s.text_color(c::secondary()))
-                    .child(icon(if log_open { IconName::ChevronUp } else { IconName::ChevronDown }, 12.0, c::ghost()))
-                    .child(if log_open { "收起日志" } else { "查看日志" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dock.inst_log_open = !this.dock.inst_log_open;
-                        cx.notify();
-                    })),
-            ).children(log_open.then(|| log_box(&v.log)))
+            div().child(button("inst-log", IconName::ScrollText, "查看日志").on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::Docker, cx))))
         };
         let col = div().mt(px(8.0)).flex().flex_col().items_center().gap(px(14.0));
         match v.phase {
@@ -898,7 +851,7 @@ impl Home {
         if let Some(m) = self.cron_dialog(cx) {
             v.push(m.into_any_element());
         }
-        if let Some(m) = self.cron_log_dialog(cx) {
+        if let Some(m) = self.cron_log_drawer(window, cx) {
             v.push(m.into_any_element());
         }
         if let Some(m) = self.mount_dialog(cx) {
@@ -924,6 +877,10 @@ impl Home {
         self.dbm_prepare(window, cx);
         self.api_prepare(window, cx);
         v.extend(self.api_overlays(window, cx));
+        // 盖在弹窗和安装抽屉上面
+        if let Some(m) = self.output_drawer(window, cx) {
+            v.push(m.into_any_element());
+        }
         if let Some(m) = self.comp_dialog(window, cx) {
             v.push(m.into_any_element());
         }

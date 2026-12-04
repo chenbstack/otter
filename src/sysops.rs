@@ -25,6 +25,8 @@ pub enum Kind {
     WebOp,
     /// 网站页:后台长任务(安装、申请证书)的进度轮询
     WebPoll,
+    /// 网站页:日志抽屉的定时读取(单独一类,不占用「操作中」)
+    WebLog,
     /// 工具箱:端口检查、网络诊断(一次一个命令)、时间与时区、Swap 的读取
     ToolPorts,
     ToolNet,

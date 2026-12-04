@@ -2,21 +2,11 @@
 //!
 //! 日志来自 `docker logs`(抽屉开着时每 2 秒刷新),数据由后台 SSH 任务读取(`crate::docker` 的 `Cmd::Ct`),这里只负责界面。
 
-use std::time::{Duration, Instant};
-
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
-use gpui_kit::component::input::InputState;
 
 use super::super::*;
-use super::dockerpages::{icon_btn, loading, small};
-use super::syspages::tip;
-use crate::ctfiles::{self, CtKind, Level, LogLine};
+use super::logpane::{drawer_close, drawer_head, drawer_note as ct_note_view, drawer_width, LogPane};
+use crate::ctfiles::{self, CtKind};
 use crate::files::Target;
-
-/// 日志刷新间隔
-fn log_every() -> Duration {
-    Duration::from_secs(crate::prefs::ctlog_secs())
-}
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(crate) enum CtTab {
@@ -31,15 +21,7 @@ pub(crate) struct CtUi {
     tab: CtTab,
     /// 打开的容器:名字、是否在运行
     open: Option<(String, bool)>,
-    lines: Option<Result<Vec<LogLine>, String>>,
-    /// 不再跟随最新日志
-    paused: bool,
-    search: Option<Entity<InputState>>,
-    log_view: Option<crate::logview::LogView>,
-    /// 上一次显示日志时的搜索词(变了要重设文本)
-    log_q: String,
-    log_asked: Option<Instant>,
-    log_inflight: bool,
+    logs: LogPane,
     demo_opened: bool,
     /// 终端页的会话:(容器名, 会话)。关抽屉、换容器、离开 Docker 页即丢弃(断开连接)
     term: Option<(String, crate::terminal::TermSession)>,
@@ -58,10 +40,7 @@ impl Home {
     pub(crate) fn ct_open(&mut self, name: String, running: bool, tab: CtTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock.ct.open.as_ref().is_none_or(|(n, _)| *n != name) {
             let ct = &mut self.dock.ct;
-            ct.lines = None;
-            ct.paused = false;
-            ct.log_asked = None;
-            ct.log_inflight = false;
+            ct.logs.reset();
             ct.term = None;
         }
         self.dock.ct.open = Some((name.clone(), running));
@@ -71,11 +50,6 @@ impl Home {
         }
         if tab == CtTab::Term {
             self.ct_start_term(&name, running, window, cx);
-        }
-        if self.dock.ct.search.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志"));
-            cx.observe(&s, |_, _, cx| cx.notify()).detach();
-            self.dock.ct.search = Some(s);
         }
         cx.notify();
     }
@@ -166,55 +140,34 @@ impl Home {
         if self.dock.ct.tab != CtTab::Logs {
             return;
         }
+        // 日志只留正文
+        let parse = |t: String| ctfiles::parse_logs(&t).into_iter().map(|l| l.msg).collect::<Vec<_>>();
         if self.demo {
-            if self.dock.ct.lines.is_none() {
-                self.dock.ct.lines = Some(Ok(ctfiles::parse_logs(&demo_logs())));
+            if self.dock.ct.logs.lines.is_none() {
+                self.dock.ct.logs.got(Ok(parse(demo_logs())));
             }
-            self.ct_sync_text(window, cx);
+            self.dock.ct.logs.sync(window, cx);
             return;
         }
         let got = self.ct_docker().and_then(|d| d.ct_take(CtKind::Logs));
         if let Some((tag, res)) = got {
-            self.dock.ct.log_inflight = false;
             if tag == name {
-                self.dock.ct.lines = Some(res.map(|t| ctfiles::parse_logs(&t)));
+                self.dock.ct.logs.got(res.map(parse));
             }
         }
-        if !self.dock.ct.log_inflight && self.dock.ct.log_asked.is_none_or(|t| t.elapsed() >= log_every()) {
-            self.dock.ct.log_asked = Some(Instant::now());
-            self.dock.ct.log_inflight = true;
-            let args = ["logs", "--tail", "500", "-t", &name].into_iter().map(String::from).collect();
+        if self.dock.ct.logs.due() {
+            self.dock.ct.logs.sent();
+            let args = ["logs", "--tail", &self.dock.ct.logs.tail().to_string(), "-t", &name].into_iter().map(String::from).collect();
             if let Some(d) = self.ct_docker() {
                 d.ct_load(CtKind::Logs, &name, args, true);
             }
         }
-        self.ct_sync_text(window, cx);
-    }
-
-    /// 把(按搜索词过滤后的)日志放进只读文本区,这样才能用鼠标选中复制。
-    /// 暂停时文本冻结,正在选的内容不会被刷新冲掉;搜索词变了、还没显示过时照常更新
-    fn ct_sync_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dock.ct.log_view.is_none() {
-            self.dock.ct.log_view = Some(crate::logview::LogView::new(window, cx));
-        }
-        let q = self.dock.ct.search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default();
-        let typing = self.dock.ct.search.as_ref().is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window));
-        let ct = &mut self.dock.ct;
-        let Some(Ok(lines)) = &ct.lines else { return };
-        if ct.paused && q == ct.log_q && ct.log_view.as_ref().is_some_and(|v| !v.is_empty()) {
-            return;
-        }
-        let text = lines.iter().filter(|l| q.is_empty() || l.msg.to_lowercase().contains(&q)).map(|l| l.msg.as_str()).collect::<Vec<_>>().join("\n");
-        ct.log_q = q;
-        let follow = !ct.paused && !typing;
-        if let Some(v) = ct.log_view.as_mut() {
-            v.set(&text, follow, window, cx);
-        }
+        self.dock.ct.logs.sync(window, cx);
     }
 
     /// 日志抽屉在前台、过了刷新间隔:需要重绘来触发下一次读取
     pub(crate) fn ct_due(&self) -> bool {
-        self.dock.ct.open.is_some() && self.dock.ct.tab == CtTab::Logs && !self.demo && !self.dock.ct.log_inflight && self.dock.ct.log_asked.is_some_and(|t| t.elapsed() >= log_every())
+        self.dock.ct.open.is_some() && self.dock.ct.tab == CtTab::Logs && !self.demo && self.dock.ct.logs.wants_redraw()
     }
 
     /// 抽屉本体(只在容器、堆栈这些 Docker 页上显示),遮罩铺满整个窗口(含标题栏),点遮罩关闭
@@ -224,8 +177,8 @@ impl Home {
             return None;
         }
         let tab = self.dock.ct.tab;
-        let w = (f32::from(window.viewport_size().width) * 0.62).clamp(520.0, 820.0);
-        // 抽屉头一行:容器名(下面一行小字 状态 · 镜像)+ 下划线页签(线贴着头部底边)+ 关闭
+        let w = drawer_width(window);
+        // 抽屉头:容器名,下面一行小字 状态 · 镜像
         let ct = self.dock.snap.containers.iter().find(|x| x.name == name);
         let (state, state_color) = match ct.map(|x| x.state.as_str()) {
             Some("running") => ("运行中", c::muted()),
@@ -236,68 +189,35 @@ impl Home {
             _ => ("", c::muted()),
         };
         let image = ct.map(|x| x.image.clone()).unwrap_or_default();
-        let title = div()
-            .flex_shrink(1.0)
-            .min_w_0()
+        let sub = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .child(icon(IconName::Container, 16.0, c::secondary()))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(name.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(t::TYPE_CAPTION))
-                            .when(!state.is_empty(), |d| d.child(div().flex_shrink_0().text_color(state_color).child(state)))
-                            .when(!state.is_empty() && !image.is_empty(), |d| d.child(div().text_color(c::ghost()).child("·")))
-                            .child(div().min_w_0().truncate().font_family(MONO).text_color(c::ghost()).child(image)),
-                    ),
-            );
-        let tabs = div()
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .gap(px(20.0))
-            .child(crate::ui::page_tab(("ct-tab", 0usize), "日志", None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
+            .gap(px(6.0))
+            .text_size(px(t::TYPE_CAPTION))
+            .when(!state.is_empty(), |d| d.child(div().flex_shrink_0().text_color(state_color).child(state)))
+            .when(!state.is_empty() && !image.is_empty(), |d| d.child(div().text_color(c::ghost()).child("·")))
+            .child(div().min_w_0().truncate().font_family(MONO).text_color(c::ghost()).child(image));
+        let tabs = [
+            crate::ui::page_tab(("ct-tab", 0usize), "日志", None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.ct.tab = CtTab::Logs;
                 cx.notify();
-            })))
-            .child(crate::ui::page_tab(("ct-tab", 1usize), "文件", None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
+            })).into_any_element(),
+            crate::ui::page_tab(("ct-tab", 1usize), "文件", None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Files, window, cx);
                 }
-            })))
-            .child(crate::ui::page_tab(("ct-tab", 2usize), "终端", None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
+            })).into_any_element(),
+            crate::ui::page_tab(("ct-tab", 2usize), "终端", None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Term, window, cx);
                 }
-            })));
-        let header = div()
-            .h(px(48.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(28.0))
-            .px(px(20.0))
-            .border_b_1()
-            .border_color(c::border())
-            .child(title)
-            .child(tabs)
-            .child(div().flex_1())
-            .child(tip(icon_btn(("ct-close", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.ct_close(cx))), "关闭"));
+            })).into_any_element(),
+        ];
+        let close = drawer_close("ct-close").on_click(cx.listener(|this, _, _, cx| this.ct_close(cx)));
+        let header = drawer_head(IconName::Container, name.clone(), sub, tabs, close);
         let body = match tab {
-            CtTab::Logs => self.ct_logs(cx),
+            CtTab::Logs => self.log_pane("ct-log", &self.dock.ct.logs, |h| &mut h.dock.ct.logs, "容器没有输出任何内容", cx),
             CtTab::Files => self.files_embedded(window, cx, w),
             CtTab::Term => self.ct_term(cx),
         };
@@ -324,97 +244,6 @@ impl Home {
         div().flex_1().min_h_0().flex().flex_col().child(self.term_canvas(t, false, cx)).into_any_element()
     }
 
-    fn ct_logs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let ct = &self.dock.ct;
-        let q = ct.search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default();
-        let follow = !ct.paused;
-        // 行数:只读最近 500 行;搜索时显示 匹配 / 总数
-        let count = match &ct.lines {
-            Some(Ok(l)) if !q.is_empty() => format!("{} / {} 行", l.iter().filter(|x| x.msg.to_lowercase().contains(&q)).count(), l.len()),
-            Some(Ok(l)) if l.len() >= 500 => "最近 500 行".to_string(),
-            Some(Ok(l)) => format!("{} 行", l.len()),
-            _ => String::new(),
-        };
-        let toolbar = div()
-            .h(px(48.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(20.0))
-            .children(ct.search.clone().map(|s| crate::ui::text_field(&s).bar().flex_1().icon(IconName::Search)))
-            .child(small(count, c::ghost()))
-            .child(tip(
-                icon_btn(("ct-follow", 0), IconName::ChevronsDown, if follow { c::accent() } else { c::muted() }).when(follow, |d| d.bg(c::accent_soft())).on_click(cx.listener(|this, _, _, cx| {
-                    this.dock.ct.paused = !this.dock.ct.paused;
-                    cx.notify();
-                })),
-                if follow { "正在跟随最新,点一下暂停" } else { "跟随最新" },
-            ))
-            .child(tip(
-                icon_btn(("ct-log-refresh", 0), IconName::RefreshCw, c::muted()).on_click(cx.listener(|this, _, _, cx| {
-                    this.dock.ct.log_asked = None;
-                    this.dock.ct.paused = false;
-                    cx.notify();
-                })),
-                "刷新",
-            ));
-        let content: AnyElement = match &ct.lines {
-            None => loading("正在读取日志…").into_any_element(),
-            Some(Err(e)) => ct_note_view(IconName::TriangleAlert, "读不到日志", e.clone()),
-            Some(Ok(lines)) => {
-                let shown: Vec<&LogLine> = lines.iter().filter(|l| q.is_empty() || l.msg.to_lowercase().contains(&q)).collect();
-                if shown.is_empty() {
-                    ct_note_view(IconName::ScrollText, if lines.is_empty() { "还没有日志" } else { "没有匹配的日志" }, if lines.is_empty() { "容器没有输出任何内容" } else { "换个关键字试试" })
-                } else {
-                    // 日志区是一块下沉的「控制台」,和上面的工具栏分开;里面是只读文本区(可选中复制),
-                    // 点一下或滚动就暂停跟随,免得刷新冲掉选区
-                    div()
-                        .id("ct-log-box")
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .bg(c::sunken().opacity(0.5))
-                        .border_t_1()
-                        .border_color(c::border())
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .font_family(MONO)
-                        .text_size(px(t::TYPE_CAPTION))
-                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                            this.dock.ct.paused = true;
-                            cx.notify();
-                        }))
-                        .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                            this.dock.ct.paused = true;
-                            cx.notify();
-                        }))
-                        .children(ct.log_view.as_ref().map(|v| v.view()))
-                        .into_any_element()
-                }
-            }
-        };
-        div().flex_1().min_h_0().flex().flex_col().child(toolbar).child(content).into_any_element()
-    }
-}
-
-/// 抽屉里居中的说明(没有内容、出错、容器没运行)
-fn ct_note_view(ic: IconName, title: impl Into<SharedString>, text: impl Into<SharedString>) -> AnyElement {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.0))
-        .px(px(32.0))
-        .child(icon(ic, 26.0, c::ghost()))
-        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child(title.into()))
-        .child(div().max_w(px(380.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(text.into()))
-        .into_any_element()
 }
 
 // ---- 演示数据 ----

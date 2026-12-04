@@ -64,8 +64,11 @@ pub(crate) struct SysUi {
     filter: SvcFilter,
     /// 计划任务的新增/编辑表单:None 是没打开,Some(None) 是新增,Some(Some(行号)) 是编辑 crontab 里的那一行
     pub(super) cron_form: Option<Option<usize>>,
-    /// 运行日志窗口:(标题, 读到的内容;None 是还在读)
-    pub(super) cron_log: Option<(String, Option<Result<String, String>>)>,
+    /// 运行日志抽屉:打开的是 (任务名, 日志文件)
+    pub(super) cron_log: Option<(String, String)>,
+    pub(super) cron_logs: super::logpane::LogPane,
+    /// 发出去还没回来的读取是哪个文件:换了任务后旧结果要丢掉
+    pub(super) cron_log_pending: Option<String>,
     /// 保存定时备份前,正在把备份存储配到服务器上:(进度, 要装的任务, 要迁移的旧 crontab 文本)
     pub(super) cron_ens: Option<(crate::backupstore_ui::Ensure, Job, Option<String>)>,
     /// 存储页的挂载表单
@@ -224,7 +227,7 @@ impl Home {
     pub(crate) fn sys_due(&self) -> bool {
         // 刚过了 1 秒的「结束」:重绘一次,把按钮换成强制结束
         let force_now = self.page == Page::Processes && self.dock.sys.killed.values().any(|t| t.elapsed() >= FORCE_AFTER && t.elapsed() < FORCE_AFTER + Duration::from_millis(900));
-        force_now || self.web_due() || self.api_due() || (self.page == Page::Processes && self.dock.sys.active && !self.demo && !self.dock.sys.inflight.contains(&Kind::Procs) && self.dock.sys.asked.get(&Kind::Procs).is_some_and(|t| t.elapsed() >= proc_every())) || spec(self.page).is_some_and(|(k, _)| self.sys_reload_due(k))
+        force_now || self.cron_log_due() || self.web_due() || self.api_due() || (self.page == Page::Processes && self.dock.sys.active && !self.demo && !self.dock.sys.inflight.contains(&Kind::Procs) && self.dock.sys.asked.get(&Kind::Procs).is_some_and(|t| t.elapsed() >= proc_every())) || spec(self.page).is_some_and(|(k, _)| self.sys_reload_due(k))
     }
 
     /// 服务、存储、计划任务页:窗口在前台、没有在编辑、上次读取已返回且过了间隔,该重读了
@@ -269,16 +272,13 @@ impl Home {
             Kind::Services => keep_old(&mut s.services, res.and_then(|t| sysops::parse_services(&t))),
             Kind::Storage => keep_old(&mut s.storage, res.and_then(|t| sysops::parse_storage(&t))),
             Kind::Cron => keep_old(&mut s.cron, res.map(|t| sysops::parse_cron(&t))),
-            Kind::CronLog => {
-                if let Some(l) = &mut s.cron_log {
-                    l.1 = Some(res);
-                }
-            }
+            Kind::CronLog => self.cron_log_loaded(res),
             Kind::Firewall => keep_old(&mut s.fw, res.map(|t| crate::firewall::parse(&t))),
             Kind::ToolPorts | Kind::ToolNet | Kind::ToolTime | Kind::ToolSwap | Kind::ToolHost | Kind::ToolSysctl | Kind::ToolSsh | Kind::ToolUsers | Kind::ToolF2b => self.tool_loaded(kind, res),
             Kind::Web => self.web_loaded(res, cx),
             Kind::WebOp => self.web_op_done(res, cx),
             Kind::WebPoll => self.web_polled(res, cx),
+            Kind::WebLog => self.web_log_loaded(res),
             Kind::ComposeFile | Kind::ComposeEnv => {}
             Kind::Probe => self.lens_probed(false, res, cx),
             Kind::ProbeRoot => self.lens_probed(true, res, cx),
@@ -307,6 +307,7 @@ impl Home {
             self.dock.sys.shown = Some(page);
             self.dock.sys.asked.remove(&kind);
             self.dock.sys.cron_form = None;
+            self.dock.sys.cron_log = None;
             self.dock.sys.mt.form = None;
             self.lens_close();
             if let Some(s) = self.dock.sys.search.clone() {
@@ -345,6 +346,7 @@ impl Home {
             // 调试:截图时直接打开编辑表单
             if page == Page::Cron && self.dock.sys.cron_form.is_none() && self.dock.sys.cron_inputs.is_none() && std::env::var_os("OTTER_CRON_FORM").is_some() {
                 match std::env::var("OTTER_CRON_FORM").as_deref() {
+                    Ok("log") => self.cron_log_open("备份数据库", "/opt/otter/databases/logs/backup-pg-main.log"),
                     Ok("new") => self.cron_open(None, "", "", window, cx),
                     Ok("prune") => self.cron_open_file("/etc/cron.d/otter-docker-prune-a1b2c3", "0 4 * * 0", "/opt/otter/docker/bin/prune-a1b2c3.sh # otter:docker-prune id=a1b2c3 opts=dangling,containers days=7", window, cx),
                     Ok("cert") => self.cron_open_file("/etc/cron.d/otter-websites", "17 3 * * *", "/opt/otter/websites/bin/renew.sh", window, cx),
@@ -355,7 +357,7 @@ impl Home {
             return;
         }
         let got: Vec<(Kind, Result<String, String>)> = match self.sys_docker() {
-            Some(d) => [kind, Kind::CronLog, Kind::Probe, Kind::ProbeRoot, Kind::Remove, Kind::WebOp, Kind::WebPoll].into_iter().filter_map(|k| d.sys_take(k).map(|r| (k, r))).collect(),
+            Some(d) => [kind, Kind::CronLog, Kind::Probe, Kind::ProbeRoot, Kind::Remove, Kind::WebOp, Kind::WebPoll, Kind::WebLog].into_iter().filter_map(|k| d.sys_take(k).map(|r| (k, r))).collect(),
             None => return,
         };
         self.lens_pump();

@@ -11,6 +11,7 @@ mod sitedrawer;
 
 use super::daemonpage::{field, labeled, switch};
 use super::super::*;
+use super::logpane::{drawer_close, drawer_head, drawer_width, LogPane};
 use super::dockerpages::{head, icon_btn, row, small, table_flow};
 use super::syspages::tip;
 use crate::confirm::{Confirm, ConfirmKind};
@@ -23,13 +24,10 @@ const DLG_W_SITE: f32 = 560.0;
 const DLG_W_SITE_FORM: f32 = 540.0;
 const DLG_W_LOC: f32 = 700.0;
 const DLG_W_ISSUE: f32 = 580.0;
-const DLG_W_LOG: f32 = 760.0;
 const DLG_W_MIGRATE: f32 = 820.0;
 const COL_MIG_KIND: f32 = 90.0;
 const COL_MIG_CERT: f32 = 130.0;
 const MIG_STATE_H: f32 = 160.0;
-const MIG_LOG_H: f32 = 200.0;
-const LOG_H: f32 = 360.0;
 const COL_SITE_DOMAIN: f32 = 250.0;
 const COL_SITE_KIND: f32 = 190.0;
 const COL_SITE_ACT: f32 = 130.0;
@@ -41,8 +39,6 @@ const COL_CERT_ACT: f32 = 92.0;
 
 /// 后台任务的轮询间隔
 const POLL_EVERY: Duration = Duration::from_secs(2);
-/// 任务日志面板显示的行数
-const JOB_LINES: usize = 12;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Dlg {
@@ -58,7 +54,6 @@ pub(crate) enum Dlg {
     Accounts(bool),
     Logs,
     /// 后台任务(申请证书、安装)的进度和日志,状态在 `WebUi.job`
-    Job,
     /// 站点管理抽屉(编辑已有站点),状态在 `WebUi.sd`
     Drawer,
     /// 整体配置(nginx.conf)抽屉,编辑器在 `WebUi.conf_ed`
@@ -72,7 +67,6 @@ enum OpTag {
     /// 站点/证书/账号保存:成功后关掉弹窗
     Save,
     Preflight,
-    Logs,
     /// 启动后台任务
     JobStart,
     /// 读取 1Panel 的 OpenResty 配置(只读),结果用来出迁入方案
@@ -234,14 +228,13 @@ pub(crate) struct WebUi {
     d_secret: Option<String>,
     /// 正在从服务器读取密钥(眼睛转圈)
     d_loading: bool,
-    // 日志窗口
-    log_text: String,
-    /// 日志窗口的只读文本区(可选中复制)
-    log_view: Option<crate::logview::LogView>,
+    // 日志抽屉
+    logs: LogPane,
+    /// 发出去还没回来的读取是哪份日志 (站点, 错误日志):切换后旧结果要丢掉
+    log_pending: Option<(Option<String>, bool)>,
     log_site: Option<String>,
     log_err: bool,
     job: Option<JobView>,
-    job_scroll: ScrollHandle,
     job_checked: bool,
     confirm: Option<WebConfirm>,
     demo_filled: bool,
@@ -484,15 +477,13 @@ impl Home {
                         self.web_mut().i_warn = Some(warns);
                     }
                 }
-                OpTag::Logs => {
-                    self.web_mut().log_text = out;
-                }
                 OpTag::MigScan => self.web_migrate_review(&out, cx),
                 OpTag::DnsSecret => self.web_mut().d_secret = Some(out),
                 OpTag::JobStart => {
-                    // 启动后直接打开任务窗口看进度和日志(关掉后页面上的任务卡片里可再打开)
-                    self.web_mut().dlg = Some(Dlg::Job);
+                    // 启动后直接打开日志抽屉(关掉后页面上的任务卡片里可再打开)
+                    self.web_close(cx);
                     self.web_mut().job.get_or_insert_with(|| JobView { title: label.into(), offset: 0, log: String::new(), last: Instant::now() - POLL_EVERY, started: Instant::now(), done: None, cert: None });
+                    self.output_open(super::logpane::Output::Web, cx);
                 }
                 OpTag::Save | OpTag::Plain => {
                     if tag == OpTag::Save {
@@ -540,7 +531,7 @@ impl Home {
 
     /// 页面前台时要不要重绘:后台任务到了该轮询的时间
     pub(crate) fn web_due(&self) -> bool {
-        self.page == Page::Websites && !self.demo && (self.web_job_due() || self.web_reload_due())
+        self.page == Page::Websites && !self.demo && (self.web_job_due() || self.web_reload_due() || (matches!(self.web_ui().dlg, Some(Dlg::Logs)) && self.web_ui().logs.wants_redraw()))
     }
 
     fn web_job_due(&self) -> bool {
@@ -1020,15 +1011,45 @@ impl Home {
     }
 
     fn web_open_logs(&mut self, site: Option<String>, err: bool, cx: &mut Context<Self>) {
+        crate::logs::push(crate::logs::Level::Info, "网站", format!("查看{}的{}", site.as_deref().unwrap_or("OpenResty "), if err { "错误日志" } else { "访问日志" }));
         let w = self.web_mut();
-        w.log_site = site.clone();
+        w.log_site = site;
         w.log_err = err;
-        w.log_text.clear();
+        w.logs.reset();
         w.dlg = Some(Dlg::Logs);
-        if let Ok(s) = web::log_script(site.as_deref(), err, 300) {
-            self.web_run("读取日志", s, OpTag::Logs, cx);
-        }
         cx.notify();
+    }
+
+    /// 日志抽屉开着、该读下一次了(一次只发一个请求)
+    fn web_log_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let w = self.web_ui();
+        let key = (w.log_site.clone(), w.log_err);
+        if self.demo {
+            if w.logs.lines.is_none() {
+                let demo = (0..40).map(|i| format!("172.18.0.1 - - [24/Nov/2026:09:{:02}:00 +0000] \"GET /api/health HTTP/1.1\" 200 {} \"-\" \"curl/8.4.0\"", i, 100 + i * 13)).collect();
+                self.web_mut().logs.got(Ok(demo));
+            }
+        } else if w.logs.due() {
+            match web::log_script(key.0.as_deref(), key.1, self.web_ui().logs.tail() as u32) {
+                Ok(s) => {
+                    self.web_mut().logs.sent();
+                    self.web_mut().log_pending = Some(key);
+                    self.sys_ask(Kind::WebLog, &s, true);
+                }
+                Err(e) => self.web_mut().logs.got(Err(e)),
+            }
+        }
+        self.web_mut().logs.sync(window, cx);
+    }
+
+    pub(super) fn web_log_loaded(&mut self, res: Result<String, String>) {
+        let w = self.web_mut();
+        if w.log_pending.take() != Some((w.log_site.clone(), w.log_err)) {
+            // 切换过日志:丢掉旧结果,马上读现在这份
+            w.logs.reset();
+            return;
+        }
+        w.logs.got(res.and_then(|t| web::parse_op(&t)).map(|t| t.lines().map(String::from).collect()));
     }
 
     fn web_close(&mut self, cx: &mut Context<Self>) {
@@ -1040,7 +1061,7 @@ impl Home {
             }
         }
         let w = self.web_mut();
-        if w.busy.is_some() && !matches!(w.dlg, Some(Dlg::Logs) | Some(Dlg::Job)) {
+        if w.busy.is_some() && !matches!(w.dlg, Some(Dlg::Logs)) {
             return;
         }
         self.web_leave();
@@ -1145,7 +1166,7 @@ impl Home {
             }
             Dlg::CertEdit(old) => self.web_cert_edit_script(&old, cx),
             Dlg::Issue => return self.web_issue(cx),
-            Dlg::Accounts(_) | Dlg::Logs | Dlg::Job => return,
+            Dlg::Accounts(_) | Dlg::Logs => return,
         };
         match res {
             // 注册 ACME 账号要用服务器上的 otter-helper:先确认装好、版本对得上
@@ -1354,12 +1375,10 @@ impl Home {
             if steps.is_empty() {
                 list = list.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在启动…"));
             }
-            let lines: Vec<&str> = j.log.lines().filter(|l| !l.starts_with("==>")).collect();
-            let tail = lines[lines.len().saturating_sub(JOB_LINES)..].join("\n");
             let status = div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).p(px(12.0)).rounded(px(t::RADIUS_MD)).bg(color.opacity(0.08)).border_1().border_color(color.opacity(0.3)).child(if running { crate::ui::dot_spinner(("wmig-head-spin", 0), color).into_any_element() } else { icon(ic, 15.0, color).into_any_element() }).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(head_text)));
             let mut b = self.web_body().child(status).child(list);
-            if !tail.is_empty() {
-                b = b.child(div().id("wmig-log").flex_shrink_0().max_h(px(MIG_LOG_H)).overflow_y_scroll().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).p(px(10.0)).font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(tail)));
+            if !j.log.trim().is_empty() {
+                foot_btns.push(crate::node_form::ctl_btn("wmig-log", None, "查看日志", 34.0).on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::Web, cx))).into_any_element());
             }
             body = b;
             sub = "迁入在服务器后台执行,关掉窗口或 Otter 都不会中断".into();
@@ -1560,7 +1579,7 @@ impl Home {
             notafter(300)
         );
         w.st = Some(Ok(web::parse_state(&out)));
-        // 调试:OTTER_WEB=install|certs|settings|site|issue|job
+        // 调试:OTTER_WEB=install|certs|settings|site|issue|job|log
         let mode = std::env::var("OTTER_WEB").unwrap_or_default();
         match mode.as_str() {
             "install" => {
@@ -1587,6 +1606,7 @@ impl Home {
     pub(super) fn web_demo_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match std::env::var("OTTER_WEB").unwrap_or_default().as_str() {
             "site" if self.web_ui().dlg.is_none() => self.web_open_site(None, window, cx),
+            "log" if self.web_ui().dlg.is_none() => self.web_open_logs(Some("blog.example.com".into()), false, cx),
             "siteadv" if self.web_ui().dlg.is_none() => {
                 self.web_open_site(None, window, cx);
                 self.web_mut().s_adv = true;
@@ -1955,6 +1975,17 @@ impl Home {
 
     // ---- 后台任务面板 ----
 
+    pub(super) fn web_job_output(&self) -> Option<(String, String, Vec<String>)> {
+        let j = self.web_ui().job.as_ref()?;
+        let status = match j.done {
+            None => j.log.lines().rev().find(|l| l.starts_with("==>")).map_or_else(|| "正在启动…".into(), |l| l.trim_start_matches("==>").trim().to_string()),
+            Some(0) => "已完成".into(),
+            Some(-1) => "任务被中断(服务器重启或被结束)".into(),
+            Some(c) => format!("失败(退出码 {c}){}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default()),
+        };
+        Some((j.title.to_string(), format!("{status} · 保留最近 {JOB_KEEP} 行"), j.log.lines().map(String::from).collect()))
+    }
+
     fn web_job_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
         let j = self.web_ui().job.as_ref()?;
         let running = j.done.is_none();
@@ -1972,8 +2003,7 @@ impl Home {
         };
         let mut right = div().flex().flex_row().gap(px(6.0));
         right = right.child(crate::node_form::ctl_btn("web-job-view", None, "查看日志", 28.0).on_click(cx.listener(|this, _, _, cx| {
-            this.web_mut().dlg = Some(Dlg::Job);
-            cx.notify();
+            this.output_open(super::logpane::Output::Web, cx);
         })));
         if running {
             right = right.child(crate::node_form::ctl_btn("web-job-cancel", None, "取消", 28.0).on_click(cx.listener(|this, _, _, cx| {
@@ -2607,7 +2637,7 @@ impl Home {
                     this.web_close(cx);
                     cx.stop_propagation();
                 }
-                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::CertEdit(_)) | Some(Dlg::Logs) | Some(Dlg::Job) | Some(Dlg::Accounts(_))) => {
+                "enter" if !e.keystroke.modifiers.shift && !matches!(this.web_ui().dlg, Some(Dlg::CertUpload) | Some(Dlg::CertEdit(_)) | Some(Dlg::Logs) | Some(Dlg::Accounts(_))) => {
                     this.web_submit(cx);
                     cx.stop_propagation();
                 }
@@ -2627,15 +2657,7 @@ impl Home {
             self.web_demo_dialog(window, cx);
         }
         if matches!(self.web_ui().dlg, Some(Dlg::Logs)) {
-            let w = self.web_ui();
-            let text = if w.busy.is_some() { "读取中…".to_string() } else if w.log_text.trim().is_empty() { "(没有内容)".to_string() } else { w.log_text.clone() };
-            if self.web_ui().log_view.is_none() {
-                let v = crate::logview::LogView::new(window, cx);
-                self.web_mut().log_view = Some(v);
-            }
-            if let Some(v) = self.web_mut().log_view.as_mut() {
-                v.set(&text, true, window, cx);
-            }
+            self.web_log_sync(window, cx);
         }
         if let Some(txt) = self.web_mut().d_secret.take() {
             let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
@@ -2665,8 +2687,7 @@ impl Home {
                 Dlg::Dns => self.web_dlg_dns(window, cx),
                 Dlg::Acme => self.web_dlg_acme(window, cx),
                 Dlg::Accounts(dns) => self.web_dlg_accounts(dns, cx),
-                Dlg::Logs => self.web_dlg_logs(cx),
-                Dlg::Job => self.web_dlg_job(cx),
+                Dlg::Logs => self.web_log_drawer(window, cx),
             };
             v.push(m.into_any_element());
         }
@@ -3562,85 +3583,30 @@ impl Home {
         cx.notify();
     }
 
-    /// 任务窗口:状态 + 最近 100 行日志(跟随最新);关掉只是收起窗口,任务照跑,页面上的任务卡片里可再打开
-    fn web_dlg_job(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let Some(j) = self.web_ui().job.as_ref() else { return div().id("web-dlg-empty") };
-        let running = j.done.is_none();
-        let step = j.log.lines().rev().find(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string());
-        let (status, color) = match j.done {
-            None => (step.unwrap_or_else(|| "正在启动…".into()), c::muted()),
-            Some(0) => ("已完成".to_string(), c::online()),
-            Some(-1) => ("任务被中断(服务器重启或被结束)".to_string(), c::danger()),
-            Some(code) => (format!("失败(退出码 {code}){}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default()), c::danger()),
-        };
-        if running {
-            self.web_ui().job_scroll.scroll_to_bottom();
-        }
-        let text = if j.log.trim().is_empty() { "等待输出…".to_string() } else { j.log.trim_end().to_string() };
-        let body = self.web_body().child(
-            div()
-                .id("web-job-log")
-                .h(px(LOG_H))
-                .overflow_y_scroll()
-                .track_scroll(&self.web_ui().job_scroll)
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .p(px(10.0))
-                .font_family(MONO)
-                .text_size(px(t::TYPE_CAPTION))
-                .text_color(c::muted())
-                .child(SharedString::from(text)),
-        );
-        let left = match (j.done, &j.cert) {
-            (Some(0), Some(n)) => Some((format!("证书「{n}」已签发,到「站点」里编辑站点并选择它即可启用 HTTPS"), c::online())),
-            (None, _) => Some((format!("已运行 {} 秒;任务在服务器上独立运行,关掉窗口或 Otter 都不会中断", j.started.elapsed().as_secs()), c::ghost())),
-            _ => None,
-        };
-        let mut btns: Vec<AnyElement> = Vec::new();
-        if running {
-            btns.push(crate::node_form::ctl_btn("web-job-cancel2", None, "取消任务", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_run("取消任务", web::job_cancel_script(), OpTag::Plain, cx))).into_any_element());
-        }
-        btns.push(crate::node_form::ctl_btn("web-job-hide", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))).into_any_element());
-        let foot = crate::ui::form_foot(left.map(|(t, c)| (SharedString::from(t), c)), btns);
-        let title = j.title.clone();
-        let sub = SharedString::from(format!("{status} · 最近 {JOB_KEEP} 行日志"));
-        let _ = color;
-        self.web_modal("web-dlg-job", DLG_W_LOG, [crate::ui::form_head(SharedString::from(title), sub, cx.listener(|this, _, _, cx| this.web_close(cx))).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
-    }
-
-    fn web_dlg_logs(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// 日志抽屉:和容器日志同一套(`logpane`),页签切换访问日志 / 错误日志
+    fn web_log_drawer(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
-        let title = match (&w.log_site, w.log_err) {
-            (Some(s), _) => format!("{s} 的访问日志"),
-            (None, true) => "OpenResty 错误日志".to_string(),
-            _ => "OpenResty 访问日志".to_string(),
-        };
-        let body = self.web_body().child(
-            div()
-                .id("web-log-box")
-                .h(px(LOG_H))
-                .overflow_hidden()
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::field())
-                .border_1()
-                .border_color(c::field_border())
-                .px(px(6.0))
-                .py(px(4.0))
-                .font_family(MONO)
-                .text_size(px(t::TYPE_CAPTION))
-                .children(w.log_view.as_ref().map(|v| v.view())),
-        );
-        let site = w.log_site.clone();
-        let toggle_btn = crate::node_form::ctl_btn("web-log-flip", None, if w.log_err { "看访问日志" } else { "看错误日志" }, 34.0).on_click(cx.listener(move |this, _, _, cx| {
-            let err = !this.web_ui().log_err;
-            this.web_open_logs(site.clone(), err, cx);
-        }));
-        let foot = crate::ui::form_foot(None, [toggle_btn.into_any_element(), crate::node_form::ctl_btn("wd-cancel", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))).into_any_element()]);
-        // 日志窗口只有一个「关闭」,不走带保存按钮的页脚
-        let _ = &self;
-        self.web_modal("web-dlg-log", DLG_W_LOG, [self.web_title("日志", SharedString::from(format!("{title} · 最近 300 行")), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let name = w.log_site.clone().unwrap_or_else(|| "OpenResty".to_string());
+        let sub = div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if w.log_site.is_some() { "站点日志" } else { "全局日志" });
+        let tabs = [("访问日志", false), ("错误日志", true)].map(|(label, err)| {
+            crate::ui::page_tab(("web-log-tab", err as usize), label, None, w.log_err == err)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.web_ui().log_err != err {
+                        let site = this.web_ui().log_site.clone();
+                        this.web_open_logs(site, err, cx);
+                    }
+                }))
+                .into_any_element()
+        });
+        let close = drawer_close("web-log-close").on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
+        let head = drawer_head(IconName::ScrollText, name, sub, tabs, close);
+        let body = self.log_pane("web-log", &w.logs, |h| &mut h.web_mut().logs, "这份日志是空的", cx);
+        crate::ui::drawer("web-log-drawer", drawer_width(window), true, cx.listener(|this, _, _, cx| this.web_close(cx)), [head.into_any_element(), body]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            if e.keystroke.key == "escape" {
+                this.web_close(cx);
+                cx.stop_propagation();
+            }
+        }))
     }
 }
 

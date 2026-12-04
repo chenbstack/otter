@@ -1,4 +1,4 @@
-//! 只读的日志文本区:可以用鼠标选中、复制(普通 `div` 文本做不到)。
+//! 只读的日志文本区:可以用鼠标选中、复制(普通 `div` 文本做不到),按 `log_hl` 着色。
 //! 容器日志、网站日志、任务日志共用;文本没变就不重设(重设会清掉用户的选区)。
 
 use gpui_kit::component::input::{Editor, EditorState};
@@ -13,7 +13,8 @@ pub struct LogView {
 
 impl LogView {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
-        let ed = cx.new(|cx| EditorState::new(window, cx).language("plaintext").line_number(false).soft_wrap(true));
+        let ed = cx.new(|cx| EditorState::new(window, cx).language("plaintext").line_number(false).folding(false).soft_wrap(true));
+        ed.update(cx, |s, cx| s.set_highlighter_factory(std::rc::Rc::new(|_| Some(Box::new(crate::log_hl::LogHighlighter::default()))), cx));
         Self { ed, text: String::new() }
     }
 

@@ -18,6 +18,7 @@ pub mod firewallpage;
 pub mod toolboxpage;
 pub mod toolmore;
 pub mod ctpanel;
+pub(crate) mod logpane;
 pub mod composeedit;
 pub mod spacelens;
 pub mod websites;

@@ -11,7 +11,6 @@ use crate::appstore::{self, App as AppDef, PType, Param, Plan, Record, Values};
 use crate::web;
 
 const POLL_EVERY: Duration = Duration::from_millis(1500);
-const LOG_LINES: usize = 14;
 const T_START: &str = "appjob-start";
 const T_POLL: &str = "appjob-poll";
 const T_CTL: &str = "appjob-ctl";
@@ -48,8 +47,6 @@ pub(crate) struct AppJob {
 #[derive(Default)]
 pub(crate) struct AppUi {
     pub(super) open: bool,
-    /// 任务页的「详细输出」是否展开
-    log_open: bool,
     app: String,
     version: usize,
     ver_open: bool,
@@ -233,7 +230,6 @@ impl Home {
     pub(super) fn api_close(&mut self, cx: &mut Context<Self>) {
         let u = &mut self.dock.api;
         u.open = false;
-        u.log_open = false;
         if u.job.as_ref().is_some_and(|j| j.done.is_some()) {
             u.job = None;
         }
@@ -716,6 +712,16 @@ impl Home {
         }
     }
 
+    pub(super) fn api_job_output(&self) -> Option<(String, String, Vec<String>)> {
+        let j = self.dock.api.job.as_ref()?;
+        let status = match j.done {
+            None => "进行中".to_string(),
+            Some(0) => "已完成".to_string(),
+            Some(c) => format!("失败(退出码 {c})"),
+        };
+        Some((j.title.to_string(), status, j.log.lines().map(String::from).collect()))
+    }
+
     pub(crate) fn api_overlays(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = self.api_drawer(window, cx).map(|d| d.into_any_element()).into_iter().collect();
         v.extend(self.store_dialogs(cx));
@@ -1061,38 +1067,8 @@ impl Home {
             }
         }
 
-        // 详细输出:成功后默认收起,失败时默认展开
-        let lines: Vec<&str> = j.log.lines().collect();
-        if !lines.is_empty() {
-            let open = self.dock.api.log_open || failed;
-            let tail = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
-            col = col.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("api-log-toggle")
-                            .h(px(24.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .text_size(px(t::TYPE_CAPTION))
-                            .text_color(c::ghost())
-                            .hover(|s| s.text_color(c::secondary()))
-                            .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 13.0, c::ghost()))
-                            .child(SharedString::from(format!("详细输出({} 行)", lines.len())))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dock.api.log_open = !this.dock.api.log_open;
-                                cx.notify();
-                            })),
-                    )
-                    .when(open, |d| d.child(div().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).p(px(10.0)).font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(tail)))),
-            );
+        if !j.log.is_empty() {
+            col = col.child(div().flex_shrink_0().flex().flex_row().child(button("api-log", IconName::ScrollText, "查看日志").on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::App, cx)))));
         }
         col
     }
