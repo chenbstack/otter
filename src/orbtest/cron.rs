@@ -133,3 +133,43 @@ fn cron_fires(d: Distro) {
 }
 
 distros!(fires, cron_fires, gate_slow, ALL);
+
+/// 后台脚本同步:旧版脚本换成新版,任务行不变;扫描后任务被改/删就不动;上次中断留下的半截临时文件不碍事
+fn script_sync(d: Distro) {
+    use crate::dbinst::{self, DbKind};
+    use crate::scriptsync as ss;
+    let vm = vm(d);
+    let old = |s: &str| s.lines().filter(|l| !l.starts_with("# otter:script layout")).map(|l| format!("{l}\n")).collect::<String>();
+    let o = PruneOpts { containers: true, days: 3, ..Default::default() };
+    let prune_path = format!("{BIN}/prune-ab12cd.sh");
+    vm.exec("装旧版清理任务", &install("prune-ab12cd.sh", &old(&prune_script(&o).unwrap()), &prune_crond("ab12cd"), "0 4 * * 0", &prune_cmd("@@BIN@@", "ab12cd", &o)).unwrap());
+    let dbs = vec!["shop".to_string()];
+    let bin = format!("{}/bin", crate::srvdata::DB);
+    let body = old(&DbKind::Mariadb.sched_script("my.db", "ef34ab", &dbs, 5, None).unwrap());
+    vm.exec("装旧版备份任务", &dbinst::sched_install_root("my.db", "ef34ab", &body, "30 2 * * *", &dbinst::sched_cmd("@@BIN@@", "my.db", "ef34ab", &dbs, 5, None)).unwrap());
+    vm.exec("装旧版续期脚本", &format!("mkdir -p /opt/otter/websites/bin; printf '#!/bin/sh\\n# managed by otter (layout 2)\\n' >{r}; chmod 755 {r}; echo half >{r}.tmp", r = crate::web::RENEW_SH));
+    let crons = "cat /etc/cron.d/otter-docker-prune-* /etc/cron.d/otter-db-backup-*";
+    let before = vm.sh(crons);
+
+    let plan = ss::plan(&ss::parse_scan(&vm.sh(&ss::scan_script())), true);
+    assert_eq!((plan.updates.len(), plan.skipped.len()), (3, 0), "{:?}", plan.skipped);
+    let apply = ss::apply_script(&plan.updates).unwrap();
+
+    // 扫描之后清理脚本被改、备份任务被删:这两个不能动
+    vm.exec("扫描后改动", &format!("echo '# edited' >>{prune_path}; rm -f /etc/cron.d/otter-db-backup-my-db-ef34ab {bin}/backup-my.db-ef34ab.sh"));
+    let out = vm.exec("应用", &apply);
+    assert_eq!(out.matches("这次不动").count(), 2, "{out}");
+    assert!(out.contains("已更新 renew.sh"), "{out}");
+    assert!(vm.sh(&format!("cat {prune_path}")).contains("# edited"));
+    assert_eq!(vm.sh(&format!("ls {bin}/backup-my.db-ef34ab.sh 2>/dev/null; true")).trim(), "", "删掉的任务不能被写回来");
+
+    // 下次连接接着换
+    let plan = ss::plan(&ss::parse_scan(&vm.sh(&ss::scan_script())), true);
+    assert_eq!(plan.updates.len(), 1, "{:?}", plan.skipped);
+    vm.exec("再应用", &ss::apply_script(&plan.updates).unwrap());
+    let s = vm.sh(&format!("cat {prune_path}; stat -c %a {prune_path} {r}; ls {BIN} /opt/otter/websites/bin", r = crate::web::RENEW_SH));
+    assert!(s.contains("# otter:script layout") && s.contains("700\n755") && !s.contains(".tmp"), "{s}");
+    assert!(before.contains(vm.sh("cat /etc/cron.d/otter-docker-prune-*").trim()), "任务行不能变");
+    assert!(ss::plan(&ss::parse_scan(&vm.sh(&ss::scan_script())), true).updates.is_empty(), "换完不该再换");
+}
+per_distro!(script_sync_task, script_sync);

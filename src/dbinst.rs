@@ -924,7 +924,7 @@ pub fn valid_container(s: &str) -> bool {
 }
 
 /// 单引号包起来,里面的单引号转义
-fn sq(s: &str) -> String {
+pub(crate) fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -976,7 +976,7 @@ impl DbKind {
     }
 
     /// 容器里导出一个库(库名从环境变量 `OTG_DB` 取),数据写到 stdout
-    fn dump_script(self) -> &'static str {
+    pub(crate) fn dump_script(self) -> &'static str {
         match self {
             DbKind::Postgres => concat!(pg_pw_script!(), r#"[ -n "$p" ] && export PGPASSWORD="$p"; exec pg_dump -Fc -U "$u" -d "$OTG_DB""#),
             DbKind::Mysql | DbKind::Mariadb => concat!(
@@ -1077,6 +1077,8 @@ impl DbKind {
 
 /// cron 行尾的标记
 pub const SCHED_MARK: &str = "# otter:db-backup";
+/// 定时备份脚本的版本;改脚本内容必须加一,后台同步(`scriptsync`)靠它判断服务器上的是否过时
+pub const SCHED_LAYOUT: u32 = 2;
 /// root 身份装的任务放在这里(`/etc/cron.d/otter-db-backup-<容器>-<编号>`,容器名里的点换成横线,因为 cron.d 会忽略带点的文件名)
 pub const SCHED_CROND: &str = "/etc/cron.d/otter-db-backup-";
 
@@ -1158,6 +1160,7 @@ impl DbKind {
             return Err("保留份数要在 1 到 365 之间".into());
         }
         let mut s = String::from("#!/bin/sh\n# Otter 定时备份:由 Otter 生成,请在 Otter 的「计划任务」里修改,手改会被覆盖\nPATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH\n[ -n \"@@SU@@\" ] && SUDO_USER=\"@@SU@@\"\n");
+        s.push_str(&format!("# otter:script layout {SCHED_LAYOUT}\n"));
         s.push_str(concat!(
             "if docker info >/dev/null 2>&1; then docker() { command docker \"$@\"; }; ",
             "elif sudo -n docker info >/dev/null 2>&1; then docker() { sudo -n docker \"$@\"; }; ",
@@ -1199,13 +1202,15 @@ pub fn sched_install_root(ctr: &str, id: &str, body: &str, sched: &str, cmd: &st
         return Err("容器名或计划里有不支持的字符".into());
     }
     Ok(format!(
-        r#"B={bin}; mkdir -p "$B" || exit 1; sed "s#@@SU@@#${{SUDO_USER:-}}#g" >"$B/{name}" <<'OTTER_EOF'
+        r#"{lock}
+B={bin}; mkdir -p "$B" || exit 1; sed "s#@@SU@@#${{SUDO_USER:-}}#g" >"$B/{name}.tmp" <<'OTTER_EOF' || exit 1
 {body}OTTER_EOF
-chmod 700 "$B/{name}" || exit 1; sed "s#@@BIN@@#$B#g" >"{file}" <<'OTTER_EOF'
+chmod 700 "$B/{name}.tmp" && mv -f "$B/{name}.tmp" "$B/{name}" || exit 1; sed "s#@@BIN@@#$B#g" >"{file}.tmp" <<'OTTER_EOF' || exit 1
 {sched} root {cmd}
 OTTER_EOF
-chmod 644 "{file}"
+chmod 644 "{file}.tmp" && mv -f "{file}.tmp" "{file}"
 "#,
+        lock = crate::srvdata::lock_or_fail(),
         bin = format!("{}/bin", crate::srvdata::DB),
         name = sched_script_name(ctr, id),
         file = sched_crond_file(ctr, id)

@@ -11,6 +11,8 @@ pub const BIN: &str = "/opt/otter/docker/bin";
 pub const LOGS: &str = "/opt/otter/docker/logs";
 pub const PRUNE_MARK: &str = "# otter:docker-prune";
 pub const PRUNE_CROND: &str = "/etc/cron.d/otter-docker-prune-";
+/// 清理脚本的版本;改脚本内容必须加一,后台同步(`scriptsync`)靠它判断服务器上的是否过时
+pub const PRUNE_LAYOUT: u32 = 2;
 
 // ---- Docker 清理 -----------------------------------------------------------------
 
@@ -131,6 +133,7 @@ pub fn prune_script(o: &PruneOpts) -> Result<String, String> {
     }
     let mut s = String::from(DOCKER_PRELUDE);
     s.push_str("# Otter 定时清理 Docker:由 Otter 生成,请在 Otter 的「计划任务」里修改,手改会被覆盖\n");
+    s.push_str(&format!("# otter:script layout {PRUNE_LAYOUT}\n"));
     s.push_str(&log_prelude("prune.log"));
     let until = if o.days > 0 { format!(" --filter until={}h", o.days * 24) } else { String::new() };
     let mut step = |name: &str, cmd: String| {
@@ -165,13 +168,15 @@ pub fn install(name: &str, body: &str, file: &str, sched: &str, cmd: &str) -> Re
         return Err("任务名或计划里有不支持的字符".into());
     }
     Ok(format!(
-        r#"B={BIN}; mkdir -p "$B" {LOGS} || exit 1; cat >"$B/{name}" <<'OTTER_EOF'
+        r#"{lock}
+B={BIN}; mkdir -p "$B" {LOGS} || exit 1; cat >"$B/{name}.tmp" <<'OTTER_EOF' || exit 1
 {body}OTTER_EOF
-chmod 700 "$B/{name}" || exit 1; sed "s#@@BIN@@#$B#g" >"{file}" <<'OTTER_EOF'
+chmod 700 "$B/{name}.tmp" && mv -f "$B/{name}.tmp" "$B/{name}" || exit 1; sed "s#@@BIN@@#$B#g" >"{file}.tmp" <<'OTTER_EOF' || exit 1
 {sched} root {cmd}
 OTTER_EOF
-chmod 644 "{file}"
-"#
+chmod 644 "{file}.tmp" && mv -f "{file}.tmp" "{file}"
+"#,
+        lock = srvdata::lock_or_fail()
     ))
 }
 

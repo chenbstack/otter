@@ -912,7 +912,7 @@ impl Home {
                                 if sc.contains(['\'', '\n']) || file.contains(['\'', '\n']) {
                                     return;
                                 }
-                                format!("rm -f '{file}' '{sc}'")
+                                format!("{}\nrm -f '{file}' '{sc}'", crate::srvdata::lock_or_fail())
                             }
                             Some(_) => return,
                             None => crate::web::cron_remove_script(),

@@ -2085,6 +2085,7 @@ pub struct WebState {
     /// 续期 cron 的计划(如 `17 3 * * *`);没装是 None
     pub cron: Option<String>,
     /// 续期脚本的版本(见 [`RENEW_LAYOUT`]);没装是 None
+    #[cfg_attr(not(test), allow(dead_code))]
     pub renew_layout: Option<u32>,
     pub renew_log: Vec<String>,
     /// 权限体检发现的问题

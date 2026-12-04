@@ -8,6 +8,7 @@
 mod confirm;
 mod logview;
 mod helper_sync;
+mod scriptsync;
 mod ctl;
 mod ipc;
 mod ipc_server;

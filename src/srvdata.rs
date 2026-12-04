@@ -97,6 +97,11 @@ pub fn lock_prelude() -> String {
     format!("mkdir -p {ROOT}; exec 9>{LOCK} 2>/dev/null; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo 'ERR:另一个操作正在进行,请稍后再试'; exit 0; }}; fi")
 }
 
+/// 同 [`lock_prelude`],但拿不到锁按失败退出(给按退出码判断成败的普通任务用)
+pub fn lock_or_fail() -> String {
+    format!("mkdir -p {ROOT}; exec 9>{LOCK} 2>/dev/null; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo '另一个操作正在进行,请稍后再试' >&2; exit 1; }}; fi")
+}
+
 /// 脚本片段:用 helper 的 `state read` 读多个种类到变量 `ST`(JSON 一行)。helper 不在、版本太旧(没有 `state`)、
 /// 读失败都让 `ST` 为空,调用方据此退回旧的 shell 读法。`cond` 是额外的 shell 条件(如 `[ "$CONF" = ... ]`),不满足也不用 helper
 pub fn state_read_snippet(kinds: &[&str], cond: &str) -> String {

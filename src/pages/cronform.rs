@@ -477,7 +477,7 @@ impl Home {
             }
         } else if cf.ty == TaskType::Cert {
             match &sched {
-                Ok(s) => (true, format!("{},检查网站证书,不到 {} 天到期的自动续期", sysops::describe(s), crate::web::RENEW_DAYS)),
+                Ok(s) => (true, format!("含义:{}", sysops::describe(s))),
                 Err(e) => (false, e.clone()),
             }
         } else if backup {
@@ -521,7 +521,9 @@ impl Home {
 
         // ---- 任务类型 ----
         if cf.ty == TaskType::Cert {
-            body = body.child(form_field("任务类型").hint(format!("网站模块装的任务:每天检查一次所有证书,不到 {} 天到期的自动续期。这里只能改检查的时间", crate::web::RENEW_DAYS)).child(field_static("证书续期", false)));
+            // 和新建时同一种选项卡片;类型固定,只有一张
+            let card = option_card("cron-ty-cert", IconName::ShieldCheck, "证书续期", format!("检查网站证书,不到 {} 天到期的自动续期", crate::web::RENEW_DAYS), true).cursor_default();
+            body = body.child(form_field("任务类型").hint("由网站模块安装,这里只能改每天检查的时间").child(option_cards([card])));
         } else {
             let types = [
                 (TaskType::Backup, IconName::DatabaseBackup, "备份数据库", "定时导出,保留最近几份"),
@@ -652,7 +654,7 @@ impl Home {
         // ---- 运行时间 ----
         let time_f = || form_field("时间").child(text_field(&ins[2]).mono(true));
         if cf.ty == TaskType::Cert {
-            body = body.child(form_pair(form_field("每天检查的时间").child(text_field(&ins[2]).mono(true)), div()));
+            body = body.child(form_pair(form_field("运行频率").child(field_static("每天", false)), time_f()));
         } else {
             // 切换「直接写 cron」:切过去时把当前选择翻成表达式放进输入框;切回时能反解就回填
             let toggle = form_link("cron-adv", None, if cf.advanced { "返回简单设置" } else { "直接写 cron" }).on_click(cx.listener(|this, _, window, cx| {

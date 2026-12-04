@@ -223,8 +223,6 @@ pub(crate) struct WebUi {
     conf_ed: Option<Entity<gpui_kit::component::input::EditorState>>,
     i_warn: Option<Vec<String>>,
     helper: Option<HelperEns>,
-    /// 这次连接里已经提示/升级过旧版续期脚本,不再重复
-    renew_checked: bool,
     // DNS 账号表单
     d_prov: usize,
     d_prov_open: bool,
@@ -616,13 +614,13 @@ impl Home {
         cx.notify();
     }
 
-    /// 每次渲染前(`bs_pump` 调用):推进「确认 helper」;另外发现旧版(acme.sh)续期脚本时自动换成新版
+    /// 每次渲染前(`bs_pump` 调用):推进「确认 helper」
     pub(crate) fn web_helper_pump(&mut self, cx: &mut Context<Self>) {
         use crate::backupstore as bs;
         if self.demo {
             return;
         }
-        let Some(mut e) = self.web_mut().helper.take() else { return self.web_renew_upgrade(cx) };
+        let Some(mut e) = self.web_mut().helper.take() else { return };
         let Some(r) = self.sys_docker().and_then(|d| d.db_take(&e.tag)) else {
             self.web_mut().helper = Some(e);
             return;
@@ -647,28 +645,6 @@ impl Home {
         }
         e.deploying = true;
         self.web_mut().helper = Some(e);
-    }
-
-    /// 服务器上还是 acme.sh 时代的续期脚本、又有自动续期的证书:装上新版(顺便确认 helper),保持原来的续期时间
-    fn web_renew_upgrade(&mut self, cx: &mut Context<Self>) {
-        let w = self.web_ui();
-        if self.page != Page::Websites || w.renew_checked || w.busy.is_some() || w.dlg.is_some() || w.job.is_some() {
-            return;
-        }
-        let Some(Ok(st)) = &w.st else { return };
-        if st.renew_layout.is_none() {
-            return;
-        }
-        let stale = st.renew_layout != Some(web::RENEW_LAYOUT);
-        let has_auto = st.certs.iter().any(|c| c.meta.source == "acme" && c.meta.auto);
-        let (min, hour) = st.cron.as_deref().and_then(|c| {
-            let mut f = c.split_whitespace();
-            Some((f.next()?.parse::<u32>().ok()?, f.next()?.parse::<u32>().ok()?))
-        }).unwrap_or((17, 3));
-        self.web_mut().renew_checked = true;
-        if stale && has_auto {
-            self.web_with_helper(Then::Run { label: "升级续期脚本", script: web::cron_script(min, hour), tag: OpTag::Plain }, cx);
-        }
     }
 
     /// 每次渲染前:到时间就去轮询后台任务

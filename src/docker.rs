@@ -659,7 +659,7 @@ enum Cmd {
     /// 在服务器上跑一段无需 root 的只读脚本(如查镜像 tag),结果存进 `Shared.db[tag]`
     Shell { tag: String, script: String },
     /// 数据库备份/恢复:在服务器上以 root(docker 要 sudo 时)或登录用户跑一段脚本,长任务由脚本自己脱离运行,这里只等它「启动」;结果存进 `Shared.db[tag]`
-    HostSh { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>> },
+    HostSh { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>>, root: bool },
     /// 把服务器上的一个文件下载到本地(整个读进内存,上限 `FETCH_MAX`);结果是本地路径
     Fetch { tag: String, remote: String, local: std::path::PathBuf },
     /// 上传本地文件到服务器的备份目录(`gzip`:边读边压缩)
@@ -957,12 +957,17 @@ impl Docker {
 
     /// 备份/恢复脚本(见 `Cmd::HostSh`)
     pub fn host_run(&self, tag: &str, script: String, secs: u64) {
-        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None });
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: false });
     }
 
     /// 同 `host_run`,另带 stdin(密码之类不进命令行的内容)
     pub fn host_run_in(&self, tag: &str, script: String, input: String, secs: u64) {
-        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: Some(zeroize::Zeroizing::new(input)) });
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: Some(zeroize::Zeroizing::new(input)), root: false });
+    }
+
+    /// 同 `host_run`,但一定以 root 执行(登录用户能直接用 docker 时 `host_run` 是以登录用户身份跑的)
+    pub fn root_run(&self, tag: &str, script: String, secs: u64) {
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true });
     }
 
     /// 下载进度 (已下载, 总大小);没有在下载返回 None
@@ -2574,13 +2579,13 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         tokio::spawn(async move { sys_load(&r, &sh2, kind, &script, root).await });
                     }
                     // 没装 Docker 也要能给服务器放 otter-helper(进入服务器管理界面就同步,防火墙、网站等页面用得上)
-                    Cmd::HostSh { tag, script, secs, input } => {
+                    Cmd::HostSh { tag, script, secs, input, root } => {
                         crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
                         let (r, sh2) = (sys.clone(), sh.clone());
                         tokio::spawn(async move {
                             let t = Duration::from_secs(secs);
                             let inp = input.as_ref().map(|i| i.as_str());
-                            let res = if matches!(r.sudo, Sudo::No) { sys_exec(&r, &script, false, inp, t).await } else { r.root(&script, inp, t).await };
+                            let res = if !root && matches!(r.sudo, Sudo::No) { sys_exec(&r, &script, false, inp, t).await } else { r.root(&script, inp, t).await };
                             let res = match res {
                                 Ok(o) if o.code == 0 => Ok(o.stdout),
                                 Ok(o) => Err(last_line(&o)),
@@ -2688,13 +2693,13 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         });
                         continue;
                     }
-                    Cmd::HostSh { tag, script, secs, input } => {
+                    Cmd::HostSh { tag, script, secs, input, root } => {
                         crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
                         let (r, sh2) = (runner.clone(), sh.clone());
                         tokio::spawn(async move {
                             let t = Duration::from_secs(secs);
                             let inp = input.as_ref().map(|i| i.as_str());
-                            let res = if matches!(r.sudo, Sudo::No) { sys_exec(&r, &script, false, inp, t).await } else { r.root(&script, inp, t).await };
+                            let res = if !root && matches!(r.sudo, Sudo::No) { sys_exec(&r, &script, false, inp, t).await } else { r.root(&script, inp, t).await };
                             let res = match res {
                                 Ok(o) if o.code == 0 => Ok(o.stdout),
                                 Ok(o) => Err(last_line(&o)),
