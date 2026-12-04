@@ -56,6 +56,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-10-21
+      # rust-cache 把所有已装工具链算进缓存 key:删掉镜像预装的 stable,否则镜像一升级缓存就失效
+      - run: rustup toolchain uninstall stable
       # 缓存按 ref 隔离,tag 读不到别的 tag 的缓存,只能读 main 的:由 cache-warm.yml 在 main 上保存,发版只读
       - uses: Swatinem/rust-cache@v2
         with:
@@ -87,6 +89,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-10-21
+      # rust-cache 把所有已装工具链算进缓存 key:删掉镜像预装的 stable,否则镜像一升级缓存就失效
+      - run: rustup toolchain uninstall stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-windows

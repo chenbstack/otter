@@ -24,6 +24,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-10-21
+      # rust-cache 把所有已装工具链算进缓存 key:删掉镜像预装的 stable,否则镜像一升级缓存就失效
+      - run: rustup toolchain uninstall stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-macos
@@ -37,6 +39,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-10-21
+      # rust-cache 把所有已装工具链算进缓存 key:删掉镜像预装的 stable,否则镜像一升级缓存就失效
+      - run: rustup toolchain uninstall stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-windows
