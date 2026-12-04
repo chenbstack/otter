@@ -166,6 +166,18 @@ impl<T: Styled + StatefulInteractiveElement + Sized> GlassHover for T {}
 /// 面板里的关闭按钮等绝对定位元素也放进 `content`(面板是 `.relative()`)。
 /// 弹窗尺寸过渡时长(毫秒),缓动 `ease_out_quint`
 pub const DIALOG_ANIM_MS: u64 = 200;
+/// 弹窗进场时面板上移的距离
+const DIALOG_RISE: f32 = 12.0;
+
+/// 浮层进场动画:弹窗和抽屉共用。元素移除后状态即丢弃,下次打开重新播放
+fn overlay_enter() -> Animation {
+    Animation::new(Duration::from_millis(DIALOG_ANIM_MS)).with_easing(ease_out_quint())
+}
+
+/// 遮罩单独一层淡入(不能给整个浮层调透明度,否则面板跟着叠两次)
+fn scrim_fade(id: &'static str) -> impl IntoElement {
+    div().absolute().top_0().left_0().size_full().bg(c::scrim_dialog()).with_animation((id, 2usize), overlay_enter(), |d, t| d.opacity(t))
+}
 
 type ModalKey = std::rc::Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 
@@ -414,9 +426,17 @@ fn modal_panel(
         .items_center()
         .justify_center()
         .p(px(24.0))
-        .bg(c::scrim_dialog())
         .occlude()
-        .child(panel)
+        .child(scrim_fade(id))
+        .child(
+            div()
+                .relative()
+                .max_h_full()
+                .flex()
+                .flex_col()
+                .child(panel)
+                .with_animation((id, 3usize), overlay_enter(), |d, t| d.opacity(t).top(px(DIALOG_RISE * (1.0 - t)))),
+        )
 }
 
 /// 抽屉组件:铺满整个窗口(含标题栏)的遮罩 + 靠右的整高面板。
@@ -441,13 +461,13 @@ pub fn drawer(
         .flex()
         .flex_row()
         .justify_end()
-        .bg(c::scrim_dialog())
         .occlude()
         .on_click(move |e, w, cx| {
             if close_on_scrim && !just_activated() {
                 on_close(e, w, cx);
             }
         })
+        .child(scrim_fade(id))
         .child(
             div()
                 .id((id, 1usize))
@@ -461,7 +481,8 @@ pub fn drawer(
                 .bg(c::drawer())
                 .shadow(vec![::gpui::BoxShadow { color: ::gpui::Hsla::from(rgba(0x00000073)), offset: point(px(-14.0), px(0.0)), blur_radius: px(36.0), spread_radius: px(0.0), inset: false }])
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .children(content),
+                .children(content)
+                .with_animation((id, 3usize), overlay_enter(), move |d, t| d.left(px(width * (1.0 - t)))),
         )
 }
 
@@ -825,6 +846,20 @@ pub fn option_cards(cards: impl IntoIterator<Item = Stateful<Div>>) -> Div {
     div().flex().flex_row().gap(px(10.0)).children(cards)
 }
 
+/// 复选框本体
+fn check_box(on: bool) -> Div {
+    div()
+        .size(px(18.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(t::RADIUS_XS))
+        .border_1()
+        .when(on, |d| d.bg(c::accent()).border_color(c::accent()).child(icon(IconName::Check, 12.0, c::on_accent())))
+        .when(!on, |d| d.bg(c::field()).border_color(c::border_strong()))
+}
+
 /// 复选框行:框 + 标题 + 说明,整行可点
 pub fn form_check(id: impl Into<ElementId>, on: bool, title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Stateful<Div> {
     let desc: SharedString = desc.into();
@@ -835,19 +870,7 @@ pub fn form_check(id: impl Into<ElementId>, on: bool, title: impl Into<SharedStr
         .items_start()
         .gap(px(10.0))
         .cursor_pointer()
-        .child(
-            div()
-                .mt(px(1.0))
-                .size(px(18.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(t::RADIUS_XS))
-                .border_1()
-                .when(on, |d| d.bg(c::accent()).border_color(c::accent()).child(icon(IconName::Check, 12.0, c::on_accent())))
-                .when(!on, |d| d.bg(c::field()).border_color(c::border_strong())),
-        )
+        .child(check_box(on).mt(px(1.0)))
         .child(
             div()
                 .flex_1()
@@ -1055,6 +1078,7 @@ fn dropdown_menu_impl(
         .on_mouse_down_out(move |_, window, cx| on_dismiss(window, cx));
     let rows = items.into_iter().enumerate().map(|(i, it)| {
             let pick = on_pick.clone();
+            let on = selected == Some(i);
             div()
                 .id((id, i + 1))
                 .min_h(px(if compact { 30.0 } else if it.sub.is_some() { 46.0 } else { 36.0 }))
@@ -1067,7 +1091,7 @@ fn dropdown_menu_impl(
                 .cursor_pointer()
                 .hover(|s| s.bg(c::field_hover()))
                 // 当前项:底色 + 强调色文字,一眼能找到
-                .when(selected == Some(i), |d| d.bg(c::field_hover()))
+                .when(on, |d| d.bg(c::field_hover()))
                 .when_some(it.color, |d, col| d.child(div().size(px(8.0)).flex_shrink_0().rounded(px(2.0)).bg(rgb(col))))
                 .when_some(it.icon, |d, ic| d.child(icon(ic, if compact { 14.0 } else { 18.0 }, if it.danger { c::danger() } else { c::muted() })))
                 .child(
@@ -1077,10 +1101,10 @@ fn dropdown_menu_impl(
                         .flex()
                         .flex_col()
                         .gap(px(1.0))
-                        .child(div().text_size(px(if compact { t::TYPE_CONTROL } else { t::TYPE_BODY })).text_color(if selected == Some(i) { c::accent() } else if it.danger { c::danger() } else { c::text() }).when(selected == Some(i), |d| d.font_weight(FontWeight::MEDIUM)).child(it.label))
+                        .child(div().text_size(px(if compact { t::TYPE_CONTROL } else { t::TYPE_BODY })).text_color(if on { c::accent() } else if it.danger { c::danger() } else { c::text() }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(it.label))
                         .when_some(it.sub, |d, sub| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(sub))),
                 )
-                .when(selected == Some(i), |d| d.child(icon(IconName::Check, 13.0, c::accent())))
+                .when(on, |d| d.child(icon(IconName::Check, 13.0, c::accent())))
                 .on_click(move |_, window, cx| pick(i, window, cx))
         });
     let menu = match header {
@@ -1165,6 +1189,165 @@ pub fn select_search(
     select_impl(h, Some(ic), id, items, selected, open, on_toggle, on_pick, on_dismiss, trailing, None, Some(search))
 }
 
+/// 多选下拉。触发框里每个已选项是一个可单独移除的标签(放不下换行,框跟着长高);
+/// 面板里一行一个复选框,点了不收起;计数和全选 / 清空由调用方放在字段标签右侧。
+/// `open` 由调用方持有;`on_pick(i)` 切换第 i 项。选项没到或没有时照样显示框,原因写在 `placeholder`。
+pub fn multi_select(
+    id: &'static str,
+    ic: IconName,
+    items: Vec<SharedString>,
+    checked: Vec<usize>,
+    placeholder: &'static str,
+    // 选项还在读:框尾换成加载动画,点不开
+    loading: bool,
+    open: bool,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+    on_pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let on_pick = std::rc::Rc::new(on_pick);
+    let tags = checked.iter().filter_map(|&i| items.get(i).map(|label| (i, label.clone()))).map(|(i, label)| {
+        let pick = on_pick.clone();
+        div()
+            .h(px(22.0))
+            .max_w_full()
+            .pl(px(8.0))
+            .pr(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(t::RADIUS_SM))
+            .bg(c::accent_soft())
+            .text_size(px(t::TYPE_CONTROL))
+            .text_color(c::text())
+            .child(div().min_w_0().truncate().child(label))
+            .child(
+                div()
+                    .id((id, 200_000 + i))
+                    .size(px(16.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(t::RADIUS_XS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::hover()))
+                    .child(icon(IconName::X, 11.0, c::secondary()))
+                    .on_click(move |_, window, cx| {
+                        // 只移除这一项,不顺带开合面板
+                        cx.stop_propagation();
+                        pick(i, window, cx)
+                    }),
+            )
+    });
+    let open = open && !loading && !items.is_empty();
+    let trigger = div()
+        .id((id, 0usize))
+        .min_h(px(FIELD_H))
+        .pl(px(14.0))
+        .pr(px(8.0))
+        // 22 的标签 + 上下各 6 + 边框 = FIELD_H
+        .py(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .rounded(px(t::RADIUS_MD))
+        .bg(c::field())
+        .border_1()
+        .border_color(if open { c::accent().opacity(0.65) } else { c::field_border() })
+        .when(!loading, |d| d.cursor_pointer())
+        .child(icon(ic, 16.0, if open { c::accent() } else { c::ghost() }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .when(checked.is_empty(), |d| d.child(div().text_size(px(t::TYPE_BODY)).text_color(c::ghost()).child(placeholder)))
+                .children(tags),
+        )
+        .child(if loading { dot_spinner((id, 300_000), c::muted()).into_any_element() } else { icon(IconName::ChevronsUpDown, 14.0, c::ghost()).into_any_element() })
+        .on_click(move |_, window, cx| {
+            if !loading {
+                on_toggle(window, cx)
+            }
+        });
+
+    // 面板高度 = 各行 + 内边距;下方放不下且上方更宽裕就往上开
+    let need = items.len() as f32 * 34.0 + 10.0 + 16.0;
+    let below = SELECT_ROOM.with(|m| m.borrow().get(id).copied()).unwrap_or(f32::MAX);
+    let above = SELECT_ROOM_ABOVE.with(|m| m.borrow().get(id).copied()).unwrap_or(0.0);
+    let up = below < need && above > below;
+    let max_h = ((if up { above } else { below }) - 20.0).clamp(120.0, MENU_MAX_H);
+
+    div()
+        .relative()
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    let vh = f32::from(window.viewport_size().height);
+                    SELECT_ROOM.with(|m| m.borrow_mut().insert(id, vh - f32::from(bounds.bottom())));
+                    SELECT_ROOM_ABOVE.with(|m| m.borrow_mut().insert(id, f32::from(bounds.top())));
+                    TRIGGER_BOUNDS.with(|m| m.borrow_mut().insert(id, bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(trigger)
+        .when(open, |d| {
+            let rows = items.iter().enumerate().map(|(i, label)| {
+                let pick = on_pick.clone();
+                let on = checked.contains(&i);
+                div()
+                    .id((id, i + 1))
+                    .h(px(32.0))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::hover()))
+                    .child(check_box(on))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_BODY)).text_color(if on { c::text() } else { c::secondary() }).child(label.clone()))
+                    .on_click(move |_, window, cx| pick(i, window, cx))
+            });
+            let panel = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .when(!up, |d| d.top(relative(1.0)).mt(px(4.0)))
+                .when(up, |d| d.bottom(relative(1.0)).mb(px(4.0)))
+                .max_h(px(max_h))
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .rounded(px(t::RADIUS_LG))
+                .bg(c::dialog())
+                .border_1()
+                .border_color(c::dialog_border())
+                .shadow_lg()
+                .occlude()
+                // 点在触发框上交给触发框自己开合,否则这里先收起、点击又打开
+                .on_mouse_down_out(move |e, window, cx| {
+                    if !TRIGGER_BOUNDS.with(|m| m.borrow().get(id).is_some_and(|b| b.contains(&e.position))) {
+                        on_dismiss(window, cx)
+                    }
+                })
+                .child(div().id((id, 100_000usize)).min_h_0().flex().flex_col().gap(px(2.0)).overflow_y_scroll().children(rows));
+            d.child(deferred(panel).with_priority(1))
+        })
+}
+
 fn select_impl(
     h: f32,
     ic: Option<IconName>,
@@ -1183,6 +1366,7 @@ fn select_impl(
     let trigger = div()
         .id((id, 0usize))
         .flex_1()
+        .min_w_0()
         .h_full()
         .flex()
         .flex_row()
@@ -1192,7 +1376,7 @@ fn select_impl(
         .text_size(px(t::TYPE_BODY))
         .text_color(c::text())
         .when_some(cur.color, |d, col| d.child(div().size(px(8.0)).rounded(px(2.0)).bg(rgb(col))))
-        .child(div().flex_1().child(cur.label))
+        .child(div().flex_1().min_w_0().truncate().child(cur.label))
         .child(icon(IconName::ChevronsUpDown, 14.0, c::ghost()))
         .on_click(move |_, window, cx| on_toggle(window, cx));
     // 菜单往哪边开:每帧在布局时记下触发框下方还剩多少空间,展开时据此判断放得下放不下(放不下又是上方更宽裕就往上开)
@@ -1252,6 +1436,8 @@ thread_local! {
     /// `select_sized` 触发框下方 / 上方到窗口边缘的空间(逻辑像素),按控件 id 记
     static SELECT_ROOM: std::cell::RefCell<std::collections::HashMap<&'static str, f32>> = Default::default();
     static SELECT_ROOM_ABOVE: std::cell::RefCell<std::collections::HashMap<&'static str, f32>> = Default::default();
+    /// `multi_select` 触发框的位置
+    static TRIGGER_BOUNDS: std::cell::RefCell<std::collections::HashMap<&'static str, gpui_kit::Bounds<gpui_kit::Pixels>>> = Default::default();
 }
 
 /// 窗口底:墨黑上铺三团光晕(玫红、紫、蓝),各区域的半透明表面叠在它上面。

@@ -559,44 +559,59 @@ impl Home {
             body = body.child(form_field("数据库实例").required().hint(if insts.is_empty() { "支持 PostgreSQL、MySQL、MariaDB 容器" } else { "" }).child(inst_el));
 
             let mut dbs_field = form_field("备份哪些库").required();
-            let dbs_body: AnyElement = match (&cf.all, &inst) {
-                (_, None) => ghost("先选实例".into()).into_any_element(),
-                (None, _) => ghost("正在读取库列表…".into()).into_any_element(),
-                (Some(Err(e)), _) => div().text_size(px(t::TYPE_BODY)).text_color(c::warn()).child(SharedString::from(e.clone())).into_any_element(),
-                (Some(Ok(all)), _) if all.is_empty() => ghost("这个实例里还没有可备份的库".into()).into_any_element(),
-                (Some(Ok(all)), _) => {
-                    let all_on = all.iter().all(|d| cf.dbs.contains(d));
-                    let every = all.clone();
-                    dbs_field = dbs_field.action(form_link("cron-db-all", None, if all_on { "取消全选" } else { "全选" }).on_click(cx.listener(move |this, _, _, cx| {
-                        let cf = &mut this.dock.sys.cf;
-                        cf.dbs = if every.iter().all(|d| cf.dbs.contains(d)) { Vec::new() } else { every.clone() };
-                        cx.notify();
-                    })));
-                    grid(
-                        all.iter()
-                            .enumerate()
-                            .map(|(i, d)| {
-                                let name = d.clone();
-                                form_check(("cron-db", i), cf.dbs.contains(d), d.clone(), "")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let cf = &mut this.dock.sys.cf;
-                                        match cf.dbs.iter().position(|x| *x == name) {
-                                            Some(p) => {
-                                                cf.dbs.remove(p);
-                                            }
-                                            None => cf.dbs.push(name.clone()),
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .into_any_element()
-                            })
-                            .collect(),
-                    )
-                    .into_any_element()
-                }
+            // 选择框一直显示:读取中框尾转圈,读不到时原因写在占位或框下方
+            let (all, loading, placeholder, error): (Vec<String>, bool, &'static str, Option<String>) = match (&cf.all, &inst) {
+                (_, None) => (Vec::new(), false, "先选实例", None),
+                (None, _) => (Vec::new(), true, "正在读取库列表…", None),
+                (Some(Err(e)), _) => (Vec::new(), false, "读不到库列表", Some(e.clone())),
+                (Some(Ok(all)), _) if all.is_empty() => (Vec::new(), false, "这个实例里还没有可备份的库", None),
+                (Some(Ok(all)), _) => (all.clone(), false, "选择要备份的库", None),
             };
+            let checked: Vec<usize> = all.iter().enumerate().filter(|(_, d)| cf.dbs.contains(d)).map(|(i, _)| i).collect();
+            // 标签右侧:已选计数 + 全选 / 清空(用不上的那个不显示)
+            if !all.is_empty() {
+                let every = all.clone();
+                dbs_field = dbs_field.action(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("已选 {} / {}", checked.len(), all.len()))))
+                        .when(checked.len() < all.len(), |d| {
+                            d.child(form_link("cron-db-all", None, "全选").on_click(cx.listener(move |this, _, _, cx| {
+                                this.dock.sys.cf.dbs = every.clone();
+                                cx.notify();
+                            })))
+                        })
+                        .when(!checked.is_empty(), |d| {
+                            d.child(form_link("cron-db-none", None, "清空").on_click(cx.listener(|this, _, _, cx| {
+                                this.dock.sys.cf.dbs.clear();
+                                cx.notify();
+                            })))
+                        }),
+                );
+            }
+            let select = self.cron_multi_select("cron-db", IconName::Database, all, checked, placeholder, loading, |h, i| {
+                let cf = &mut h.dock.sys.cf;
+                let Some(Ok(all)) = &cf.all else { return };
+                let Some(name) = all.get(i).cloned() else { return };
+                match cf.dbs.iter().position(|x| *x == name) {
+                    Some(p) => {
+                        cf.dbs.remove(p);
+                    }
+                    None => cf.dbs.push(name),
+                }
+            }, cx);
+            let dbs_body = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(select)
+                .when_some(error, |d, e| d.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::warn()).child(SharedString::from(e))));
+            // 说明行一直占着:读完才冒出来的话,窗口高度会跳
             let skipped = cf.skipped;
-            body = body.child(dbs_field.hint(if skipped > 0 { format!("另有 {skipped} 个库的名字含特殊字符(如 -),不能定时备份") } else { String::new() }).child(dbs_body));
+            body = body.child(dbs_field.hint(if skipped > 0 { format!("另有 {skipped} 个库的名字含特殊字符(如 -),不能定时备份") } else { "名字含特殊字符(如 -)的库不能定时备份".to_string() }).child(dbs_body));
 
             let keeps: Vec<u32> = KEEPS.iter().copied().chain((!KEEPS.contains(&cf.keep)).then_some(cf.keep)).collect();
             let sel = keeps.iter().position(|n| *n == cf.keep).unwrap_or(0);
@@ -741,6 +756,41 @@ impl Home {
         ))
     }
 
+    /// 同 `cron_select` 的多选版:点选项后菜单不收起
+    fn cron_multi_select(&self, id: &'static str, ic: IconName, labels: Vec<String>, checked: Vec<usize>, placeholder: &'static str, loading: bool, on: impl Fn(&mut Home, usize) + 'static, cx: &mut Context<Self>) -> Div {
+        let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+        crate::ui::multi_select(
+            id,
+            ic,
+            labels.into_iter().map(SharedString::from).collect(),
+            checked,
+            placeholder,
+            loading,
+            self.dock.sys.cf.pick == Some(id),
+            move |_, cx| e1.update(cx, |h, cx| h.cron_toggle_pick(id, cx)),
+            move |i, _, cx| {
+                e2.update(cx, |h, cx| {
+                    on(h, i);
+                    cx.notify();
+                })
+            },
+            move |_, cx| e3.update(cx, |h, cx| h.cron_close_pick(id, cx)),
+        )
+    }
+
+    fn cron_toggle_pick(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        let cf = &mut self.dock.sys.cf;
+        cf.pick = if cf.pick == Some(id) { None } else { Some(id) };
+        cx.notify();
+    }
+
+    fn cron_close_pick(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.dock.sys.cf.pick == Some(id) {
+            self.dock.sys.cf.pick = None;
+        }
+        cx.notify();
+    }
+
     /// 表单里的下拉:同一时间只开一个(`cf.pick` 记开着的那个)
     fn cron_select(&self, id: &'static str, ic: IconName, labels: Vec<String>, sel: usize, on: impl Fn(&mut Home, usize, &mut Context<Home>) + 'static, cx: &mut Context<Self>) -> Div {
         let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
@@ -751,12 +801,7 @@ impl Home {
             labels.into_iter().map(crate::ui::MenuItem::new).collect(),
             sel,
             self.dock.sys.cf.pick == Some(id),
-            move |_, cx| {
-                e1.update(cx, |h, cx| {
-                    h.dock.sys.cf.pick = if h.dock.sys.cf.pick == Some(id) { None } else { Some(id) };
-                    cx.notify();
-                })
-            },
+            move |_, cx| e1.update(cx, |h, cx| h.cron_toggle_pick(id, cx)),
             move |i, _, cx| {
                 e2.update(cx, |h, cx| {
                     h.dock.sys.cf.pick = None;
@@ -764,14 +809,7 @@ impl Home {
                     cx.notify();
                 })
             },
-            move |_, cx| {
-                e3.update(cx, |h, cx| {
-                    if h.dock.sys.cf.pick == Some(id) {
-                        h.dock.sys.cf.pick = None;
-                    }
-                    cx.notify();
-                })
-            },
+            move |_, cx| e3.update(cx, |h, cx| h.cron_close_pick(id, cx)),
             None,
         )
     }
