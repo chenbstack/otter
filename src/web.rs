@@ -3283,19 +3283,19 @@ pub fn preflight_warnings(out: &str, running: bool) -> Vec<String> {
 pub fn renew_sh() -> String {
     fill(
         r##"#!/bin/sh
-# managed by otter (layout 2) —— 由 Otter 生成,改了会被覆盖;要自定义请复制一份并改 cron
+# managed by otter (layout 3) —— 由 Otter 生成,改了会被覆盖;要自定义请复制一份并改 cron
 @PRE@; LOG=$W/logs/renew.log
-[ "$CERTS" = NONE ] && exit 0
 AW=$ACME; [ "$AW" = NONE ] && AW=$W/acme-webroot
 mkdir -p $W/logs
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+[ "$CERTS" = NONE ] && { log "这个 OpenResty 没有挂载证书目录,跳过续期检查"; exit 0; }
 [ -x @H@ ] || { log "缺少 otter-helper,无法续期(在 Otter 里打开网站页会自动补上)"; exit 0; }
 # 和 Otter 的操作、手动续期共用一把锁,不同时跑
 if command -v flock >/dev/null 2>&1; then exec 9>@LOCK@; flock -n 9 || { log "另一个操作正在进行,本次跳过"; exit 0; }; fi
 if ! out=$(@H@ cert renew --work "$W" --certs "$CERTS" --webroot "$AW" --within @DAYS@ 2>&1); then
   log "续期出错: $(echo "$out" | tail -n 3 | tr '\n' ' ')"; exit 0
 fi
-echo "$out" | sed -n -e 's/^RENEWED \(.*\)$/\1 续期成功/p' -e 's/^FAIL \([^ ]*\) \(.*\)$/\1 续期失败: \2/p' | while IFS= read -r l; do log "$l"; done
+echo "$out" | sed -n -e 's/^RENEWED \(.*\)$/\1 续期成功/p' -e 's/^FAIL \([^ ]*\) \(.*\)$/\1 续期失败: \2/p' -e 's/^SKIP \([^ ]*\) \(.*\)$/\1 跳过: \2/p' -e 's/^OK renewed=0 failed=0 skipped=.*$/检查完成,没有需要续期的证书/p' -e 's/^OK renewed=\([0-9]*\) failed=\([0-9]*\) .*$/检查完成: 续期 \1 个,失败 \2 个/p' | while IFS= read -r l; do log "$l"; done
 if echo "$out" | grep -q '^RENEWED '; then
   if docker exec $N $B -t >/dev/null 2>&1 && docker exec $N $B -s reload >/dev/null 2>&1; then log "已重载 OpenResty"; else log "重载 OpenResty 失败,请手工检查"; fi
 fi
@@ -3308,7 +3308,7 @@ exit 0
 }
 
 /// 续期脚本的版本(读 renew.sh 第二行 `layout N`);1 是 acme.sh 时代的旧脚本
-pub const RENEW_LAYOUT: u32 = 2;
+pub const RENEW_LAYOUT: u32 = 3;
 
 /// 申请证书成功后顺手装上续期任务(已经有就不动):分钟数按证书名取个固定值,避免都在同一分钟请求 CA
 fn cron_ensure_cmd(name: &str) -> String {
@@ -3336,7 +3336,7 @@ pub fn cron_remove_script() -> String {
 
 /// 立即续期:跑一遍 `renew.sh`(它只续快到期的);输出日志尾部
 pub fn renew_now_script() -> String {
-    format!("[ -x {RENEW_SH} ] || {{ echo 'ERR:还没有续期脚本'; exit 0; }}\n{RENEW_SH}\ntail -n 8 {w}/logs/renew.log 2>/dev/null\necho OK\n", w = srvdata::WEB)
+    format!("[ -x {RENEW_SH} ] || {{ echo 'ERR:还没有续期脚本'; exit 0; }}\n{RENEW_SH}\ntail -n 20 {w}/logs/renew.log 2>/dev/null\necho OK\n", w = srvdata::WEB)
 }
 
 // ---------------------------------------------------------------- 安装 OpenResty、容器控制
@@ -4025,11 +4025,12 @@ mod tests {
     }
 
     #[test]
-    fn renew_script_layout_two() {
+    fn renew_script_logs_every_run() {
         let s = renew_sh();
         assert!(s.lines().nth(1).unwrap().contains(&format!("layout {RENEW_LAYOUT}")));
         assert!(s.contains("otter-helper cert renew --work \"$W\" --certs \"$CERTS\" --webroot \"$AW\" --within 30"), "{s}");
         assert!(s.contains("flock -n 9") && !s.contains("acme.sh") && !s.contains("docker run"));
+        assert!(s.contains("跳过: ") && s.contains("检查完成,没有需要续期的证书") && s.contains("检查完成: 续期 "));
         // 申请完装上的续期脚本也是新版:已有 cron 时只刷新脚本、不动时间
         assert!(cron_ensure_cmd("a").contains("if [ ! -f /etc/cron.d/otter-websites ]"));
     }
@@ -4039,7 +4040,7 @@ mod tests {
         let st = parse_state(&STATE.replace("@@RENEW\n", "@@RENEWSH\n# managed by otter (layout 1) —— x\n@@RENEW\n"));
         assert_eq!(st.renew_layout, Some(1));
         assert_eq!(parse_state(STATE).renew_layout, None);
-        let st = parse_state(&STATE.replace("@@RENEW\n", "@@RENEWSH\n# managed by otter (layout 2) —— x\n@@RENEW\n"));
+        let st = parse_state(&STATE.replace("@@RENEW\n", &format!("@@RENEWSH\n# managed by otter (layout {RENEW_LAYOUT}) —— x\n@@RENEW\n")));
         assert_eq!(st.renew_layout, Some(RENEW_LAYOUT));
     }
 

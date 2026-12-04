@@ -167,10 +167,15 @@ fn web(d: Distro) {
     eventually(&vm, "b.test", false, "删除后不该再到后端");
 
     // 续期 cron
+    // 续期脚本靠服务器上的 helper,先装上测试版
+    let arch = vm.sh("uname -m").trim().to_string();
+    let gz = crate::srvdata::b64(&super::acme::helper_binary(&arch));
+    vm.exec("推送 helper", &format!("mkdir -p /opt/otter/bin && printf %s '{gz}' | base64 -d | gunzip > {h} && chmod 755 {h}", h = crate::srvdata::HELPER));
     vm.exec("装续期", &cron_script(9, 4));
     assert_eq!(parse_state(&vm.sh(&state_script())).cron.as_deref(), Some("9 4 * * *"));
     let o = vm.exec("立即续期", &renew_now_script());
     assert!(parse_op(&o).is_ok(), "{o}");
+    assert!(o.contains("检查完成"), "没有要续期的证书也该记一行:{o}");
 
     // 控制:重启、卸载(配置和站点保留)
     for a in ["reload", "restart"] {
