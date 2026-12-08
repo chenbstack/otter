@@ -38,12 +38,44 @@ impl Http {
         Ok(Http { agent: b.build().new_agent() })
     }
 
+    /// 短超时客户端(不重试),用于镜像加速 HEAD / token 探测
+    pub fn short(secs: u64) -> Http {
+        let d = Duration::from_secs(secs);
+        let b = ureq::Agent::config_builder().http_status_as_error(false).timeout_connect(Some(d)).timeout_global(Some(d)).user_agent("otter-helper");
+        Http { agent: b.build().new_agent() }
+    }
+
+    pub fn get_once(&self, url: &str, headers: &[(&str, &str)]) -> R<Resp> {
+        let mut b = self.agent.get(url);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let r = b.call().map_err(|e| net(format!("连不上 {}: {e}", url.split('?').next().unwrap_or(url))))?;
+        let status = r.status().as_u16();
+        let hs = r.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        let body = r.into_body().read_to_vec().unwrap_or_default();
+        Ok(Resp { status, headers: hs, body })
+    }
+
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> R<Resp> {
         self.send("GET", url, headers, None)
     }
 
     pub fn head(&self, url: &str) -> R<Resp> {
         self.send("HEAD", url, &[], None)
+    }
+
+    /// 单次尝试的 HEAD(不重试 3 次,用于镜像加速探测/manifest 检查)
+    pub fn head_with(&self, url: &str, headers: &[(&str, &str)]) -> R<Resp> {
+        let mut b = self.agent.head(url);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let r = b.call().map_err(|e| net(format!("连不上 {}: {e}", url.split('?').next().unwrap_or(url))))?;
+        let status = r.status().as_u16();
+        let hs = r.headers().iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        let body = r.into_body().read_to_vec().unwrap_or_default();
+        Ok(Resp { status, headers: hs, body })
     }
 
     pub fn delete(&self, url: &str, headers: &[(&str, &str)]) -> R<Resp> {

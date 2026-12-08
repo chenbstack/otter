@@ -5,9 +5,11 @@
 mod acme;
 mod b64;
 mod cert;
+mod container;
 mod der;
 mod dns;
 mod dns_more;
+mod docker_sock;
 mod http;
 mod keys;
 mod md5crypt;
@@ -22,7 +24,7 @@ use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 6;
+const API: u32 = 7;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -47,10 +49,13 @@ const USAGE: &str = "用法:
   otter-helper state read 种类...                            按白名单读 /opt/otter 下的配置(JSON,秘密只报存在)
   otter-helper state hash 文件                              白名单内文件的 sha256(不存在输出 none),写前校验用
   otter-helper state write 种类 文件 --expect 哈希|none       从标准输入写白名单里的文件,哈希不符退出码 7
+  otter-helper container check [容器...] [--all] [--cache 文件] [--socket 路径] [--timeout 秒]   检查容器镜像远端是否有新版本(不拉取镜像层)
+  otter-helper container update <容器> [--image 新镜像] [--cache 文件] [--socket 路径] [--timeout 秒] [--no-pull] [--force] [--prune-old] [--no-cascade] [--dry-run]
+  otter-helper container auto-update --config 文件 [--cache 文件] [--socket 路径] [--timeout 秒]  按配置批量检查并更新容器
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
-const FLAGS: &[&str] = &["staging", "procs", "host", "temp"];
+const FLAGS: &[&str] = &["staging", "procs", "host", "temp", "all", "no-pull", "force", "prune-old", "no-cascade", "dry-run"];
 /// 网站模块的数据目录(账号、DNS 密钥、索引都在它下面)
 const WORK: &str = "/opt/otter/websites";
 
@@ -184,6 +189,7 @@ fn run(args: &[String]) -> R {
         }
         "acme" => acme_cmd(rest),
         "cert" => cert_cmd(rest),
+        "container" => container_cmd(rest),
         "panel1" => panel1_cmd(rest),
         "state" => state_cmd(rest),
         "sample" => {
@@ -228,6 +234,77 @@ fn known(extra: &[&'static str]) -> Vec<&'static str> {
 
 fn check_ca(ca: &str) -> R {
     acme::directory_url(ca, false).map(|_| ())
+}
+
+fn container_cmd(args: &[String]) -> R {
+    let Some(sub) = args.first() else { return Err(usage("container 缺少子命令(check、update、auto-update)")) };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "check" => {
+            let (o, p) = split_args(rest, &["all", "cache", "socket", "timeout"])?;
+            let all = opt(&o, "all").is_some();
+            if !all && p.is_empty() {
+                return Err(usage("container check 需要至少一个容器名,或指定 --all"));
+            }
+            let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let api = container::RealDocker::new(sock, timeout);
+            let names: Vec<String> = p.into_iter().map(String::from).collect();
+            container::run_check(&api, &names, all, opt(&o, "cache").map(Path::new))
+        }
+        "update" => {
+            let (o, p) = split_args(rest, &["image", "cache", "socket", "timeout", "no-pull", "force", "prune-old", "no-cascade", "dry-run"])?;
+            let [target] = p[..] else { return Err(usage("container update 需要 <容器名或ID>")) };
+            let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let api = container::RealDocker::new(sock, timeout);
+            let opts = container::UpdateOpts {
+                target: target.to_string(),
+                new_image: opt(&o, "image").map(String::from),
+                stop_timeout: timeout,
+                no_pull: opt(&o, "no-pull").is_some(),
+                force: opt(&o, "force").is_some(),
+                prune_old: opt(&o, "prune-old").is_some(),
+                cascade: opt(&o, "no-cascade").is_none(),
+                dry_run: opt(&o, "dry-run").is_some(),
+                cache_path: opt(&o, "cache").map(std::path::PathBuf::from),
+            };
+            match container::update_container(&api, &opts)? {
+                container::UpdateOutcome::Updated { old_id, new_id, image, cascaded } => {
+                    if cascaded > 0 {
+                        println!("OK updated {old_id} {new_id} {image} cascaded={cascaded}");
+                    } else {
+                        println!("OK updated {old_id} {new_id} {image}");
+                    }
+                }
+                container::UpdateOutcome::Noop { id, image } => {
+                    println!("OK noop {id} {image}");
+                }
+                container::UpdateOutcome::DryRun { id, image, summary, dependents } => {
+                    for line in summary {
+                        println!("PLAN {line}");
+                    }
+                    if !dependents.is_empty() {
+                        println!("CASCADE {}", dependents.join(","));
+                    }
+                    println!("OK dry-run {id} {image}");
+                }
+            }
+            Ok(())
+        }
+        "auto-update" => {
+            let (o, p) = split_args(rest, &["config", "cache", "socket", "timeout"])?;
+            if !p.is_empty() {
+                return Err(usage("auto-update 不需要位置参数"));
+            }
+            let cfg = Path::new(need(&o, "config")?);
+            let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let api = container::RealDocker::new(sock, timeout);
+            container::run_auto_update(&api, cfg, opt(&o, "cache").map(Path::new))
+        }
+        other => Err(usage(format!("不认识的 container 子命令 {other}"))),
+    }
 }
 
 fn state_cmd(args: &[String]) -> R {

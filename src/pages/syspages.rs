@@ -832,10 +832,13 @@ impl Home {
         let jobs_header = Self::cron_jobs_header();
         let busy = self.op_busy("crontab").is_some();
         let busy_row = self.dock.sys.cron_row;
-        // 排序:Otter 建的(定时备份、Docker 清理、证书续期)在最上面,然后是我的 crontab,最后是系统里别人写的;同组保持原顺序
+        // 排序:Otter 建的(定时备份、Docker 清理、容器更新、证书续期)在最上面,然后是我的 crontab,最后是系统里别人写的;同组保持原顺序
         let rank = |j: &sysops::CronJob| -> u8 {
             let ours = j.line.is_none()
-                && (crate::dbinst::parse_sched(&j.cmd).is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND) || crate::crontasks::parse_prune(&j.cmd).is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND) || crate::crontasks::is_cert_renew(&j.source, &j.cmd));
+                && (crate::dbinst::parse_sched(&j.cmd).is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND)
+                    || crate::crontasks::parse_prune(&j.cmd).is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND)
+                    || crate::crontasks::is_container_update(&j.source, &j.cmd)
+                    || crate::crontasks::is_cert_renew(&j.source, &j.cmd));
             if ours { 0 } else if j.line.is_some() { 1 } else { 2 }
         };
         let mut ordered: Vec<&sysops::CronJob> = info.jobs.iter().collect();
@@ -873,20 +876,23 @@ impl Home {
                         }, cx));
                     }
                 }
-                // root 装的任务(/etc/cron.d 里 Otter 生成的):定时备份、Docker 清理、网站证书续期,都能编辑、删除
+                // root 装的任务(/etc/cron.d 里 Otter 生成的):定时备份、Docker 清理、容器更新、网站证书续期,都能编辑、删除
                 let task = crate::dbinst::parse_sched(&j.cmd);
                 let ptask = crate::crontasks::parse_prune(&j.cmd);
+                let upd = crate::crontasks::is_container_update(&j.source, &j.cmd);
                 let cert = crate::crontasks::is_cert_renew(&j.source, &j.cmd);
-                let managed = j.line.is_none() && (task.is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND) || ptask.is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND) || cert);
+                let managed = j.line.is_none() && (task.is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND) || ptask.is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND) || upd || cert);
                 if managed && !running {
                     let (file, sc, cm) = (j.source.clone(), j.schedule.clone(), j.cmd.clone());
                     act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open_file(&file, &sc, &cm, window, cx))));
                     let file = j.source.clone();
-                    // 运行日志的位置:备份在备份目录的 .schedule.log,清理在 prune.log,证书续期在 renew.log
+                    // 运行日志的位置:备份在备份目录的 .schedule.log,清理在 prune.log,容器更新在 update.log,证书续期在 renew.log
                     let log_target: Option<(String, String)> = if let Some(tk) = &task {
                         crate::dbinst::valid_container(&tk.ctr).then(|| (format!("定时备份 · {}", tk.ctr), format!("{}/backups/{}/.schedule.log", crate::srvdata::DB, tk.ctr)))
                     } else if ptask.is_some() {
                         Some(("Docker 清理".to_string(), format!("{}/prune.log", crate::crontasks::LOGS)))
+                    } else if upd {
+                        Some(("容器更新".to_string(), crate::crontasks::UPDATE_LOG.to_string()))
                     } else {
                         Some(("证书续期".to_string(), format!("{}/logs/renew.log", crate::srvdata::WEB)))
                     };
@@ -894,6 +900,8 @@ impl Home {
                         (Some(tk.script.clone()), "删除定时备份", tk.ctr.clone(), "删除这个定时备份任务和它的脚本,之后不会再自动备份;已有的备份文件保留")
                     } else if let Some(tk) = &ptask {
                         (Some(tk.script.clone()), "删除 Docker 清理", "Docker 清理".to_string(), "删除这个清理任务和它的脚本,之后不会再自动清理")
+                    } else if upd {
+                        (None, "删除容器更新", "容器更新".to_string(), "删除后已开启自动更新的容器将不再定时更新;再次在容器详情里开启自动更新时会重新装上")
                     } else {
                         (None, "删除证书续期", "证书续期".to_string(), "删除后已签发的证书不再自动续期,到期前要手动续期;网站里再申请证书时会重新装上")
                     };
@@ -917,6 +925,7 @@ impl Home {
                                 format!("{}\nrm -f '{file}' '{sc}'", crate::srvdata::lock_or_fail())
                             }
                             Some(_) => return,
+                            None if upd => crate::crontasks::update_cron_remove(),
                             None => crate::web::cron_remove_script(),
                         };
                         let j = Job { label: "删除任务".into(), target: "crontab".into(), script: rm, root: true, input: None, reload: Some((Kind::Cron, sysops::CRON_SCRIPT.to_string(), false)), guard: None, secs: 0, calm: false };
@@ -950,6 +959,8 @@ impl Home {
                     two(tag("备份数据库", c::accent_soft(), c::accent()), tk.ctr.clone(), format!("{} · 保留 {} 份", tk.dbs.join("、"), tk.keep))
                 } else if let Some(tk) = &ptask {
                     two(tag("Docker 清理", c::warn_soft(), c::warn()), tk.opts.describe(), "日志 /opt/otter/docker/logs/prune.log".into())
+                } else if upd {
+                    two(tag("容器更新", c::online_soft(), c::online()), "检查已开启自动更新的容器镜像,有新版自动重建".into(), format!("日志 {}", crate::crontasks::UPDATE_LOG))
                 } else if cert {
                     two(tag("证书续期", c::idle_soft(), c::secondary()), "检查网站证书,快到期的自动续期".into(), format!("日志 {}", crate::crontasks::renew_log()))
                 } else {

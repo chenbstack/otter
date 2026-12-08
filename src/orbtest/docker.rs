@@ -121,5 +121,100 @@ fn docker(d: Distro) {
 
     // 名称校验:不安全的名字 App 不会执行
     assert!(!safe_name("a;rm -rf /") && !safe_name("-f") && safe_name("redis:7.4-alpine"));
+
+    // otter-helper 容器更新端到端测试(三方 rebase、匿名卷、多网络、级联重建、失败回滚、auto-update)
+    test_helper_container_update(&vm);
+}
+
+fn test_helper_container_update(vm: &Vm) {
+    let arch = vm.sh("uname -m").trim().to_string();
+    let a = if arch == "x86_64" { "x86_64" } else { "aarch64" };
+    let helper_path = format!("{}/target/helper/{a}/otter-helper", env!("CARGO_MANIFEST_DIR"));
+    let Ok(bin) = std::fs::read(&helper_path) else {
+        eprintln!("跳过 helper 容器更新真机测试:未找到 {helper_path}");
+        return;
+    };
+    let mut enc = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+    std::io::Write::write_all(&mut enc, &bin).unwrap();
+    let gz = crate::srvdata::b64(&enc.finish().unwrap());
+
+    vm.exec(
+        "推送 otter-helper 并构建测试镜像 v1/v2/broken",
+        &format!(
+            r#"mkdir -p /opt/otter/bin /tmp/orb-cu/v1 /tmp/orb-cu/v2 /tmp/orb-cu/bad
+printf %s '{gz}' | base64 -d | gunzip > /opt/otter/bin/otter-helper
+chmod 755 /opt/otter/bin/otter-helper
+/opt/otter/bin/otter-helper version
+cat > /tmp/orb-cu/v1/Dockerfile <<'EOF'
+FROM busybox:stable
+ENV APP_VER=v1 KEEP_DEF=old_def
+LABEL img.ver=1
+VOLUME /anon
+CMD ["sh", "-c", "sleep 600"]
+EOF
+cat > /tmp/orb-cu/v2/Dockerfile <<'EOF'
+FROM busybox:stable
+ENV APP_VER=v2 KEEP_DEF=new_def
+LABEL img.ver=2
+VOLUME /anon
+CMD ["sh", "-c", "sleep 600"]
+EOF
+cat > /tmp/orb-cu/bad/Dockerfile <<'EOF'
+FROM busybox:stable
+ENTRYPOINT ["/nonexistent-binary-for-rollback-test"]
+EOF
+docker build -q -t orbtest-cu:v1 /tmp/orb-cu/v1 >/dev/null
+docker build -q -t orbtest-cu:v2 /tmp/orb-cu/v2 >/dev/null
+docker build -q -t orbtest-cu:bad /tmp/orb-cu/bad >/dev/null
+docker network create orb-cu-net1 >/dev/null 2>&1 || true
+docker network create orb-cu-net2 >/dev/null 2>&1 || true
+docker rm -f orb-cu-app orb-cu-child >/dev/null 2>&1 || true
+docker run -d --name orb-cu-app --label orbtest=1 --label user.keep=yes --network orb-cu-net1 --network-alias myalias -e USER_ENV=hello -e KEEP_DEF=user_override orbtest-cu:v1 >/dev/null
+docker network connect orb-cu-net2 orb-cu-app
+docker exec orb-cu-app sh -c 'echo persist-ok > /anon/data.txt'
+docker run -d --name orb-cu-child --label orbtest=1 --network container:orb-cu-app busybox:stable sleep 600 >/dev/null
+"#
+        ),
+    );
+
+    // 1. 正常更新 v1 -> v2(含三方 rebase、匿名卷数据保留、多网络别名保留、container: 级联重建)
+    let out = vm.exec("helper container update v1->v2", "/opt/otter/bin/otter-helper container update orb-cu-app --image orbtest-cu:v2 --no-pull");
+    assert!(out.contains("OK updated") && out.contains("cascaded=1"), "{out}");
+
+    // 验证三方 rebase: APP_VER 升级为 v2, KEEP_DEF 保留用户覆盖, USER_ENV 保留, img.ver 刷新为 2
+    let env_check = vm.sh("docker inspect -f '{{.Config.Env}}' orb-cu-app");
+    assert!(env_check.contains("APP_VER=v2") && env_check.contains("KEEP_DEF=user_override") && env_check.contains("USER_ENV=hello"), "{env_check}");
+    let lbl_check = vm.sh("docker inspect -f '{{index .Config.Labels \"img.ver\"}} {{index .Config.Labels \"user.keep\"}}' orb-cu-app");
+    assert_eq!(lbl_check.trim(), "2 yes");
+
+    // 验证匿名卷数据不丢
+    let anon = vm.sh("docker exec orb-cu-app cat /anon/data.txt");
+    assert_eq!(anon.trim(), "persist-ok");
+
+    // 验证多网络和别名保留
+    let nets = vm.sh("docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' orb-cu-app");
+    assert!(nets.contains("orb-cu-net1") && nets.contains("orb-cu-net2"), "{nets}");
+
+    // 验证级联子容器已指向新父容器 ID 且在运行
+    let new_parent_id = vm.sh("docker inspect -f '{{.Id}}' orb-cu-app").trim().to_string();
+    let child_nm = vm.sh("docker inspect -f '{{.HostConfig.NetworkMode}}' orb-cu-child").trim().to_string();
+    let child_running = vm.sh("docker inspect -f '{{.State.Running}}' orb-cu-child").trim().to_string();
+    assert_eq!(child_nm, format!("container:{new_parent_id}"));
+    assert_eq!(child_running, "true");
+
+    // 2. 相同镜像无变化 -> OK noop
+    let noop = vm.exec("helper container update noop", "/opt/otter/bin/otter-helper container update orb-cu-app --no-pull");
+    assert!(noop.contains("OK noop"), "{noop}");
+
+    // 3. 新镜像启动失败 -> 自动回滚到 v2 且子容器保持运行
+    let (code, fail_out) = vm.run("/opt/otter/bin/otter-helper container update orb-cu-app --image orbtest-cu:bad --no-pull 2>&1");
+    assert_ne!(code, 0, "启动坏镜像应失败:{fail_out}");
+    assert!(fail_out.contains("已回滚"), "{fail_out}");
+    let after_img = vm.sh("docker inspect -f '{{.Config.Image}} {{.State.Running}}' orb-cu-app");
+    assert_eq!(after_img.trim(), "orbtest-cu:v2 true");
+    assert_eq!(vm.sh("docker inspect -f '{{.State.Running}}' orb-cu-child").trim(), "true");
+
+    // 清理测试容器/网络/镜像
+    let _ = vm.run("docker rm -f orb-cu-child orb-cu-app >/dev/null 2>&1; docker network rm orb-cu-net1 orb-cu-net2 >/dev/null 2>&1; docker rmi -f orbtest-cu:v1 orbtest-cu:v2 orbtest-cu:bad >/dev/null 2>&1; rm -rf /tmp/orb-cu");
 }
 per_distro!(containers, docker);

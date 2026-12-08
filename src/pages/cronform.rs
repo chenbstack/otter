@@ -23,6 +23,8 @@ pub(crate) enum TaskType {
     Prune,
     /// 网站模块装的证书续期(只能改时间,不能新建)
     Cert,
+    /// 容器自动更新(统一计划任务,支持最短 1 分钟与自定义 cron)
+    Update,
     Custom,
 }
 
@@ -169,6 +171,8 @@ impl Home {
                 self.dock.sys.cf.freq.minute = m;
                 ins[2].update(cx, |s, cx| s.set_value(&hhmm(h, m), window, cx));
             }
+        } else if crontasks::is_container_update(file, cmd) {
+            cf.ty = TaskType::Update;
         }
     }
 
@@ -340,6 +344,18 @@ impl Home {
                 self.dock.sys.cron_form = None;
                 return self.sys_run(job, cx);
             }
+            TaskType::Update => match crontasks::update_cron_install(&sched) {
+                Ok(script) => {
+                    let job = Job { label: "修改容器更新计划".into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
+                    self.dock.sys.cron_form = None;
+                    return self.sys_run(job, cx);
+                }
+                Err(e) => {
+                    self.dock.notice = Some((e.into(), Instant::now()));
+                    cx.notify();
+                    return;
+                }
+            },
             TaskType::Prune => {
                 let cf = &self.dock.sys.cf;
                 let id = cf.id.clone();
@@ -482,7 +498,7 @@ impl Home {
                 (_, false) => (false, "至少选一项要清理的内容".into()),
                 (Ok(s), _) => (true, format!("{},清理{}", sysops::describe(s), cf.prune.describe())),
             }
-        } else if cf.ty == TaskType::Cert {
+        } else if matches!(cf.ty, TaskType::Cert | TaskType::Update) {
             match &sched {
                 Ok(s) => (true, format!("含义:{}", sysops::describe(s))),
                 Err(e) => (false, e.clone()),
@@ -531,6 +547,9 @@ impl Home {
             // 和新建时同一种选项卡片;类型固定,只有一张
             let card = option_card("cron-ty-cert", IconName::ShieldCheck, "证书续期", format!("检查网站证书,不到 {} 天到期的自动续期", crate::web::RENEW_DAYS), true).cursor_default();
             body = body.child(form_field("任务类型").hint("由网站模块安装,这里只能改每天检查的时间").child(option_cards([card])));
+        } else if cf.ty == TaskType::Update {
+            let card = option_card("cron-ty-upd", IconName::RefreshCw, "容器更新", "检查已开启自动更新的容器镜像,有新版本时自动重建(带回滚)", true).cursor_default();
+            body = body.child(form_field("任务类型").hint("单个容器的开关在「容器」页抽屉的「更新」里设置;这里调整统一检查频率(最短 1 分钟)").child(option_cards([card])));
         } else {
             let types = [
                 (TaskType::Backup, IconName::DatabaseBackup, "备份数据库", "定时导出,保留最近几份"),

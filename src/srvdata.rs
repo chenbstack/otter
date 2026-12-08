@@ -33,6 +33,14 @@ pub fn storage_env(id: &str) -> String {
 
 /// 所有 compose 文件的统一位置:`docker/compose/<名>/`
 pub const COMPOSE: &str = "/opt/otter/docker/compose";
+/// 容器自动更新配置(root 0640,纳入 otter-helper state 白名单 `docker.update`)
+pub const DOCKER_UPDATE_JSON: &str = "/opt/otter/docker/update.json";
+/// 容器远端镜像检查结果缓存(root 0640,按容器名逐条存储)
+pub const DOCKER_CHECK_CACHE: &str = "/opt/otter/docker/check-cache.json";
+/// 容器自动更新防重入锁(flock -n,避免 1 分钟短间隔并发执行)
+pub const DOCKER_UPDATE_LOCK: &str = "/opt/otter/docker/.update.lock";
+/// 容器自动更新的统一 cron 文件
+pub const DOCKER_UPDATE_CRON: &str = "/etc/cron.d/otter-docker-update";
 
 pub fn compose_dir(name: &str) -> String {
     format!("{COMPOSE}/{name}")

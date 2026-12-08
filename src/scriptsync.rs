@@ -6,7 +6,7 @@
 //! 不存进度,下次连接按版本号接着换。
 
 use crate::backupstore::Remote;
-use crate::crontasks::{self, PRUNE_LAYOUT, PRUNE_MARK};
+use crate::crontasks::{self, PRUNE_LAYOUT, PRUNE_MARK, UPDATE_LAYOUT, UPDATE_SH};
 use crate::dbinst::{self, DbKind, SCHED_LAYOUT, SCHED_MARK};
 use crate::srvdata;
 use crate::sysops::quote;
@@ -44,6 +44,7 @@ pub fn scan_script() -> String {
         r#"h() {{ sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }}
 one() {{ [ -f "$1" ] || return 0; printf '@@F %s\t%s\t%s\t%s\n' "$1" "$2" "$(h "$1")" "$([ -n "$2" ] && h "$2")"; [ -n "$3" ] && printf 'C %s\n' "$3"; sed 's/^/|/' "$1"; echo; }}
 one {RENEW_SH} '' ''
+one {UPDATE_SH} '' ''
 for f in {backup}* {prune}*; do
   [ -f "$f" ] || continue
   case "${{f##*/}}" in *.*) continue;; esac
@@ -144,6 +145,8 @@ pub fn plan(found: &[Found], helper_ok: bool) -> Plan {
         let name = f.path.rsplit('/').next().unwrap_or_default();
         let (latest, header, mode) = if f.path == RENEW_SH {
             (RENEW_LAYOUT, "# managed by otter", "755")
+        } else if f.path == UPDATE_SH {
+            (UPDATE_LAYOUT, "# Otter 定时更新容器", "700")
         } else if f.path.starts_with(&format!("{}/bin/backup-", srvdata::DB)) {
             (SCHED_LAYOUT, "# Otter 定时备份", "700")
         } else if f.path.starts_with(&format!("{}/prune-", crontasks::BIN)) {
@@ -157,6 +160,8 @@ pub fn plan(found: &[Found], helper_ok: bool) -> Plan {
         let body = match mode {
             "755" if !helper_ok => Err("otter-helper 不可用".to_string()),
             "755" => Ok(renew_sh()),
+            _ if f.path == UPDATE_SH && !helper_ok => Err("otter-helper 不可用".to_string()),
+            _ if f.path == UPDATE_SH => Ok(crontasks::update_script()),
             _ if name.starts_with("backup-") => rebuild_backup(f, helper_ok),
             _ => rebuild_prune(f),
         };

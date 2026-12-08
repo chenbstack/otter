@@ -14,6 +14,14 @@ pub const PRUNE_CROND: &str = "/etc/cron.d/otter-docker-prune-";
 /// 清理脚本的版本;改脚本内容必须加一,后台同步(`scriptsync`)靠它判断服务器上的是否过时
 pub const PRUNE_LAYOUT: u32 = 2;
 
+pub const UPDATE_CROND: &str = srvdata::DOCKER_UPDATE_CRON;
+pub const UPDATE_SH: &str = "/opt/otter/docker/bin/container-update.sh";
+pub const UPDATE_LOG: &str = "/opt/otter/docker/logs/update.log";
+pub const UPDATE_MARK: &str = "# otter:docker-update";
+pub const UPDATE_DEFAULT_SCHED: &str = "0 */6 * * *";
+/// 容器自动更新脚本的版本;改脚本内容必须加一(`scriptsync`)
+pub const UPDATE_LAYOUT: u32 = 2;
+
 // ---- Docker 清理 -----------------------------------------------------------------
 
 /// 清理哪些东西
@@ -192,6 +200,172 @@ pub fn renew_log() -> String {
     format!("{}/logs/renew.log", srvdata::WEB)
 }
 
+// ---- 容器自动更新(统一计划任务 + /opt/otter/docker/update.json)------------------
+
+/// 单个容器的自动更新策略
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateItem {
+    pub auto: bool,
+    pub prune_old: bool,
+    pub cascade: bool,
+}
+
+/// 服务器 `/opt/otter/docker/update.json` 的结构(全局自动检查 + 按容器名索引的自动更新策略)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateCfg {
+    pub auto_check: bool,
+    pub containers: std::collections::BTreeMap<String, UpdateItem>,
+}
+
+impl UpdateCfg {
+    pub fn parse(text: &str) -> Self {
+        let mut out = Self::default();
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return out };
+        out.auto_check = v.get("auto_check").and_then(|x| x.as_bool()).unwrap_or(false);
+        let Some(map) = v.get("containers").and_then(|x| x.as_object()) else { return out };
+        for (name, c) in map {
+            let item = UpdateItem {
+                auto: c.get("auto").and_then(|x| x.as_bool()).unwrap_or(false),
+                prune_old: c.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(false),
+                cascade: c.get("cascade").and_then(|x| x.as_bool()).unwrap_or(true),
+            };
+            if item.auto {
+                out.containers.insert(name.clone(), item);
+            }
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut map = serde_json::Map::new();
+        for (name, item) in &self.containers {
+            if item.auto {
+                map.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "auto": true,
+                        "prune_old": item.prune_old,
+                        "cascade": item.cascade,
+                    }),
+                );
+            }
+        }
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "auto_check": self.auto_check,
+            "containers": map,
+        }))
+        .unwrap_or_else(|_| "{\"version\":1,\"auto_check\":false,\"containers\":{}}".into())
+            + "\n"
+    }
+
+    pub fn get(&self, name: &str) -> UpdateItem {
+        self.containers.get(name).cloned().unwrap_or(UpdateItem { auto: false, prune_old: false, cascade: true })
+    }
+
+    pub fn set(&mut self, name: &str, item: UpdateItem) {
+        if item.auto {
+            self.containers.insert(name.to_string(), item);
+        } else {
+            self.containers.remove(name);
+        }
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.containers.values().filter(|i| i.auto).count()
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.auto_check || self.enabled_count() > 0
+    }
+}
+
+/// 计划任务页里认出统一容器更新任务
+pub fn is_container_update(source: &str, cmd: &str) -> bool {
+    source == UPDATE_CROND && (cmd.contains(UPDATE_MARK) || cmd.trim().starts_with(UPDATE_SH))
+}
+
+/// 容器自动更新脚本:加非阻塞 `flock -n` 防重入锁(支持 1 分钟短间隔),调 `otter-helper container auto-update`
+pub fn update_script() -> String {
+    format!(
+        r#"#!/bin/sh
+PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+# Otter 定时更新容器:由 Otter 生成,请在 Otter 的「计划任务」里修改,手改会被覆盖
+# otter:script layout {UPDATE_LAYOUT}
+mkdir -p {LOGS}
+LOGF={UPDATE_LOG}
+log() {{ printf '%s %s\n' "$(date '+%F %T')" "$1" >>"$LOGF"; }}
+if command -v flock >/dev/null 2>&1; then
+  exec 9>{lock} 2>/dev/null
+  flock -n 9 || exit 0
+fi
+[ -x {helper} ] || {{ log "跳过:未安装 otter-helper"; exit 0; }}
+[ -f {cfg} ] || exit 0
+out=$({helper} container auto-update --config {cfg} --cache {cache} 2>&1)
+rc=$?
+summary=$(printf '%s\n' "$out" | tail -n 1)
+if [ "$rc" -eq 0 ]; then
+  case "$summary" in
+    "OK updated=0 "*"failed=0") ;;
+    *) printf '%s\n' "$out" | while IFS= read -r l; do [ -n "$l" ] && log "$l"; done ;;
+  esac
+else
+  log "失败($rc): $summary"
+fi
+{LOG_TRIM}exit 0
+"#,
+        lock = srvdata::DOCKER_UPDATE_LOCK,
+        helper = srvdata::HELPER,
+        cfg = srvdata::DOCKER_UPDATE_JSON,
+        cache = srvdata::DOCKER_CHECK_CACHE,
+    )
+}
+
+/// 安装或修改统一容器更新计划任务(支持任意合法 cron 表达式,最短 1 分钟)
+pub fn update_cron_install(sched: &str) -> Result<String, String> {
+    let body = update_script();
+    install("container-update.sh", &body, UPDATE_CROND, sched, &format!("@@BIN@@/container-update.sh {UPDATE_MARK}"))
+}
+
+/// 删除统一容器更新计划任务(保留 update.json 里的单容器设置)
+pub fn update_cron_remove() -> String {
+    format!("{}\nrm -f '{UPDATE_CROND}'", srvdata::lock_or_fail())
+}
+
+/// 写入 `/opt/otter/docker/update.json`(0640);若开启了至少一个容器且 cron 尚未安装,自动安装默认 `30 3 * * *` 任务
+pub fn save_update_cfg_script(cfg: &UpdateCfg) -> Result<String, String> {
+    let json = cfg.to_json();
+    if json.contains("OTTER_EOF") {
+        return Err("配置内容包含非法标记".into());
+    }
+    let body = update_script();
+    let ensure_cron = if cfg.any_enabled() {
+        format!(
+            r#"
+if [ ! -f '{UPDATE_CROND}' ]; then
+  mkdir -p {BIN} {LOGS} || exit 1
+  cat >'{UPDATE_SH}.tmp' <<'OTTER_EOF' || exit 1
+{body}OTTER_EOF
+  chmod 700 '{UPDATE_SH}.tmp' && mv -f '{UPDATE_SH}.tmp' '{UPDATE_SH}' || exit 1
+  printf '%s root %s %s\n' '{UPDATE_DEFAULT_SCHED}' '{UPDATE_SH}' '{UPDATE_MARK}' >'{UPDATE_CROND}.tmp' || exit 1
+  chmod 644 '{UPDATE_CROND}.tmp' && mv -f '{UPDATE_CROND}.tmp' '{UPDATE_CROND}' || exit 1
+fi"#
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        r#"{lock}
+mkdir -p /opt/otter/docker || exit 1
+cat >'{path}.tmp' <<'OTTER_EOF' || exit 1
+{json}OTTER_EOF
+chmod 640 '{path}.tmp' && mv -f '{path}.tmp' '{path}' || exit 1{ensure_cron}
+"#,
+        lock = srvdata::lock_or_fail(),
+        path = srvdata::DOCKER_UPDATE_JSON,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +395,20 @@ mod tests {
         sh_ok(&prune_script(&PruneOpts { dangling: true, containers: true, networks: true, builder: true, all_images: false, days: 7 }).unwrap());
         sh_ok(&prune_script(&PruneOpts { all_images: true, days: 0, ..Default::default() }).unwrap());
         assert!(prune_script(&PruneOpts { dangling: false, ..Default::default() }).is_err());
+        sh_ok(&update_script());
+        assert!(update_cron_install("* * * * *").is_ok());
+        assert!(is_container_update(UPDATE_CROND, &format!("{UPDATE_SH} {UPDATE_MARK}")));
+    }
+
+    #[test]
+    fn update_cfg_round_trip() {
+        let mut cfg = UpdateCfg::default();
+        cfg.set("nginx", UpdateItem { auto: true, prune_old: true, cascade: true });
+        cfg.set("redis", UpdateItem { auto: false, prune_old: false, cascade: true });
+        assert_eq!(cfg.enabled_count(), 1);
+        let parsed = UpdateCfg::parse(&cfg.to_json());
+        assert_eq!(parsed, cfg);
+        assert!(save_update_cfg_script(&cfg).unwrap().contains(UPDATE_CROND));
     }
 
     #[test]

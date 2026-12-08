@@ -336,7 +336,7 @@ impl Home {
         // 右侧:作用于当前页签的工具(和网站页一致)——容器页是搜索框,其余页是新建/拉取/清理等按钮
         row = row.child(div().flex_1());
         if self.page == Page::Containers {
-            row = row.children(self.dock_search());
+            row = row.child(div().flex().flex_row().items_center().gap(px(8.0)).children(self.dock_search()).children(self.dock_header_actions(cx)));
         } else {
             row = row.child(div().flex().flex_row().items_center().gap(px(8.0)).children(self.dock_header_actions(cx)));
         }

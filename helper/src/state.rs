@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 pub const ROOT: &str = "/opt/otter";
 pub const CRON: &str = "/etc/cron.d/otter-websites";
+pub const DOCKER_CRON: &str = "/etc/cron.d/otter-docker-update";
 /// 单个文件返回的文本上限
 const FILE_CAP: usize = 30 * 1024;
 /// 一次输出所有文本的总上限
@@ -25,11 +26,12 @@ const WRITE_CAP: usize = 1024 * 1024;
 pub struct Env {
     pub root: PathBuf,
     pub cron: PathBuf,
+    pub docker_cron: PathBuf,
 }
 
 impl Env {
     pub fn real() -> Env {
-        Env { root: ROOT.into(), cron: CRON.into() }
+        Env { root: ROOT.into(), cron: CRON.into(), docker_cron: DOCKER_CRON.into() }
     }
 }
 
@@ -38,7 +40,7 @@ pub fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && !s.starts_with(['.', '-']) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
-const KINDS: &[&str] = &["layout", "websites.target", "websites.accounts", "websites.certs", "websites.conf", "websites.cron", "firewall", "databases.dests", "databases.backups", "secrets.storage"];
+const KINDS: &[&str] = &["layout", "websites.target", "websites.accounts", "websites.certs", "websites.conf", "websites.cron", "firewall", "databases.dests", "databases.backups", "secrets.storage", "docker.update", "docker.cron"];
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -257,6 +259,23 @@ fn read_kind(env: &Env, spec: &str, budget: &mut Budget) -> Value {
             Ok(v) => secrets.extend(v.iter().filter(|n| n.starts_with("storage-") && n.ends_with(".env") && valid_name(n)).map(|n| exists_json(b, &format!("secrets/{n}")))),
             Err(e) => err = Some(e),
         },
+        "docker.update" => add("docker/update.json", budget, &mut files, &mut err),
+        "docker.cron" => match read_regular(&env.docker_cron) {
+            Ok(Some((data, m))) => {
+                let mut text = String::from_utf8_lossy(&data).into_owned();
+                text.truncate({
+                    let mut n = FILE_CAP.min(text.len());
+                    while !text.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    n
+                });
+                budget.0 = budget.0.saturating_sub(text.len());
+                files.push(json!({"path":DOCKER_CRON,"sha256":hex(&Sha256::digest(&data)),"size":data.len(),"mtime":m.mtime(),"text":text,"truncated":data.len()>FILE_CAP}));
+            }
+            Ok(None) => {}
+            Err(e) => err = Some(e),
+        },
         _ => unreachable!(),
     }
     let mut o = json!({"files":files});
@@ -366,13 +385,17 @@ fn writable(env: &Env, kind: &str, file: &str) -> Result<(PathBuf, u32), String>
         ("websites.conf", ["websites", "conf", "conf.d", f]) if conf_name(f) => Some(0o640),
         ("firewall", ["firewall", f]) if fw_name(f) => Some(0o640),
         ("databases.dests", ["databases", "backups", i, f]) if valid_inst(i) && dest_name(f) && arg == Some(*i) => Some(0o600),
+        ("docker.update", ["docker", "update.json"]) => Some(0o640),
         _ => None,
     };
     if let Some(m) = ok {
         return Ok((safe_join(&env.root, file)?, m));
     }
-    if k == "websites.cron" && file == "/etc/cron.d/otter-websites" {
+    if k == "websites.cron" && file == CRON {
         return Ok((env.cron.clone(), 0o644));
+    }
+    if k == "docker.cron" && file == DOCKER_CRON {
+        return Ok((env.docker_cron.clone(), 0o644));
     }
     Err(format!("不允许写 {k} 的 {file}"))
 }
@@ -389,10 +412,12 @@ pub fn hash(env: &Env, file: &str) -> R<String> {
         ["websites", "conf", ..] => "websites.conf".into(),
         ["firewall", _] => "firewall".into(),
         ["databases", "backups", i, _] => format!("databases.dests:{i}"),
+        ["docker", "update.json"] => "docker.update".into(),
         _ if file == env.cron.to_string_lossy() => "websites.cron".into(),
+        _ if file == env.docker_cron.to_string_lossy() => "docker.cron".into(),
         _ => return Err((2, format!("不允许读 {file} 的哈希"))),
     };
-    let key = if kind == "websites.cron" { file } else { rel };
+    let key = if kind == "websites.cron" || kind == "docker.cron" { file } else { rel };
     let (path, _) = writable(env, &kind, key).map_err(|e| (2, e))?;
     match read_regular(&path).map_err(|e| op(format!("{file}: {e}")))? {
         Some((d, _)) => Ok(hex(&Sha256::digest(&d))),
@@ -458,7 +483,8 @@ mod tests {
         std::fs::create_dir_all(d.join("firewall")).unwrap();
         std::fs::create_dir_all(d.join("databases/backups/db1")).unwrap();
         std::fs::create_dir_all(d.join("secrets")).unwrap();
-        (Env { cron: d.join("cron-otter"), root: d.clone() }, d)
+        std::fs::create_dir_all(d.join("docker")).unwrap();
+        (Env { cron: d.join("cron-otter"), docker_cron: d.join("cron-docker-update"), root: d.clone() }, d)
     }
 
     fn items(s: &str) -> Value {

@@ -262,6 +262,7 @@ impl Home {
             super::monitorpage::tw_reset();
             // 运维页(进程、服务、存储、计划任务、网站)的数据属于某一台服务器,换标签要清掉,否则会显示上一台的
             self.sys_clear();
+            self.ct_reset_node();
         }
         if self.demo {
             self.dock.snap = Arc::new(docker::demo_snapshot(&self.node().stacks));
@@ -680,6 +681,97 @@ impl Home {
                 // 没有实例时,「安装数据库」放在页面中间的空状态里(见 `database_page`)
                 None => {}
             }
+        }
+        if self.page == Page::Containers {
+            let checking = self.dock.ct.checking.is_some();
+            let auto_on = self.dock.ct.cfg.as_ref().is_some_and(|c| c.auto_check);
+            let menu_open = self.dock.ct.check_menu;
+            let split_h = 30.0;
+            let main_btn = div()
+                .id("dock-check-upd")
+                .h(px(split_h))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .pl(px(10.0))
+                .pr(px(8.0))
+                .rounded_l(px(t::RADIUS_MD))
+                .text_color(c::secondary())
+                .text_size(px(t::TYPE_CONTROL))
+                .cursor_pointer()
+                .hover(|s| s.bg(c::hover()).text_color(c::text()))
+                .child(if checking { dot_spinner(("dock-check-spin", 0), c::muted()).into_any_element() } else { icon(IconName::RefreshCw, 13.0, c::muted()).into_any_element() })
+                .child("检查更新")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.ct.check_menu = false;
+                    this.ct_check_all(cx);
+                }));
+            let more_btn = div()
+                .id("dock-check-more")
+                .h(px(split_h))
+                .w(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_r(px(t::RADIUS_MD))
+                .border_l_1()
+                .border_color(c::border())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::hover()))
+                .child(icon(if menu_open { IconName::ChevronUp } else { IconName::ChevronDown }, 13.0, c::muted()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.ct.check_menu = !this.dock.ct.check_menu;
+                    cx.notify();
+                }));
+            let (t1, t2) = (cx.entity(), cx.entity());
+            let split = div()
+                .relative()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .glass(t::RADIUS_MD, GlassStyle::CONTROL)
+                .child(main_btn)
+                .child(more_btn)
+                .when(menu_open, |d| {
+                    let toggle_item = if auto_on {
+                        crate::ui::MenuItem::new("关闭自动检查更新").icon(IconName::Check)
+                    } else {
+                        crate::ui::MenuItem::new("开启自动检查更新").icon(IconName::Clock)
+                    };
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(split_h + 4.0))
+                            .right_0()
+                            .w(px(164.0))
+                            .h(px(0.0))
+                            .child(crate::ui::dropdown_menu_compact(
+                                "dock-check-menu",
+                                vec![toggle_item, crate::ui::MenuItem::new("调整计划时间").icon(IconName::CalendarClock)],
+                                None,
+                                crate::ui::MenuSide::Below,
+                                0.0,
+                                move |i, window, cx| {
+                                    t1.update(cx, |this, cx| {
+                                        this.dock.ct.check_menu = false;
+                                        if i == 0 {
+                                            this.ct_toggle_auto_check(cx);
+                                        } else {
+                                            this.ct_open_update_cron(window, cx);
+                                        }
+                                    })
+                                },
+                                move |_, cx| {
+                                    t2.update(cx, |this, cx| {
+                                        this.dock.ct.check_menu = false;
+                                        cx.notify();
+                                    })
+                                },
+                            )),
+                    )
+                });
+            v.push(split.into_any_element());
         }
         if self.page == Page::Stacks {
             v.push(
@@ -1138,14 +1230,14 @@ impl Home {
                 }))
         };
         div()
-            .child(sorter("h-name", "名称", SortKey::Name, cx).flex_1().min_w_0())
-            .child(head("堆栈").w(px(110.0)))
+            .child(sorter("h-name", "名称", SortKey::Name, cx).w(px(200.0)).flex_shrink_0())
+            .child(head("堆栈").w(px(96.0)).flex_shrink_0())
             .child(head("镜像").flex_1().min_w_0())
-            .child(sorter("h-state", "状态", SortKey::State, cx).w(px(128.0)))
-            .child(sorter("h-cpu", "CPU", SortKey::Cpu, cx).w(px(58.0)).justify_end())
-            .child(sorter("h-mem", "内存", SortKey::Mem, cx).w(px(74.0)).justify_end())
-            .child(head("端口").w(px(150.0)))
-            .child(div().w(px(ACTS_W)))
+            .child(sorter("h-state", "状态", SortKey::State, cx).w(px(78.0)).flex_shrink_0())
+            .child(sorter("h-cpu", "CPU", SortKey::Cpu, cx).w(px(54.0)).flex_shrink_0().justify_end())
+            .child(sorter("h-mem", "内存", SortKey::Mem, cx).w(px(70.0)).flex_shrink_0().justify_end())
+            .child(head("端口").w(px(136.0)).flex_shrink_0())
+            .child(div().w(px(ACTS_W)).flex_shrink_0())
     }
 
 
@@ -1225,20 +1317,24 @@ impl Home {
                     if up {
                         items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
                     }
+                    items.push(crate::ui::MenuItem::new("更新容器").icon(IconName::Download));
                     items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).danger());
                     let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
+                    let upd_idx = if up { 1 } else { 0 };
                     wrap = wrap.child(div().absolute().top(px(28.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
                         "ct-more-menu",
                         items,
                         None,
                         crate::ui::MenuSide::Below,
                         0.0,
-                        move |k, _, cx| {
+                        move |k, window, cx| {
                             let n = n.clone();
                             t1.update(cx, |this, cx| {
                                 this.dock.ct_menu = None;
                                 if up && k == 0 {
                                     this.dock_act(Action::Restart(n), cx);
+                                } else if k == upd_idx {
+                                    this.ct_open(n, up, super::ctpanel::CtTab::Update, window, cx);
                                 } else {
                                     this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
                                 }
@@ -1277,8 +1373,8 @@ impl Home {
                     })
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w(px(200.0))
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1291,23 +1387,54 @@ impl Home {
                                 div().id(("ct-ro", i)).flex_shrink_0().size(px(18.0)).flex().items_center().justify_center().rounded(px(t::RADIUS_XS)).bg(c::idle_soft()).child(icon(IconName::Lock, 10.0, c::muted())).tooltip(move |_, cx| cx.new(|_| crate::files::Tip(why.clone())).into())
                             })),
                     )
-                    .child(div().w(px(110.0)).truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(ct.project.clone().unwrap_or_else(|| "—".into())))
+                    .child(div().w(px(96.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(ct.project.clone().unwrap_or_else(|| "—".into())))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
                             .overflow_hidden()
-                            .text_size(px(t::TYPE_CONTROL))
-                            .font_family(MONO)
-                            .child(div().min_w_0().truncate().text_color(c::secondary()).child(img_name))
-                            .when(!img_tag.is_empty(), |d| d.child(div().flex_shrink_0().text_color(c::ghost()).child(format!(":{img_tag}")))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .overflow_hidden()
+                                    .text_size(px(t::TYPE_CONTROL))
+                                    .font_family(MONO)
+                                    .child(div().min_w_0().truncate().text_color(c::secondary()).child(img_name))
+                                    .when(!img_tag.is_empty(), |d| d.child(div().flex_shrink_0().text_color(c::ghost()).child(format!(":{img_tag}")))),
+                            )
+                            .when(self.dock.ct.checks.get(&ct.name).is_some_and(|r| matches!(r.info, super::ctpanel::CheckInfo::Update { .. })), |d| {
+                                let (n_u, up_u) = (name.clone(), up);
+                                d.child(
+                                    div()
+                                        .id(("ct-has-upd", i))
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(t::RADIUS_XS))
+                                        .bg(c::accent_soft())
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .text_color(c::accent())
+                                        .cursor_pointer()
+                                        .child("可更新")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.ct_open(n_u.clone(), up_u, super::ctpanel::CtTab::Update, window, cx);
+                                        })),
+                                )
+                            }),
                     )
-                    .child(div().w(px(128.0)).truncate().text_size(px(t::TYPE_CONTROL)).text_color(st_color).child(st_text))
-                    .child(div().w(px(58.0)).flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { format!("{:.1}%", st.cpu) } else { "—".into() }))
-                    .child(div().w(px(74.0)).flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { docker::fmt_bytes(st.mem) } else { "—".into() }))
-                    .child(div().w(px(150.0)).flex().flex_row().gap(px(4.0)).overflow_hidden().children(ports).children((more > 0).then(|| small(format!("+{more}"), c::ghost()))))
+                    .child(div().w(px(78.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(st_color).child(st_text))
+                    .child(div().w(px(54.0)).flex_shrink_0().flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { format!("{:.1}%", st.cpu) } else { "—".into() }))
+                    .child(div().w(px(70.0)).flex_shrink_0().flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(if up { docker::fmt_bytes(st.mem) } else { "—".into() }))
+                    .child(div().w(px(136.0)).flex_shrink_0().flex().flex_row().gap(px(4.0)).overflow_hidden().children(ports).children((more > 0).then(|| small(format!("+{more}"), c::ghost()))))
                     .child(acts),
             );
         }
