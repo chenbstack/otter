@@ -319,21 +319,6 @@ impl Home {
                 return cx.notify();
             }
         };
-        let Some(Ok(info)) = &self.dock.sys.cron else { return };
-        if self.dock.sys.cf.ty == TaskType::Custom {
-            let cmd = self.cron_cmd_text(cx);
-            if cmd.is_empty() {
-                return self.cron_notice("命令不能为空", cx);
-            }
-            if let Some((file, raw, user)) = self.dock.sys.cf.sys.clone() {
-                let Some(job) = sysops::cron_file_replace_job("修改任务", &file, &raw, &format!("{sched} {user} {cmd}")) else { return self.cron_notice("这个文件不能改", cx) };
-                self.dock.sys.cron_form = None;
-                return self.sys_run(job, cx);
-            }
-            let text = sysops::crontab_replace(&info.user_text, line, Some(&format!("{sched} {cmd}")));
-            self.dock.sys.cron_form = None;
-            return self.cron_write(if line.is_some() { "修改任务" } else { "添加任务" }, text, cx);
-        }
         let reload = Some((Kind::Cron, sysops::CRON_SCRIPT.to_string(), false));
         match self.dock.sys.cf.ty {
             TaskType::Cert => {
@@ -346,7 +331,9 @@ impl Home {
             }
             TaskType::Update => match crontasks::update_cron_install(&sched) {
                 Ok(script) => {
-                    let job = Job { label: "修改容器更新计划".into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
+                    let label = if self.dock.ct.cron_sched.is_some() { "修改容器更新计划" } else { "创建容器更新计划" };
+                    let job = Job { label: label.into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
+                    self.dock.ct.cron_sched = Some(sched);
                     self.dock.sys.cron_form = None;
                     return self.sys_run(job, cx);
                 }
@@ -375,6 +362,21 @@ impl Home {
                 return;
             }
             _ => {}
+        }
+        let Some(Ok(info)) = &self.dock.sys.cron else { return };
+        if self.dock.sys.cf.ty == TaskType::Custom {
+            let cmd = self.cron_cmd_text(cx);
+            if cmd.is_empty() {
+                return self.cron_notice("命令不能为空", cx);
+            }
+            if let Some((file, raw, user)) = self.dock.sys.cf.sys.clone() {
+                let Some(job) = sysops::cron_file_replace_job("修改任务", &file, &raw, &format!("{sched} {user} {cmd}")) else { return self.cron_notice("这个文件不能改", cx) };
+                self.dock.sys.cron_form = None;
+                return self.sys_run(job, cx);
+            }
+            let text = sysops::crontab_replace(&info.user_text, line, Some(&format!("{sched} {cmd}")));
+            self.dock.sys.cron_form = None;
+            return self.cron_write(if line.is_some() { "修改任务" } else { "添加任务" }, text, cx);
         }
         // 备份数据库
         let Some(inst) = self.cron_inst() else { return self.cron_notice("先选一个数据库实例", cx) };
@@ -478,7 +480,7 @@ impl Home {
 
     /// 新增/编辑计划任务的窗口(没打开时是 None)
     pub(crate) fn cron_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if self.page != Page::Cron {
+        if self.page != Page::Cron && self.dock.sys.cf.ty != TaskType::Update {
             return None;
         }
         let line = self.dock.sys.cron_form?;
@@ -754,12 +756,19 @@ impl Home {
             }
         }
 
-        let sub = match cf.ty {
-            TaskType::Custom => "写进当前登录用户的 crontab,注释和其他任务保持不变",
-            TaskType::Backup => "在服务器上定时运行,App 关着也照常备份;备份可在「数据库」页下载、恢复",
-            _ => "在服务器上定时运行,App 关着也会照常执行",
+        let (heading, sub) = match cf.ty {
+            TaskType::Custom => (if editing { "编辑计划任务" } else { "新增计划任务" }, "写进当前登录用户的 crontab,注释和其他任务保持不变"),
+            TaskType::Backup => (if editing { "编辑计划任务" } else { "新增计划任务" }, "在服务器上定时运行,App 关着也照常备份;备份可在「数据库」页下载、恢复"),
+            TaskType::Update => {
+                if self.dock.ct.cron_sched.is_some() {
+                    ("调整容器更新计划", "统一控制所有容器的自动检查与自动更新频率,App 关着也会照常执行")
+                } else {
+                    ("创建容器更新计划", "当前尚未创建计划任务,保存后会按此时间创建;未开启自动检查或容器自动更新前不会拉取镜像")
+                }
+            }
+            _ => (if editing { "编辑计划任务" } else { "新增计划任务" }, "在服务器上定时运行,App 关着也会照常执行"),
         };
-        let title = crate::ui::form_head(if editing { "编辑计划任务" } else { "新增计划任务" }, sub, cx.listener(move |this, _, _, cx| close(this, cx)));
+        let title = crate::ui::form_head(heading, sub, cx.listener(move |this, _, _, cx| close(this, cx)));
         let body = div().id("cron-body").flex_1().min_h_0().overflow_y_scroll().child(body);
         let cancel = crate::node_form::ctl_btn("cron-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
         let submit = crate::ui::pri_btn("cron-ok", "保存", can, None).on_click(cx.listener(|this, _, _, cx| this.cron_submit(cx)));

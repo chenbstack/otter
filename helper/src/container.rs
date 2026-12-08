@@ -568,13 +568,16 @@ pub trait DockerApi {
     fn inspect_container(&self, id_or_name: &str) -> R<Value>;
     fn inspect_image(&self, id_or_ref: &str) -> R<Value>;
     fn list_containers(&self) -> R<Vec<ContainerBrief>>;
+    fn list_networks(&self) -> R<Vec<String>>;
     /// 调用 `GET /distribution/{name}/json` 返回远端 manifest digest 及平台列表中的 digest
     fn distribution_digests(&self, image_ref: &ImageRef) -> R<Vec<String>>;
     fn pull_image(&self, image: &str) -> R<()>;
     fn stop_container(&self, id: &str, timeout_secs: u64) -> R<()>;
     fn rename_container(&self, id: &str, new_name: &str) -> R<()>;
     fn create_container(&self, name: &str, body: &Value) -> R<String>;
+    fn update_container_resources(&self, id: &str, body: &Value) -> R<()>;
     fn connect_network(&self, network: &str, container_id: &str, endpoint: &Value) -> R<()>;
+    fn disconnect_network(&self, network: &str, container_id: &str) -> R<()>;
     fn start_container(&self, id: &str) -> R<()>;
     fn remove_container(&self, id_or_name: &str, force: bool) -> R<()>;
     fn remove_image(&self, id: &str) -> R<()>;
@@ -715,6 +718,22 @@ impl DockerApi for RealDocker {
         Ok(out)
     }
 
+    fn list_networks(&self) -> R<Vec<String>> {
+        let r = self.sock.get("/networks", &[], self.timeout)?;
+        if r.status != 200 {
+            return Err(op(format!("列出网络失败: {}", r.error_message())));
+        }
+        let arr = r.json()?.as_array().cloned().unwrap_or_default();
+        let mut out: Vec<String> = arr
+            .into_iter()
+            .filter_map(|v| v.get("Name").and_then(|x| x.as_str()).map(String::from))
+            .filter(|n| !n.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     fn distribution_digests(&self, image_ref: &ImageRef) -> R<Vec<String>> {
         // Docker Engine 的 `/distribution/{name}/json` 不走 daemon.json 的 registry-mirrors;
         // 对 Docker Hub 镜像先试已配置的镜像加速(HEAD manifest,快且不计 pull 配额),失败再退回 Docker API。
@@ -786,6 +805,15 @@ impl DockerApi for RealDocker {
         v.get("Id").and_then(|x| x.as_str()).map(String::from).ok_or_else(|| op("创建容器响应缺少 Id"))
     }
 
+    fn update_container_resources(&self, id: &str, body: &Value) -> R<()> {
+        let path = format!("/containers/{}/update", pct(id));
+        let r = self.sock.post_json(&path, body, self.timeout)?;
+        if r.status != 200 {
+            return Err(op(format!("热更新容器 {} 失败: {}", short_id(id), r.error_message())));
+        }
+        Ok(())
+    }
+
     fn connect_network(&self, network: &str, container_id: &str, endpoint: &Value) -> R<()> {
         let path = format!("/networks/{}/connect", pct(network));
         let payload = json!({
@@ -795,6 +823,19 @@ impl DockerApi for RealDocker {
         let r = self.sock.post_json(&path, &payload, self.timeout)?;
         if r.status != 200 {
             return Err(op(format!("连接网络 {network} 失败: {}", r.error_message())));
+        }
+        Ok(())
+    }
+
+    fn disconnect_network(&self, network: &str, container_id: &str) -> R<()> {
+        let path = format!("/networks/{}/disconnect", pct(network));
+        let payload = json!({
+            "Container": container_id,
+            "Force": false,
+        });
+        let r = self.sock.post_json(&path, &payload, self.timeout)?;
+        if !matches!(r.status, 200 | 404) {
+            return Err(op(format!("断开网络 {network} 失败: {}", r.error_message())));
         }
         Ok(())
     }
@@ -1490,6 +1531,843 @@ pub fn run_auto_update(api: &(dyn DockerApi + Sync), config_path: &Path, cache_p
     Ok(())
 }
 
+// ---- 业务流程 4: 容器配置读取与编辑 (`container inspect-edit` / `container edit`) ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortSpec {
+    pub host_ip: String,
+    pub host_port: String,
+    pub container_port: String,
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvSpec {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountSpec {
+    pub kind: String, // "bind" | "volume"
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditSpec {
+    pub name: String,
+    pub image: String,
+    pub restart_name: String,
+    pub restart_max_retry: u64,
+    pub privileged: bool,
+    pub ports: Vec<PortSpec>,
+    pub env_user: Vec<KvSpec>,
+    pub mounts: Vec<MountSpec>,
+    pub network_mode: String,
+    pub networks: Vec<String>,
+    pub cpu_limit: Option<f64>,
+    pub memory_mb: Option<u64>,
+    pub labels_user: Vec<KvSpec>,
+}
+
+fn is_system_label(k: &str) -> bool {
+    k.starts_with("com.docker.compose.")
+        || k.starts_with("org.opencontainers.")
+        || k.starts_with("org.label-schema.")
+        || k.starts_with("com.docker.desktop.")
+        || k.starts_with("desktop.docker.")
+        || k == "createdBy"
+}
+
+fn detect_managed_by(labels: Option<&Map<String, Value>>) -> Option<String> {
+    let l = labels?;
+    if l.get("createdBy").and_then(|v| v.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("1panel") || s.contains("1Panel")) {
+        return Some("1Panel".to_string());
+    }
+    if l.keys().any(|k| k.starts_with("com.1panel.") || k.starts_with("1panel.")) {
+        return Some("1Panel".to_string());
+    }
+    if l.keys().any(|k| k.starts_with("com.bt.") || k.starts_with("bt.")) {
+        return Some("宝塔".to_string());
+    }
+    None
+}
+
+fn parse_bind_str(s: &str) -> Option<MountSpec> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let source = parts[0].trim();
+    let target = parts[1].trim();
+    if source.is_empty() || target.is_empty() {
+        return None;
+    }
+    let read_only = parts.get(2).is_some_and(|m| m.split(',').any(|x| x.trim() == "ro"));
+    let kind = if source.starts_with('/') || source.starts_with("./") || source.starts_with("../") { "bind" } else { "volume" };
+    Some(MountSpec {
+        kind: kind.to_string(),
+        source: source.to_string(),
+        target: target.to_string(),
+        read_only,
+    })
+}
+
+fn extract_ports(old_ct: &Value) -> Vec<PortSpec> {
+    let mut out = Vec::new();
+    let Some(bindings) = old_ct.get("HostConfig").and_then(|h| h.get("PortBindings")).and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (cport_proto, val) in bindings {
+        let (cport, proto) = match cport_proto.split_once('/') {
+            Some((p, pr)) => (p.to_string(), pr.to_ascii_lowercase()),
+            None => (cport_proto.clone(), "tcp".to_string()),
+        };
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                let host_ip = item.get("HostIp").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let host_port = item.get("HostPort").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                out.push(PortSpec {
+                    host_ip,
+                    host_port,
+                    container_port: cport.clone(),
+                    protocol: proto.clone(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (&a.container_port, &a.protocol, &a.host_port, &a.host_ip).cmp(&(&b.container_port, &b.protocol, &b.host_port, &b.host_ip)));
+    out
+}
+
+fn extract_mounts(old_ct: &Value) -> Vec<MountSpec> {
+    let mut out: Vec<MountSpec> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    if let Some(binds) = old_ct.get("HostConfig").and_then(|h| h.get("Binds")).and_then(|v| v.as_array()) {
+        for b in binds.iter().filter_map(|x| x.as_str()) {
+            if let Some(m) = parse_bind_str(b)
+                && seen_targets.insert(m.target.clone())
+            {
+                out.push(m);
+            }
+        }
+    }
+    if let Some(mounts) = old_ct.get("HostConfig").and_then(|h| h.get("Mounts")).and_then(|v| v.as_array()) {
+        for m in mounts {
+            let kind = m.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(kind, "bind" | "volume") {
+                continue;
+            }
+            let source = m.get("Source").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let target = m.get("Target").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if source.is_empty() || target.is_empty() {
+                continue;
+            }
+            if seen_targets.insert(target.to_string()) {
+                let read_only = m.get("ReadOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                out.push(MountSpec {
+                    kind: kind.to_string(),
+                    source: source.to_string(),
+                    target: target.to_string(),
+                    read_only,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.target.cmp(&b.target));
+    out
+}
+
+fn extract_env_split(old_ct: &Value, old_img: Option<&Value>) -> (Vec<KvSpec>, Vec<KvSpec>) {
+    let ct_env = parse_env(old_ct.get("Config").and_then(|c| c.get("Env")));
+    let img_env = parse_env(old_img.and_then(|i| i.get("Config")).and_then(|c| c.get("Env")));
+    let img_map: HashMap<String, Option<String>> = img_env.iter().cloned().collect();
+
+    let mut user = Vec::new();
+    for (k, v) in ct_env {
+        let same = img_map.get(&k).is_some_and(|iv| iv == &v);
+        if !same {
+            user.push(KvSpec { key: k, value: v.unwrap_or_default() });
+        }
+    }
+    let img_list: Vec<KvSpec> = img_env.into_iter().map(|(k, v)| KvSpec { key: k, value: v.unwrap_or_default() }).collect();
+    (user, img_list)
+}
+
+fn extract_labels_user(old_ct: &Value, old_img: Option<&Value>) -> Vec<KvSpec> {
+    let Some(ct_labels) = old_ct.get("Config").and_then(|c| c.get("Labels")).and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let img_labels = old_img.and_then(|i| i.get("Config")).and_then(|c| c.get("Labels")).and_then(|v| v.as_object());
+    let mut out = Vec::new();
+    for (k, v) in ct_labels {
+        if is_system_label(k) {
+            continue;
+        }
+        let val = v.as_str().unwrap_or("");
+        if img_labels.and_then(|m| m.get(k)).and_then(|x| x.as_str()) == Some(val) {
+            continue;
+        }
+        out.push(KvSpec { key: k.clone(), value: val.to_string() });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+fn extract_edit_spec(old_ct: &Value, old_img: Option<&Value>) -> EditSpec {
+    let name = old_ct.get("Name").and_then(|v| v.as_str()).map(clean_name).unwrap_or_default();
+    let image = old_ct.get("Config").and_then(|c| c.get("Image")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let hc = old_ct.get("HostConfig");
+    let rp = hc.and_then(|h| h.get("RestartPolicy"));
+    let restart_name = rp.and_then(|r| r.get("Name")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("no").to_string();
+    let restart_max_retry = rp.and_then(|r| r.get("MaximumRetryCount")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let privileged = hc.and_then(|h| h.get("Privileged")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let network_mode = hc.and_then(|h| h.get("NetworkMode")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("bridge").to_string();
+
+    let mut networks: Vec<String> = old_ct
+        .get("NetworkSettings")
+        .and_then(|n| n.get("Networks"))
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    networks.sort();
+
+    let nano_cpus = hc.and_then(|h| h.get("NanoCpus")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let cpu_limit = if nano_cpus > 0 { Some(((nano_cpus as f64 / 1e9) * 100.0).round() / 100.0) } else { None };
+    let mem_bytes = hc.and_then(|h| h.get("Memory")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let memory_mb = if mem_bytes > 0 { Some((mem_bytes / 1_048_576).max(1)) } else { None };
+
+    let (env_user, _) = extract_env_split(old_ct, old_img);
+    let labels_user = extract_labels_user(old_ct, old_img);
+
+    EditSpec {
+        name,
+        image,
+        restart_name,
+        restart_max_retry,
+        privileged,
+        ports: extract_ports(old_ct),
+        env_user,
+        mounts: extract_mounts(old_ct),
+        network_mode,
+        networks,
+        cpu_limit,
+        memory_mb,
+        labels_user,
+    }
+}
+
+/// 读取容器完整可编辑配置 JSON（供桌面端编辑弹窗使用）
+pub fn inspect_edit_json(api: &dyn DockerApi, target: &str) -> R<Value> {
+    let ct = api.inspect_container(target)?;
+    let img_id = ct.get("Image").and_then(|v| v.as_str()).unwrap_or("");
+    let old_img = if !img_id.is_empty() { api.inspect_image(img_id).ok() } else { None };
+    let spec = extract_edit_spec(&ct, old_img.as_ref());
+    let (_, env_image) = extract_env_split(&ct, old_img.as_ref());
+    let available_networks = api.list_networks().unwrap_or_default();
+
+    let labels_map = ct.get("Config").and_then(|c| c.get("Labels")).and_then(|v| v.as_object());
+    let managed_by = detect_managed_by(labels_map);
+    let compose_project = labels_map.and_then(|m| m.get("com.docker.compose.project")).and_then(|v| v.as_str()).unwrap_or("");
+    let compose_service = labels_map.and_then(|m| m.get("com.docker.compose.service")).and_then(|v| v.as_str()).unwrap_or("");
+    let compose_readable = readable_compose(&ct);
+
+    let running = ct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let id = ct.get("Id").and_then(|v| v.as_str()).unwrap_or("");
+
+    let ports_v: Vec<Value> = spec.ports.iter().map(|p| json!({
+        "host_ip": p.host_ip,
+        "host_port": p.host_port,
+        "container_port": p.container_port,
+        "protocol": p.protocol,
+    })).collect();
+    let env_user_v: Vec<Value> = spec.env_user.iter().map(|e| json!({"key": e.key, "value": e.value})).collect();
+    let env_img_v: Vec<Value> = env_image.iter().map(|e| json!({"key": e.key, "value": e.value})).collect();
+    let mounts_v: Vec<Value> = spec.mounts.iter().map(|m| json!({
+        "kind": m.kind,
+        "source": m.source,
+        "target": m.target,
+        "read_only": m.read_only,
+    })).collect();
+    let labels_v: Vec<Value> = spec.labels_user.iter().map(|l| json!({"key": l.key, "value": l.value})).collect();
+
+    Ok(json!({
+        "id": id,
+        "name": spec.name,
+        "running": running,
+        "image": spec.image,
+        "image_id": img_id,
+        "managed_by": managed_by,
+        "compose": {
+            "project": compose_project,
+            "service": compose_service,
+            "readable": compose_readable.is_some(),
+        },
+        "restart": {
+            "name": spec.restart_name,
+            "max_retry": spec.restart_max_retry,
+        },
+        "privileged": spec.privileged,
+        "ports": ports_v,
+        "env_user": env_user_v,
+        "env_image": env_img_v,
+        "mounts": mounts_v,
+        "network_mode": spec.network_mode,
+        "networks": spec.networks,
+        "available_networks": available_networks,
+        "cpu_limit": spec.cpu_limit,
+        "memory_mb": spec.memory_mb,
+        "labels_user": labels_v,
+    }))
+}
+
+pub fn parse_edit_spec(text: &str) -> R<EditSpec> {
+    let v: Value = serde_json::from_str(text).map_err(|e| (2, format!("解析编辑配置 JSON 失败: {e}")))?;
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return Err((2, "容器名称不能为空".into()));
+    }
+    if image.is_empty() {
+        return Err((2, "镜像名称不能为空".into()));
+    }
+    let restart_name = v
+        .get("restart")
+        .and_then(|r| r.get("name"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("no")
+        .to_string();
+    let restart_max_retry = v.get("restart").and_then(|r| r.get("max_retry")).and_then(|x| x.as_u64()).unwrap_or(0);
+    let privileged = v.get("privileged").and_then(|x| x.as_bool()).unwrap_or(false);
+
+    let mut ports = Vec::new();
+    if let Some(arr) = v.get("ports").and_then(|x| x.as_array()) {
+        for p in arr {
+            let cport = p.get("container_port").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if cport.is_empty() {
+                continue;
+            }
+            let host_ip = p.get("host_ip").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let host_port = p.get("host_port").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let protocol = p.get("protocol").and_then(|x| x.as_str()).unwrap_or("tcp").trim().to_ascii_lowercase();
+            let protocol = if protocol == "udp" { "udp".to_string() } else { "tcp".to_string() };
+            ports.push(PortSpec { host_ip, host_port, container_port: cport, protocol });
+        }
+    }
+    ports.sort_by(|a, b| (&a.container_port, &a.protocol, &a.host_port, &a.host_ip).cmp(&(&b.container_port, &b.protocol, &b.host_port, &b.host_ip)));
+
+    let mut env_user = Vec::new();
+    if let Some(arr) = v.get("env_user").and_then(|x| x.as_array()) {
+        for e in arr {
+            let k = e.get("key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if k.is_empty() {
+                continue;
+            }
+            let val = e.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            env_user.push(KvSpec { key: k, value: val });
+        }
+    }
+
+    let mut mounts = Vec::new();
+    if let Some(arr) = v.get("mounts").and_then(|x| x.as_array()) {
+        for m in arr {
+            let source = m.get("source").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let target = m.get("target").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if source.is_empty() || target.is_empty() {
+                continue;
+            }
+            let kind = m.get("kind").and_then(|x| x.as_str()).unwrap_or("bind");
+            let kind = if kind == "volume" { "volume".to_string() } else { "bind".to_string() };
+            let read_only = m.get("read_only").and_then(|x| x.as_bool()).unwrap_or(false);
+            mounts.push(MountSpec { kind, source, target, read_only });
+        }
+    }
+    mounts.sort_by(|a, b| a.target.cmp(&b.target));
+
+    let network_mode = v
+        .get("network_mode")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("bridge")
+        .to_string();
+    let mut networks: Vec<String> = v
+        .get("networks")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    networks.sort();
+    networks.dedup();
+
+    let cpu_limit = v.get("cpu_limit").and_then(|x| x.as_f64()).filter(|&x| x > 0.0).map(|x| (x * 100.0).round() / 100.0);
+    let memory_mb = v.get("memory_mb").and_then(|x| x.as_u64()).filter(|&x| x > 0);
+
+    let mut labels_user = Vec::new();
+    if let Some(arr) = v.get("labels_user").and_then(|x| x.as_array()) {
+        for l in arr {
+            let k = l.get("key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if k.is_empty() || is_system_label(&k) {
+                continue;
+            }
+            let val = l.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            labels_user.push(KvSpec { key: k, value: val });
+        }
+    }
+    labels_user.sort_by(|a, b| a.key.cmp(&b.key));
+
+    Ok(EditSpec {
+        name,
+        image,
+        restart_name,
+        restart_max_retry,
+        privileged,
+        ports,
+        env_user,
+        mounts,
+        network_mode,
+        networks,
+        cpu_limit,
+        memory_mb,
+        labels_user,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditMode {
+    Noop,
+    HotUpdate,
+    Recreate,
+}
+
+fn kv_map(items: &[KvSpec]) -> BTreeMap<&str, &str> {
+    items.iter().map(|kv| (kv.key.as_str(), kv.value.as_str())).collect()
+}
+
+/// 比较当前快照与目标配置，判定无变化 / 不停机热更新 / 安全重建
+pub fn classify_edit_mode(cur: &EditSpec, next: &EditSpec, force_pull: bool) -> EditMode {
+    let need_recreate = force_pull
+        || cur.name != next.name
+        || cur.image != next.image
+        || cur.privileged != next.privileged
+        || cur.ports != next.ports
+        || kv_map(&cur.env_user) != kv_map(&next.env_user)
+        || cur.mounts != next.mounts
+        || cur.network_mode != next.network_mode
+        || kv_map(&cur.labels_user) != kv_map(&next.labels_user);
+    if need_recreate {
+        return EditMode::Recreate;
+    }
+    let shared_net = next.network_mode == "host" || next.network_mode == "none" || next.network_mode.starts_with("container:");
+    let net_changed = !shared_net && cur.networks != next.networks;
+    let res_changed = cur.restart_name != next.restart_name
+        || (next.restart_name == "on-failure" && cur.restart_max_retry != next.restart_max_retry)
+        || cur.cpu_limit != next.cpu_limit
+        || cur.memory_mb != next.memory_mb;
+    if res_changed || net_changed {
+        EditMode::HotUpdate
+    } else {
+        EditMode::Noop
+    }
+}
+
+/// 将用户编辑后的 `EditSpec` 叠加到 `build_create_plan` 生成的创建体上
+pub fn apply_edit_to_plan(plan: &mut CreatePlan, old_ct: &Value, new_img: &Value, new_image_id: &str, spec: &EditSpec) {
+    let Some(cfg) = plan.body.as_object_mut() else { return };
+    let new_img_cfg = new_img.get("Config").and_then(|v| v.as_object());
+
+    // 1. Env: 镜像内置默认 + 用户覆盖/新增
+    let img_env = parse_env(new_img_cfg.and_then(|c| c.get("Env")));
+    let mut env_order: Vec<String> = Vec::new();
+    let mut env_vals: HashMap<String, Option<String>> = HashMap::new();
+    for (k, v) in img_env {
+        if !env_vals.contains_key(&k) {
+            env_order.push(k.clone());
+        }
+        env_vals.insert(k, v);
+    }
+    for kv in &spec.env_user {
+        if !env_vals.contains_key(&kv.key) {
+            env_order.push(kv.key.clone());
+        }
+        env_vals.insert(kv.key.clone(), Some(kv.value.clone()));
+    }
+    let env_arr: Vec<Value> = env_order
+        .into_iter()
+        .map(|k| match env_vals.remove(&k).flatten() {
+            Some(v) => Value::String(format!("{k}={v}")),
+            None => Value::String(k),
+        })
+        .collect();
+    if env_arr.is_empty() {
+        cfg.remove("Env");
+    } else {
+        cfg.insert("Env".to_string(), Value::Array(env_arr));
+    }
+
+    // 2. Labels: 保留系统标签 + 新镜像默认标签 + 用户自定义标签
+    let mut labels = Map::new();
+    if let Some(m) = new_img_cfg.and_then(|c| c.get("Labels")).and_then(|v| v.as_object()) {
+        for (k, v) in m {
+            labels.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(old_l) = old_ct.get("Config").and_then(|c| c.get("Labels")).and_then(|v| v.as_object()) {
+        for (k, v) in old_l {
+            if is_system_label(k) {
+                labels.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if labels.contains_key("com.docker.compose.image") && !new_image_id.is_empty() {
+        labels.insert("com.docker.compose.image".to_string(), Value::String(new_image_id.to_string()));
+    }
+    for kv in &spec.labels_user {
+        labels.insert(kv.key.clone(), Value::String(kv.value.clone()));
+    }
+    if labels.is_empty() {
+        cfg.remove("Labels");
+    } else {
+        cfg.insert("Labels".to_string(), Value::Object(labels));
+    }
+
+    // 3. ExposedPorts + HostConfig.PortBindings
+    let mut exposed = Map::new();
+    let mut bindings: Map<String, Value> = Map::new();
+    for p in &spec.ports {
+        let key = format!("{}/{}", p.container_port, p.protocol);
+        exposed.insert(key.clone(), json!({}));
+        let entry = json!({ "HostIp": p.host_ip, "HostPort": p.host_port });
+        match bindings.get_mut(&key).and_then(|v| v.as_array_mut()) {
+            Some(arr) => arr.push(entry),
+            None => {
+                bindings.insert(key, Value::Array(vec![entry]));
+            }
+        }
+    }
+    if exposed.is_empty() {
+        cfg.remove("ExposedPorts");
+    } else {
+        cfg.insert("ExposedPorts".to_string(), Value::Object(exposed));
+    }
+
+    // 4. HostConfig: PortBindings / Binds / RestartPolicy / Resources / Privileged / NetworkMode
+    let host_cfg = cfg.entry("HostConfig".to_string()).or_insert_with(|| json!({}));
+    if let Some(hc) = host_cfg.as_object_mut() {
+        hc.insert("PortBindings".to_string(), Value::Object(bindings));
+        hc.insert(
+            "RestartPolicy".to_string(),
+            json!({
+                "Name": spec.restart_name,
+                "MaximumRetryCount": if spec.restart_name == "on-failure" { spec.restart_max_retry } else { 0 },
+            }),
+        );
+        hc.insert("Privileged".to_string(), Value::Bool(spec.privileged));
+        hc.insert("NanoCpus".to_string(), json!(spec.cpu_limit.map(|c| (c * 1e9).round() as u64).unwrap_or(0)));
+        hc.insert("Memory".to_string(), json!(spec.memory_mb.map(|m| m.saturating_mul(1_048_576)).unwrap_or(0)));
+
+        // Binds & Mounts: 用用户编辑的 mounts 重建 Binds，并从 HostConfig.Mounts 移除 bind/volume（保留 tmpfs），同时保留未被覆盖的匿名卷
+        let mut new_binds: Vec<Value> = Vec::new();
+        let mut user_targets: HashSet<String> = HashSet::new();
+        for m in &spec.mounts {
+            let bind_str = if m.read_only {
+                format!("{}:{}:ro", m.source, m.target)
+            } else {
+                format!("{}:{}", m.source, m.target)
+            };
+            user_targets.insert(m.target.clone());
+            new_binds.push(Value::String(bind_str));
+        }
+        // 保留旧容器里的匿名卷(避免丢数据)
+        if let Some(old_mounts) = old_ct.get("Mounts").and_then(|v| v.as_array()) {
+            let old_explicit: HashSet<String> = extract_mounts(old_ct).into_iter().map(|m| m.target).collect();
+            for m in old_mounts {
+                if m.get("Type").and_then(|v| v.as_str()) != Some("volume") {
+                    continue;
+                }
+                let Some(dest) = m.get("Destination").and_then(|v| v.as_str()) else { continue };
+                let Some(vol_name) = m.get("Name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else { continue };
+                // 只挂回原本就是匿名卷(不在 old_explicit 里)且没被用户新挂载覆盖的
+                if !old_explicit.contains(dest) && !user_targets.contains(dest) {
+                    let rw = m.get("RW").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let bind = if rw { format!("{vol_name}:{dest}") } else { format!("{vol_name}:{dest}:ro") };
+                    new_binds.push(Value::String(bind));
+                }
+            }
+        }
+        hc.insert("Binds".to_string(), Value::Array(new_binds));
+        if let Some(ms) = hc.get_mut("Mounts").and_then(|v| v.as_array_mut()) {
+            ms.retain(|m| !matches!(m.get("Type").and_then(|v| v.as_str()), Some("bind" | "volume")));
+        }
+
+        hc.insert("NetworkMode".to_string(), Value::String(spec.network_mode.clone()));
+    }
+
+    // 5. Networks: 按 spec.network_mode 与 spec.networks 重算 NetworkingConfig 与 extra_networks
+    let shared_net = spec.network_mode == "host" || spec.network_mode == "none" || spec.network_mode.starts_with("container:");
+    if shared_net {
+        cfg.remove("NetworkingConfig");
+        cfg.remove("Hostname");
+        cfg.remove("Domainname");
+        plan.extra_networks.clear();
+    } else {
+        // 先收集旧计划里清洗好的 endpoint 配置，保留静态 IP/MAC/别名
+        let mut existing_eps: HashMap<String, Value> = HashMap::new();
+        if let Some(ep_map) = cfg.get("NetworkingConfig").and_then(|n| n.get("EndpointsConfig")).and_then(|v| v.as_object()) {
+            for (k, v) in ep_map {
+                existing_eps.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in std::mem::take(&mut plan.extra_networks) {
+            existing_eps.insert(k, v);
+        }
+
+        let desired_nets: Vec<String> = if !spec.networks.is_empty() {
+            spec.networks.clone()
+        } else if !matches!(spec.network_mode.as_str(), "default" | "") {
+            vec![spec.network_mode.clone()]
+        } else {
+            Vec::new()
+        };
+
+        if let Some(primary) = desired_nets.iter().find(|n| *n == &spec.network_mode).or_else(|| desired_nets.first()).cloned() {
+            let pep = existing_eps.remove(&primary).unwrap_or_else(|| json!({}));
+            let mut endpoints = Map::new();
+            endpoints.insert(primary.clone(), pep);
+            cfg.insert("NetworkingConfig".to_string(), json!({ "EndpointsConfig": endpoints }));
+            for n in desired_nets {
+                if n != primary {
+                    let ep = existing_eps.remove(&n).unwrap_or_else(|| json!({}));
+                    plan.extra_networks.push((n, ep));
+                }
+            }
+        } else {
+            cfg.remove("NetworkingConfig");
+        }
+    }
+}
+
+pub struct EditOpts {
+    pub target: String,
+    pub spec: EditSpec,
+    pub pull: bool,
+    pub prune_old: bool,
+    pub stop_timeout: u64,
+    pub cache_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    Noop { id: String, name: String },
+    HotUpdated { id: String, name: String, changes: Vec<String> },
+    Recreated { old_id: String, new_id: String, name: String, image: String, cascaded: usize },
+}
+
+pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
+    let old_ct = api.inspect_container(&opts.target)?;
+    let old_id = old_ct.get("Id").and_then(|v| v.as_str()).ok_or_else(|| op("容器缺少 Id"))?.to_string();
+    let orig_name = old_ct.get("Name").and_then(|v| v.as_str()).map(clean_name).unwrap_or_else(|| opts.target.clone());
+    let old_img_id = old_ct.get("Image").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let old_img = if !old_img_id.is_empty() { api.inspect_image(&old_img_id).ok() } else { None };
+    let cur = extract_edit_spec(&old_ct, old_img.as_ref());
+
+    match classify_edit_mode(&cur, &opts.spec, opts.pull) {
+        EditMode::Noop => Ok(EditOutcome::Noop { id: short_id(&old_id), name: orig_name }),
+        EditMode::HotUpdate => {
+            let mut changes = Vec::new();
+            let res_changed = cur.restart_name != opts.spec.restart_name
+                || (opts.spec.restart_name == "on-failure" && cur.restart_max_retry != opts.spec.restart_max_retry)
+                || cur.cpu_limit != opts.spec.cpu_limit
+                || cur.memory_mb != opts.spec.memory_mb;
+            if res_changed {
+                let mut body = Map::new();
+                body.insert(
+                    "RestartPolicy".to_string(),
+                    json!({
+                        "Name": opts.spec.restart_name,
+                        "MaximumRetryCount": if opts.spec.restart_name == "on-failure" { opts.spec.restart_max_retry } else { 0 },
+                    }),
+                );
+                body.insert("NanoCpus".to_string(), json!(opts.spec.cpu_limit.map(|c| (c * 1e9).round() as u64).unwrap_or(0)));
+                body.insert("Memory".to_string(), json!(opts.spec.memory_mb.map(|m| m.saturating_mul(1_048_576)).unwrap_or(0)));
+                api.update_container_resources(&old_id, &Value::Object(body))?;
+                if cur.restart_name != opts.spec.restart_name || cur.restart_max_retry != opts.spec.restart_max_retry {
+                    changes.push(format!("restart={}", opts.spec.restart_name));
+                }
+                if cur.cpu_limit != opts.spec.cpu_limit {
+                    changes.push("cpu".to_string());
+                }
+                if cur.memory_mb != opts.spec.memory_mb {
+                    changes.push("memory".to_string());
+                }
+            }
+            let cur_nets: HashSet<&str> = cur.networks.iter().map(String::as_str).collect();
+            let next_nets: HashSet<&str> = opts.spec.networks.iter().map(String::as_str).collect();
+            for n in &opts.spec.networks {
+                if !cur_nets.contains(n.as_str()) {
+                    api.connect_network(n, &old_id, &json!({}))?;
+                    changes.push(format!("+net:{n}"));
+                }
+            }
+            for n in &cur.networks {
+                if !next_nets.contains(n.as_str()) {
+                    api.disconnect_network(n, &old_id)?;
+                    changes.push(format!("-net:{n}"));
+                }
+            }
+            Ok(EditOutcome::HotUpdated { id: short_id(&old_id), name: orig_name, changes })
+        }
+        EditMode::Recreate => {
+            let target_image = opts.spec.image.trim().to_string();
+            let target_name = opts.spec.name.trim().to_string();
+            let all_cts = api.list_containers()?;
+            let dependents = find_network_dependents(&all_cts, &old_id, &orig_name)?;
+
+            if (opts.pull || target_image != cur.image) && !is_raw_image_id(&target_image) {
+                println!("==> 拉取镜像 {target_image}");
+                api.pull_image(&target_image)?;
+            }
+            let new_img = api.inspect_image(&target_image)?;
+            let new_img_id = new_img.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+            let mut root_plan = build_create_plan(&old_ct, old_img.as_ref(), &new_img, &target_image, &new_img_id, None)?;
+            apply_edit_to_plan(&mut root_plan, &old_ct, &new_img, &new_img_id, &opts.spec);
+
+            let mut dep_inspects: Vec<(Dependent, Value, Option<Value>)> = Vec::with_capacity(dependents.len());
+            for dep in &dependents {
+                let dct = api.inspect_container(&dep.id)?;
+                let dimg_id = dct.get("Image").and_then(|v| v.as_str()).unwrap_or("");
+                let dimg = if !dimg_id.is_empty() { api.inspect_image(dimg_id).ok() } else { None };
+                dep_inspects.push((dep.clone(), dct, dimg));
+            }
+
+            let ts = now();
+            let mut moved: Vec<MovedContainer> = Vec::new();
+            let mut id_map: HashMap<String, String> = HashMap::new();
+
+            let res = (|| -> R<String> {
+                for (dep, dct, _) in dep_inspects.iter().rev() {
+                    let running = dct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    if running {
+                        println!("==> 停止依赖容器 {}", dep.name);
+                        api.stop_container(&dep.id, opts.stop_timeout)?;
+                    }
+                }
+                let root_running = old_ct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
+                if root_running {
+                    println!("==> 停止旧容器 {orig_name}");
+                    api.stop_container(&old_id, opts.stop_timeout)?;
+                }
+                let root_tmp = format!("{orig_name}-otter-old-{ts}");
+                api.rename_container(&old_id, &root_tmp)?;
+                moved.push(MovedContainer { old_id: old_id.clone(), orig_name: orig_name.clone(), temp_name: root_tmp, was_running: root_running, new_id: None });
+
+                println!("==> 创建新容器 {target_name}");
+                let new_root_id = api.create_container(&target_name, &root_plan.body)?;
+                moved.last_mut().unwrap().new_id = Some(new_root_id.clone());
+                for (net_name, ep) in &root_plan.extra_networks {
+                    api.connect_network(net_name, &new_root_id, ep)?;
+                }
+                if root_running {
+                    println!("==> 启动新容器 {target_name}");
+                    api.start_container(&new_root_id)?;
+                }
+                id_map.insert(old_id.clone(), new_root_id.clone());
+
+                for (dep, dct, dimg) in &dep_inspects {
+                    let d_running = dct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let d_img_ref = dct.get("Config").and_then(|c| c.get("Image")).and_then(|v| v.as_str()).unwrap_or("");
+                    let d_img_id = dct.get("Image").and_then(|v| v.as_str()).unwrap_or("");
+                    let new_parent = id_map.get(&dep.parent_old_id).cloned().unwrap_or_else(|| dep.parent_old_id.clone());
+                    let new_mode = format!("container:{new_parent}");
+                    let dummy_img = json!({});
+                    let img_for_plan = dimg.as_ref().unwrap_or(&dummy_img);
+                    let dplan = build_create_plan(dct, dimg.as_ref(), img_for_plan, d_img_ref, d_img_id, Some(&new_mode))?;
+
+                    let d_tmp = format!("{}-otter-old-{ts}", dep.name);
+                    api.rename_container(&dep.id, &d_tmp)?;
+                    moved.push(MovedContainer { old_id: dep.id.clone(), orig_name: dep.name.clone(), temp_name: d_tmp, was_running: d_running, new_id: None });
+
+                    println!("==> 级联重建依赖容器 {}", dep.name);
+                    let new_dep_id = api.create_container(&dep.name, &dplan.body)?;
+                    moved.last_mut().unwrap().new_id = Some(new_dep_id.clone());
+                    if d_running {
+                        api.start_container(&new_dep_id)?;
+                    }
+                    id_map.insert(dep.id.clone(), new_dep_id);
+                }
+                Ok(new_root_id)
+            })();
+
+            match res {
+                Ok(new_root_id) => {
+                    for m in moved.iter().rev() {
+                        if let Err((_, e)) = api.remove_container(&m.old_id, true) {
+                            eprintln!("WARN 清理旧容器 {} 失败: {e}", m.temp_name);
+                        }
+                    }
+                    if opts.prune_old && !old_img_id.is_empty() && old_img_id != new_img_id {
+                        if let Err((_, e)) = api.remove_image(&old_img_id) {
+                            eprintln!("WARN 未清理旧镜像 {}: {e}", short_id(&old_img_id));
+                        }
+                    }
+                    if let Some(cp) = &opts.cache_path {
+                        refresh_cache_after_update(cp, &target_name, &new_root_id, &target_image, &new_img);
+                    }
+                    Ok(EditOutcome::Recreated {
+                        old_id: short_id(&old_id),
+                        new_id: short_id(&new_root_id),
+                        name: target_name,
+                        image: target_image,
+                        cascaded: dependents.len(),
+                    })
+                }
+                Err((code, reason)) => {
+                    println!("==> 编辑重建失败,开始回滚: {reason}");
+                    let mut rb_errs = Vec::new();
+                    for (idx, m) in moved.iter().enumerate().rev() {
+                        if let Some(nid) = &m.new_id {
+                            let _ = api.remove_container(nid, true);
+                        } else {
+                            let check_name = if idx == 0 { &target_name } else { &m.orig_name };
+                            if let Ok(existing) = api.inspect_container(check_name)
+                                && existing.get("Id").and_then(|v| v.as_str()) != Some(m.old_id.as_str())
+                            {
+                                let _ = api.remove_container(check_name, true);
+                            }
+                        }
+                        if let Err((_, e)) = api.rename_container(&m.old_id, &m.orig_name) {
+                            rb_errs.push(format!("恢复容器名 {} 失败: {e}", m.orig_name));
+                        }
+                    }
+                    for m in &moved {
+                        if m.was_running {
+                            if let Err((_, e)) = api.start_container(&m.old_id) {
+                                rb_errs.push(format!("重启旧容器 {} 失败: {e}", m.orig_name));
+                            }
+                        }
+                    }
+                    for (dep, dct, _) in &dep_inspects {
+                        if moved.iter().any(|m| m.old_id == dep.id) {
+                            continue;
+                        }
+                        let running = dct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
+                        if running {
+                            let _ = api.start_container(&dep.id);
+                        }
+                    }
+                    if rb_errs.is_empty() {
+                        Err((code, format!("{reason} (已回滚到旧容器)")))
+                    } else {
+                        Err((code, format!("{reason} (回滚部分失败: {})", rb_errs.join("; "))))
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- 单元测试 -----------------------------------------------------------------
 
 #[cfg(test)]
@@ -1733,6 +2611,9 @@ mod tests {
                 })
                 .collect())
         }
+        fn list_networks(&self) -> R<Vec<String>> {
+            Ok(vec!["bridge".into(), "host".into(), "mynet".into()])
+        }
         fn distribution_digests(&self, image_ref: &ImageRef) -> R<Vec<String>> {
             self.remote_digests.get(&image_ref.raw).cloned().ok_or_else(|| net("no remote"))
         }
@@ -1754,8 +2635,16 @@ mod tests {
             self.ops.borrow_mut().push(format!("create:{name}:nm={}", body["HostConfig"]["NetworkMode"].as_str().unwrap_or("")));
             Ok(nid)
         }
+        fn update_container_resources(&self, id: &str, body: &Value) -> R<()> {
+            self.ops.borrow_mut().push(format!("update:{id}:restart={}", body["RestartPolicy"]["Name"].as_str().unwrap_or("")));
+            Ok(())
+        }
         fn connect_network(&self, net: &str, cid: &str, _: &Value) -> R<()> {
             self.ops.borrow_mut().push(format!("connect:{net}:{cid}"));
+            Ok(())
+        }
+        fn disconnect_network(&self, net: &str, cid: &str) -> R<()> {
+            self.ops.borrow_mut().push(format!("disconnect:{net}:{cid}"));
             Ok(())
         }
         fn start_container(&self, id: &str) -> R<()> {
@@ -1813,5 +2702,55 @@ mod tests {
         assert!(ops2.iter().any(|o| o == "rename:old_vpn_111111->vpn"));
         assert!(ops2.iter().any(|o| o == "start:old_vpn_111111"));
         assert!(ops2.iter().any(|o| o == "start:old_qb_222222"));
+    }
+
+    #[test]
+    fn inspect_and_edit_hot_vs_recreate() {
+        let mock = MockDocker::new();
+        let info = inspect_edit_json(&mock, "vpn").unwrap();
+        assert_eq!(info["name"], "vpn");
+        assert_eq!(info["image"], "gluetun:latest");
+        assert_eq!(info["env_user"][0]["key"], "A");
+        assert_eq!(info["available_networks"][2], "mynet");
+
+        // 1. 仅改重启策略 + 资源 + 附加网络 -> 走不停机热更新
+        let mut spec = parse_edit_spec(&info.to_string()).unwrap();
+        spec.restart_name = "unless-stopped".into();
+        spec.memory_mb = Some(512);
+        spec.networks.push("mynet".into());
+        spec.networks.sort();
+        let res = edit_container(&mock, &EditOpts {
+            target: "vpn".into(),
+            spec: spec.clone(),
+            pull: false,
+            prune_old: false,
+            stop_timeout: 10,
+            cache_path: None,
+        }).unwrap();
+        assert!(matches!(res, EditOutcome::HotUpdated { .. }));
+        let ops = mock.ops.borrow();
+        assert!(ops.iter().any(|o| o == "update:old_vpn_111111:restart=unless-stopped"));
+        assert!(ops.iter().any(|o| o == "connect:mynet:old_vpn_111111"));
+        assert!(!ops.iter().any(|o| o.starts_with("stop:")));
+        drop(ops);
+
+        // 2. 改容器名 + 新增端口 + 环境变量 -> 走重建与级联
+        let mock2 = MockDocker::new();
+        let mut spec2 = parse_edit_spec(&info.to_string()).unwrap();
+        spec2.name = "vpn-new".into();
+        spec2.ports.push(PortSpec { host_ip: "".into(), host_port: "8888".into(), container_port: "80".into(), protocol: "tcp".into() });
+        spec2.env_user.push(KvSpec { key: "B".into(), value: "2".into() });
+        let res2 = edit_container(&mock2, &EditOpts {
+            target: "vpn".into(),
+            spec: spec2,
+            pull: false,
+            prune_old: false,
+            stop_timeout: 10,
+            cache_path: None,
+        }).unwrap();
+        assert!(matches!(res2, EditOutcome::Recreated { name, cascaded: 1, .. } if name == "vpn-new"));
+        let ops2 = mock2.ops.borrow();
+        assert!(ops2.iter().any(|o| o == "create:vpn-new:nm=bridge"));
+        assert!(ops2.iter().any(|o| o == "create:qb:nm=container:new_vpn-new_999999"));
     }
 }

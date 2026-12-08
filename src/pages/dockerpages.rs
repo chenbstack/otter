@@ -69,6 +69,7 @@ pub(crate) struct DockUi {
     pub reg: super::registrypage::RegUi,
     pub sys: super::syspages::SysUi,
     pub ct: super::ctpanel::CtUi,
+    pub(super) edit: super::ctedit::CtEditUi,
     sort: (SortKey, bool),
     /// 容器行「⋯」菜单开着的容器名
     ct_menu: Option<String>,
@@ -101,7 +102,7 @@ const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -940,9 +941,6 @@ impl Home {
     pub(crate) fn dock_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = Vec::new();
         v.extend(self.ct_drawer(window, cx));
-        if let Some(m) = self.cron_dialog(cx) {
-            v.push(m.into_any_element());
-        }
         if let Some(m) = self.cron_log_drawer(window, cx) {
             v.push(m.into_any_element());
         }
@@ -974,6 +972,12 @@ impl Home {
             v.push(m.into_any_element());
         }
         if let Some(m) = self.comp_dialog(window, cx) {
+            v.push(m.into_any_element());
+        }
+        if let Some(m) = self.ct_edit_dialog(cx) {
+            v.push(m.into_any_element());
+        }
+        if let Some(m) = self.cron_dialog(cx) {
             v.push(m.into_any_element());
         }
         if let Some(cf) = self.dock.confirm.as_ref().filter(|c| matches!(c.action, Action::PruneImages | Action::PruneVolumes)) {
@@ -1317,7 +1321,7 @@ impl Home {
                     if up {
                         items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
                     }
-                    items.push(crate::ui::MenuItem::new("更新容器").icon(IconName::Download));
+                    items.push(crate::ui::MenuItem::new("编辑容器").icon(IconName::Pencil));
                     items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).danger());
                     let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
                     let upd_idx = if up { 1 } else { 0 };
@@ -1334,7 +1338,7 @@ impl Home {
                                 if up && k == 0 {
                                     this.dock_act(Action::Restart(n), cx);
                                 } else if k == upd_idx {
-                                    this.ct_open(n, up, super::ctpanel::CtTab::Update, window, cx);
+                                    this.ct_edit_open(n, super::ctedit::CtEditTab::Image, window, cx);
                                 } else {
                                     this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
                                 }
@@ -1411,7 +1415,7 @@ impl Home {
                                     .when(!img_tag.is_empty(), |d| d.child(div().flex_shrink_0().text_color(c::ghost()).child(format!(":{img_tag}")))),
                             )
                             .when(self.dock.ct.checks.get(&ct.name).is_some_and(|r| matches!(r.info, super::ctpanel::CheckInfo::Update { .. })), |d| {
-                                let (n_u, up_u) = (name.clone(), up);
+                                let n_u = name.clone();
                                 d.child(
                                     div()
                                         .id(("ct-has-upd", i))
@@ -1426,7 +1430,7 @@ impl Home {
                                         .child("可更新")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.ct_open(n_u.clone(), up_u, super::ctpanel::CtTab::Update, window, cx);
+                                            this.ct_edit_open(n_u.clone(), super::ctedit::CtEditTab::Image, window, cx);
                                         })),
                                 )
                             }),
