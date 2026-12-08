@@ -582,13 +582,12 @@ impl Home {
             Phase::Ready => div()
                 .flex_1()
                 .min_h_0()
-                .m(px(16.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .bg(c::field())
+                .mt(px(14.0))
+                .border_t_1()
+                .border_color(c::border())
+                .bg(c::bg())
                 .overflow_hidden()
-                .children(editor.map(|e| Editor::new(&e).h_full()))
+                .children(editor.map(|e| Editor::new(&e).appearance(false).bordered(false).h_full()))
                 .into_any_element(),
         };
         let applying = c.applying;
@@ -944,9 +943,14 @@ impl Home {
                 cx.notify();
             })));
         let ed = if tab == Tab::Env { c.env_editor.clone() } else { c.editor.clone() };
-        let editor = div().flex_1().min_h_0().flex().flex_col().gap(px(8.0)).child(tabs).child(
-            div().flex_1().min_h_0().rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).bg(c::field()).overflow_hidden().children(ed.map(|e| Editor::new(&e).h_full())),
-        );
+        let editor = div()
+            .flex_1()
+            .min_h_0()
+            .border_t_1()
+            .border_color(c::border())
+            .bg(c::bg())
+            .overflow_hidden()
+            .children(ed.map(|e| Editor::new(&e).appearance(false).bordered(false).h_full()));
         let row = div()
             .flex_shrink_0()
             .flex()
@@ -954,7 +958,8 @@ impl Home {
             .gap(px(12.0))
             .child(field_col("堆栈名称", Some(190.0), input(c.name.clone(), false)))
             .child(field_col("存储地址", None, input(c.path.clone(), true)));
-        let body = div().flex_1().min_h_0().flex().flex_col().gap(px(14.0)).p(px(16.0)).child(row).child(editor);
+        let top = div().flex_shrink_0().flex().flex_col().gap(px(12.0)).px(px(16.0)).pt(px(16.0)).pb(px(12.0)).child(row).child(tabs);
+        let body = div().flex_1().min_h_0().flex().flex_col().child(top).child(editor);
         let hint = if name.is_empty() { String::new() } else { format!("将创建 {}/docker-compose.yml 并启动", dir.trim_end_matches('/')) };
         let create = div()
             .id("create-ok")

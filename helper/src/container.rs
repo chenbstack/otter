@@ -2368,6 +2368,155 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
     }
 }
 
+// ---- 业务流程 5: 创建新容器 (`container create`) --------------------------------
+
+pub struct CreateOpts {
+    pub spec: EditSpec,
+    pub pull: bool,
+    pub start: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateOutcome {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub started: bool,
+}
+
+/// 从 `EditSpec` 直接构造 `POST /containers/create` 请求体与附加网络列表
+pub fn build_create_body_from_spec(spec: &EditSpec) -> CreatePlan {
+    let mut cfg = Map::new();
+    cfg.insert("Image".to_string(), Value::String(spec.image.clone()));
+
+    if !spec.env_user.is_empty() {
+        let arr: Vec<Value> = spec.env_user.iter().map(|kv| Value::String(format!("{}={}", kv.key, kv.value))).collect();
+        cfg.insert("Env".to_string(), Value::Array(arr));
+    }
+
+    if !spec.labels_user.is_empty() {
+        let mut labels = Map::new();
+        for kv in &spec.labels_user {
+            labels.insert(kv.key.clone(), Value::String(kv.value.clone()));
+        }
+        cfg.insert("Labels".to_string(), Value::Object(labels));
+    }
+
+    let mut exposed = Map::new();
+    let mut bindings: Map<String, Value> = Map::new();
+    for p in &spec.ports {
+        let key = format!("{}/{}", p.container_port, p.protocol);
+        exposed.insert(key.clone(), json!({}));
+        let entry = json!({ "HostIp": p.host_ip, "HostPort": p.host_port });
+        match bindings.get_mut(&key).and_then(|v| v.as_array_mut()) {
+            Some(arr) => arr.push(entry),
+            None => {
+                bindings.insert(key, Value::Array(vec![entry]));
+            }
+        }
+    }
+    if !exposed.is_empty() {
+        cfg.insert("ExposedPorts".to_string(), Value::Object(exposed));
+    }
+
+    let binds: Vec<Value> = spec
+        .mounts
+        .iter()
+        .map(|m| {
+            let s = if m.read_only { format!("{}:{}:ro", m.source, m.target) } else { format!("{}:{}", m.source, m.target) };
+            Value::String(s)
+        })
+        .collect();
+
+    let mut host_cfg = Map::new();
+    host_cfg.insert("PortBindings".to_string(), Value::Object(bindings));
+    if !binds.is_empty() {
+        host_cfg.insert("Binds".to_string(), Value::Array(binds));
+    }
+    host_cfg.insert(
+        "RestartPolicy".to_string(),
+        json!({
+            "Name": spec.restart_name,
+            "MaximumRetryCount": if spec.restart_name == "on-failure" { spec.restart_max_retry } else { 0 },
+        }),
+    );
+    host_cfg.insert("Privileged".to_string(), Value::Bool(spec.privileged));
+    if let Some(c) = spec.cpu_limit {
+        host_cfg.insert("NanoCpus".to_string(), json!((c * 1e9).round() as u64));
+    }
+    if let Some(m) = spec.memory_mb {
+        host_cfg.insert("Memory".to_string(), json!(m.saturating_mul(1_048_576)));
+    }
+    host_cfg.insert("NetworkMode".to_string(), Value::String(spec.network_mode.clone()));
+    cfg.insert("HostConfig".to_string(), Value::Object(host_cfg));
+
+    let mut extra_networks: Vec<(String, Value)> = Vec::new();
+    let shared_net = spec.network_mode == "host" || spec.network_mode == "none" || spec.network_mode.starts_with("container:");
+    if !shared_net {
+        let desired_nets: Vec<String> = if !spec.networks.is_empty() {
+            spec.networks.clone()
+        } else if !matches!(spec.network_mode.as_str(), "default" | "") {
+            vec![spec.network_mode.clone()]
+        } else {
+            Vec::new()
+        };
+        if let Some(primary) = desired_nets.iter().find(|n| *n == &spec.network_mode).or_else(|| desired_nets.first()).cloned() {
+            let mut endpoints = Map::new();
+            endpoints.insert(primary.clone(), json!({}));
+            cfg.insert("NetworkingConfig".to_string(), json!({ "EndpointsConfig": endpoints }));
+            for n in desired_nets {
+                if n != primary {
+                    extra_networks.push((n, json!({})));
+                }
+            }
+        }
+    }
+
+    CreatePlan { body: Value::Object(cfg), extra_networks, summary: Vec::new() }
+}
+
+pub fn create_container_from_spec(api: &dyn DockerApi, opts: &CreateOpts) -> R<CreateOutcome> {
+    let target_image = opts.spec.image.trim().to_string();
+    let target_name = opts.spec.name.trim().to_string();
+    if target_image.is_empty() {
+        return Err((2, "镜像名称不能为空".into()));
+    }
+    if target_name.is_empty() {
+        return Err((2, "容器名称不能为空".into()));
+    }
+
+    let need_pull = opts.pull || api.inspect_image(&target_image).is_err();
+    if need_pull && !is_raw_image_id(&target_image) {
+        println!("==> 拉取镜像 {target_image}");
+        api.pull_image(&target_image)?;
+    }
+
+    let plan = build_create_body_from_spec(&opts.spec);
+    println!("==> 创建容器 {target_name}");
+    let new_id = api.create_container(&target_name, &plan.body)?;
+
+    for (net_name, ep) in &plan.extra_networks {
+        if let Err(e) = api.connect_network(net_name, &new_id, ep) {
+            let _ = api.remove_container(&new_id, true);
+            return Err(e);
+        }
+    }
+
+    if opts.start {
+        println!("==> 启动容器 {target_name}");
+        if let Err((code, reason)) = api.start_container(&new_id) {
+            return Err((code, format!("容器 {target_name} 已创建但启动失败: {reason}")));
+        }
+    }
+
+    Ok(CreateOutcome {
+        id: short_id(&new_id),
+        name: target_name,
+        image: target_image,
+        started: opts.start,
+    })
+}
+
 // ---- 单元测试 -----------------------------------------------------------------
 
 #[cfg(test)]
@@ -2752,5 +2901,33 @@ mod tests {
         let ops2 = mock2.ops.borrow();
         assert!(ops2.iter().any(|o| o == "create:vpn-new:nm=bridge"));
         assert!(ops2.iter().any(|o| o == "create:qb:nm=container:new_vpn-new_999999"));
+    }
+
+    #[test]
+    fn create_from_spec_pulls_connects_and_starts() {
+        let mock = MockDocker::new();
+        let spec = EditSpec {
+            name: "my-web".into(),
+            image: "nginx:alpine".into(), // 本地 mock images 里不存在，应自动拉取
+            restart_name: "unless-stopped".into(),
+            restart_max_retry: 0,
+            privileged: false,
+            ports: vec![PortSpec { host_ip: "".into(), host_port: "8080".into(), container_port: "80".into(), protocol: "tcp".into() }],
+            env_user: vec![KvSpec { key: "TZ".into(), value: "Asia/Shanghai".into() }],
+            mounts: vec![MountSpec { kind: "bind".into(), source: "/srv/www".into(), target: "/usr/share/nginx/html".into(), read_only: true }],
+            network_mode: "bridge".into(),
+            networks: vec!["bridge".into(), "mynet".into()],
+            cpu_limit: Some(1.5),
+            memory_mb: Some(256),
+            labels_user: vec![KvSpec { key: "app".into(), value: "demo".into() }],
+        };
+        let out = create_container_from_spec(&mock, &CreateOpts { spec, pull: false, start: true }).unwrap();
+        assert_eq!(out.name, "my-web");
+        assert!(out.started);
+        let ops = mock.ops.borrow();
+        assert!(ops.iter().any(|o| o == "pull:nginx:alpine"));
+        assert!(ops.iter().any(|o| o == "create:my-web:nm=bridge"));
+        assert!(ops.iter().any(|o| o == "connect:mynet:new_my-web_999999"));
+        assert!(ops.iter().any(|o| o == "start:new_my-web_999999"));
     }
 }

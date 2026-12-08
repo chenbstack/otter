@@ -141,6 +141,14 @@ enum EditPhase {
 #[derive(Default)]
 pub(crate) struct CtEditUi {
     pub(crate) open: Option<String>,
+    /// true = 新建或复制模式; false = 编辑已有容器
+    creating: bool,
+    /// 复制模式时记录源容器名
+    clone_from: Option<String>,
+    /// 新建模式下创建后是否立即启动
+    start_after_create: bool,
+    /// 从 docker run 导入后的反馈提示
+    import_tip: Option<String>,
     tab: CtEditTab,
     phase: EditPhase,
     saving: bool,
@@ -197,6 +205,84 @@ const NET_MODES: [(&str, &str); 4] = [
 ];
 
 impl Home {
+    /// 打开独立居中的「新建容器」弹窗（可选预填镜像名）
+    pub(crate) fn ct_create_open(&mut self, preset_image: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo {
+            self.dock.notice = Some(("演示数据,不会真的创建容器".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        let img = preset_image.unwrap_or_default().trim().to_string();
+        let suggested = suggest_container_name(&img);
+        self.dock.edit = CtEditUi {
+            open: Some(String::new()),
+            creating: true,
+            start_after_create: true,
+            tab: CtEditTab::Image,
+            phase: EditPhase::Ready,
+            ..Default::default()
+        };
+        let orig = EditOrig {
+            name: suggested,
+            running: false,
+            image: img,
+            managed_by: None,
+            compose_project: String::new(),
+            compose_readable: false,
+            restart_name: "unless-stopped".into(),
+            restart_max_retry: 0,
+            privileged: false,
+            ports: Vec::new(),
+            env_user: Vec::new(),
+            env_image: Vec::new(),
+            mounts: Vec::new(),
+            network_mode: "bridge".into(),
+            networks: vec!["bridge".into()],
+            available_networks: vec!["bridge".into()],
+            cpu_limit: None,
+            memory_mb: None,
+            labels_user: Vec::new(),
+        };
+        self.ct_edit_populate(orig, window, cx);
+        self.ct_load_upd_cfg();
+        if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
+            let cmd = format!(
+                "if [ -x {h} ]; then {h} container networks; else docker network ls --format '{{{{.Name}}}}'; fi",
+                h = crate::srvdata::HELPER
+            );
+            d.root_run("ct:edit:nets", cmd, 15);
+        }
+        cx.notify();
+    }
+
+    /// 打开独立居中的「复制容器」弹窗（读取源容器配置预填，以新建模式创建）
+    pub(crate) fn ct_clone_open(&mut self, source_name: String, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo {
+            self.dock.notice = Some(("演示数据,不会真的复制容器".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        self.dock.edit = CtEditUi {
+            open: Some(source_name.clone()),
+            creating: true,
+            clone_from: Some(source_name.clone()),
+            start_after_create: true,
+            tab: CtEditTab::General,
+            phase: EditPhase::Loading,
+            ..Default::default()
+        };
+        self.ct_load_upd_cfg();
+        if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
+            let cmd = format!(
+                "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR 未安装 otter-helper,请重新进入容器页自动推送' >&2; exit 1; fi",
+                h = crate::srvdata::HELPER,
+                name = quote(&source_name),
+            );
+            d.root_run("ct:edit:inspect", cmd, 20);
+        }
+        cx.notify();
+    }
+
     /// 打开独立居中的「编辑容器」弹窗
     pub(crate) fn ct_edit_open(&mut self, name: String, tab: CtEditTab, _window: &mut Window, cx: &mut Context<Self>) {
         if self.demo {
@@ -230,9 +316,11 @@ impl Home {
 
     /// 帧同步：收集 `inspect-edit` 与 `edit` 后台命令结果
     pub(crate) fn ct_edit_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 如果弹窗打开时 update.json 尚未加载完,加载回来后同步一次初始自动更新状态(仅用户未手动改动时)
-        if !self.dock.edit.auto_update_dirty
+        // 如果弹窗打开时 update.json 尚未加载完,加载回来后同步一次初始自动更新状态(仅编辑模式且用户未手动改动时)
+        if !self.dock.edit.creating
+            && !self.dock.edit.auto_update_dirty
             && let Some(name) = self.dock.edit.open.as_deref()
+            && !name.is_empty()
             && let Some(cfg) = &self.dock.ct.cfg
         {
             let cur = cfg.get(name).auto;
@@ -245,13 +333,32 @@ impl Home {
             return;
         };
         let inspect_res = d.db_take("ct:edit:inspect");
+        let nets_res = d.db_take("ct:edit:nets");
         let apply_res = d.db_take("ct:edit:apply");
+
+        if let Some(Ok(out)) = nets_res {
+            if let Some(orig) = self.dock.edit.orig.as_mut() {
+                let mut nets: Vec<String> = out.lines().map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                nets.sort();
+                nets.dedup();
+                if !nets.is_empty() {
+                    orig.available_networks = nets;
+                    cx.notify();
+                }
+            }
+        }
 
         if let Some(res) = inspect_res {
             if self.dock.edit.open.is_some() {
                 match res {
                     Ok(out) => match parse_inspect_edit(&out) {
-                        Ok(orig) => {
+                        Ok(mut orig) => {
+                            if self.dock.edit.creating {
+                                orig.name = format!("{}-copy", orig.name);
+                                orig.managed_by = None;
+                                orig.compose_readable = false;
+                                orig.compose_project.clear();
+                            }
                             self.ct_edit_populate(orig, window, cx);
                         }
                         Err(e) => {
@@ -271,8 +378,21 @@ impl Home {
             match res {
                 Ok(out) => {
                     let last = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-                    let target_name = self.dock.edit.open.clone().unwrap_or_default();
-                    let notice = if last.starts_with("OK hot-updated") {
+                    let target_name = self
+                        .dock
+                        .edit
+                        .name_in
+                        .as_ref()
+                        .map(|i| i.read(cx).value().trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| self.dock.edit.open.clone().unwrap_or_default());
+                    let notice = if last.starts_with("OK created") {
+                        if last.contains("started=1") {
+                            format!("容器 {target_name} 已创建并启动")
+                        } else {
+                            format!("容器 {target_name} 已创建")
+                        }
+                    } else if last.starts_with("OK hot-updated") {
                         format!("{target_name} 已热更新（不停机）")
                     } else if last.starts_with("OK noop") {
                         format!("{target_name} 配置无变化")
@@ -376,7 +496,11 @@ impl Home {
             })
             .collect();
 
-        let init_auto = self.dock.ct.cfg.as_ref().map(|c| c.get(&orig.name).auto).unwrap_or(false);
+        let init_auto = if self.dock.edit.creating {
+            false
+        } else {
+            self.dock.ct.cfg.as_ref().map(|c| c.get(&orig.name).auto).unwrap_or(false)
+        };
         let ed = &mut self.dock.edit;
         ed.name_in = Some(name_in);
         ed.image_in = Some(image_in);
@@ -568,11 +692,16 @@ impl Home {
             return;
         }
 
-        let diff = self.ct_edit_diff(cx);
-        let auto_changed = self.dock.edit.auto_update != self.dock.edit.auto_update_orig;
+        let creating = self.dock.edit.creating;
+        let diff = if creating { DiffKind::Recreate(vec!["新建"]) } else { self.ct_edit_diff(cx) };
+        let auto_changed = if creating {
+            self.dock.edit.auto_update
+        } else {
+            self.dock.edit.auto_update != self.dock.edit.auto_update_orig
+        };
         let auto_next = self.dock.edit.auto_update;
         // 如果只修改了「自动更新」开关而没有改容器本身配置，直接保存 update.json 并关闭弹窗
-        if matches!(&diff, DiffKind::HotUpdate(items) if items.len() == 1 && items[0] == "自动更新") {
+        if !creating && matches!(&diff, DiffKind::HotUpdate(items) if items.len() == 1 && items[0] == "自动更新") {
             let mut item = self.dock.ct.cfg.as_ref().map(|c| c.get(&target)).unwrap_or(UpdateItem { auto: false, prune_old: false, cascade: true });
             item.auto = auto_next;
             self.ct_save_upd_item(&target, item, cx);
@@ -665,7 +794,11 @@ impl Home {
         if self.dock.edit.pull_latest {
             flags.push_str(" --pull");
         }
-        if self.dock.edit.prune_old {
+        if creating {
+            if !self.dock.edit.start_after_create {
+                flags.push_str(" --no-start");
+            }
+        } else if self.dock.edit.prune_old {
             flags.push_str(" --prune-old");
         }
 
@@ -677,16 +810,51 @@ impl Home {
         let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) else {
             return;
         };
-        let cmd = format!(
-            "printf %s {b64} | base64 -d | {h} container edit {target} --spec -{flags} --cache {cache}",
-            b64 = quote(&b64),
-            h = crate::srvdata::HELPER,
-            target = quote(&target),
-            cache = crate::srvdata::DOCKER_CHECK_CACHE,
-        );
+        let cmd = if creating {
+            format!(
+                "printf %s {b64} | base64 -d | {h} container create --spec -{flags}",
+                b64 = quote(&b64),
+                h = crate::srvdata::HELPER,
+            )
+        } else {
+            format!(
+                "printf %s {b64} | base64 -d | {h} container edit {target} --spec -{flags} --cache {cache}",
+                b64 = quote(&b64),
+                h = crate::srvdata::HELPER,
+                target = quote(&target),
+                cache = crate::srvdata::DOCKER_CHECK_CACHE,
+            )
+        };
         d.root_run("ct:edit:apply", cmd, 300);
         self.dock.edit.saving = true;
         self.dock.edit.save_err = None;
+        cx.notify();
+    }
+
+    fn ct_edit_import_docker_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.dock.edit.save_err = Some("剪贴板里没有文本内容".into());
+            cx.notify();
+            return;
+        };
+        let avail = self.dock.edit.orig.as_ref().map(|o| o.available_networks.clone()).unwrap_or_else(|| vec!["bridge".into()]);
+        match parse_docker_run(&text, avail) {
+            Ok(parsed) => {
+                let summary = format!(
+                    "已导入：镜像 {}，{} 个端口，{} 个环境变量，{} 个挂载",
+                    parsed.image,
+                    parsed.ports.len(),
+                    parsed.env_user.len(),
+                    parsed.mounts.len()
+                );
+                self.ct_edit_populate(parsed, window, cx);
+                self.dock.edit.save_err = None;
+                self.dock.edit.import_tip = Some(summary);
+            }
+            Err(e) => {
+                self.dock.edit.save_err = Some(e);
+            }
+        }
         cx.notify();
     }
 
@@ -736,11 +904,20 @@ impl Home {
         let name = self.dock.edit.open.clone()?;
         let ed = &self.dock.edit;
 
-        let sub = match &ed.orig {
-            Some(o) => format!("{} · {}", if o.running { "运行中" } else { "已停止" }, o.image),
-            None => "正在读取容器配置…".to_string(),
+        let (title, sub) = if ed.creating {
+            if let Some(src) = &ed.clone_from {
+                (format!("复制容器 · {src}"), "基于原容器配置创建新容器，修改名称或其他参数后保存".to_string())
+            } else {
+                ("新建容器".to_string(), "填写镜像和配置创建新容器，也可从剪贴板导入 docker run 命令".to_string())
+            }
+        } else {
+            let s = match &ed.orig {
+                Some(o) => format!("{} · {}", if o.running { "运行中" } else { "已停止" }, o.image),
+                None => "正在读取容器配置…".to_string(),
+            };
+            (format!("编辑容器 · {name}"), s)
         };
-        let head = crate::ui::form_head(format!("编辑容器 · {name}"), sub, cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
+        let head = crate::ui::form_head(title, sub, cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
 
         let body: AnyElement = match &ed.phase {
             EditPhase::Idle | EditPhase::Loading => div().h(px(BODY_H)).flex().items_center().justify_center().child(crate::ui::loading("正在读取容器配置…")).into_any_element(),
@@ -881,11 +1058,26 @@ impl Home {
         };
 
         let ready = matches!(ed.phase, EditPhase::Ready) && ed.orig.as_ref().is_some_and(|o| o.managed_by.is_none());
-        let diff = if ready { self.ct_edit_diff(cx) } else { DiffKind::NoChange };
+        let diff = if ready && !ed.creating { self.ct_edit_diff(cx) } else { DiffKind::NoChange };
         let (foot_left, btn_label, can_submit) = if let Some(err) = &ed.save_err {
-            (Some((SharedString::from(err.clone()), c::danger())), "重试保存", ready)
+            (Some((SharedString::from(err.clone()), c::danger())), if ed.creating { "重试创建" } else { "重试保存" }, ready)
         } else if !ready {
-            (None, "保存", false)
+            (None, if ed.creating { "创建容器" } else { "保存" }, false)
+        } else if ed.creating {
+            let has_name = ed.name_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
+            let has_img = ed.image_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
+            let ok = has_name && has_img;
+            let lbl = if ed.start_after_create { "创建并启动" } else { "创建容器" };
+            let tip = if let Some(t) = &ed.import_tip {
+                (SharedString::from(t.clone()), c::online())
+            } else if !has_img {
+                (SharedString::from("请先填写目标镜像（例如 nginx:alpine）"), c::ghost())
+            } else if !has_name {
+                (SharedString::from("请填写容器名称（在「常规」分组中）"), c::ghost())
+            } else {
+                (SharedString::from("本地缺少镜像时会自动拉取"), c::ghost())
+            };
+            (Some(tip), lbl, ok)
         } else {
             match &diff {
                 DiffKind::NoChange => (Some((SharedString::from("修改配置后即可保存，热更新项不会中断容器运行"), c::ghost())), "保存", false),
@@ -903,7 +1095,15 @@ impl Home {
         };
 
         let cancel = crate::node_form::ctl_btn("ct-edit-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
-        let busy_txt = ed.saving.then(|| SharedString::from(if matches!(diff, DiffKind::HotUpdate(_)) { "正在热更新…" } else { "正在重建…" }));
+        let busy_txt = ed.saving.then(|| {
+            SharedString::from(if ed.creating {
+                "正在创建…"
+            } else if matches!(diff, DiffKind::HotUpdate(_)) {
+                "正在热更新…"
+            } else {
+                "正在重建…"
+            })
+        });
         let submit = crate::ui::pri_btn("ct-edit-save", btn_label, can_submit, busy_txt).on_click(cx.listener(|this, _, _, cx| this.ct_edit_submit(cx)));
         let footer = crate::ui::form_foot(foot_left, [cancel.into_any_element(), submit.into_any_element()]);
 
@@ -960,32 +1160,60 @@ impl Home {
         };
         let pinned = orig.image.contains("@sha256:");
 
-        let mut body = form_body()
-            .child(form_field("远端镜像检测").note("仅比对摘要，不拉取镜像层").child(check_row));
+        let mut body = form_body();
+        if ed.creating {
+            let import_bar = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::field_border())
+                .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child("复制一段 docker run 命令后可一键解析填入所有分组"))
+                .child(form_link("ct-ed-import-run", Some(IconName::Clipboard), "从剪贴板导入 docker run").on_click(cx.listener(|this, _, window, cx| {
+                    this.ct_edit_import_docker_run(window, cx);
+                })));
+            body = body.child(import_bar);
+        } else {
+            body = body.child(form_field("远端镜像检测").note("仅比对摘要，不拉取镜像层").child(check_row));
+        }
 
         if let Some(inp) = &ed.image_in {
             body = body.child(
                 form_field("目标镜像")
                     .required()
-                    .hint("修改标签可切换版本；保持原镜像并勾选下方「拉取最新镜像」即可一键升级")
+                    .hint(if ed.creating {
+                        "例如 nginx:alpine、redis:7-alpine 或 ghcr.io/org/app:latest"
+                    } else {
+                        "修改标签可切换版本；保持原镜像并勾选下方「拉取最新镜像」即可一键升级"
+                    })
                     .child(text_field(inp).mono(true)),
             );
         }
 
-        body = body
-            .child(
-                form_check(
-                    "ct-ed-pull",
-                    ed.pull_latest,
-                    "保存时拉取最新镜像",
-                    "勾选后即使未改标签也会执行 docker pull 并重建容器",
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.dock.edit.pull_latest = !this.dock.edit.pull_latest;
-                    cx.notify();
-                })),
+        body = body.child(
+            form_check(
+                "ct-ed-pull",
+                ed.pull_latest,
+                if ed.creating { "创建前强制拉取最新镜像" } else { "保存时拉取最新镜像" },
+                if ed.creating {
+                    "本地没有该镜像时默认会自动拉取；勾选后即使本地已有也会重新拉取"
+                } else {
+                    "勾选后即使未改标签也会执行 docker pull 并重建容器"
+                },
             )
-            .child(
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dock.edit.pull_latest = !this.dock.edit.pull_latest;
+                cx.notify();
+            })),
+        );
+        if !ed.creating {
+            body = body.child(
                 form_check(
                     "ct-ed-prune",
                     ed.prune_old,
@@ -996,7 +1224,9 @@ impl Home {
                     this.dock.edit.prune_old = !this.dock.edit.prune_old;
                     cx.notify();
                 })),
-            )
+            );
+        }
+        body = body
             .child(div().h(px(1.0)).bg(c::line()))
             .child(
                 form_field("自动更新")
@@ -1066,7 +1296,26 @@ impl Home {
 
         let mut body = form_body();
         if let Some(inp) = &ed.name_in {
-            body = body.child(form_field("容器名称").required().hint("修改名称会重建容器").child(text_field(inp).mono(true)));
+            body = body.child(
+                form_field("容器名称")
+                    .required()
+                    .hint(if ed.creating { "容器唯一名称，例如 my-app" } else { "修改名称会重建容器" })
+                    .child(text_field(inp).mono(true)),
+            );
+        }
+        if ed.creating {
+            body = body.child(
+                form_check(
+                    "ct-ed-autostart",
+                    ed.start_after_create,
+                    "创建后立即启动容器",
+                    "取消勾选则仅创建容器但不启动",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.edit.start_after_create = !this.dock.edit.start_after_create;
+                    cx.notify();
+                })),
+            );
         }
         let restart_field = form_field("重启策略").note("支持热更新").child(restart_sel);
         if ed.restart_name == "on-failure" {
@@ -1703,4 +1952,321 @@ fn b64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+fn suggest_container_name(image: &str) -> String {
+    let s = image.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let no_digest = s.split('@').next().unwrap_or(s);
+    let last = no_digest.rsplit('/').next().unwrap_or(no_digest);
+    let base = last.split(':').next().unwrap_or(last);
+    base.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+/// 将 `docker run ...` 命令拆成参数 token（支持单双引号与 `\` 换行续行）
+fn split_shell_tokens(input: &str) -> Vec<String> {
+    let joined = input.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = joined.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_mem_mb(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let (num_str, mult) = if let Some(n) = t.strip_suffix("gb").or_else(|| t.strip_suffix('g')) {
+        (n, 1024.0)
+    } else if let Some(n) = t.strip_suffix("mb").or_else(|| t.strip_suffix('m')) {
+        (n, 1.0)
+    } else if let Some(n) = t.strip_suffix("kb").or_else(|| t.strip_suffix('k')) {
+        (n, 1.0 / 1024.0)
+    } else {
+        (t.as_str(), 1.0)
+    };
+    let v: f64 = num_str.trim().parse().ok()?;
+    if v <= 0.0 {
+        return None;
+    }
+    Some((v * mult).round().max(4.0) as u64)
+}
+
+fn parse_port_arg(raw: &str) -> Option<PortVal> {
+    let (addr_part, proto) = match raw.rsplit_once('/') {
+        Some((l, r)) if r.eq_ignore_ascii_case("tcp") || r.eq_ignore_ascii_case("udp") => (l, r.to_ascii_lowercase()),
+        _ => (raw, "tcp".to_string()),
+    };
+    let parts: Vec<&str> = addr_part.split(':').collect();
+    match parts.as_slice() {
+        [cport] if !cport.is_empty() => Some(PortVal { host_ip: String::new(), host_port: String::new(), container_port: (*cport).into(), protocol: proto }),
+        [hport, cport] if !cport.is_empty() => Some(PortVal { host_ip: String::new(), host_port: (*hport).into(), container_port: (*cport).into(), protocol: proto }),
+        [hip, hport, cport] if !cport.is_empty() => Some(PortVal { host_ip: (*hip).into(), host_port: (*hport).into(), container_port: (*cport).into(), protocol: proto }),
+        _ => None,
+    }
+}
+
+/// 解析常见 `docker run` 命令为容器配置（支持 `--name`、`-p`、`-e`、`-v`、`--restart`、`--network`、`--privileged`、`--cpus`、`-m`、`-l`）
+fn parse_docker_run(raw: &str, available_networks: Vec<String>) -> Result<EditOrig, String> {
+    let tokens = split_shell_tokens(raw.trim().trim_start_matches('$').trim());
+    let mut i = 0usize;
+    if tokens.get(i).is_some_and(|t| t == "sudo") {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t == "docker" || t == "podman") {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t == "container") {
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t == "run") {
+        i += 1;
+    }
+    if i >= tokens.len() {
+        return Err("未识别到有效的 docker run 命令".into());
+    }
+
+    let mut name = String::new();
+    let mut image = String::new();
+    let mut restart_name = "unless-stopped".to_string();
+    let mut restart_max_retry = 0u64;
+    let mut privileged = false;
+    let mut ports = Vec::new();
+    let mut env_user = Vec::new();
+    let mut mounts = Vec::new();
+    let mut network_mode = "bridge".to_string();
+    let mut networks: Vec<String> = Vec::new();
+    let mut cpu_limit = None;
+    let mut memory_mb = None;
+    let mut labels_user = Vec::new();
+
+    // 已知带单值的非目标选项（遇到时跳过它的值，避免把值误当成镜像名）
+    const SKIP_VAL_OPTS: &[&str] = &[
+        "-h", "--hostname", "-u", "--user", "-w", "--workdir", "--entrypoint", "--platform",
+        "--log-driver", "--log-opt", "--pull", "--env-file", "--add-host", "--dns", "--cap-add",
+        "--cap-drop", "--device", "--gpus", "--ipc", "--pid", "--shm-size", "--stop-signal",
+        "--stop-timeout", "--ulimit", "--userns", "--uts", "--cidfile", "--mac-address", "--ip",
+        "--ip6", "--mount", "--tmpfs", "--health-cmd", "--health-interval", "--health-timeout",
+        "--health-retries", "--health-start-period",
+    ];
+
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if !tok.starts_with('-') {
+            image = tok.to_string();
+            break;
+        }
+        let (flag, inline_val) = match tok.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (tok, None),
+        };
+        let mut take_val = |idx: &mut usize| -> Option<String> {
+            if let Some(v) = inline_val {
+                Some(v.to_string())
+            } else if *idx + 1 < tokens.len() {
+                *idx += 1;
+                Some(tokens[*idx].clone())
+            } else {
+                None
+            }
+        };
+
+        match flag {
+            "--name" => {
+                if let Some(v) = take_val(&mut i) {
+                    name = v;
+                }
+            }
+            "-p" | "--publish" => {
+                if let Some(v) = take_val(&mut i)
+                    && let Some(p) = parse_port_arg(&v)
+                {
+                    ports.push(p);
+                }
+            }
+            "-e" | "--env" => {
+                if let Some(v) = take_val(&mut i) {
+                    let (k, val) = v.split_once('=').unwrap_or((v.as_str(), ""));
+                    if !k.trim().is_empty() {
+                        env_user.push(KvVal { key: k.trim().into(), value: val.into() });
+                    }
+                }
+            }
+            "-v" | "--volume" => {
+                if let Some(v) = take_val(&mut i) {
+                    let parts: Vec<&str> = v.split(':').collect();
+                    if parts.len() >= 2 && !parts[0].trim().is_empty() && !parts[1].trim().is_empty() {
+                        let src = parts[0].trim();
+                        let dst = parts[1].trim();
+                        let ro = parts.get(2).is_some_and(|m| m.split(',').any(|x| x.trim() == "ro"));
+                        let kind = if src.starts_with('/') || src.starts_with("./") || src.starts_with("../") { "bind" } else { "volume" };
+                        mounts.push(MountVal { kind: kind.into(), source: src.into(), target: dst.into(), read_only: ro });
+                    }
+                }
+            }
+            "--restart" => {
+                if let Some(v) = take_val(&mut i) {
+                    if let Some((rn, cnt)) = v.split_once(':') {
+                        restart_name = rn.to_string();
+                        restart_max_retry = cnt.parse().unwrap_or(0);
+                    } else {
+                        restart_name = v;
+                    }
+                }
+            }
+            "--network" | "--net" => {
+                if let Some(v) = take_val(&mut i) {
+                    network_mode = v.clone();
+                    if !matches!(v.as_str(), "host" | "none") && !v.starts_with("container:") && !networks.contains(&v) {
+                        networks.push(v);
+                    }
+                }
+            }
+            "--privileged" => {
+                privileged = inline_val.is_none_or(|v| v != "false" && v != "0");
+            }
+            "--cpus" => {
+                if let Some(v) = take_val(&mut i) {
+                    cpu_limit = v.parse::<f64>().ok().filter(|&c| c > 0.0).map(|c| (c * 100.0).round() / 100.0);
+                }
+            }
+            "-m" | "--memory" => {
+                if let Some(v) = take_val(&mut i) {
+                    memory_mb = parse_mem_mb(&v);
+                }
+            }
+            "-l" | "--label" => {
+                if let Some(v) = take_val(&mut i) {
+                    let (k, val) = v.split_once('=').unwrap_or((v.as_str(), ""));
+                    if !k.trim().is_empty() {
+                        labels_user.push(KvVal { key: k.trim().into(), value: val.into() });
+                    }
+                }
+            }
+            f if SKIP_VAL_OPTS.contains(&f) => {
+                let _ = take_val(&mut i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if image.is_empty() {
+        return Err("未能从命令中识别出镜像名称".into());
+    }
+    if name.is_empty() {
+        name = suggest_container_name(&image);
+    }
+    if networks.is_empty() && !matches!(network_mode.as_str(), "host" | "none") && !network_mode.starts_with("container:") {
+        networks.push(network_mode.clone());
+    }
+
+    Ok(EditOrig {
+        name,
+        running: false,
+        image,
+        managed_by: None,
+        compose_project: String::new(),
+        compose_readable: false,
+        restart_name,
+        restart_max_retry,
+        privileged,
+        ports,
+        env_user,
+        env_image: Vec::new(),
+        mounts,
+        network_mode,
+        networks,
+        available_networks,
+        cpu_limit,
+        memory_mb,
+        labels_user,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_docker_run;
+
+    #[::core::prelude::v1::test]
+    fn parses_multiline_docker_run() {
+        let cmd = r#"
+docker run -d \
+  --name my-nginx \
+  --restart on-failure:5 \
+  -p 127.0.0.1:8080:80/tcp \
+  -p 443:443 \
+  -e TZ="Asia/Shanghai" \
+  -e FOO=bar=baz \
+  -v /srv/html:/usr/share/nginx/html:ro \
+  -v nginx_conf:/etc/nginx/conf.d \
+  --network mynet \
+  --cpus 1.5 -m 512m \
+  --privileged \
+  -l app=web \
+  nginx:alpine
+"#;
+        let p = parse_docker_run(cmd, vec!["bridge".into(), "mynet".into()]).unwrap();
+        assert_eq!(p.name, "my-nginx");
+        assert_eq!(p.image, "nginx:alpine");
+        assert_eq!(p.restart_name, "on-failure");
+        assert_eq!(p.restart_max_retry, 5);
+        assert!(p.privileged);
+        assert_eq!(p.ports.len(), 2);
+        assert_eq!((p.ports[0].host_ip.as_str(), p.ports[0].host_port.as_str(), p.ports[0].container_port.as_str()), ("127.0.0.1", "8080", "80"));
+        assert_eq!(p.env_user.len(), 2);
+        assert_eq!(p.env_user[1].value, "bar=baz");
+        assert_eq!(p.mounts.len(), 2);
+        assert_eq!((p.mounts[0].kind.as_str(), p.mounts[0].read_only), ("bind", true));
+        assert_eq!((p.mounts[1].kind.as_str(), p.mounts[1].read_only), ("volume", false));
+        assert_eq!(p.network_mode, "mynet");
+        assert_eq!(p.cpu_limit, Some(1.5));
+        assert_eq!(p.memory_mb, Some(512));
+        assert_eq!(p.labels_user[0].key, "app");
+    }
 }

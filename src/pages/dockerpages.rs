@@ -687,10 +687,10 @@ impl Home {
             let checking = self.dock.ct.checking.is_some();
             let auto_on = self.dock.ct.cfg.as_ref().is_some_and(|c| c.auto_check);
             let menu_open = self.dock.ct.check_menu;
-            let split_h = 30.0;
+            let split_h = crate::ui::SEARCH_H;
             let main_btn = div()
                 .id("dock-check-upd")
-                .h(px(split_h))
+                .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -710,7 +710,7 @@ impl Home {
                 }));
             let more_btn = div()
                 .id("dock-check-more")
-                .h(px(split_h))
+                .h_full()
                 .w(px(24.0))
                 .flex()
                 .items_center()
@@ -728,6 +728,7 @@ impl Home {
             let (t1, t2) = (cx.entity(), cx.entity());
             let split = div()
                 .relative()
+                .h(px(split_h))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
@@ -773,6 +774,12 @@ impl Home {
                     )
                 });
             v.push(split.into_any_element());
+            v.push(
+                button("ct-create", IconName::Plus, "新建容器")
+                    .h(px(split_h))
+                    .on_click(cx.listener(|this, _, window, cx| this.ct_create_open(None, window, cx)))
+                    .into_any_element(),
+            );
         }
         if self.page == Page::Stacks {
             v.push(
@@ -1322,9 +1329,11 @@ impl Home {
                         items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
                     }
                     items.push(crate::ui::MenuItem::new("编辑容器").icon(IconName::Pencil));
+                    items.push(crate::ui::MenuItem::new("复制容器").icon(IconName::Copy));
                     items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).danger());
                     let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
                     let upd_idx = if up { 1 } else { 0 };
+                    let clone_idx = upd_idx + 1;
                     wrap = wrap.child(div().absolute().top(px(28.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
                         "ct-more-menu",
                         items,
@@ -1339,6 +1348,8 @@ impl Home {
                                     this.dock_act(Action::Restart(n), cx);
                                 } else if k == upd_idx {
                                     this.ct_edit_open(n, super::ctedit::CtEditTab::Image, window, cx);
+                                } else if k == clone_idx {
+                                    this.ct_clone_open(n, window, cx);
                                 } else {
                                     this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
                                 }
@@ -1457,7 +1468,7 @@ impl Home {
             .child(head("大小").w(px(90.0)).flex().justify_end())
             .child(head("创建").w(px(110.0)))
             .child(head("使用").w(px(90.0)))
-            .child(div().w(px(ACTS_W_ONE)))
+            .child(div().w(px(64.0)))
     }
 
     fn images_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1532,8 +1543,16 @@ impl Home {
             let name = if im.repo == "<none>" { "<none>".to_string() } else { format!("{}:{}", im.repo, im.tag) };
             let target = if im.repo == "<none>" || im.tag == "<none>" { im.id.clone() } else { name.clone() };
             let busy = self.op_busy(&target).is_some();
-            // 只有「删除」一个操作,且被容器用着的不能删;删除是破坏性操作,放进 ⋯ 菜单
-            let mut act = div().w(px(ACTS_W_ONE)).flex().justify_end();
+            let mut act = div().w(px(64.0)).flex().flex_row().items_center().justify_end().gap(px(4.0));
+            if im.repo != "<none>" && im.tag != "<none>" {
+                let run_img = name.clone();
+                act = act.child(super::syspages::tip(
+                    icon_btn_c(("im-run", i), IconName::Play, c::muted()).on_click(cx.listener(move |this, _, window, cx| {
+                        this.ct_create_open(Some(run_img.clone()), window, cx);
+                    })),
+                    "以此镜像创建容器",
+                ));
+            }
             if users == 0 || busy {
                 let (tg, nm) = (target.clone(), name.clone());
                 act = act.child(self.row_more(

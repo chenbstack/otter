@@ -24,7 +24,7 @@ use otter_helper::{config, s3};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 8;
+const API: u32 = 9;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -50,6 +50,8 @@ const USAGE: &str = "用法:
   otter-helper state hash 文件                              白名单内文件的 sha256(不存在输出 none),写前校验用
   otter-helper state write 种类 文件 --expect 哈希|none       从标准输入写白名单里的文件,哈希不符退出码 7
   otter-helper container check [容器...] [--all] [--cache 文件] [--socket 路径] [--timeout 秒]   检查容器镜像远端是否有新版本(不拉取镜像层)
+  otter-helper container networks [--socket 路径] [--timeout 秒]                                  列出宿主机可用 Docker 网络名
+  otter-helper container create --spec 文件|- [--pull] [--no-start] [--socket 路径] [--timeout 秒] 创建并启动新容器
   otter-helper container inspect-edit <容器> [--socket 路径] [--timeout 秒]                       读取容器可编辑配置(JSON)
   otter-helper container edit <容器> --spec 文件|- [--pull] [--prune-old] [--cache 文件] [--socket 路径] [--timeout 秒]  热更新或安全重建容器
   otter-helper container update <容器> [--image 新镜像] [--cache 文件] [--socket 路径] [--timeout 秒] [--no-pull] [--force] [--prune-old] [--no-cascade] [--dry-run]
@@ -57,7 +59,7 @@ const USAGE: &str = "用法:
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
-const FLAGS: &[&str] = &["staging", "procs", "host", "temp", "all", "no-pull", "pull", "force", "prune-old", "no-cascade", "dry-run"];
+const FLAGS: &[&str] = &["staging", "procs", "host", "temp", "all", "no-pull", "pull", "no-start", "force", "prune-old", "no-cascade", "dry-run"];
 /// 网站模块的数据目录(账号、DNS 密钥、索引都在它下面)
 const WORK: &str = "/opt/otter/websites";
 
@@ -292,6 +294,48 @@ fn container_cmd(args: &[String]) -> R {
                     println!("OK dry-run {id} {image}");
                 }
             }
+            Ok(())
+        }
+        "networks" => {
+            let (o, p) = split_args(rest, &["socket", "timeout"])?;
+            if !p.is_empty() {
+                return Err(usage("container networks 不需要位置参数"));
+            }
+            let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(15);
+            let api = container::RealDocker::new(sock, timeout);
+            for n in container::DockerApi::list_networks(&api)? {
+                println!("{n}");
+            }
+            Ok(())
+        }
+        "create" => {
+            let (o, p) = split_args(rest, &["spec", "pull", "no-start", "socket", "timeout"])?;
+            if !p.is_empty() {
+                return Err(usage("container create 不需要位置参数"));
+            }
+            let spec_src = need(&o, "spec")?;
+            let raw = if spec_src == "-" {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin().lock(), 4 << 20), &mut s)
+                    .map_err(|e| (4, format!("读标准输入失败: {e}")))?;
+                s
+            } else {
+                std::fs::read_to_string(spec_src).map_err(|e| (4, format!("读配置文件 {spec_src} 失败: {e}")))?
+            };
+            let spec = container::parse_edit_spec(&raw)?;
+            let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let api = container::RealDocker::new(sock, timeout);
+            let out = container::create_container_from_spec(
+                &api,
+                &container::CreateOpts {
+                    spec,
+                    pull: opt(&o, "pull").is_some(),
+                    start: opt(&o, "no-start").is_none(),
+                },
+            )?;
+            println!("OK created {} {} {} started={}", out.id, out.name, out.image, if out.started { 1 } else { 0 });
             Ok(())
         }
         "inspect-edit" => {
