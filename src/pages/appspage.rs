@@ -110,8 +110,19 @@ pub(crate) struct AppsUi {
     image_in: Option<Entity<InputState>>,
     port_in: Option<Entity<InputState>>,
     host_port_in: Option<Entity<InputState>>,
+    cmd_in: Option<Entity<InputState>>,
+    restart_open: bool,
+    pull_open: bool,
     cpu_in: Option<Entity<InputState>>,
     mem_in: Option<Entity<InputState>>,
+
+    // 登录私有镜像仓库模态弹窗（复用 Docker::login，不隐藏抽屉）
+    reg_modal_open: bool,
+    reg_modal_err: Option<String>,
+    reg_host_in: Option<Entity<InputState>>,
+    reg_user_in: Option<Entity<InputState>>,
+    reg_pass_in: Option<Entity<InputState>>,
+    reg_logging_in: bool,
 
     // 健康检查输入
     hc_kind_open: bool,
@@ -195,6 +206,13 @@ pub(crate) struct AppsUi {
     create_svc_in: Option<Entity<InputState>>,
     create_img_in: Option<Entity<InputState>>,
     create_port_in: Option<Entity<InputState>>,
+    create_cmd_in: Option<Entity<InputState>>,
+    create_restart_idx: usize,
+    create_restart_open: bool,
+    create_pull_idx: usize,
+    create_pull_open: bool,
+    create_extra_nets: Vec<String>,
+    create_sync_tz: bool,
     create_cpu_in: Option<Entity<InputState>>,
     create_mem_in: Option<Entity<InputState>>,
     create_replicas: u32,
@@ -297,6 +315,27 @@ impl Home {
                 }
                 Err(e) => {
                     self.dock.apps.dns_modal_err = Some(format!("保存失败：{e}"));
+                }
+            }
+            cx.notify();
+        }
+        // 监听应用页发起的镜像仓库登录完成（Docker::login 会异步更新 registries）
+        if self.dock.apps.reg_logging_in
+            && let Some(d) = self.apps_docker()
+            && let Some(res) = d.take_registries()
+        {
+            self.dock.apps.reg_logging_in = false;
+            match res {
+                Ok(list) => {
+                    self.dock.apps.snap.registries = list.into_iter().map(|r| r.host).filter(|h| !h.is_empty()).collect();
+                    self.dock.apps.snap.registries.sort();
+                    self.dock.apps.snap.registries.dedup();
+                    self.dock.apps.reg_modal_open = false;
+                    self.dock.apps.reg_modal_err = None;
+                    self.dock.notice = Some(("镜像仓库登录成功，已与「镜像仓库」页同步".into(), Instant::now()));
+                }
+                Err(e) => {
+                    self.dock.apps.reg_modal_err = Some(e);
                 }
             }
             cx.notify();
@@ -415,6 +454,10 @@ impl Home {
         if svc.host_port > 0 {
             hport.update(cx, |s, cx| s.set_value(&svc.host_port.to_string(), window, cx));
         }
+        let cmd_i = cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 node dist/server.js 或 --appendonly yes"));
+        if !svc.command.is_empty() {
+            cmd_i.update(cx, |s, cx| s.set_value(&svc.command, window, cx));
+        }
         let cpu = cx.new(|cx| InputState::new(window, cx).placeholder("不限制"));
         if let Some(v) = svc.cpu_limit {
             cpu.update(cx, |s, cx| s.set_value(&format!("{v}"), window, cx));
@@ -456,6 +499,9 @@ impl Home {
         a.image_in = Some(img);
         a.port_in = Some(port);
         a.host_port_in = Some(hport);
+        a.cmd_in = Some(cmd_i);
+        a.restart_open = false;
+        a.pull_open = false;
         a.cpu_in = Some(cpu);
         a.mem_in = Some(mem);
         a.hc_kind_open = false;
@@ -511,6 +557,7 @@ impl Home {
         let img = self.dock.apps.image_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
         let port = self.dock.apps.port_in.as_ref().and_then(|i| i.read(cx).value().trim().parse::<u16>().ok());
         let hport_raw = self.dock.apps.host_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
+        let cmd_raw = self.dock.apps.cmd_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
         let cpu_raw = self.dock.apps.cpu_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         let mem_raw = self.dock.apps.mem_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         let hc_target = self.dock.apps.hc_target_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
@@ -530,6 +577,9 @@ impl Home {
             }
             if let Some(hp) = hport_raw {
                 svc.host_port = if hp.is_empty() { 0 } else { hp.parse::<u16>().unwrap_or(svc.host_port) };
+            }
+            if let Some(c) = cmd_raw {
+                svc.command = c;
             }
             svc.cpu_limit = if cpu_raw.is_empty() { None } else { cpu_raw.parse::<f64>().ok() };
             svc.memory_mb = if mem_raw.is_empty() { None } else { mem_raw.parse::<u64>().ok() };
@@ -566,6 +616,7 @@ impl Home {
         let img = cx.new(|cx| InputState::new(window, cx).placeholder("例如 nginx:alpine 或 ghcr.io/org/app:latest"));
         let port = cx.new(|cx| InputState::new(window, cx).placeholder("例如 80 或 8080"));
         let hport = cx.new(|cx| InputState::new(window, cx).placeholder("例如 8080"));
+        let cmd_i = cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 node dist/server.js 或 --appendonly yes"));
         let cpu = cx.new(|cx| InputState::new(window, cx).placeholder("不限制，例如 0.5 或 2"));
         let mem = cx.new(|cx| InputState::new(window, cx).placeholder("不限制，例如 512"));
         let dh = cx.new(|cx| InputState::new(window, cx).placeholder("app.example.com"));
@@ -591,6 +642,13 @@ impl Home {
         a.create_svc_in = Some(svc);
         a.create_img_in = Some(img);
         a.create_port_in = Some(port);
+        a.create_cmd_in = Some(cmd_i);
+        a.create_restart_idx = 0;
+        a.create_restart_open = false;
+        a.create_pull_idx = 0;
+        a.create_pull_open = false;
+        a.create_extra_nets.clear();
+        a.create_sync_tz = false;
         a.create_cpu_in = Some(cpu);
         a.create_mem_in = Some(mem);
         a.create_replicas = 1;
@@ -669,6 +727,43 @@ impl Home {
         d.root_run(TAG_APPLY, script, 180);
         self.dock.apps.busy = Some("正在部署应用…");
         self.dock.apps.open_app = Some(spec.id.clone());
+        cx.notify();
+    }
+
+    fn apps_open_reg_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder("如 ghcr.io 或 registry.cn-hangzhou.aliyuncs.com（留空为 Docker Hub）"));
+        let user = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
+        let pass = cx.new(|cx| InputState::new(window, cx).placeholder("密码或访问令牌 (Token)").masked(true));
+        let a = &mut self.dock.apps;
+        a.reg_host_in = Some(host);
+        a.reg_user_in = Some(user);
+        a.reg_pass_in = Some(pass);
+        a.reg_modal_err = None;
+        a.reg_modal_open = true;
+        cx.notify();
+    }
+
+    fn apps_submit_reg_login(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.dock.notice = Some(("演示数据，不会登录真实镜像仓库".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        if self.dock.apps.reg_logging_in {
+            return;
+        }
+        let host = self.dock.apps.reg_host_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        let user = self.dock.apps.reg_user_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        let pass = self.dock.apps.reg_pass_in.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        if user.is_empty() || pass.is_empty() {
+            self.dock.apps.reg_modal_err = Some("请填写用户名和密码/令牌".into());
+            cx.notify();
+            return;
+        }
+        let Some(d) = self.apps_docker() else { return };
+        d.login(host, user, pass);
+        self.dock.apps.reg_logging_in = true;
+        self.dock.apps.reg_modal_err = None;
         cx.notify();
     }
 
@@ -2427,6 +2522,160 @@ impl Home {
                     form_field("内存上限（MB）").hint("例如 512 或 2048，留空不限制").child(text_field(mi).mono(true)),
                 ));
             }
+
+            if let Some(cmd_i) = &a.cmd_in {
+                card = card.child(form_field("启动命令（可选）").child(text_field(cmd_i).mono(true)));
+            }
+
+            let rst_vals = ["unless-stopped", "always", "on-failure", "no"];
+            let rst_items = vec![
+                MenuItem::new("unless-stopped（默认）"),
+                MenuItem::new("always（始终重启）"),
+                MenuItem::new("on-failure（异常退出时重启）"),
+                MenuItem::new("no（不自动重启）"),
+            ];
+            let rst_idx = rst_vals.iter().position(|v| *v == svc.restart_policy).unwrap_or(0);
+            let (re1, re2, re3) = (cx.entity(), cx.entity(), cx.entity());
+            let rst_sel = select_sized(
+                FIELD_H,
+                "app-set-rst",
+                IconName::RotateCw,
+                rst_items,
+                rst_idx,
+                a.restart_open,
+                move |_, cx| {
+                    re1.update(cx, |this, cx| {
+                        this.dock.apps.restart_open = !this.dock.apps.restart_open;
+                        cx.notify();
+                    });
+                },
+                move |i, _, cx| {
+                    re2.update(cx, |this, cx| {
+                        this.dock.apps.restart_open = false;
+                        if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                            s.restart_policy = rst_vals[i.min(3)].to_string();
+                        }
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    re3.update(cx, |this, cx| {
+                        this.dock.apps.restart_open = false;
+                        cx.notify();
+                    });
+                },
+                None,
+            );
+
+            let pull_vals = ["missing", "always"];
+            let pull_items = vec![
+                MenuItem::new("本地无镜像时拉取 (missing)"),
+                MenuItem::new("部署前始终拉取最新 (always)"),
+            ];
+            let pull_idx = usize::from(svc.pull_policy == "always");
+            let (pe1, pe2, pe3) = (cx.entity(), cx.entity(), cx.entity());
+            let pull_sel = select_sized(
+                FIELD_H,
+                "app-set-pull",
+                IconName::Download,
+                pull_items,
+                pull_idx,
+                a.pull_open,
+                move |_, cx| {
+                    pe1.update(cx, |this, cx| {
+                        this.dock.apps.pull_open = !this.dock.apps.pull_open;
+                        cx.notify();
+                    });
+                },
+                move |i, _, cx| {
+                    pe2.update(cx, |this, cx| {
+                        this.dock.apps.pull_open = false;
+                        if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                            s.pull_policy = pull_vals[i.min(1)].to_string();
+                        }
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    pe3.update(cx, |this, cx| {
+                        this.dock.apps.pull_open = false;
+                        cx.notify();
+                    });
+                },
+                None,
+            );
+            card = card.child(form_pair(form_field("重启策略").child(rst_sel), form_field("镜像拉取策略").child(pull_sel)));
+
+            // 私有镜像仓库状态 + 登录入口
+            let reg_summary = if a.snap.registries.is_empty() {
+                "当前仅使用公共仓库（如需拉取私有镜像请先登录仓库）".to_string()
+            } else {
+                format!("已登录私有仓库：{}", a.snap.registries.join("、"))
+            };
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .border_1()
+                    .border_color(c::border())
+                    .bg(c::bg())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(reg_summary))
+                    .child(
+                        crate::ui::button("app-set-reg-add", IconName::KeyRound, "登录私有仓库").on_click(cx.listener(|this, _, window, cx| {
+                            this.apps_open_reg_modal(window, cx);
+                        })),
+                    ),
+            );
+
+            // 额外接入的 Docker 网络（直连已有数据库/Redis 等容器网络）
+            if !a.snap.networks.is_empty() {
+                let mut net_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                for (ni, net) in a.snap.networks.iter().enumerate() {
+                    let selected = svc.extra_networks.iter().any(|x| x == net);
+                    let net_name = net.clone();
+                    net_chips = net_chips.child(
+                        div()
+                            .id(("app-set-net", ni))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .border_1()
+                            .border_color(if selected { c::accent() } else { c::border() })
+                            .bg(if selected { c::accent_soft() } else { c::bg() })
+                            .cursor_pointer()
+                            .font_family(MONO)
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(if selected { c::text() } else { c::secondary() })
+                            .child(if selected { format!("✓ {net}") } else { net.clone() })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                                    if let Some(pos) = s.extra_networks.iter().position(|x| x == &net_name) {
+                                        s.extra_networks.remove(pos);
+                                    } else {
+                                        s.extra_networks.push(net_name.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                card = card.child(form_field("额外接入的 Docker 网络（直连已有数据库或微服务）").child(net_chips));
+            }
+
+            card = card.child(
+                form_check("app-set-tz", svc.sync_timezone, "同步宿主机时区", "自动以只读挂载 /etc/localtime，避免容器日志时间差 8 小时").on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                        s.sync_timezone = !s.sync_timezone;
+                        cx.notify();
+                    }
+                })),
+            );
             col = col.child(card);
         }
 
@@ -3096,7 +3345,7 @@ impl Home {
             if let (Some(svc_i), Some(port_i)) = (&a.create_svc_in, &a.create_port_in) {
                 s1 = s1.child(form_pair(
                     form_field("服务名称").required().hint("如 web / api").child(text_field(svc_i).mono(true)),
-                    form_field("容器端口").hint("无 HTTP 填 0").child(text_field(port_i).mono(true)),
+                    form_field("容器端口").required().hint("容器内监听端口").child(text_field(port_i).mono(true)),
                 ));
             }
             if let Some(img_i) = &a.create_img_in {
@@ -3554,8 +3803,11 @@ impl Home {
                     !s.is_empty() && !s.starts_with('#')
                 }).count())
                 .unwrap_or(0);
+            let has_cmd = a.create_cmd_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
             let adv_count = env_lines
                 + a.create_mounts.len()
+                + a.create_extra_nets.len()
+                + usize::from(has_cmd)
                 + usize::from(a.create_auto_update)
                 + usize::from(a.create_hc_kind != HealthKind::None);
             let more_open = a.create_more_open;
@@ -3585,7 +3837,7 @@ impl Home {
                         .gap(px(8.0))
                         .child(icon(if more_open { IconName::ChevronDown } else { IconName::ChevronRight }, 13.0, c::accent()))
                         .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("高级配置"))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("环境变量 / 存储挂载 / 自动更新 / 健康检查 / 资源限制")),
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("环境变量 / 挂载 / 启动命令 / 网络 / 仓库 / 自动更新 / 健康检查 / 资源")),
                 )
                 .when(adv_count > 0, |d| {
                     d.child(div().px(px(6.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(format!("已配 {adv_count} 项")))
@@ -3681,12 +3933,154 @@ impl Home {
                 }
                 scroll_body = scroll_body.child(s4);
 
-                // ---- 区块 5：镜像自动更新、健康检查与资源限制 ----
+                // ---- 区块 5：运行配置、网络、仓库与运维策略 ----
                 let mut s5 = div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(sec_head(IconName::Cpu, "自动更新、健康检查与资源限制", None))
+                    .child(sec_head(IconName::Cpu, "启动命令、网络、策略与资源限制", None));
+
+                if let Some(cmd_i) = &a.create_cmd_in {
+                    s5 = s5.child(form_field("启动命令（可选）").child(text_field(cmd_i).mono(true)));
+                }
+
+                let rst_items = vec![
+                    MenuItem::new("unless-stopped（默认）"),
+                    MenuItem::new("always（始终重启）"),
+                    MenuItem::new("on-failure（异常重启）"),
+                    MenuItem::new("no（不自动重启）"),
+                ];
+                let (re1, re2, re3) = (cx.entity(), cx.entity(), cx.entity());
+                let rst_sel = select_sized(
+                    FIELD_H,
+                    "app-new-rst",
+                    IconName::RotateCw,
+                    rst_items,
+                    a.create_restart_idx.min(3),
+                    a.create_restart_open,
+                    move |_, cx| {
+                        re1.update(cx, |this, cx| {
+                            this.dock.apps.create_restart_open = !this.dock.apps.create_restart_open;
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        re2.update(cx, |this, cx| {
+                            this.dock.apps.create_restart_idx = i;
+                            this.dock.apps.create_restart_open = false;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        re3.update(cx, |this, cx| {
+                            this.dock.apps.create_restart_open = false;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                );
+                let pull_items = vec![
+                    MenuItem::new("本地缺失时拉取 (missing)"),
+                    MenuItem::new("部署前拉取最新 (always)"),
+                ];
+                let (pe1, pe2, pe3) = (cx.entity(), cx.entity(), cx.entity());
+                let pull_sel = select_sized(
+                    FIELD_H,
+                    "app-new-pull",
+                    IconName::Download,
+                    pull_items,
+                    a.create_pull_idx.min(1),
+                    a.create_pull_open,
+                    move |_, cx| {
+                        pe1.update(cx, |this, cx| {
+                            this.dock.apps.create_pull_open = !this.dock.apps.create_pull_open;
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        pe2.update(cx, |this, cx| {
+                            this.dock.apps.create_pull_idx = i;
+                            this.dock.apps.create_pull_open = false;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        pe3.update(cx, |this, cx| {
+                            this.dock.apps.create_pull_open = false;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                );
+                s5 = s5.child(form_pair(form_field("重启策略").child(rst_sel), form_field("镜像拉取策略").child(pull_sel)));
+
+                // 私有镜像仓库状态 + 登录入口
+                let reg_summary = if a.snap.registries.is_empty() {
+                    "仅公共仓库（拉取私有镜像请先登录）".to_string()
+                } else {
+                    format!("已登录仓库：{}", a.snap.registries.join("、"))
+                };
+                s5 = s5.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .border_1()
+                        .border_color(c::border())
+                        .bg(c::bg())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(reg_summary))
+                        .child(
+                            crate::ui::button("app-new-reg-add", IconName::KeyRound, "登录私有仓库").on_click(cx.listener(|this, _, window, cx| {
+                                this.apps_open_reg_modal(window, cx);
+                            })),
+                        ),
+                );
+
+                // 额外接入 Docker 网络（连接已有数据库/Redis 等）
+                if !a.snap.networks.is_empty() {
+                    let mut net_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                    for (ni, net) in a.snap.networks.iter().enumerate() {
+                        let selected = a.create_extra_nets.iter().any(|x| x == net);
+                        let net_name = net.clone();
+                        net_chips = net_chips.child(
+                            div()
+                                .id(("app-new-net", ni))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(t::RADIUS_SM))
+                                .border_1()
+                                .border_color(if selected { c::accent() } else { c::border() })
+                                .bg(if selected { c::accent_soft() } else { c::bg() })
+                                .cursor_pointer()
+                                .font_family(MONO)
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(if selected { c::text() } else { c::secondary() })
+                                .child(if selected { format!("✓ {net}") } else { net.clone() })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(pos) = this.dock.apps.create_extra_nets.iter().position(|x| x == &net_name) {
+                                        this.dock.apps.create_extra_nets.remove(pos);
+                                    } else {
+                                        this.dock.apps.create_extra_nets.push(net_name.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    s5 = s5.child(form_field("额外接入的 Docker 网络（直连已有数据库/容器）").child(net_chips));
+                }
+
+                s5 = s5
+                    .child(
+                        form_check("app-new-tz", a.create_sync_tz, "同步宿主机时区", "自动挂载 /etc/localtime:ro，容器日志时间与宿主机一致").on_click(cx.listener(|this, _, _, cx| {
+                            this.dock.apps.create_sync_tz = !this.dock.apps.create_sync_tz;
+                            cx.notify();
+                        })),
+                    )
                     .child(
                         form_check("app-new-au", a.create_auto_update, "启用镜像自动更新", "由服务器统一每分钟调度器按下方频率独立检查").on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_auto_update = !this.dock.apps.create_auto_update;
@@ -3878,7 +4272,18 @@ impl Home {
                     return;
                 }
                 let img = this.dock.apps.create_img_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
-                let port: u16 = this.dock.apps.create_port_in.as_ref().and_then(|i| i.read(cx).value().trim().parse().ok()).unwrap_or(0);
+                let port: u16 = match this.dock.apps.create_port_in.as_ref().and_then(|i| i.read(cx).value().trim().parse::<u16>().ok()) {
+                    Some(v) if v > 0 => v,
+                    _ => {
+                        this.dock.apps.create_err = Some("请填写有效的容器端口（1–65535）".into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                let cmd_str = this.dock.apps.create_cmd_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+                let rst_vals = ["unless-stopped", "always", "on-failure", "no"];
+                let restart_policy = rst_vals[this.dock.apps.create_restart_idx.min(3)].to_string();
+                let pull_policy = if this.dock.apps.create_pull_idx == 1 { "always" } else { "missing" }.to_string();
                 let cpu_raw = this.dock.apps.create_cpu_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                 let mem_raw = this.dock.apps.create_mem_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
 
@@ -4043,6 +4448,11 @@ impl Home {
                         schedule: au_schedule,
                         prune_old: this.dock.apps.create_au_prune,
                     },
+                    command: cmd_str,
+                    restart_policy,
+                    pull_policy,
+                    extra_networks: this.dock.apps.create_extra_nets.clone(),
+                    sync_timezone: this.dock.apps.create_sync_tz,
                 };
                 if let Err(e) = spec.validate() {
                     this.dock.apps.create_err = Some(e);
@@ -4068,6 +4478,7 @@ impl Home {
                     if e.keystroke.key == "escape"
                         && !this.dock.apps.acme_modal_open
                         && !this.dock.apps.dns_modal_open
+                        && !this.dock.apps.reg_modal_open
                         && this.dock.apps.route_modal_for.is_none()
                     {
                         this.dock.apps.create_open = false;
@@ -4200,6 +4611,48 @@ impl Home {
                     cx.listener(|this, e: &KeyDownEvent, _, cx| {
                         if e.keystroke.key == "escape" {
                             this.dock.apps.dns_modal_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }),
+                    [head.into_any_element(), body.into_any_element(), foot.into_any_element()],
+                )
+                .into_any_element(),
+            );
+        }
+
+        if self.dock.apps.reg_modal_open {
+            let a = &self.dock.apps;
+            let mut body = form_body();
+            if let Some(hi) = &a.reg_host_in {
+                body = body.child(form_field("仓库地址").hint("例如 ghcr.io、registry.cn-hangzhou.aliyuncs.com，留空为 Docker Hub").child(text_field(hi).mono(true)));
+            }
+            if let Some(ui) = &a.reg_user_in {
+                body = body.child(form_field("用户名").required().child(text_field(ui).mono(true)));
+            }
+            if let Some(pi) = &a.reg_pass_in {
+                body = body.child(form_field("密码 / 访问令牌").required().hint("仅通过 stdin 传给 docker login，不进入命令行或日志").child(text_field(pi).mono(true)));
+            }
+            let head = form_head("登录私有镜像仓库", "登录状态写入服务器 Docker 配置，与「镜像仓库」页共用", cx.listener(|this, _, _, cx| {
+                this.dock.apps.reg_modal_open = false;
+                cx.notify();
+            }));
+            let err = a.reg_modal_err.clone().map(|e| (e.into(), c::danger()));
+            let cancel = crate::node_form::ctl_btn("app-reg-dlg-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+                this.dock.apps.reg_modal_open = false;
+                cx.notify();
+            }));
+            let ok = pri_btn("app-reg-dlg-ok", if a.reg_logging_in { "登录中…" } else { "登录" }, !a.reg_logging_in, None).on_click(cx.listener(|this, _, _, cx| {
+                this.apps_submit_reg_login(cx);
+            }));
+            let foot = form_foot(err, [cancel.into_any_element(), ok.into_any_element()]);
+            out.push(
+                crate::ui::modal(
+                    "app-reg-login-dlg",
+                    480.0,
+                    cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.dock.apps.reg_modal_open = false;
                             cx.stop_propagation();
                             cx.notify();
                         }

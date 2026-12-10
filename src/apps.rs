@@ -229,6 +229,16 @@ pub struct AppService {
     pub memory_mb: Option<u64>,
     pub health: AppHealth,
     pub auto_update: AppAutoUpdate,
+    /// 可选：覆盖/追加容器启动命令与参数（如 `node dist/server.js` 或 `--appendonly yes`）
+    pub command: String,
+    /// 重启策略：`unless-stopped` | `always` | `on-failure` | `no`
+    pub restart_policy: String,
+    /// 镜像拉取策略：`always`（每次部署前拉取最新）| `missing`（本地无镜像时拉取）
+    pub pull_policy: String,
+    /// 额外接入的已有 Docker 网络（例如连接已建好的数据库/Redis 网络）
+    pub extra_networks: Vec<String>,
+    /// 是否自动同步宿主机时区（挂载 `/etc/localtime:ro`）
+    pub sync_timezone: bool,
 }
 
 impl Default for AppService {
@@ -246,8 +256,69 @@ impl Default for AppService {
             memory_mb: None,
             health: AppHealth::default(),
             auto_update: AppAutoUpdate::default(),
+            command: String::new(),
+            restart_policy: "unless-stopped".into(),
+            pull_policy: "missing".into(),
+            extra_networks: Vec::new(),
+            sync_timezone: false,
         }
     }
+}
+
+/// 将用户输入的启动命令拆分为安全参数列表（支持单/双引号包裹，禁止换行）
+pub fn split_shell_args(input: &str) -> Result<Vec<String>, String> {
+    if input.contains(['\n', '\r']) {
+        return Err("启动命令不能包含换行符".into());
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote_ch: Option<char> = None;
+    let mut in_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote_ch {
+            Some(q) => {
+                if ch == q {
+                    quote_ch = None;
+                } else if q == '"' && ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote_ch = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                _ => {
+                    in_token = true;
+                    cur.push(ch);
+                }
+            },
+        }
+    }
+    if quote_ch.is_some() {
+        return Err("启动命令中存在未闭合的引号".into());
+    }
+    if in_token {
+        args.push(cur);
+    }
+    Ok(args)
 }
 
 impl AppService {
@@ -430,6 +501,18 @@ impl AppSpec {
             {
                 return Err(format!("服务「{}」启用了健康检查，请填写探测端口或容器端口", svc.name));
             }
+            if !svc.command.trim().is_empty() {
+                split_shell_args(svc.command.trim())?;
+            }
+            if !matches!(svc.restart_policy.as_str(), "" | "unless-stopped" | "always" | "on-failure" | "no") {
+                return Err(format!("服务「{}」的重启策略「{}」不受支持", svc.name, svc.restart_policy));
+            }
+            for net in &svc.extra_networks {
+                let n = net.trim();
+                if !n.is_empty() && n.contains([' ', ';', '{', '}', '\n', '\r', '\'', '"']) {
+                    return Err(format!("额外网络名「{n}」包含非法字符"));
+                }
+            }
             for e in &svc.env {
                 let k = e.key.trim();
                 if k.is_empty() {
@@ -531,6 +614,11 @@ impl AppSpec {
                         "schedule": s.auto_update.schedule.to_json_value(),
                         "prune_old": s.auto_update.prune_old,
                     },
+                    "command": s.command.trim(),
+                    "restart_policy": if s.restart_policy.trim().is_empty() { "unless-stopped" } else { s.restart_policy.trim() },
+                    "pull_policy": if s.pull_policy.trim() == "always" { "always" } else { "missing" },
+                    "extra_networks": s.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect::<Vec<_>>(),
+                    "sync_timezone": s.sync_timezone,
                 })
             })
             .collect();
@@ -648,6 +736,11 @@ impl AppSpec {
                     schedule: crate::crontasks::UpdateSchedule::parse_from_item(au),
                     prune_old: au.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(true),
                 }).unwrap_or_default();
+                let extra_networks: Vec<String> = sv
+                    .get("extra_networks")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default();
                 services.push(AppService {
                     name: sname.to_string(),
                     image,
@@ -661,6 +754,11 @@ impl AppSpec {
                     memory_mb: sv.get("memory_mb").and_then(|x| x.as_u64()),
                     health,
                     auto_update,
+                    command: sv.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    restart_policy: sv.get("restart_policy").and_then(|x| x.as_str()).unwrap_or("unless-stopped").to_string(),
+                    pull_policy: sv.get("pull_policy").and_then(|x| x.as_str()).unwrap_or("missing").to_string(),
+                    extra_networks,
+                    sync_timezone: sv.get("sync_timezone").and_then(|x| x.as_bool()).unwrap_or(false),
                 });
             }
         }
@@ -762,6 +860,26 @@ impl AppPlan {
                         plan.changes.push(format!("{}：镜像自动更新 → {desc}", ns.name));
                         touched = true;
                     }
+                    if os.command != ns.command {
+                        plan.changes.push(format!("{}：更新启动命令", ns.name));
+                        touched = true;
+                    }
+                    if os.restart_policy != ns.restart_policy {
+                        plan.changes.push(format!("{}：重启策略 {} → {}", ns.name, os.restart_policy, ns.restart_policy));
+                        touched = true;
+                    }
+                    if os.pull_policy != ns.pull_policy {
+                        plan.changes.push(format!("{}：镜像拉取策略 → {}", ns.name, ns.pull_policy));
+                        touched = true;
+                    }
+                    if os.extra_networks != ns.extra_networks {
+                        plan.changes.push(format!("{}：更新额外接入网络（{} 个）", ns.name, ns.extra_networks.len()));
+                        touched = true;
+                    }
+                    if os.sync_timezone != ns.sync_timezone {
+                        plan.changes.push(format!("{}：宿主机时区同步 → {}", ns.name, if ns.sync_timezone { "开启" } else { "关闭" }));
+                        touched = true;
+                    }
                     if touched {
                         plan.affected_services.push(ns.name.clone());
                     }
@@ -789,8 +907,12 @@ impl AppPlan {
 pub fn render_run_replica(spec: &AppSpec, svc: &AppService, replica_idx: u32) -> String {
     let cname = format!("otter-app-{}-{}-{replica_idx}", spec.id, svc.name);
     let internal_net = format!("otter-app-{}", spec.id);
+    let restart = match svc.restart_policy.as_str() {
+        "always" | "on-failure" | "no" => svc.restart_policy.as_str(),
+        _ => "unless-stopped",
+    };
     let mut cmd = format!(
-        "docker run -d --name {cname} --restart unless-stopped --network {internal_net} --network-alias {svc_alias} --label otter.managed=app --label otter.app={app_id} --label otter.service={svc_name} --label otter.app.rev={rev} --label otter.app.replica={replica_idx}",
+        "docker run -d --name {cname} --restart {restart} --network {internal_net} --network-alias {svc_alias} --label otter.managed=app --label otter.app={app_id} --label otter.service={svc_name} --label otter.app.rev={rev} --label otter.app.replica={replica_idx}",
         cname = quote(&cname),
         internal_net = quote(&internal_net),
         svc_alias = quote(&svc.name),
@@ -832,12 +954,30 @@ pub fn render_run_replica(spec: &AppSpec, svc: &AppService, replica_idx: u32) ->
         let spec_m = format!("{}:{}{}", m.source.trim(), m.target.trim(), ro);
         cmd += &format!(" -v {}", quote(&spec_m));
     }
+    if svc.sync_timezone {
+        // 宿主机存在 /etc/localtime 时动态挂载只读时区文件
+        cmd = format!("TZ_ARG=''; [ -e /etc/localtime ] && TZ_ARG='-v /etc/localtime:/etc/localtime:ro'\n{cmd} $TZ_ARG");
+    }
     cmd += &format!(" {}", quote(svc.image.trim()));
+    if !svc.command.trim().is_empty()
+        && let Ok(args) = split_shell_args(svc.command.trim())
+    {
+        for a in args {
+            cmd += &format!(" {}", quote(&a));
+        }
+    }
     if spec.service_needs_edge(&svc.name) {
         cmd += &format!(
             "\ndocker network connect --alias {} {} {}",
             quote(&svc.edge_alias(&spec.id)),
             quote(srvdata::EDGE_NET),
+            quote(&cname),
+        );
+    }
+    for net in svc.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != internal_net && *n != srvdata::EDGE_NET) {
+        cmd += &format!(
+            "\ndocker network connect {} {} >/dev/null 2>&1 || true",
+            quote(net),
             quote(&cname),
         );
     }
@@ -1135,6 +1275,10 @@ printf '@@ACME\n'
 [ -f '{w}/accounts/acme.json' ] && cat '{w}/accounts/acme.json' 2>/dev/null || true
 printf '\n@@DNS\n'
 [ -f '{w}/accounts/dns.json' ] && cat '{w}/accounts/dns.json' 2>/dev/null || true
+printf '\n@@NETS\n'
+docker network ls --format '{{{{.Name}}}}' 2>/dev/null || true
+printf '\n@@REGS\n'
+if [ -f /root/.docker/config.json ]; then cat /root/.docker/config.json 2>/dev/null || true; elif [ -f "$HOME/.docker/config.json" ]; then cat "$HOME/.docker/config.json" 2>/dev/null || true; fi
 printf '\n@@APPS\n'
 for f in '{apps}'/*/app.json; do
   [ -f "$f" ] || continue
@@ -1158,6 +1302,8 @@ pub struct AppsSnapshot {
     pub certs: Vec<String>,
     pub acme_accts: Vec<crate::web::AcmeAcct>,
     pub dns_accts: Vec<crate::web::DnsAcct>,
+    pub networks: Vec<String>,
+    pub registries: Vec<String>,
     pub apps: Vec<AppRecord>,
 }
 
@@ -1170,12 +1316,46 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
     } else {
         rest.split_once("@@APPS\n").unwrap_or((rest, ""))
     };
-    let (acme_sec, dns_sec, apps_sec) = if let Some((ac, r2)) = rest.split_once("@@DNS\n") {
-        let (dn, ap) = r2.split_once("@@APPS\n").unwrap_or((r2, ""));
-        (ac, dn, ap)
+    let (acme_sec, rest) = if let Some((ac, r2)) = rest.split_once("@@DNS\n") {
+        (ac, r2)
     } else {
-        ("", "", rest)
+        ("", rest)
     };
+    let (dns_sec, rest) = if let Some((dn, r3)) = rest.split_once("@@NETS\n") {
+        (dn, r3)
+    } else if let Some((dn, ap)) = rest.split_once("@@APPS\n") {
+        (dn, ap)
+    } else {
+        ("", rest)
+    };
+    let (nets_sec, rest) = if let Some((nt, r4)) = rest.split_once("@@REGS\n") {
+        (nt, r4)
+    } else {
+        ("", rest)
+    };
+    let (regs_sec, apps_sec) = if let Some((rg, ap)) = rest.split_once("@@APPS\n") {
+        (rg, ap)
+    } else {
+        ("", rest)
+    };
+
+    for line in nets_sec.lines() {
+        let n = line.trim();
+        if !n.is_empty() && !matches!(n, "bridge" | "host" | "none") && n != srvdata::EDGE_NET {
+            snap.networks.push(n.to_string());
+        }
+    }
+    snap.networks.sort();
+    snap.networks.dedup();
+    if let Ok(regs) = crate::docker::parse_registries(regs_sec.trim()) {
+        for r in regs {
+            if !r.host.is_empty() {
+                snap.registries.push(r.host);
+            }
+        }
+    }
+    snap.registries.sort();
+    snap.registries.dedup();
 
     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(acme_sec.trim()) {
         for x in arr {
@@ -1316,7 +1496,13 @@ pub fn apply_script(
     }
 
     // 清理旧容器并按期望副本数直接 docker run 启动（不打 com.docker.compose.* 标签）
-    let mut run_script = format!(
+    let mut run_script = String::new();
+    for svc in &spec.services {
+        if svc.pull_policy == "always" && svc.replicas > 0 {
+            run_script += &format!("docker pull {}\n", quote(svc.image.trim()));
+        }
+    }
+    run_script += &format!(
         "for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}'); do docker rm -f \"$cid\" >/dev/null 2>&1 || true; done\n",
         id = spec.id
     );
@@ -1620,6 +1806,11 @@ mod tests {
         spec.services[0].env.push(AppEnv { key: "DB_PASS".into(), value: "s3cret".into(), secret: true, has_saved: false });
         spec.services[0].cpu_limit = Some(1.5);
         spec.services[0].memory_mb = Some(512);
+        spec.services[0].command = "node dist/server.js --title \"hello world\"".into();
+        spec.services[0].restart_policy = "always".into();
+        spec.services[0].pull_policy = "always".into();
+        spec.services[0].extra_networks = vec!["otter-db-net".into()];
+        spec.services[0].sync_timezone = true;
 
         spec.validate().unwrap();
         let json_txt = spec.to_json();
@@ -1631,10 +1822,18 @@ mod tests {
         assert_eq!(parsed.id, "shop");
         assert_eq!(parsed.services[0].replicas, 3);
         assert_eq!(parsed.services[0].domains[0].cert, "example.com");
+        assert_eq!(parsed.services[0].restart_policy, "always");
+        assert_eq!(parsed.services[0].pull_policy, "always");
+        assert_eq!(parsed.services[0].extra_networks, vec!["otter-db-net"]);
+        assert!(parsed.services[0].sync_timezone);
         assert!(parsed.services[0].env.iter().any(|e| e.key == "DB_PASS" && e.secret && e.has_saved && e.value.is_empty()));
 
         let run1 = render_run_replica(&spec, &spec.services[0], 1);
         assert!(run1.contains("otter-app-shop-api-1"));
+        assert!(run1.contains("--restart always"));
+        assert!(run1.contains("/etc/localtime"));
+        assert!(run1.contains("'hello world'"));
+        assert!(run1.contains("docker network connect 'otter-db-net'"));
         assert!(run1.contains("otter-edge"));
         assert!(run1.contains("--env-file"));
         assert!(run1.contains("--health-cmd"));
