@@ -88,8 +88,8 @@ enum RouteModalTarget {
 
 #[derive(Default)]
 pub(crate) struct AppsUi {
-    loaded: bool,
-    loading: bool,
+    pub(crate) loaded: bool,
+    pub(crate) loading: bool,
     busy: Option<&'static str>,
     pub(crate) snap: AppsSnapshot,
     open_app: Option<String>,
@@ -250,6 +250,22 @@ impl Home {
 
     fn apps_docker(&self) -> Option<&crate::docker::Docker> {
         self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref())
+    }
+
+    pub(crate) fn apps_open_by_id(&mut self, app_id: &str, svc_name: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(spec) = self.dock.apps.snap.apps.iter().find_map(|r| r.spec.as_ref().filter(|s| s.id == app_id)).cloned() {
+            let svc_idx = svc_name
+                .and_then(|sn| spec.services.iter().position(|s| s.name == sn))
+                .unwrap_or(0);
+            self.dock.apps.open_app = Some(spec.id.clone());
+            self.dock.apps.draft = Some(spec);
+            self.dock.apps.active_svc = svc_idx;
+            self.dock.apps.tab = AppTab::Overview;
+            self.dock.apps.form_synced_for = None;
+        }
+        self.page = Page::Apps;
+        self.apps_sync(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn apps_load(&mut self) {

@@ -64,6 +64,7 @@ mod osinfo;
 mod pages;
 mod terminal;
 mod titlebar;
+mod topo;
 mod ui;
 mod update;
 mod update_ui;
@@ -84,6 +85,7 @@ use mock::{Group, Node, NodeId, Running, SPARK_N, Service, Stack};
 enum Page {
     Overview,
     Apps,
+    Topology,
     Containers,
     Database,
     Stacks,
@@ -102,9 +104,10 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 17] = [
+    const ALL: [Page; 18] = [
         Page::Overview,
         Page::Apps,
+        Page::Topology,
         Page::Containers,
         Page::Database,
         Page::Stacks,
@@ -137,6 +140,7 @@ impl Page {
         match self {
             Page::Overview => "概览",
             Page::Apps => "应用",
+            Page::Topology => "拓扑",
             Page::Containers => "容器",
             Page::Database => "数据库",
             Page::Stacks => "堆栈",
@@ -158,6 +162,7 @@ impl Page {
         match self {
             Page::Overview => IconName::Activity,
             Page::Apps => IconName::Layers,
+            Page::Topology => IconName::Network,
             Page::Containers => IconName::Box,
             Page::Database => IconName::Database,
             Page::Stacks => IconName::Layers,

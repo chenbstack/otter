@@ -246,6 +246,12 @@ pub(crate) struct WebUi {
     demo_filled: bool,
 }
 
+impl WebUi {
+    pub(crate) fn state(&self) -> Option<&WebState> {
+        self.st.as_ref().and_then(|r| r.as_ref().ok())
+    }
+}
+
 /// `https://x:1` → (1, `x:1`);没有协议当 http
 fn split_scheme(url: &str) -> (u8, String) {
     match url.strip_prefix("https://") {

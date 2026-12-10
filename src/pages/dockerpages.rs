@@ -71,6 +71,7 @@ pub(crate) struct DockUi {
     pub ct: super::ctpanel::CtUi,
     pub(super) edit: super::ctedit::CtEditUi,
     pub(super) apps: super::appspage::AppsUi,
+    pub(super) topo: super::topopage::TopoUi,
     sort: (SortKey, bool),
     /// 容器行「⋯」菜单开着的容器名
     ct_menu: Option<String>,
@@ -103,7 +104,7 @@ const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), topo: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -266,6 +267,7 @@ impl Home {
             self.sys_clear();
             self.ct_reset_node();
             self.apps_reset();
+            self.topo_reset();
         }
         if self.demo {
             self.dock.snap = Arc::new(docker::demo_snapshot(&self.node().stacks));
@@ -275,6 +277,7 @@ impl Home {
             self.sys_sync(window, cx);
             self.ct_sync(window, cx);
             self.apps_sync(window, cx);
+            self.topo_sync(window, cx);
             self.comp_sync(window, cx);
             if self.dock.dbm_dbg.is_some() && self.dbm_current().is_some() {
                 if let Some(k) = self.dock.dbm_dbg.take() {
@@ -314,7 +317,7 @@ impl Home {
         }
         d.want_volume_sizes(want_sizes);
         d.want_full(self.page.is_docker());
-        d.want_stats(matches!(self.page, Page::Containers | Page::Stacks));
+        d.want_stats(matches!(self.page, Page::Containers | Page::Stacks | Page::Topology));
         self.dock.mon = d.monitor();
         self.dock.mon_err = d.monitor_error().map(Into::into);
         let notice = d.take_notice();
@@ -341,6 +344,7 @@ impl Home {
         }
         self.ct_sync(window, cx);
             self.apps_sync(window, cx);
+            self.topo_sync(window, cx);
         self.comp_sync(window, cx);
     }
 
@@ -707,6 +711,9 @@ impl Home {
                     .into_any_element(),
             );
         }
+        if self.page == Page::Topology {
+            v.extend(self.topo_header_actions(cx));
+        }
         if self.page == Page::Containers {
             let checking = self.dock.ct.checking.is_some();
             let auto_on = self.dock.ct.cfg.as_ref().is_some_and(|c| c.auto_check);
@@ -940,6 +947,7 @@ impl Home {
         match self.page {
             Page::Overview => format!("{n} 的系统资源"),
             Page::Apps => format!("{n} 的单机应用（镜像、多副本、域名与证书）"),
+            Page::Topology => self.topo_subtitle(),
             Page::Containers => self.docker_info_line(),
             Page::Database => format!("{n} 上的数据库容器"),
             Page::Store => "一键安装常用应用;列表来自 GitHub 上的应用目录".to_string(),
@@ -956,6 +964,7 @@ impl Home {
         match self.page {
             Page::Overview => self.overview_page(cx),
             Page::Apps => self.apps_page(cx),
+            Page::Topology => self.topo_page(cx),
             Page::Containers => self.containers_page(cx),
             Page::Database => self.database_page(cx),
             Page::Store => self.store_page(cx),
