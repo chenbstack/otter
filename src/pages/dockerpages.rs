@@ -1418,7 +1418,7 @@ impl Home {
                     .cursor_pointer()
                     .on_click({
                         let (n, up) = (name.clone(), up);
-                        cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, if up { super::ctpanel::CtTab::Logs } else { super::ctpanel::CtTab::Files }, window, cx))
+                        cx.listener(move |this, _, window, cx| this.ct_open(n.clone(), up, super::ctpanel::CtTab::Overview, window, cx))
                     })
                     .child(
                         div()

@@ -698,7 +698,7 @@ impl Home {
         )
     }
 
-    pub(crate) fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn settings_page(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         let content = match self.settings.tab {
             SettingsTab::Terminal => div().flex().flex_col().gap(px(20.0)).child(self.settings_term_group(cx)).child(self.settings_term_behavior_group(cx)),
             SettingsTab::General => div().flex().flex_col().gap(px(20.0)).child(self.settings_start_group(cx)).child(self.settings_general_group(cx)).child(self.settings_conn_group(cx)).child(self.settings_takeover_group(cx)).child(self.settings_logs_group(cx)),
@@ -714,9 +714,8 @@ impl Home {
             .pt(px(20.0))
             .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("设置"))
             .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("终端、通用和关于"));
-        // 吸顶条的底:把窗口底(底色 + 三团光晕)按窗口坐标原样再画一份,和周围严丝合缝
-        let vp = window.viewport_size();
-        let sticky_bg = div().absolute().left(px(-NODES_SIDE_W)).top(px(-crate::ui::TITLEBAR_H)).w(vp.width).h(vp.height).child(backdrop());
+        // 吸顶条的底:窗口底色 + 按窗口坐标对齐的点阵,和周围严丝合缝
+        let sticky_bg = backdrop();
         let scrolled = (-f32::from(self.settings.scroll.offset().y)).min(f32::from(self.settings.scroll.max_offset().y));
         let stuck = scrolled > SETTINGS_TITLE_H;
         let scroll = div()

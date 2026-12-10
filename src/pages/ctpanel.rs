@@ -16,6 +16,7 @@ use crate::sysops::quote;
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(crate) enum CtTab {
     #[default]
+    Overview,
     Logs,
     Files,
     Term,
@@ -348,10 +349,15 @@ impl Home {
         }
     }
 
+    fn ct_drawer_allowed(&self) -> bool {
+        self.page.is_docker() || self.page == Page::Topology || self.page == Page::Apps
+    }
+
     fn ct_close(&mut self, cx: &mut Context<Self>) {
         self.dock.ct.open = None;
         self.dock.ct.term = None;
         self.files.open = false;
+        self.dock.topo.selected = None;
         cx.notify();
     }
 
@@ -368,7 +374,7 @@ impl Home {
             }
         }
         let Some((name, _)) = self.dock.ct.open.clone() else { return };
-        if !self.page.is_docker() {
+        if !self.ct_drawer_allowed() {
             self.dock.ct.term = None;
             return;
         }
@@ -409,10 +415,10 @@ impl Home {
         self.dock.ct.open.is_some() && self.dock.ct.tab == CtTab::Logs && !self.demo && self.dock.ct.logs.wants_redraw()
     }
 
-    /// 抽屉本体(只在容器、堆栈这些 Docker 页上显示),遮罩铺满整个窗口(含标题栏),点遮罩关闭
+    /// 抽屉本体(在容器、堆栈、拓扑、应用等页面显示),遮罩铺满整个窗口(含标题栏),点遮罩关闭
     pub(crate) fn ct_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (name, _) = self.dock.ct.open.clone()?;
-        if !self.page.is_docker() {
+        if !self.ct_drawer_allowed() {
             return None;
         }
         let tab = self.dock.ct.tab;
@@ -420,7 +426,7 @@ impl Home {
         // 抽屉头:容器名,下面一行小字 状态 · 镜像
         let ct = self.dock.snap.containers.iter().find(|x| x.name == name);
         let (state, state_color) = match ct.map(|x| x.state.as_str()) {
-            Some("running") => ("运行中", c::muted()),
+            Some("running") => ("运行中", c::online()),
             Some("exited") | Some("created") => ("已停止", c::muted()),
             Some("paused") => ("已暂停", c::warn()),
             Some("restarting") => ("重启中", c::warn()),
@@ -438,35 +444,522 @@ impl Home {
             .when(!state.is_empty() && !image.is_empty(), |d| d.child(div().text_color(c::ghost()).child("·")))
             .child(div().min_w_0().truncate().font_family(MONO).text_color(c::ghost()).child(image));
         let n_edit = name.clone();
-        let tabs = [
-            crate::ui::page_tab(("ct-tab", 0usize), "日志", None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
+        let is_ro = ct.is_some_and(|x| x.panel.is_some());
+        let mut tabs = vec![
+            crate::ui::page_tab(("ct-tab", 0usize), "概览", None, tab == CtTab::Overview).on_click(cx.listener(|this, _, _, cx| {
+                this.dock.ct.tab = CtTab::Overview;
+                cx.notify();
+            })).into_any_element(),
+            crate::ui::page_tab(("ct-tab", 1usize), "日志", None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.ct.tab = CtTab::Logs;
                 cx.notify();
             })).into_any_element(),
-            crate::ui::page_tab(("ct-tab", 1usize), "文件", None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
+            crate::ui::page_tab(("ct-tab", 2usize), "文件", None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Files, window, cx);
                 }
             })).into_any_element(),
-            crate::ui::page_tab(("ct-tab", 2usize), "终端", None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
+            crate::ui::page_tab(("ct-tab", 3usize), "终端", None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Term, window, cx);
                 }
             })).into_any_element(),
-            crate::ui::form_link("ct-drawer-edit", Some(IconName::Pencil), "编辑")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.ct_edit_open(n_edit.clone(), super::ctedit::CtEditTab::Image, window, cx);
-                }))
-                .into_any_element(),
         ];
+        if !is_ro {
+            tabs.push(
+                crate::ui::form_link("ct-drawer-edit", Some(IconName::Pencil), "编辑")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.ct_edit_open(n_edit.clone(), super::ctedit::CtEditTab::Image, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         let close = drawer_close("ct-close").on_click(cx.listener(|this, _, _, cx| this.ct_close(cx)));
         let header = drawer_head(IconName::Container, name.clone(), sub, tabs, close);
         let body = match tab {
+            CtTab::Overview => self.ct_overview(&name, cx),
             CtTab::Logs => self.log_pane("ct-log", &self.dock.ct.logs, |h| &mut h.dock.ct.logs, "容器没有输出任何内容", cx),
             CtTab::Files => self.files_embedded(window, cx, w),
             CtTab::Term => self.ct_term(cx),
         };
         Some(crate::ui::drawer("ct-drawer", w, true, cx.listener(|this, _, _, cx| this.ct_close(cx)), [header.into_any_element(), body]).into_any_element())
+    }
+
+    /// 抽屉「概览」页签：运行指标、快捷操作、拓扑上下游依赖、端口/网络/存储挂载
+    fn ct_overview(&self, name: &str, cx: &mut Context<Self>) -> AnyElement {
+        use crate::docker::Action;
+        use crate::topo::{TopoEdgeKind, TopoHealth};
+
+        let ct = self.dock.snap.containers.iter().find(|x| x.name == name);
+        let up = ct.is_some_and(|x| x.running());
+        let ro_panel = ct.and_then(|x| x.panel);
+        let st = ct.and_then(|x| self.dock.snap.stats.get(&x.id).copied());
+        let probe = self.dock.topo.probe.by_name.get(name);
+        let busy = self.ct_busy_name(name);
+
+        // 查找该容器在拓扑布局里所属的节点及其上下游连线
+        let topo_layout = self.dock.topo.layout();
+        let topo_node = topo_layout
+            .nodes
+            .iter()
+            .find(|ln| ln.node.replicas.iter().any(|r| r.name == name))
+            .map(|ln| &ln.node);
+
+        let mut upstream: Vec<(&crate::topo::LaidEdge, Option<&crate::topo::TopoNode>)> = Vec::new();
+        let mut downstream: Vec<(&crate::topo::LaidEdge, Option<&crate::topo::TopoNode>)> = Vec::new();
+        if let Some(tn) = topo_node {
+            for le in &topo_layout.edges {
+                if le.edge.to == tn.id {
+                    let other = topo_layout.nodes.iter().find(|n| n.node.id == le.edge.from).map(|n| &n.node);
+                    upstream.push((le, other));
+                } else if le.edge.from == tn.id {
+                    let other = topo_layout.nodes.iter().find(|n| n.node.id == le.edge.to).map(|n| &n.node);
+                    downstream.push((le, other));
+                }
+            }
+        }
+
+        // 1. 核心指标（状态 / CPU / 内存 / 重启）
+        let (st_label, st_col) = match ct.map(|x| x.state.as_str()) {
+            Some("running") => ("运行中", c::online()),
+            Some("exited") | Some("created") => ("已停止", c::muted()),
+            Some("paused") => ("已暂停", c::warn()),
+            Some("restarting") => ("重启中", c::warn()),
+            Some("dead") => ("异常", c::danger()),
+            _ => ("未知", c::muted()),
+        };
+        let cpu_txt = if up {
+            st.map(|s| format!("{:.1}%", s.cpu)).unwrap_or_else(|| "—".into())
+        } else {
+            "—".into()
+        };
+        let mem_txt = if up {
+            st.map(|s| crate::docker::fmt_bytes(s.mem)).unwrap_or_else(|| "—".into())
+        } else {
+            "—".into()
+        };
+        let restart_txt = probe
+            .map(|p| if p.oom_killed { format!("{} 次 (OOM)", p.restarts) } else { format!("{} 次", p.restarts) })
+            .unwrap_or_else(|| "—".into());
+        let restart_col = if probe.is_some_and(|p| p.oom_killed || p.restarts > 0) { c::warn() } else { c::text() };
+
+        let stat_card = |label: &'static str, value: String, val_col: Rgba, dot: Option<Rgba>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(12.0))
+                .py(px(10.0))
+                .glass(t::RADIUS_MD, GlassStyle::CARD)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(label))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(dot, |d, col| d.child(div().size(px(6.5)).rounded_full().bg(col)))
+                        .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).font_family(MONO).text_color(val_col).child(value)),
+                )
+        };
+
+        let metrics = div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(stat_card("状态", st_label.into(), st_col, Some(st_col)))
+            .child(stat_card("CPU", cpu_txt, c::text(), None))
+            .child(stat_card("内存", mem_txt, c::text(), None))
+            .child(stat_card("重启次数", restart_txt, restart_col, None));
+
+        // 2. 快捷操作条
+        let mut actions = div().flex().flex_row().flex_wrap().items_center().gap(px(8.0));
+        if ro_panel.is_none() {
+            let n_pow = name.to_string();
+            let pow_btn = if up {
+                button_busy("ct-ov-stop", IconName::Square, "停止", busy == Some("停止"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Stop(n_pow.clone()), cx)))
+            } else {
+                button_busy("ct-ov-start", IconName::Play, "启动", busy == Some("启动"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n_pow.clone()), cx)))
+            };
+            actions = actions.child(pow_btn);
+            if up {
+                let n_re = name.to_string();
+                actions = actions.child(
+                    button_busy("ct-ov-restart", IconName::RotateCw, "重启", busy == Some("重启"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Restart(n_re.clone()), cx))),
+                );
+            }
+        }
+        let n_log = name.to_string();
+        actions = actions.child(
+            button("ct-ov-logs", IconName::ScrollText, "查看日志")
+                .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_log.clone(), up, CtTab::Logs, window, cx))),
+        );
+        if up {
+            let n_term = name.to_string();
+            actions = actions.child(
+                button("ct-ov-term", IconName::SquareTerminal, "终端")
+                    .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_term.clone(), up, CtTab::Term, window, cx))),
+            );
+        }
+        let n_files = name.to_string();
+        actions = actions.child(
+            button("ct-ov-files", IconName::FolderOpen, "文件")
+                .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_files.clone(), up, CtTab::Files, window, cx))),
+        );
+        if let Some(p) = ro_panel {
+            actions = actions.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .bg(c::idle_soft())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::muted())
+                    .child(icon(IconName::Lock, 11.0, c::muted()))
+                    .child(format!("由 {p} 管理（只读）")),
+            );
+        }
+
+        // 通用分区头辅助
+        let sec_head = |title: &'static str, count: Option<usize>| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(title))
+                .when_some(count, |d, n| {
+                    d.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(c::idle_soft())
+                            .text_size(px(t::TYPE_MICRO))
+                            .font_family(MONO)
+                            .text_color(c::muted())
+                            .child(n.to_string()),
+                    )
+                })
+        };
+
+        // 3. 基本信息卡（镜像 / 状态详情 / 堆栈 / 泳道 / ID）
+        let kv_row = |k: &'static str, v: String, mono: bool| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(c::line())
+                .child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(k))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(t::TYPE_CONTROL))
+                        .when(mono, |d| d.font_family(MONO))
+                        .text_color(c::secondary())
+                        .child(v),
+                )
+        };
+
+        let mut info_card = div()
+            .px(px(12.0))
+            .py(px(4.0))
+            .glass(t::RADIUS_MD, GlassStyle::CARD)
+            .flex()
+            .flex_col();
+        if let Some(ct) = ct {
+            info_card = info_card.child(kv_row("镜像", ct.image.clone(), true));
+            if !ct.status.is_empty() {
+                info_card = info_card.child(kv_row("运行状态", ct.status.clone(), false));
+            }
+            if let Some(proj) = &ct.project {
+                let svc_txt = ct.service.as_deref().map(|s| format!("{proj} / {s}")).unwrap_or_else(|| proj.clone());
+                info_card = info_card.child(kv_row("所属堆栈", svc_txt, false));
+            }
+            if let Some(tn) = topo_node {
+                info_card = info_card.child(kv_row("架构分层", format!("{} ({})", tn.lane.label(), tn.lane.sub_en()), false));
+            }
+            if !ct.id.is_empty() {
+                let short_id: String = ct.id.chars().take(12).collect();
+                info_card = info_card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .py(px(6.0))
+                        .child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("容器 ID"))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(short_id)),
+                );
+            }
+        }
+
+        // 4. 多副本切换（同服务有多个副本时）
+        let multi_reps = topo_node.filter(|tn| tn.replicas.len() > 1).map(|tn| {
+            let mut col = div().flex().flex_col().gap(px(6.0)).child(sec_head("同服务副本", Some(tn.replicas.len())));
+            for (i, rep) in tn.replicas.iter().enumerate() {
+                let active = rep.name == name;
+                let rn = rep.name.clone();
+                let r_up = rep.running();
+                let dot = if !r_up { c::ghost() } else if rep.health == "unhealthy" { c::danger() } else { c::online() };
+                col = col.child(
+                    div()
+                        .id(("ct-ov-rep", i))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .glass(t::RADIUS_SM, GlassStyle::CARD)
+                        .when(active, |d| d.border_color(c::accent().opacity(0.6)))
+                        .when(!active, |d| d.glass_hover(GlassStyle::CARD))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(div().size(px(6.5)).rounded_full().bg(dot))
+                                .child(div().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(c::text()).child(rep.name.clone())),
+                        )
+                        .child(div().flex_shrink_0().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(rep.status.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.ct_open(rn.clone(), r_up, CtTab::Overview, window, cx);
+                        })),
+                );
+            }
+            col
+        });
+
+        // 5. 拓扑上下游依赖（可点击直接切换抽屉）
+        let render_dep_group = |title: &'static str, items: Vec<(&crate::topo::LaidEdge, Option<&crate::topo::TopoNode>)>, outgoing: bool| {
+            let mut sec = div().flex().flex_col().gap(px(6.0)).child(sec_head(title, Some(items.len())));
+            if items.is_empty() {
+                sec = sec.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if outgoing { "无下游依赖" } else { "无上游调用方" }));
+                return sec;
+            }
+            for (i, (le, other)) in items.into_iter().enumerate() {
+                let target_id = if outgoing { le.edge.to.clone() } else { le.edge.from.clone() };
+                let other_name = other.map(|o| o.name.clone()).unwrap_or_else(|| target_id.clone());
+                let other_ct = other.and_then(|o| o.replicas.first()).map(|r| (r.name.clone(), r.running()));
+                let dot = match other.map(|o| o.health).unwrap_or(TopoHealth::Ok) {
+                    TopoHealth::Ok => c::online(),
+                    TopoHealth::Warn => c::warn(),
+                    TopoHealth::Fail => c::danger(),
+                    TopoHealth::Stopped => c::ghost(),
+                };
+                let arrow = if outgoing { IconName::ArrowRight } else { IconName::ArrowLeft };
+                let kind_tag = match le.edge.kind {
+                    TopoEdgeKind::Declared => "实线",
+                    TopoEdgeKind::Inferred => "推断",
+                };
+                sec = sec.child(
+                    div()
+                        .id((if outgoing { "ct-ov-down" } else { "ct-ov-up" }, i))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .glass(t::RADIUS_SM, GlassStyle::CARD)
+                        .when(other_ct.is_some(), |d| d.glass_hover(GlassStyle::CARD))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(arrow, 11.5, c::muted()))
+                                .child(div().size(px(6.0)).rounded_full().bg(dot))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(other_name))
+                                .child(div().px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(c::idle_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(kind_tag)),
+                        )
+                        .child(div().pl(px(18.0)).truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(le.edge.evidence.clone()))
+                        .when_some(other_ct, |d, (cn, run)| {
+                            let tid = target_id.clone();
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                if this.page == Page::Topology {
+                                    this.dock.topo.selected = Some(tid.clone());
+                                }
+                                this.ct_open(cn.clone(), run, CtTab::Overview, window, cx);
+                            }))
+                        }),
+                );
+            }
+            sec
+        };
+
+        let topo_section = topo_node.map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(render_dep_group("上游来源", upstream, false))
+                .child(render_dep_group("下游依赖", downstream, true))
+        });
+
+        // 6. 端口映射 / 域名 / 所属网络 / 持久化挂载
+        let mut ports: Vec<String> = Vec::new();
+        if let Some(ct) = ct {
+            for p in &ct.publish {
+                let s = format!(":{} → {}", p.host, p.container);
+                if !ports.contains(&s) {
+                    ports.push(s);
+                }
+            }
+        }
+        if let Some(pr) = probe {
+            for (_, hp, cp) in &pr.port_bindings {
+                let s = format!(":{hp} → {cp}");
+                if !ports.contains(&s) {
+                    ports.push(s);
+                }
+            }
+            for &hp in &pr.host_listen_ports {
+                let s = format!("host :{hp}");
+                if !ports.contains(&s) {
+                    ports.push(s);
+                }
+            }
+        }
+        let domains: Vec<String> = topo_node.map(|tn| tn.domains.clone()).unwrap_or_default();
+        let networks: Vec<String> = probe
+            .map(|p| p.networks.clone())
+            .or_else(|| topo_node.map(|tn| tn.networks.clone()))
+            .unwrap_or_default();
+        let mounts: Vec<(String, String)> = probe
+            .map(|p| {
+                p.mounts
+                    .iter()
+                    .filter(|(_, _, dst)| !dst.is_empty())
+                    .map(|(_, src, dst)| (if src.is_empty() { dst.clone() } else { src.clone() }, dst.clone()))
+                    .collect()
+            })
+            .or_else(|| topo_node.map(|tn| tn.volumes.iter().map(|v| (v.name.clone(), v.target.clone())).collect()))
+            .unwrap_or_default();
+
+        let chip = |txt: String| {
+            div()
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::line())
+                .font_family(MONO)
+                .text_size(px(t::TYPE_MICRO))
+                .text_color(c::secondary())
+                .child(txt)
+        };
+
+        div()
+            .id("ct-overview-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(20.0))
+            .py(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(metrics)
+            .child(actions)
+            .child(div().flex().flex_col().gap(px(6.0)).child(sec_head("基本信息", None)).child(info_card))
+            .children(multi_reps)
+            .children(topo_section)
+            .when(!domains.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(sec_head("绑定域名", Some(domains.len())))
+                        .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(domains.into_iter().map(|dom| {
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(c::accent_soft())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::text())
+                                .child(icon(IconName::Globe, 11.0, c::accent()))
+                                .child(dom)
+                        }))),
+                )
+            })
+            .when(!ports.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(sec_head("端口", Some(ports.len())))
+                        .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(ports.into_iter().map(chip))),
+                )
+            })
+            .when(!networks.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(sec_head("所属网络", Some(networks.len())))
+                        .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(networks.into_iter().map(chip))),
+                )
+            })
+            .when(!mounts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(sec_head("持久化挂载", Some(mounts.len())))
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .glass(t::RADIUS_MD, GlassStyle::CARD)
+                                .flex()
+                                .flex_col()
+                                .children(mounts.into_iter().map(|(src, dst)| {
+                                    div()
+                                        .py(px(5.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .font_family(MONO)
+                                        .child(icon(IconName::HardDrive, 11.5, c::muted()))
+                                        .child(div().min_w_0().truncate().text_color(c::secondary()).child(src))
+                                        .when(!dst.is_empty(), |d| d.child(div().text_color(c::ghost()).child("→")).child(div().min_w_0().truncate().text_color(c::muted()).child(dst)))
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn ct_term(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -486,7 +979,7 @@ impl Home {
                 _ => ct_note_view(IconName::SquareTerminal, "正在连接…", "新开一条 SSH 连接并进入容器"),
             };
         }
-        div().flex_1().min_h_0().flex().flex_col().child(self.term_canvas(t, false, cx)).into_any_element()
+        div().flex_1().min_h_0().flex().flex_col().bg(c::drawer()).child(self.term_canvas(t, false, cx)).into_any_element()
     }
 }
 

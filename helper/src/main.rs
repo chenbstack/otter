@@ -13,13 +13,14 @@ mod panel1;
 mod sample;
 mod sqlite;
 mod state;
+mod topo;
 mod x509;
 
 use otter_helper::{b64, config, dns, http, s3, util};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 9;
+const API: u32 = 10;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -51,6 +52,7 @@ const USAGE: &str = "用法:
   otter-helper container edit <容器> --spec 文件|- [--pull] [--prune-old] [--cache 文件] [--socket 路径] [--timeout 秒]  热更新或安全重建容器
   otter-helper container update <容器> [--image 新镜像] [--cache 文件] [--socket 路径] [--timeout 秒] [--no-pull] [--force] [--prune-old] [--no-cascade] [--dry-run]
   otter-helper container auto-update --config 文件 [--cache 文件] [--socket 路径] [--timeout 秒]  按配置批量检查并更新容器
+  otter-helper topo [--socket 路径] [--timeout 秒]                                                一次性只读采集服务器容器与连接拓扑(JSON)
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
@@ -191,6 +193,15 @@ fn run(args: &[String]) -> R {
         "container" => container_cmd(rest),
         "panel1" => panel1_cmd(rest),
         "state" => state_cmd(rest),
+        "topo" => {
+            let (o, p) = split_args(rest, &["socket", "timeout"])?;
+            if !p.is_empty() {
+                return Err(usage("topo 不需要位置参数"));
+            }
+            let sock = opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET);
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(15);
+            topo::run(sock, timeout)
+        }
         "sample" => {
             let (o, p) = split_args(rest, &known(&["procs", "host", "temp"]))?;
             if !p.is_empty() {

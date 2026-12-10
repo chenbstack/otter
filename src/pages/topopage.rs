@@ -6,7 +6,8 @@
 //! - 聚焦高亮：悬停或选中任意节点时，无关节点与连线自动柔化淡出，上下游链路一目了然；
 //! - 按需 `QuickLook` 抽屉：平时保持 100% 画布视野，点击卡片右侧滑出 380px 面板查看副本、上下游与直达操作（应用详情 / 日志 / 终端 / 文件 / 重启）。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,14 +15,12 @@ use std::time::{Duration, Instant};
 use ::gpui::{Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, point, size};
 
 use super::super::*;
-use crate::docker::Action;
 use crate::pages::ctpanel::CtTab;
 use crate::topo::{
     self, CARD_H, FRAME_HEAD, LaidEdge, LaidNode, LaneFrame, Pt, TopoEdgeKind, TopoFilter, TopoHealth, TopoKind, TopoLane, TopoLayout, TopoNode, TopoProbe, VOL_H,
 };
 
-const QUICKLOOK_W: f32 = 380.0;
-const PROBE_TTL: Duration = Duration::from_secs(20);
+const PROBE_TTL: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug)]
 struct DragState {
@@ -30,6 +29,14 @@ struct DragState {
     start_pan_x: f32,
     start_pan_y: f32,
     moved: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EdgeAnimState {
+    /// 经过快升慢降低通缓冲后的视觉流量强度 `[0.0, 1.0]`
+    intensity: f32,
+    /// 单调累积的流光相位（避免流速随流量变化时产生光斑跳变或倒流）
+    phase: f32,
 }
 
 pub(crate) struct TopoUi {
@@ -42,7 +49,6 @@ pub(crate) struct TopoUi {
     pub web_loading: bool,
     pub web_started_at: Option<Instant>,
     pub filter: TopoFilter,
-    pub show_infra: bool,
     pub selected: Option<String>,
     pub hover_node: Option<String>,
     pub hover_edge: Option<String>,
@@ -58,7 +64,24 @@ pub(crate) struct TopoUi {
     viewport: Rc<Cell<Bounds<Pixels>>>,
     /// 当前帧布局缓存（用于鼠标命中测试与 Fit/聚焦计算）
     layout: Arc<TopoLayout>,
-    hidden_infra: usize,
+    /// 连线流动动画起始时间
+    anim_epoch: Instant,
+    /// 上一次采样时各边的累计字节（用于计算两次探针之间的真实字节吞吐速率）
+    prev_edge_bytes: HashMap<(String, String), u64>,
+    prev_probe_ts: Option<Instant>,
+    prev_helper_ts_ms: u64,
+    /// 平滑后的各边实时速率（bytes/sec）
+    live_bps: HashMap<(String, String), f64>,
+    /// 每条边的逐帧视觉缓冲状态（平滑强度 + 连续相位积分器）
+    edge_anim: Rc<RefCell<HashMap<(String, String), EdgeAnimState>>>,
+    /// 上一帧绘制时间戳（用于计算帧间隔 dt）
+    last_frame_at: Rc<Cell<Instant>>,
+}
+
+impl TopoUi {
+    pub(crate) fn layout(&self) -> &Arc<TopoLayout> {
+        &self.layout
+    }
 }
 
 impl Default for TopoUi {
@@ -72,7 +95,6 @@ impl Default for TopoUi {
             web_loading: false,
             web_started_at: None,
             filter: TopoFilter::All,
-            show_infra: false,
             selected: None,
             hover_node: None,
             hover_edge: None,
@@ -85,7 +107,13 @@ impl Default for TopoUi {
             drag: None,
             viewport: Rc::new(Cell::new(Bounds::default())),
             layout: Arc::new(TopoLayout::default()),
-            hidden_infra: 0,
+            anim_epoch: Instant::now(),
+            prev_edge_bytes: HashMap::new(),
+            prev_probe_ts: None,
+            prev_helper_ts_ms: 0,
+            live_bps: HashMap::new(),
+            edge_anim: Rc::new(RefCell::new(HashMap::new())),
+            last_frame_at: Rc::new(Cell::new(Instant::now())),
         }
     }
 }
@@ -148,6 +176,7 @@ impl Home {
             self.dock.topo.web_started_at = None;
         }
         // 拉取探针与按需网站结果
+        let mut probe_updated = false;
         let ready = if let Some(d) = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) {
             if let Some(res) = d.db_take("topo-probe") {
                 self.dock.topo.probing = false;
@@ -155,6 +184,7 @@ impl Home {
                 self.dock.topo.probed_at = Some(Instant::now());
                 if let Ok(out) = res {
                     self.dock.topo.probe = topo::parse_probe(&out);
+                    probe_updated = true;
                 }
             }
             if let Some(res) = d.db_take("topo-web") {
@@ -168,6 +198,9 @@ impl Home {
         } else {
             false
         };
+        if probe_updated {
+            self.topo_update_live_rates();
+        }
         // 首次进入或超过 TTL 时自动刷新一次只读探针（需等连接 Ready）
         let due = (self.demo || ready) && !self.dock.topo.probing && self.dock.topo.probed_at.is_none_or(|t| t.elapsed() >= PROBE_TTL);
         if due {
@@ -177,17 +210,93 @@ impl Home {
         self.topo_rebuild_layout();
     }
 
-    fn topo_rebuild_layout(&mut self) {
+    /// 结合上次探针的累计字节快照，计算本次采样窗口内每条边的真实实时吞吐速率（bytes/sec）
+    fn topo_update_live_rates(&mut self) {
         let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
         let g = topo::build_graph(
             &self.dock.snap,
             &self.dock.apps.snap,
             web,
             &self.dock.topo.probe,
-            self.dock.topo.filter,
-            self.dock.topo.show_infra,
+            TopoFilter::All,
         );
-        self.dock.topo.hidden_infra = g.hidden_infra;
+        let now = Instant::now();
+        let cur_ts_ms = self.dock.topo.probe.ts_ms;
+        let dt_secs = if cur_ts_ms > self.dock.topo.prev_helper_ts_ms && self.dock.topo.prev_helper_ts_ms > 0 {
+            ((cur_ts_ms - self.dock.topo.prev_helper_ts_ms) as f64 / 1000.0).clamp(0.8, 120.0)
+        } else if let Some(prev_t) = self.dock.topo.prev_probe_ts {
+            prev_t.elapsed().as_secs_f64().clamp(0.8, 120.0)
+        } else {
+            0.0
+        };
+
+        let mut next_bytes: HashMap<(String, String), u64> = HashMap::new();
+        for e in &g.edges {
+            let key = (e.from.clone(), e.to.clone());
+            let cur_b = e.traffic.total_bytes;
+            if dt_secs > 0.0 {
+                if let Some(&prev_b) = self.dock.topo.prev_edge_bytes.get(&key) {
+                    let old_bps = self.dock.topo.live_bps.get(&key).copied().unwrap_or(0.0);
+                    if cur_b > prev_b {
+                        let inst_bps = (cur_b - prev_b) as f64 / dt_secs;
+                        let smoothed = if old_bps > 1.0 { inst_bps * 0.45 + old_bps * 0.55 } else { inst_bps };
+                        self.dock.topo.live_bps.insert(key.clone(), smoothed);
+                    } else if old_bps > 1.0 {
+                        let decayed = old_bps * 0.72;
+                        if decayed >= 1.0 {
+                            self.dock.topo.live_bps.insert(key.clone(), decayed);
+                        } else {
+                            self.dock.topo.live_bps.remove(&key);
+                        }
+                    }
+                }
+            }
+            if cur_b > 0 {
+                next_bytes.insert(key, cur_b);
+            }
+        }
+        self.dock.topo.prev_edge_bytes = next_bytes;
+        self.dock.topo.prev_probe_ts = Some(now);
+        self.dock.topo.prev_helper_ts_ms = cur_ts_ms;
+    }
+
+    fn topo_rebuild_layout(&mut self) {
+        let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
+        let mut g = topo::build_graph(
+            &self.dock.snap,
+            &self.dock.apps.snap,
+            web,
+            &self.dock.topo.probe,
+            self.dock.topo.filter,
+        );
+        topo::apply_edge_rates(&mut g, &self.dock.topo.live_bps);
+        if self.demo {
+            // 演示模式注入典型多档真实感流量，便于预览束状光纤的疏密层次
+            for (idx, e) in g.edges.iter_mut().enumerate() {
+                if e.kind == TopoEdgeKind::Declared && !e.traffic.has_signal() {
+                    match idx % 4 {
+                        0 => {
+                            e.traffic.reqs_per_min = 340;
+                            e.traffic.bytes_per_sec = 2.4 * 1024.0 * 1024.0;
+                            e.traffic.active_conns = 12;
+                        }
+                        1 => {
+                            e.traffic.reqs_per_min = 68;
+                            e.traffic.bytes_per_sec = 320.0 * 1024.0;
+                            e.traffic.active_conns = 6;
+                        }
+                        2 => {
+                            e.traffic.bytes_per_sec = 42.0 * 1024.0;
+                            e.traffic.active_conns = 3;
+                        }
+                        _ => {
+                            e.traffic.active_conns = 1;
+                        }
+                    }
+                    e.traffic.recompute_intensity();
+                }
+            }
+        }
         // 如果已选节点不在当前过滤结果里，清除选中
         if let Some(ref sel) = self.dock.topo.selected {
             if !g.nodes.iter().any(|n| &n.id == sel) {
@@ -218,12 +327,11 @@ impl Home {
 
     pub(crate) fn topo_fit(&mut self) {
         let b = self.dock.topo.viewport.get();
-        let raw_w = f32::from(b.size.width);
+        let w = f32::from(b.size.width);
         let h = f32::from(b.size.height);
-        if raw_w <= 120.0 || h <= 120.0 || self.dock.topo.layout.nodes.is_empty() {
+        if w <= 120.0 || h <= 120.0 || self.dock.topo.layout.nodes.is_empty() {
             return;
         }
-        let w = if self.dock.topo.selected.is_some() { (raw_w - QUICKLOOK_W).max(260.0) } else { raw_w };
         let l = &self.dock.topo.layout;
         let k = l.fitted_zoom(w, h);
         // 安全区与 TopoLayout::fitted_zoom 保持严格一致：左侧避开缩放控件，底部避开图例条
@@ -256,43 +364,9 @@ impl Home {
         self.dock.topo.user_moved = true;
     }
 
-    /// 选中节点后确保其处于左侧可见画布内（不被右侧 QuickLook 与左上角缩放栏遮挡）
-    fn topo_ensure_in_view(&mut self, node_id: &str) {
-        let b = self.dock.topo.viewport.get();
-        let vw = f32::from(b.size.width);
-        let vh = f32::from(b.size.height);
-        if vw <= 120.0 || vh <= 120.0 {
-            return;
-        }
-        let Some(ln) = self.dock.topo.layout.nodes.iter().find(|n| n.node.id == node_id) else {
-            return;
-        };
-        let left_margin = 72.0;
-        let top_margin = 28.0;
-        let right = (vw - QUICKLOOK_W - 28.0).max(left_margin + 120.0);
-        let bottom = vh - 62.0;
-        let k = self.dock.topo.zoom;
-        let sx = self.dock.topo.pan_x + ln.x * k;
-        let sy = self.dock.topo.pan_y + ln.y * k;
-        let sw = ln.w * k;
-        let sh = ln.h * k;
-        if sx < left_margin {
-            self.dock.topo.pan_x += left_margin - sx;
-        } else if sx + sw > right {
-            self.dock.topo.pan_x -= (sx + sw) - right;
-        }
-        if sy < top_margin {
-            self.dock.topo.pan_y += top_margin - sy;
-        } else if sy + sh > bottom {
-            self.dock.topo.pan_y -= (sy + sh) - bottom;
-        }
-    }
-
     pub(crate) fn topo_header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let split_h = crate::ui::SEARCH_H;
         let cur = self.dock.topo.filter;
-        let show_infra = self.dock.topo.show_infra;
-        let hidden_infra = self.dock.topo.hidden_infra;
         let probing = self.dock.topo.probing;
 
         let filter_pill = |id: &'static str, f: TopoFilter, label: &'static str| {
@@ -306,8 +380,8 @@ impl Home {
                 .items_center()
                 .cursor_pointer()
                 .text_size(px(t::TYPE_CAPTION))
-                .when(on, |d| d.bg(c::accent_soft()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(c::muted()).hover(|s| s.bg(c::hover()).text_color(c::secondary())))
+                .when(on, |d| d.bg(c::seg_active()).border_1().border_color(c::border()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.border_1().border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.bg(c::hover()).text_color(c::secondary())))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dock.topo.filter = f;
@@ -331,37 +405,6 @@ impl Home {
             .child(filter_pill("topo-f-apps", TopoFilter::AppsOnly, "仅应用"))
             .child(filter_pill("topo-f-issues", TopoFilter::IssuesOnly, "仅异常"));
 
-        let infra_label = if show_infra {
-            "隐藏基础设施".to_string()
-        } else if hidden_infra > 0 {
-            format!("基础设施 (+{hidden_infra})")
-        } else {
-            "基础设施".to_string()
-        };
-        let infra_btn = div()
-            .id("topo-infra-toggle")
-            .h(px(split_h))
-            .px(px(10.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(px(t::RADIUS_MD))
-            .cursor_pointer()
-            .text_size(px(t::TYPE_CAPTION))
-            .when(show_infra, |d| d.border_1().border_color(c::accent().opacity(0.45)).bg(c::accent_soft()).text_color(c::text()))
-            .when(!show_infra, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::muted()).hover(|s| s.text_color(c::text())))
-            .child(icon(IconName::Server, 13.0, if show_infra { c::accent() } else { c::muted() }))
-            .child(infra_label)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dock.topo.show_infra = !this.dock.topo.show_infra;
-                this.dock.topo.fitted = false;
-                this.dock.topo.user_moved = false;
-                this.topo_rebuild_layout();
-                this.topo_fit();
-                cx.notify();
-            }));
-
         let refresh_btn = button_busy("topo-refresh", IconName::RefreshCw, "刷新", probing)
             .h(px(split_h))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -369,7 +412,7 @@ impl Home {
                 cx.notify();
             }));
 
-        vec![seg.into_any_element(), infra_btn.into_any_element(), refresh_btn.into_any_element()]
+        vec![seg.into_any_element(), refresh_btn.into_any_element()]
     }
 
     pub(crate) fn topo_subtitle(&self) -> String {
@@ -411,9 +454,6 @@ impl Home {
                 .flex_1()
                 .min_h_0()
                 .mx(px(-CONTENT_PAD))
-                .border_t_1()
-                .border_color(c::border())
-                .bg(rgb(0x0D0C14))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -430,6 +470,9 @@ impl Home {
         let hover_edge_owned = hover_edge.clone();
         let need_initial_fit = !self.dock.topo.fitted;
         let user_moved = self.dock.topo.user_moved;
+        let anim_epoch = self.dock.topo.anim_epoch;
+        let edge_anim_cell = self.dock.topo.edge_anim.clone();
+        let last_frame_cell = self.dock.topo.last_frame_at.clone();
 
         let bg_canvas = gpui::canvas(
             |_, _, _| (),
@@ -462,48 +505,65 @@ impl Home {
 
                 let ox = f32::from(b.origin.x);
                 let oy = f32::from(b.origin.y);
-                let vw = f32::from(b.size.width);
-                let vh = f32::from(b.size.height);
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(last_frame_cell.get()).as_secs_f32().clamp(0.0, 0.08);
+                last_frame_cell.set(now);
+                let elapsed_s = anim_epoch.elapsed().as_secs_f32();
 
-                // (a) 点阵底纹（随平移缩放同步移动，步距自动防过密；校验有限值防异常缩放死循环）
-                if zoom.is_finite() && zoom > 0.05 && pan_x.is_finite() && pan_y.is_finite() && vw.is_finite() && vh.is_finite() && vw > 0.0 && vh > 0.0 && vw < 16384.0 && vh < 16384.0 {
-                    let mut step = (24.0 * zoom).max(1.0);
-                    while step < 14.0 {
-                        step *= 2.0;
-                    }
-                    let start_x = pan_x.rem_euclid(step);
-                    let start_y = pan_y.rem_euclid(step);
-                    if start_x.is_finite() && start_y.is_finite() {
-                        let dot_color = rgba(0x9A94E022);
-                        let dot_sz = (1.6 * zoom.clamp(0.75, 1.2)).clamp(1.2, 2.0);
-                        let mut y = start_y;
-                        while y < vh {
-                            let mut x = start_x;
-                            while x < vw {
-                                window.paint_quad(::gpui::fill(
-                                    Bounds::new(point(px(ox + x), px(oy + y)), size(px(dot_sz), px(dot_sz))),
-                                    dot_color,
-                                ));
-                                x += step;
-                            }
-                            y += step;
-                        }
-                    }
-                }
-
-                // (b) 泳道虚线外框
+                // (a) 泳道虚线外框（背景直接透出全局点阵 backdrop，与页头无缝衔接）
                 for frame in &canvas_layout.frames {
                     paint_lane_frame(window, ox, oy, pan_x, pan_y, zoom, frame);
                 }
 
-                // (c) 三次贝塞尔依赖连线 + 填充箭头
-                for le in &canvas_layout.edges {
+                // (b) 三次贝塞尔科技感束状光纤连线（快升慢降视觉缓冲 + 连续相位积分 + 无阶跃丝滑分叉/收拢）
+                let mut anim_map = edge_anim_cell.borrow_mut();
+                for (ei, le) in canvas_layout.edges.iter().enumerate() {
                     let is_hovered = hover_edge_owned.as_deref() == Some(le.edge.id.as_str());
                     let is_related = match active_owned.as_deref() {
                         None => true,
                         Some(aid) => le.edge.from == aid || le.edge.to == aid,
                     };
-                    paint_edge(window, ox, oy, pan_x, pan_y, zoom, le, is_hovered, is_related);
+                    let key = (le.edge.from.clone(), le.edge.to.clone());
+                    let target_intensity = le.edge.traffic.intensity.clamp(0.0, 1.0);
+                    let st = anim_map.entry(key).or_insert_with(|| EdgeAnimState {
+                        intensity: target_intensity,
+                        phase: (ei as f32 * 0.31).fract(),
+                    });
+                    // 快升慢降指数低通滤波：上涨 1.6s 平滑撑开，回落 6.0s 从容余温衰减
+                    let tau = if target_intensity > st.intensity { 1.6 } else { 6.0 };
+                    let blend = if dt > 0.0 { 1.0 - (-dt / tau).exp() } else { 0.0 };
+                    st.intensity = (st.intensity + (target_intensity - st.intensity) * blend).clamp(0.0, 1.0);
+                    let hover_boost = if is_hovered { 1.32 } else { 1.0 };
+                    let speed = (0.36 + st.intensity * 0.42) * hover_boost;
+                    st.phase = (st.phase + dt * speed).rem_euclid(10_000.0);
+                    let vis_intensity = st.intensity;
+                    let base_phase = st.phase;
+
+                    let src = canvas_layout.nodes.iter().find(|n| n.node.id == le.edge.from).map(|n| &n.node);
+                    let dst = canvas_layout.nodes.iter().find(|n| n.node.id == le.edge.to).map(|n| &n.node);
+                    let fiber_col = edge_fiber_color(src, dst, le.edge.traffic.err_5xx > 0, is_hovered);
+                    paint_edge(
+                        window,
+                        ox,
+                        oy,
+                        pan_x,
+                        pan_y,
+                        zoom,
+                        le,
+                        ei,
+                        elapsed_s,
+                        vis_intensity,
+                        base_phase,
+                        fiber_col,
+                        is_hovered,
+                        is_related,
+                    );
+                }
+                drop(anim_map);
+
+                // 拓扑页有连线时持续驱动平滑帧动画（窗口失焦也保持流动，切页即停止）
+                if !canvas_layout.edges.is_empty() {
+                    window.request_animation_frame();
                 }
             },
         )
@@ -538,34 +598,48 @@ impl Home {
             })
             .collect();
 
-        // 4. 悬停连线时的依据浮标
+        // 4. 悬停连线时的依据与实时流量浮标
         let edge_tip: Option<AnyElement> = hover_edge
             .as_deref()
             .and_then(|eid| layout.edges.iter().find(|e| e.edge.id == eid))
             .map(|le| {
                 let sx = pan_x + le.mid.x * zoom;
-                let sy = pan_y + le.mid.y * zoom - 28.0;
+                let sy = pan_y + le.mid.y * zoom - 32.0;
                 let tag = match le.edge.kind {
                     TopoEdgeKind::Declared => "已配置",
                     TopoEdgeKind::Inferred => "推断",
                 };
+                let traffic_summary = le.edge.traffic.summary_text();
+                let has_err = le.edge.traffic.err_5xx > 0;
                 div()
                     .absolute()
-                    .left(px((sx - 80.0).max(12.0)))
+                    .left(px((sx - 96.0).max(12.0)))
                     .top(px(sy.max(10.0)))
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(7.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
                     .bg(c::dialog())
                     .border_1()
-                    .border_color(c::border_strong())
+                    .border_color(if has_err { c::warn().opacity(0.6) } else { c::border_strong() })
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .text_size(px(t::TYPE_MICRO))
                     .child(div().text_color(c::muted()).child(tag))
                     .child(div().text_color(c::text()).font_weight(FontWeight::MEDIUM).child(le.edge.evidence.clone()))
+                    .when_some(traffic_summary, |d, summary| {
+                        d.child(div().w(px(1.0)).h(px(10.0)).bg(c::line())).child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(if has_err { c::warn().opacity(0.16) } else { c::accent_soft() })
+                                .text_color(if has_err { c::warn() } else { rgb(0xCFC9FF) })
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(summary),
+                        )
+                    })
                     .into_any_element()
             });
 
@@ -681,22 +755,17 @@ impl Home {
                     .child("活跃连接 / 配置推断"),
             )
             .child(div().w(px(1.0)).h(px(12.0)).bg(c::line()))
+            .child(div().text_color(c::muted()).child("光束密度 = 实时流量"))
+            .child(div().w(px(1.0)).h(px(12.0)).bg(c::line()))
             .child(div().text_color(c::secondary()).child(format!("{}%", (zoom * 100.0).round() as i32)));
 
-        // 7. 右侧按需滑出 QuickLook 面板
-        let quick_look: Option<AnyElement> = selected
-            .as_deref()
-            .and_then(|sid| layout.nodes.iter().find(|n| n.node.id == sid))
-            .map(|ln| self.render_quick_look(&ln.node, &layout, cx));
-
-        // 8. 装配交互式画布视口
+        // 7. 装配交互式画布视口（点击节点卡片直接滑出全局容器抽屉「概览」页签）
         let canvas_view = div()
             .id("topo-viewport")
             .flex_1()
             .min_h_0()
             .relative()
             .overflow_hidden()
-            .bg(rgb(0x0D0C14))
             .when(dragging, |d| d.cursor_grabbing())
             .when(!dragging, |d| d.cursor_grab())
             .on_mouse_down(
@@ -796,12 +865,9 @@ impl Home {
             .min_h_0()
             .mx(px(-CONTENT_PAD))
             .relative()
-            .border_t_1()
-            .border_color(c::border())
             .flex()
             .flex_row()
             .child(canvas_view)
-            .children(quick_look)
             .into_any_element()
     }
 
@@ -841,6 +907,11 @@ impl Home {
 
         let nid_hover = n.id.clone();
         let nid_click = n.id.clone();
+        let first_rep = n.replicas.first().map(|r| (r.name.clone(), r.running()));
+        let app_jump = match &n.kind {
+            TopoKind::AppService { app_id, svc_name } => Some((app_id.clone(), svc_name.clone())),
+            _ => None,
+        };
 
         let main_card = div()
             .id(("topo-card", idx))
@@ -849,11 +920,11 @@ impl Home {
             .h(px(card_h))
             .p(px((9.0 * k).clamp(5.0, 11.0)))
             .rounded(px((9.0 * k).clamp(6.0, 11.0)))
-            .bg(if selected { rgb(0x1C1A2D) } else { rgb(0x151420) })
+            .bg(if selected { rgb(0x212028) } else { rgb(0x161519) })
             .border_1()
             .border_color(border_col)
             .cursor_pointer()
-            .when(!selected, |d| d.hover(|s| s.bg(rgb(0x1B1929)).border_color(c::border_strong())))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(0x1E1D23)).border_color(c::border_strong())))
             .flex()
             .flex_col()
             .justify_between()
@@ -868,14 +939,16 @@ impl Home {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.dock.topo.selected.as_deref() == Some(nid_click.as_str()) {
-                    this.dock.topo.selected = None;
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some((cn, run)) = first_rep.clone() {
+                    this.dock.topo.selected = Some(nid_click.clone());
+                    this.ct_open(cn, run, CtTab::Overview, window, cx);
+                } else if let Some((aid, sn)) = app_jump.clone() {
+                    this.apps_open_by_id(&aid, Some(&sn), window, cx);
                 } else {
                     this.dock.topo.selected = Some(nid_click.clone());
-                    this.topo_ensure_in_view(&nid_click);
+                    cx.notify();
                 }
-                cx.notify();
             }))
             // 顶部：图标 + 名称 / 域名或镜像 + 来源标签
             .child(
@@ -1050,538 +1123,6 @@ impl Home {
             .children(vol_chips)
             .into_any_element()
     }
-
-    // ---- 右侧按需滑出 QuickLook 面板 --------------------------------------------
-
-    fn render_quick_look(&self, node: &TopoNode, layout: &TopoLayout, cx: &mut Context<Self>) -> AnyElement {
-        let (dot_col, status_col) = health_colors(node.health);
-        let (tile_ic, tile_fg, tile_bg) = node_icon_style(node);
-        let first_ct = node.replicas.first().cloned();
-
-        // 计算上游与下游连接
-        let mut upstream: Vec<(&LaidEdge, Option<&TopoNode>)> = Vec::new();
-        let mut downstream: Vec<(&LaidEdge, Option<&TopoNode>)> = Vec::new();
-        for le in &layout.edges {
-            if le.edge.to == node.id {
-                let other = layout.nodes.iter().find(|n| n.node.id == le.edge.from).map(|n| &n.node);
-                upstream.push((le, other));
-            } else if le.edge.from == node.id {
-                let other = layout.nodes.iter().find(|n| n.node.id == le.edge.to).map(|n| &n.node);
-                downstream.push((le, other));
-            }
-        }
-
-        // 主操作按钮组
-        let mut action_row = div().flex().flex_row().items_center().gap(px(8.0));
-        match &node.kind {
-            TopoKind::AppService { app_id, svc_name } => {
-                let aid = app_id.clone();
-                let sn = svc_name.clone();
-                action_row = action_row.child(
-                    div()
-                        .id("topo-ql-open-app")
-                        .flex_1()
-                        .h(px(32.0))
-                        .px(px(12.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .bg(c::accent())
-                        .hover(|s| s.opacity(0.9))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .text_size(px(t::TYPE_CONTROL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c::on_accent())
-                        .child(icon(IconName::ExternalLink, 13.0, c::on_accent()))
-                        .child("在「应用」中管理")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apps_open_by_id(&aid, Some(&sn), window, cx);
-                        })),
-                );
-            }
-            TopoKind::Database { .. } => {
-                action_row = action_row.child(
-                    div()
-                        .id("topo-ql-open-db")
-                        .flex_1()
-                        .h(px(32.0))
-                        .px(px(12.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .bg(c::accent())
-                        .hover(|s| s.opacity(0.9))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .text_size(px(t::TYPE_CONTROL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c::on_accent())
-                        .child(icon(IconName::Database, 13.0, c::on_accent()))
-                        .child("打开「数据库」")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.page = Page::Database;
-                            cx.notify();
-                        })),
-                );
-            }
-            _ => {
-                if let Some(ref ct) = first_ct {
-                    let cn = ct.name.clone();
-                    let run = ct.running();
-                    action_row = action_row.child(
-                        div()
-                            .id("topo-ql-logs")
-                            .flex_1()
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded(px(t::RADIUS_MD))
-                            .bg(c::accent())
-                            .hover(|s| s.opacity(0.9))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.0))
-                            .text_size(px(t::TYPE_CONTROL))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c::on_accent())
-                            .child(icon(IconName::ScrollText, 13.0, c::on_accent()))
-                            .child("查看日志")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.ct_open(cn.clone(), run, CtTab::Logs, window, cx);
-                            })),
-                    );
-                }
-            }
-        }
-        if let Some(ref ct) = first_ct {
-            let cn_term = ct.name.clone();
-            let run_term = ct.running();
-            let cn_rst = ct.name.clone();
-            action_row = action_row
-                .child(
-                    div()
-                        .id("topo-ql-term")
-                        .size(px(32.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .glass(t::RADIUS_MD, GlassStyle::CONTROL)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c::hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(IconName::SquareTerminal, 14.0, c::secondary()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.ct_open(cn_term.clone(), run_term, CtTab::Term, window, cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("topo-ql-restart")
-                        .size(px(32.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .glass(t::RADIUS_MD, GlassStyle::CONTROL)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c::hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(IconName::RotateCw, 14.0, c::secondary()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dock_act(Action::Restart(cn_rst.clone()), cx);
-                        })),
-                );
-        }
-
-        // 区块工具
-        let sec_title = |title: &'static str, count: Option<usize>| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .mb(px(8.0))
-                .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::muted()).child(title))
-                .when_some(count, |d, n| {
-                    d.child(div().px(px(5.0)).py(px(0.5)).rounded_full().bg(c::idle_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(n.to_string()))
-                })
-        };
-
-        // 副本列表
-        let replica_rows: Vec<AnyElement> = node
-            .replicas
-            .iter()
-            .enumerate()
-            .map(|(i, rep)| {
-                let r_dot = if !rep.running() {
-                    c::ghost()
-                } else if rep.oom_killed || rep.health == "unhealthy" {
-                    c::danger()
-                } else {
-                    c::online()
-                };
-                let cn_l = rep.name.clone();
-                let cn_t = rep.name.clone();
-                let cn_f = rep.name.clone();
-                let run = rep.running();
-                let mini_btn = |id: (&'static str, usize), ic: IconName| {
-                    div()
-                        .id(id)
-                        .size(px(24.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c::hover()))
-                        .child(icon(ic, 12.5, c::muted()))
-                };
-                div()
-                    .py(px(6.0))
-                    .px(px(8.0))
-                    .rounded(px(7.0))
-                    .bg(c::field())
-                    .border_1()
-                    .border_color(c::line())
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(div().size(px(6.0)).rounded_full().bg(r_dot))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(rep.name.clone()))
-                            .when(rep.restarts > 0, |d| {
-                                d.child(div().text_size(px(t::TYPE_MICRO)).text_color(if rep.restarts >= 5 { c::warn() } else { c::muted() }).child(format!("↻ {}", rep.restarts)))
-                            })
-                            .child(mini_btn(("topo-rep-log", i), IconName::ScrollText).on_click(cx.listener(move |this, _, window, cx| this.ct_open(cn_l.clone(), run, CtTab::Logs, window, cx))))
-                            .child(mini_btn(("topo-rep-term", i), IconName::SquareTerminal).on_click(cx.listener(move |this, _, window, cx| this.ct_open(cn_t.clone(), run, CtTab::Term, window, cx))))
-                            .child(mini_btn(("topo-rep-file", i), IconName::FolderOpen).on_click(cx.listener(move |this, _, window, cx| this.ct_open(cn_f.clone(), run, CtTab::Files, window, cx)))),
-                    )
-                    .child(
-                        div()
-                            .pl(px(13.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(t::TYPE_MICRO))
-                            .text_color(c::muted())
-                            .child(div().flex_1().min_w_0().truncate().child(rep.status.clone()))
-                            .when_some(rep.cpu, |d, cpu| d.child(format!("{cpu:.1}%")))
-                            .when_some(rep.mem.filter(|m| *m > 0), |d, mem| d.child(format!("{} MB", mem / (1024 * 1024)))),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        // 依赖关系行渲染器（点击直接跳转到目标节点）
-        let render_dep_rows = |items: Vec<(&LaidEdge, Option<&TopoNode>)>, outgoing: bool, id_prefix: &'static str, cx: &mut Context<Self>| -> Vec<AnyElement> {
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(i, (le, other))| {
-                    let arrow = if outgoing { IconName::ArrowRight } else { IconName::ArrowLeft };
-                    let (target_name, target_id, target_dot) = match other {
-                        Some(o) => (o.name.clone(), Some(o.id.clone()), health_colors(o.health).0),
-                        None => (if outgoing { le.edge.to.clone() } else { le.edge.from.clone() }, None, c::ghost()),
-                    };
-                    let inferred = le.edge.kind == TopoEdgeKind::Inferred;
-                    div()
-                        .id((id_prefix, i))
-                        .py(px(6.0))
-                        .px(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(c::field())
-                        .border_1()
-                        .border_color(c::line())
-                        .when(target_id.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(c::field_hover()).border_color(c::border_strong())))
-                        .when_some(target_id, |d, tid| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                this.dock.topo.selected = Some(tid.clone());
-                                this.topo_ensure_in_view(&tid);
-                                cx.notify();
-                            }))
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(icon(arrow, 12.0, c::muted()))
-                                .child(div().size(px(6.0)).rounded_full().bg(target_dot))
-                                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(target_name))
-                                .when(inferred, |d| {
-                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(4.0)).bg(c::idle_soft()).text_size(px(9.5)).text_color(c::muted()).child("推断"))
-                                }),
-                        )
-                        .child(div().pl(px(18.0)).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).truncate().child(le.edge.evidence.clone()))
-                        .into_any_element()
-                })
-                .collect()
-        };
-
-        let up_rows = render_dep_rows(upstream, false, "topo-up", cx);
-        let down_rows = render_dep_rows(downstream, true, "topo-down", cx);
-
-        div()
-            .id("topo-quicklook")
-            .w(px(QUICKLOOK_W))
-            .flex_shrink_0()
-            .h_full()
-            .bg(c::drawer())
-            .border_l_1()
-            .border_color(c::dialog_border())
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // 抽屉顶栏
-            .child(
-                div()
-                    .p(px(16.0))
-                    .border_b_1()
-                    .border_color(c::line())
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .size(px(36.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(9.0))
-                                    .bg(tile_bg)
-                                    .border_1()
-                                    .border_color(tile_fg.opacity(0.28))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(tile_ic, 18.0, tile_fg)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(div().truncate().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::BOLD).text_color(c::text()).child(node.name.clone()))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .child(div().size(px(6.5)).rounded_full().bg(dot_col))
-                                                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(status_col).child(format!("{} ({}/{})", node.status_word, node.ready, node.desired))),
-                                            )
-                                            .child(div().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).bg(c::idle_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(node.lane.label()))
-                                            .child(div().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).bg(c::idle_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(node.kind.tag())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("topo-ql-close")
-                                    .size(px(26.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c::hover()))
-                                    .child(icon(IconName::X, 14.0, c::muted()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dock.topo.selected = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(!node.image.is_empty(), |d| {
-                        d.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).truncate().child(format!("镜像：{}", node.image)))
-                    })
-                    .when_some(node.issue.as_ref(), |d, issue| {
-                        let col = if node.health == TopoHealth::Fail { c::danger() } else { c::warn() };
-                        d.child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(col.opacity(0.12))
-                                .border_1()
-                                .border_color(col.opacity(0.32))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icon(IconName::TriangleAlert, 14.0, col))
-                                .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(col).child(issue.clone())),
-                        )
-                    })
-                    .child(action_row),
-            )
-            // 可滚动内容体
-            .child(
-                div()
-                    .id("topo-ql-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    // 副本 / 容器列表
-                    .child(
-                        div()
-                            .p(px(16.0))
-                            .border_b_1()
-                            .border_color(c::line())
-                            .flex()
-                            .flex_col()
-                            .child(sec_title("运行实例 / 副本", Some(node.replicas.len())))
-                            .when(replica_rows.is_empty(), |d| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("暂无容器实例")))
-                            .when(!replica_rows.is_empty(), |d| d.child(div().flex().flex_col().gap(px(6.0)).children(replica_rows))),
-                    )
-                    // 域名与端口
-                    .when(!node.domains.is_empty() || !node.host_ports.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p(px(16.0))
-                                .border_b_1()
-                                .border_color(c::line())
-                                .flex()
-                                .flex_col()
-                                .child(sec_title("访问入口", None))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.0))
-                                        .children(node.domains.iter().map(|dom| {
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(t::TYPE_CAPTION))
-                                                .text_color(c::text())
-                                                .child(icon(IconName::Globe, 12.5, c::accent()))
-                                                .child(dom.clone())
-                                        }))
-                                        .children(node.host_ports.iter().map(|hp| {
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(t::TYPE_CAPTION))
-                                                .text_color(c::secondary())
-                                                .child(icon(IconName::Network, 12.5, c::muted()))
-                                                .child(format!("宿主机端口 {hp}"))
-                                        })),
-                                ),
-                        )
-                    })
-                    // 上游调用
-                    .child(
-                        div()
-                            .p(px(16.0))
-                            .border_b_1()
-                            .border_color(c::line())
-                            .flex()
-                            .flex_col()
-                            .child(sec_title("上游来源", Some(up_rows.len())))
-                            .when(up_rows.is_empty(), |d| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("无上游调用方")))
-                            .when(!up_rows.is_empty(), |d| d.child(div().flex().flex_col().gap(px(6.0)).children(up_rows))),
-                    )
-                    // 下游依赖
-                    .child(
-                        div()
-                            .p(px(16.0))
-                            .border_b_1()
-                            .border_color(c::line())
-                            .flex()
-                            .flex_col()
-                            .child(sec_title("下游依赖", Some(down_rows.len())))
-                            .when(down_rows.is_empty(), |d| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("未检测到下游依赖")))
-                            .when(!down_rows.is_empty(), |d| d.child(div().flex().flex_col().gap(px(6.0)).children(down_rows))),
-                    )
-                    // 挂载卷与网络
-                    .when(!node.volumes.is_empty() || !node.networks.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p(px(16.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.0))
-                                .when(!node.volumes.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(sec_title("持久化挂载", Some(node.volumes.len())))
-                                            .child(div().flex().flex_col().gap(px(5.0)).children(node.volumes.iter().map(|v| {
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .text_size(px(t::TYPE_MICRO))
-                                                    .child(icon(IconName::HardDrive, 12.0, c::muted()))
-                                                    .child(div().text_color(c::text()).child(v.name.clone()))
-                                                    .child(div().flex_1().min_w_0().truncate().text_color(c::ghost()).child(format!("→ {}", v.target)))
-                                                    .when_some(v.size.as_ref(), |d, sz| d.child(div().text_color(c::secondary()).child(sz.clone())))
-                                            }))),
-                                    )
-                                })
-                                .when(!node.networks.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(sec_title("所属网络", Some(node.networks.len())))
-                                            .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(node.networks.iter().map(|net| {
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.5))
-                                                    .rounded(px(5.0))
-                                                    .bg(c::field())
-                                                    .border_1()
-                                                    .border_color(c::line())
-                                                    .text_size(px(t::TYPE_MICRO))
-                                                    .text_color(c::secondary())
-                                                    .child(net.clone())
-                                            }))),
-                                    )
-                                }),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
 }
 
 // ---- 泳道顶栏 & Canvas 绘制函数 -----------------------------------------------
@@ -1670,15 +1211,15 @@ fn paint_lane_frame(window: &mut Window, ox: f32, oy: f32, pan_x: f32, pan_y: f3
     let h = f.h * k;
     let r = (14.0 * k).clamp(6.0, 18.0).min(w * 0.5).min(h * 0.5);
 
-    // 淡底色面板
+    // 淡中性碳灰面板（对齐方案 1 中性碳灰表面）
     window.paint_quad(
-        ::gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), rgba(0x16152452))
+        ::gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), rgba(0x14131858))
             .corner_radii(::gpui::Corners::all(px(r))),
     );
 
-    // 采样圆角矩形周长并绘制克制虚线边框
+    // 采样圆角矩形周长并绘制克制中性虚线边框
     let pts = sample_rounded_rect(x, y, w, h, r);
-    paint_dashed_polyline(window, &pts, 1.0, (5.5 * k).clamp(3.0, 7.0), (4.5 * k).clamp(2.5, 6.0), rgba(0x9A94E030));
+    paint_dashed_polyline(window, &pts, 1.0, (5.5 * k).clamp(3.0, 7.0), (4.5 * k).clamp(2.5, 6.0), 0.0, rgba(0xFFFFFF1A));
 }
 
 fn sample_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Point<Pixels>> {
@@ -1701,7 +1242,125 @@ fn sample_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Point<Pixe
     pts
 }
 
-/// 绘制单条三次贝塞尔依赖连线与终点填充箭头
+/// 按上下游语义为每条光纤赋予标志性霓虹色：
+/// - 异常/告警或 5xx 链路 → 炽琥珀金 `#FFB85C`
+/// - 指向数据存储 → 荧光青绿 `#4EE8B8`
+/// - 来自对外入口 → 电光靛紫 `#9C8CFF`
+/// - 其余内部链路 → 冰川电蓝 `#63B3FF`
+fn edge_fiber_color(src: Option<&TopoNode>, dst: Option<&TopoNode>, has_5xx: bool, hovered: bool) -> Rgba {
+    if hovered {
+        return rgb(0xB8B0FF);
+    }
+    let warn = has_5xx
+        || src.is_some_and(|n| matches!(n.health, TopoHealth::Fail | TopoHealth::Warn))
+        || dst.is_some_and(|n| matches!(n.health, TopoHealth::Fail | TopoHealth::Warn));
+    if warn {
+        rgb(0xFFB85C)
+    } else if dst.is_some_and(|n| n.lane == TopoLane::Data) {
+        rgb(0x4EE8B8)
+    } else if src.is_some_and(|n| n.lane == TopoLane::Web) {
+        rgb(0x9C8CFF)
+    } else {
+        rgb(0x63B3FF)
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+struct FiberStrand {
+    pts: Vec<(f32, f32)>,
+    /// 距离中心线的归一化距离 `[0.0, 1.0]`
+    dist: f32,
+    /// 该股光纤的连续可见度权重 `[0.0, 1.0]`（由低通缓冲强度平滑淡入/淡出）
+    presence: f32,
+    /// 固定槽位编号（用于稳定相位错峰，不因其它股淡入淡出而跳变）
+    slot: usize,
+}
+
+/// 将中心折线按连续平滑强度展开为 1～7 股光纤束：
+/// 每对侧丝按固定阈值区间通过 `smoothstep` 连续淡入并从主线丝滑舒展，回落时平滑收拢淡隐，彻底消除股数阶跃跳变。
+fn build_smooth_fiber_strands(center: &[(f32, f32)], intensity: f32, k: f32, edge_idx: usize) -> Vec<FiberStrand> {
+    if center.len() < 2 {
+        return Vec::new();
+    }
+    // 7 个固定槽位：(slot_id, 归一化法向位置, 萌生起点, 完全展开点)
+    const SLOTS: [(usize, f32, f32, f32); 7] = [
+        (0, 0.00, 0.00, 0.00),  // 中心主光纤（常驻）
+        (1, -0.34, 0.06, 0.28), // 内侧左丝
+        (2, 0.34, 0.06, 0.28),  // 内侧右丝
+        (3, -0.68, 0.30, 0.56), // 中侧左丝
+        (4, 0.68, 0.30, 0.56),  // 中侧右丝
+        (5, -1.00, 0.58, 0.86), // 外缘左丝
+        (6, 1.00, 0.58, 0.86),  // 外缘右丝
+    ];
+
+    let max_spread = ((3.5 + intensity * 12.5) * k).clamp(0.0, 22.0);
+    let n = center.len();
+    let mut cum = Vec::with_capacity(n);
+    cum.push(0.0f32);
+    let mut total = 0.0f32;
+    for w in center.windows(2) {
+        let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        if d.is_finite() && d > 0.0 {
+            total += d;
+        }
+        cum.push(total);
+    }
+    if !total.is_finite() || total < 12.0 || intensity <= 0.04 {
+        return vec![FiberStrand { pts: center.to_vec(), dist: 0.0, presence: 1.0, slot: 0 }];
+    }
+
+    let mut normals: Vec<(f32, f32)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (ax, ay) = if i == 0 { center[0] } else { center[i - 1] };
+        let (bx, by) = if i + 1 == n { center[n - 1] } else { center[i + 1] };
+        let tx = bx - ax;
+        let ty = by - ay;
+        let len = (tx * tx + ty * ty).sqrt();
+        if len > 1e-3 {
+            normals.push((-ty / len, tx / len));
+        } else {
+            normals.push((0.0, -1.0));
+        }
+    }
+
+    let pi = std::f32::consts::PI;
+    let mut out = Vec::with_capacity(7);
+    for &(slot, lane, lo, hi) in &SLOTS {
+        let presence = if slot == 0 { 1.0 } else { smoothstep(lo, hi, intensity) };
+        if presence <= 0.015 {
+            continue;
+        }
+        if slot == 0 {
+            out.push(FiberStrand { pts: center.to_vec(), dist: 0.0, presence: 1.0, slot: 0 });
+            continue;
+        }
+        // 刚萌生时贴近主线轻轻浮出，随 presence 增加平滑舒展到最终宽度
+        let eff_spread = max_spread * lane * (0.20 + 0.80 * presence);
+        let wave_phase = ((edge_idx * 7 + slot * 13) % 19) as f32 * 0.33;
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (cum[i] / total).clamp(0.0, 1.0);
+            let env = (pi * t).sin().powf(0.88);
+            let organic = 1.0 + 0.14 * (2.0 * pi * t + wave_phase).sin();
+            let off = eff_spread * env * organic;
+            let (cx, cy) = center[i];
+            let (nx, ny) = normals[i];
+            pts.push((cx + nx * off, cy + ny * off));
+        }
+        out.push(FiberStrand { pts, dist: lane.abs(), presence, slot });
+    }
+    out
+}
+
+/// 绘制单条（或流量驱动的多股束状）三次贝塞尔科技感光纤连线
+#[allow(clippy::too_many_arguments)]
 fn paint_edge(
     window: &mut Window,
     ox: f32,
@@ -1710,52 +1369,158 @@ fn paint_edge(
     pan_y: f32,
     k: f32,
     le: &LaidEdge,
+    edge_idx: usize,
+    elapsed_s: f32,
+    vis_intensity: f32,
+    base_phase: f32,
+    fiber_col: Rgba,
     hovered: bool,
     related: bool,
 ) {
-    let raw_pts = topo::sample_segs(&le.segs, 22);
+    let raw_pts = topo::sample_segs(&le.segs, 24);
     if raw_pts.len() < 2 {
         return;
     }
-    let to_screen = |p: Pt| point(px(ox + pan_x + p.x * k), px(oy + pan_y + p.y * k));
-    let pts: Vec<Point<Pixels>> = raw_pts.into_iter().map(to_screen).collect();
+    let to_screen_f = |p: Pt| (ox + pan_x + p.x * k, oy + pan_y + p.y * k);
+    let center_coords: Vec<(f32, f32)> = raw_pts.into_iter().map(to_screen_f).collect();
+    let pts: Vec<Point<Pixels>> = center_coords.iter().map(|&(x, y)| point(px(x), px(y))).collect();
 
     let alpha = if hovered {
         1.0
     } else if related {
-        0.72
+        0.90
     } else {
-        0.16
+        0.14
     };
-    let color = if hovered {
-        c::accent().opacity(alpha)
-    } else if le.edge.kind == TopoEdgeKind::Declared {
-        c::secondary().opacity(alpha * 0.85)
-    } else {
-        c::muted().opacity(alpha * 0.85)
-    };
-    let stroke_w = if hovered { (2.2 * k).clamp(1.6, 2.8) } else { (1.45 * k).clamp(1.0, 2.0) };
+    let intensity = vis_intensity.clamp(0.0, 1.0);
+    let stroke_w = if hovered { (2.0 * k).clamp(1.4, 2.7) } else { (1.3 * k).clamp(0.95, 1.85) };
 
     match le.edge.kind {
         TopoEdgeKind::Declared => {
-            let mut pb = PathBuilder::stroke(px(stroke_w));
-            pb.move_to(pts[0]);
+            let strands = build_smooth_fiber_strands(&center_coords, intensity, k, edge_idx);
+
+            // 宽幅暗光纤外鞘（随缓冲强度平滑亮起，无骤变）
+            let sheath_vis = if hovered { 0.20 } else { 0.04 + intensity * 0.11 };
+            let sheath_w = (stroke_w * (2.4 + intensity * 4.0)).clamp(2.2, 12.0);
+            let mut sheath = PathBuilder::stroke(px(sheath_w));
+            sheath.move_to(pts[0]);
             for &p in &pts[1..] {
-                pb.line_to(p);
+                sheath.line_to(p);
             }
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, color);
+            if let Ok(path) = sheath.build() {
+                window.paint_path(path, fiber_col.opacity(alpha * sheath_vis));
+            }
+
+            // 逐股绘制细锐光纤底轨 + 连续相位流光（外缘先画、中心主股后画确保光芯置顶）
+            for strand in strands.iter().rev() {
+                let dist = strand.dist;
+                let pres = strand.presence;
+                let is_center = strand.slot == 0;
+                let w = if is_center {
+                    stroke_w
+                } else {
+                    (stroke_w * (1.02 - dist * 0.40)).clamp(0.75, 2.1)
+                };
+                let rail_op = if hovered {
+                    (0.70 - dist * 0.30) * pres
+                } else if is_center {
+                    0.34 + intensity * 0.14
+                } else {
+                    (0.24 + intensity * 0.22) * (1.0 - dist * 0.45) * pres
+                };
+
+                let mut rail = PathBuilder::stroke(px(w));
+                rail.move_to(point(px(strand.pts[0].0), px(strand.pts[0].1)));
+                for &(x, y) in &strand.pts[1..] {
+                    rail.line_to(point(px(x), px(y)));
+                }
+                if let Ok(path) = rail.build() {
+                    window.paint_path(path, fiber_col.opacity(alpha * rail_op));
+                }
+
+                // 连续相位流光彗尾（使用稳定槽位错峰，单向丝滑加减速）
+                if related {
+                    let speed_scale = 1.0 - dist * 0.22;
+                    let strand_phase = base_phase * speed_scale + strand.slot as f32 * 0.237;
+                    let strand_alpha = alpha * pres * (1.0 - dist * 0.30) * (0.76 + intensity * 0.24);
+                    let rich_core = dist <= 0.36;
+                    paint_fiber_beam(
+                        window,
+                        &strand.pts,
+                        w,
+                        k,
+                        strand_phase,
+                        fiber_col,
+                        strand_alpha,
+                        intensity,
+                        rich_core,
+                        is_center,
+                        false,
+                    );
+                }
+            }
+
+            // 高流量束状光纤在收束端点叠加平滑汇聚辉光
+            let port_glow = smoothstep(0.16, 0.78, intensity) * 0.46 * alpha;
+            if related && port_glow > 0.015 {
+                for &pt in &[center_coords[0], *center_coords.last().unwrap()] {
+                    let r_out = (8.5 * k * (0.7 + intensity * 0.65)).clamp(5.0, 15.0);
+                    let r_in = (2.8 * k * (0.8 + intensity * 0.4)).clamp(1.8, 4.8);
+                    window.paint_quad(
+                        ::gpui::fill(
+                            Bounds::new(point(px(pt.0 - r_out), px(pt.1 - r_out)), size(px(r_out * 2.0), px(r_out * 2.0))),
+                            fiber_col.opacity(port_glow * 0.48),
+                        )
+                        .corner_radii(::gpui::Corners::all(px(r_out))),
+                    );
+                    window.paint_quad(
+                        ::gpui::fill(
+                            Bounds::new(point(px(pt.0 - r_in), px(pt.1 - r_in)), size(px(r_in * 2.0), px(r_in * 2.0))),
+                            rgb(0xFFFFFF).opacity(port_glow * 0.95),
+                        )
+                        .corner_radii(::gpui::Corners::all(px(r_in))),
+                    );
+                }
             }
         }
         TopoEdgeKind::Inferred => {
-            paint_dashed_polyline(window, &pts, stroke_w, (5.5 * k).clamp(3.0, 7.0), (4.5 * k).clamp(2.5, 6.0), color);
+            let dash = (5.5 * k).clamp(3.0, 7.0);
+            let gap = (4.5 * k).clamp(2.5, 6.0);
+            let phase = if related { (elapsed_s * 20.0 * k.clamp(0.6, 1.5)).rem_euclid(dash + gap) } else { 0.0 };
+            paint_dashed_polyline(window, &pts, stroke_w, dash, gap, phase, fiber_col.opacity(alpha * 0.45));
+            if related {
+                paint_fiber_beam(
+                    window,
+                    &center_coords,
+                    stroke_w * 0.85,
+                    k,
+                    base_phase * 0.8,
+                    fiber_col,
+                    alpha * 0.72,
+                    0.0,
+                    false,
+                    true,
+                    true,
+                );
+            }
         }
     }
 
+    // 起点发射微光针脚
+    let src_pt = pts[0];
+    let pin_r = (2.2 * k).clamp(1.5, 3.0);
+    window.paint_quad(
+        ::gpui::fill(
+            Bounds::new(point(px(f32::from(src_pt.x) - pin_r), px(f32::from(src_pt.y) - pin_r)), size(px(pin_r * 2.0), px(pin_r * 2.0))),
+            fiber_col.opacity(alpha * 0.60),
+        )
+        .corner_radii(::gpui::Corners::all(px(pin_r))),
+    );
+
     // 终点三角形填充箭头
-    let tip = to_screen(le.end);
+    let tip = point(px(ox + pan_x + le.end.x * k), px(oy + pan_y + le.end.y * k));
     let (dx, dy) = le.end_dir;
-    let len = (6.5 * k).clamp(4.0, 8.5);
+    let len = (6.8 * k).clamp(4.2, 8.8);
     let half_w = (3.4 * k).clamp(2.2, 4.6);
     let bx = f32::from(tip.x) - dx * len;
     let by = f32::from(tip.y) - dy * len;
@@ -1767,22 +1532,237 @@ fn paint_edge(
     arrow.line_to(point(px(bx - nx * half_w), px(by - ny * half_w)));
     arrow.close();
     if let Ok(path) = arrow.build() {
-        window.paint_path(path, color);
+        window.paint_path(path, fiber_col.opacity(alpha * if hovered { 1.0 } else { 0.78 }));
     }
 }
 
-/// 将折线按真实弧长拆分为若干实线子段（供绘制与单测复用）。
+/// 科技感光纤光束：按股级别分层绘制渐亮彗尾（使用连续累积相位，彻底避免流速变化引起的跳变）
+#[allow(clippy::too_many_arguments)]
+fn paint_fiber_beam(
+    window: &mut Window,
+    coords: &[(f32, f32)],
+    stroke_w: f32,
+    k: f32,
+    strand_phase: f32,
+    fiber_col: Rgba,
+    alpha: f32,
+    intensity: f32,
+    rich_core: bool,
+    emit_flares: bool,
+    subtle: bool,
+) {
+    if coords.len() < 2 || !strand_phase.is_finite() || alpha <= 0.015 {
+        return;
+    }
+    let mut cum = Vec::with_capacity(coords.len());
+    cum.push(0.0f32);
+    let mut total = 0.0f32;
+    for w in coords.windows(2) {
+        let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        if d.is_finite() && d > 0.0 {
+            total += d;
+        }
+        cum.push(total);
+    }
+    if !total.is_finite() || total < 16.0 {
+        return;
+    }
+
+    let pulse_ratio = if subtle {
+        0.16
+    } else {
+        0.24 + intensity * 0.14
+    };
+    let pulse_len = (total * pulse_ratio).clamp(32.0 * k.clamp(0.7, 1.3), 132.0 * k.clamp(0.7, 1.3));
+
+    // 第二波光束同样使用平滑淡入权重，避免跨过阈值时突然闪现第二道光斑
+    let wave2_vis = if subtle {
+        0.0
+    } else if total > 340.0 * k.clamp(0.7, 1.3) {
+        1.0
+    } else {
+        smoothstep(0.40, 0.65, intensity)
+    };
+    let waves: [(f32, f32); 2] = [(0.0, 1.0), (0.5, wave2_vis)];
+    let mut src_flare = 0.0f32;
+    let mut dst_flare = 0.0f32;
+
+    for &(wave_off, wave_weight) in &waves {
+        if wave_weight <= 0.02 {
+            continue;
+        }
+        let u = (strand_phase + wave_off).rem_euclid(1.0);
+        let head_d = u * (total + pulse_len);
+        let tail_d = (head_d - pulse_len).max(0.0);
+        let head_clamped = head_d.min(total);
+        if head_clamped - tail_d < 2.0 {
+            continue;
+        }
+
+        if emit_flares {
+            if head_d < pulse_len * 0.65 {
+                src_flare = src_flare.max((1.0 - (head_d / (pulse_len * 0.65)).clamp(0.0, 1.0)) * wave_weight);
+            }
+            let dist_end = (head_d - total).abs();
+            if dist_end < pulse_len * 0.55 {
+                dst_flare = dst_flare.max((1.0 - (dist_end / (pulse_len * 0.55)).clamp(0.0, 1.0)) * wave_weight);
+            }
+        }
+
+        let fade_in = (head_d / (pulse_len * 0.35)).clamp(0.0, 1.0);
+        let fade_out = ((total + pulse_len - head_d) / (pulse_len * 0.6)).clamp(0.0, 1.0);
+        let vis = fade_in * fade_out * alpha * wave_weight;
+        if vis <= 0.02 {
+            continue;
+        }
+
+        let slices: usize = if rich_core { 5 } else { 3 };
+        let span = head_clamped - tail_d;
+        for si in 0..slices {
+            let t0 = si as f32 / slices as f32;
+            let t1 = (si + 1) as f32 / slices as f32;
+            let d0 = tail_d + span * t0;
+            let d1 = tail_d + span * t1;
+            let sub = slice_polyline_by_arc(coords, &cum, d0, d1);
+            if sub.len() < 2 {
+                continue;
+            }
+            let grad = t1 * t1;
+
+            let paint_stroke = |w: f32, col: Rgba, win: &mut Window| {
+                let mut pb = PathBuilder::stroke(px(w));
+                pb.move_to(point(px(sub[0].0), px(sub[0].1)));
+                for &(x, y) in &sub[1..] {
+                    pb.line_to(point(px(x), px(y)));
+                }
+                if let Ok(path) = pb.build() {
+                    win.paint_path(path, col);
+                }
+            };
+
+            if rich_core {
+                // Layer 1: 宽幅柔光外晕
+                paint_stroke((stroke_w * (4.8 + intensity * 1.4)).clamp(4.2, 11.5), fiber_col.opacity(vis * (0.10 + intensity * 0.06) * grad), window);
+                // Layer 2: 中层霓虹辉光
+                paint_stroke((stroke_w * 2.5).clamp(2.4, 5.6), fiber_col.opacity(vis * (0.32 + intensity * 0.14) * grad), window);
+                // Layer 3: 高饱和主光束
+                paint_stroke((stroke_w * 1.3).clamp(1.2, 2.8), fiber_col.opacity(vis * 0.88 * (0.35 + 0.65 * grad)), window);
+                // Layer 4: 前半段炽白光芯（呈现光纤过曝高光质感）
+                if si >= 2 {
+                    let core_f = ((si - 1) as f32 / (slices - 2) as f32).powi(2);
+                    paint_stroke((stroke_w * 0.82).clamp(0.85, 1.75), rgb(0xFFFFFF).opacity(vis * (0.85 + intensity * 0.14) * core_f), window);
+                }
+            } else {
+                // 外缘细丝：2 层轻盈流光 + 尾部白尖，既丝丝分明又零性能压力
+                paint_stroke((stroke_w * 2.4).clamp(2.0, 4.4), fiber_col.opacity(vis * 0.24 * grad), window);
+                paint_stroke((stroke_w * 1.15).clamp(0.95, 2.1), fiber_col.opacity(vis * 0.78 * (0.35 + 0.65 * grad)), window);
+                if si + 1 == slices {
+                    paint_stroke((stroke_w * 0.72).clamp(0.75, 1.35), rgb(0xFFFFFF).opacity(vis * 0.72), window);
+                }
+            }
+        }
+
+        // 光束头部双层炽白光斑（核心股更醒目，外缘股细巧点缀）
+        if head_d <= total + 2.0 {
+            let head_sub = slice_polyline_by_arc(coords, &cum, (head_clamped - 2.0).max(0.0), head_clamped);
+            if let Some(&(hx, hy)) = head_sub.last() {
+                let scale = if rich_core { 1.0 + intensity * 0.22 } else { 0.65 };
+                let r_outer = (5.0 * k * scale).clamp(2.8, 8.2);
+                let r_core = (2.0 * k * scale).clamp(1.2, 3.4);
+                window.paint_quad(
+                    ::gpui::fill(
+                        Bounds::new(point(px(hx - r_outer), px(hy - r_outer)), size(px(r_outer * 2.0), px(r_outer * 2.0))),
+                        fiber_col.opacity(vis * 0.34),
+                    )
+                    .corner_radii(::gpui::Corners::all(px(r_outer))),
+                );
+                window.paint_quad(
+                    ::gpui::fill(
+                        Bounds::new(point(px(hx - r_core), px(hy - r_core)), size(px(r_core * 2.0), px(r_core * 2.0))),
+                        rgb(0xFFFFFF).opacity(vis * if rich_core { 0.96 } else { 0.78 }),
+                    )
+                    .corner_radii(::gpui::Corners::all(px(r_core))),
+                );
+            }
+        }
+    }
+
+    if emit_flares {
+        let paint_flare = |pt: (f32, f32), strength: f32, win: &mut Window| {
+            if strength <= 0.05 {
+                return;
+            }
+            let r1 = (7.5 * k * (0.7 + 0.45 * strength + intensity * 0.25)).clamp(4.5, 12.5);
+            let r2 = (3.0 * k).clamp(2.0, 4.4);
+            win.paint_quad(
+                ::gpui::fill(
+                    Bounds::new(point(px(pt.0 - r1), px(pt.1 - r1)), size(px(r1 * 2.0), px(r1 * 2.0))),
+                    fiber_col.opacity(alpha * strength * 0.30),
+                )
+                .corner_radii(::gpui::Corners::all(px(r1))),
+            );
+            win.paint_quad(
+                ::gpui::fill(
+                    Bounds::new(point(px(pt.0 - r2), px(pt.1 - r2)), size(px(r2 * 2.0), px(r2 * 2.0))),
+                    rgb(0xFFFFFF).opacity(alpha * strength * 0.85),
+                )
+                .corner_radii(::gpui::Corners::all(px(r2))),
+            );
+        };
+        if let Some(&p0) = coords.first() {
+            paint_flare(p0, src_flare, window);
+        }
+        if let Some(&p1) = coords.last() {
+            paint_flare(p1, dst_flare, window);
+        }
+    }
+}
+
+/// 按弧长区间 `[d0, d1]` 从折线截出子折线（单次线性扫描）
+fn slice_polyline_by_arc(coords: &[(f32, f32)], cum: &[f32], d0: f32, d1: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    if coords.len() < 2 || cum.len() != coords.len() || d1 <= d0 {
+        return out;
+    }
+    for i in 0..coords.len() - 1 {
+        let s0 = cum[i];
+        let s1 = cum[i + 1];
+        if s1 < d0 || s0 > d1 || s1 <= s0 + 1e-4 {
+            continue;
+        }
+        let (x0, y0) = coords[i];
+        let (x1, y1) = coords[i + 1];
+        let seg_len = s1 - s0;
+        let a = ((d0 - s0) / seg_len).clamp(0.0, 1.0);
+        let b = ((d1 - s0) / seg_len).clamp(0.0, 1.0);
+        if out.is_empty() {
+            out.push((x0 + (x1 - x0) * a, y0 + (y1 - y0) * a));
+        }
+        out.push((x0 + (x1 - x0) * b, y0 + (y1 - y0) * b));
+    }
+    out
+}
+
+/// 将折线按真实弧长拆分为若干实线子段（供绘制与单测复用，支持相位偏移实现行进虚线）。
 /// 采用显式状态机 (`drawing`, `rem`)，彻底避免 `f32` `dist % period` 在 ULP 边界处
 /// 产生 `step < ULP(dist)` 导致的死循环与 `PathBuilder` 无限内存增长。
+#[cfg(test)]
 fn build_dashed_runs(pts: &[(f32, f32)], dash: f32, gap: f32) -> Vec<Vec<(f32, f32)>> {
+    build_dashed_runs_phased(pts, dash, gap, 0.0)
+}
+
+fn build_dashed_runs_phased(pts: &[(f32, f32)], dash: f32, gap: f32, phase: f32) -> Vec<Vec<(f32, f32)>> {
     const MAX_STEPS: usize = 16_384;
-    if pts.len() < 2 || !dash.is_finite() || !gap.is_finite() || dash < 0.5 || gap < 0.5 {
+    if pts.len() < 2 || !dash.is_finite() || !gap.is_finite() || !phase.is_finite() || dash < 0.5 || gap < 0.5 {
         return Vec::new();
     }
+    let period = dash + gap;
+    let off = phase.rem_euclid(period);
+    // 相位正向推进（from -> to）：起点落在一个周期内的 (period - off) % period 处
+    let p0 = if off > 0.0 { (period - off).rem_euclid(period) } else { 0.0 };
     let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
     let mut cur: Vec<(f32, f32)> = Vec::new();
-    let mut drawing = true;
-    let mut rem = dash;
+    let (mut drawing, mut rem) = if p0 < dash { (true, (dash - p0).max(0.01)) } else { (false, (period - p0).max(0.01)) };
     let mut steps = 0usize;
 
     for seg in pts.windows(2) {
@@ -1845,13 +1825,13 @@ fn build_dashed_runs(pts: &[(f32, f32)], dash: f32, gap: f32) -> Vec<Vec<(f32, f
     runs
 }
 
-/// 沿折线按真实弧长步进绘制平滑虚线
-fn paint_dashed_polyline(window: &mut Window, pts: &[Point<Pixels>], stroke_w: f32, dash: f32, gap: f32, color: Rgba) {
+/// 沿折线按真实弧长步进绘制平滑虚线（支持 `phase` 相位偏移）
+fn paint_dashed_polyline(window: &mut Window, pts: &[Point<Pixels>], stroke_w: f32, dash: f32, gap: f32, phase: f32, color: Rgba) {
     if pts.len() < 2 || !stroke_w.is_finite() || stroke_w <= 0.0 {
         return;
     }
     let raw: Vec<(f32, f32)> = pts.iter().map(|p| (f32::from(p.x), f32::from(p.y))).collect();
-    for run in build_dashed_runs(&raw, dash, gap) {
+    for run in build_dashed_runs_phased(&raw, dash, gap, phase) {
         if run.len() < 2 {
             continue;
         }

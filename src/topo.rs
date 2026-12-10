@@ -136,7 +136,6 @@ pub struct TopoNode {
     pub networks: Vec<String>,
     pub volumes: Vec<TopoVolume>,
     pub replicas: Vec<TopoReplica>,
-    pub is_infra: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,13 +146,111 @@ pub enum TopoEdgeKind {
     Inferred,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 单条拓扑连线的实时流量与活跃度指标（来自 OpenResty 访问日志 + TCP 并发连接与 `tcp_info` 字节量）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeTraffic {
+    /// 实时吞吐速率（bytes/sec）
+    pub bytes_per_sec: f64,
+    /// 最近 60s HTTP 请求数（OpenResty 反代链路）
+    pub reqs_per_min: u32,
+    /// 最近 60s 5xx 异常数（OpenResty 反代链路）
+    pub err_5xx: u32,
+    /// 当前活跃 `ESTABLISHED` TCP 连接数
+    pub active_conns: u32,
+    /// 当前活跃连接累计传输字节数（`tx + rx`，用于两次采样做差算真实速率）
+    pub total_bytes: u64,
+    /// 归一化流量强度 `[0.0, 1.0]`，驱动光纤束股数、亮度与流光速率
+    pub intensity: f32,
+}
+
+impl EdgeTraffic {
+    /// 是否存在任何已观测到的真实流量或活跃连接
+    pub fn has_signal(&self) -> bool {
+        self.bytes_per_sec > 0.5 || self.reqs_per_min > 0 || self.active_conns > 0 || self.total_bytes > 0
+    }
+
+    /// 按对数压缩计算归一化强度 `[0.0, 1.0]`，覆盖几十 B/s 到数十 MB/s 的自然层次
+    pub fn recompute_intensity(&mut self) {
+        let mut score = 0.0f32;
+        if self.bytes_per_sec > 1.0 {
+            // 100 B/s -> ~0.22, 10 KB/s -> ~0.48, 256 KB/s -> ~0.68, 5 MB/s -> ~0.92, 20+ MB/s -> 1.0
+            let log_bps = (self.bytes_per_sec + 1.0).log10() as f32;
+            score = score.max(((log_bps - 1.0) / 6.3).clamp(0.16, 1.0));
+        }
+        if self.reqs_per_min > 0 {
+            // 1 req/min -> 0.22, 15 req/min -> 0.48, 120 req/min -> 0.72, 1000+ req/min -> 1.0
+            let log_rpm = (self.reqs_per_min as f32 + 1.0).log10();
+            score = score.max((0.14 + log_rpm * 0.28).clamp(0.20, 1.0));
+        }
+        if self.active_conns > 0 {
+            // 1 条连接 -> ~0.24, 4 条连接 -> ~0.42, 12 条连接 -> ~0.58, 40+ 条连接 -> ~0.76
+            let c_score = (0.14 + ((self.active_conns as f32) + 1.0).ln() * 0.16).clamp(0.20, 0.78);
+            score = score.max(c_score);
+            // 若该连接已传输过大量数据（如数据库热连接池），在首次采样尚未出瞬时差值时略微提升基础热度
+            if self.total_bytes >= 64 * 1024 && self.bytes_per_sec <= 1.0 {
+                let hist = (((self.total_bytes as f64).log10() as f32 - 4.5) * 0.07).clamp(0.04, 0.22);
+                score = (score + hist).min(0.82);
+            }
+        }
+        self.intensity = score.clamp(0.0, 1.0);
+    }
+
+    /// 格式化悬停浮标中的流量摘要文本
+    pub fn summary_text(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.reqs_per_min > 0 {
+            parts.push(format!("{} req/min", self.reqs_per_min));
+        }
+        if self.bytes_per_sec >= 1.0 {
+            parts.push(format_bps(self.bytes_per_sec));
+        } else if self.total_bytes > 0 {
+            parts.push(format!("累计 {}", format_bytes_short(self.total_bytes)));
+        }
+        if self.active_conns > 0 {
+            parts.push(format!("{} 条连接", self.active_conns));
+        }
+        if self.err_5xx > 0 {
+            parts.push(format!("{}×5xx", self.err_5xx));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
+pub fn format_bps(bps: f64) -> String {
+    if bps >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+    } else if bps >= 1024.0 {
+        format!("{:.1} KB/s", bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+fn format_bytes_short(b: u64) -> String {
+    let f = b as f64;
+    if f >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} GB", f / (1024.0 * 1024.0 * 1024.0))
+    } else if f >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", f / (1024.0 * 1024.0))
+    } else if f >= 1024.0 {
+        format!("{:.1} KB", f / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TopoEdge {
     pub id: String,
     pub from: String,
     pub to: String,
     pub kind: TopoEdgeKind,
     pub evidence: String,
+    pub traffic: EdgeTraffic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -168,10 +265,29 @@ pub enum TopoFilter {
 pub struct TopoGraph {
     pub nodes: Vec<TopoNode>,
     pub edges: Vec<TopoEdge>,
-    pub hidden_infra: usize,
 }
 
 // ---- 服务器端只读深度探针（单次 docker inspect）--------------------------------
+
+/// 单对 `(remote_ip, remote_port)` 的实时 TCP 活跃统计（来自 `/proc/<pid>/net/tcp` + `NETLINK_SOCK_DIAG`）
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TcpPeerMetric {
+    pub ip: String,
+    pub port: u16,
+    pub conns: u32,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+}
+
+/// 单个 OpenResty / Nginx 站点的近期访问日志流量统计
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebSiteTraffic {
+    pub reqs_60s: u32,
+    pub bytes_60s: u64,
+    pub err5xx_60s: u32,
+    pub reqs_5m: u32,
+    pub bytes_5m: u64,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContainerProbe {
@@ -188,39 +304,94 @@ pub struct ContainerProbe {
     pub env_hosts: Vec<(String, Vec<String>)>,
     /// `(环境变量名, 宿主机/回环端口)` —— 用于匹配 `127.0.0.1:3306` / `DB_PORT=3306`
     pub env_ports: Vec<(String, u16)>,
-    /// 活跃 `ESTABLISHED` TCP 出向连接 `(remote_ip, remote_port)`（来自 `/proc/<pid>/net/tcp`）
-    pub tcp_peers: Vec<(String, u16)>,
+    /// 活跃 `ESTABLISHED` TCP 出向连接及其连接数/累计收发字节数
+    pub tcp_peers: Vec<TcpPeerMetric>,
+    /// 容器内真实监听的 TCP 端口（来自 `/proc/<pid>/net/tcp{,6}` 或 `host` 网络的 `ss`）
+    pub listen_ports: Vec<u16>,
+    /// `network_mode: host` 容器在宿主机上真实监听的端口（直接并入 `port_to_node`，供 OpenResty `127.0.0.1:port` 反代匹配）
+    pub host_listen_ports: Vec<u16>,
+    /// `HostConfig.PortBindings` 配置的宿主机端口绑定 `(host_ip, host_port, container_port)`（停止态也不丢失）
+    pub port_bindings: Vec<(String, u16, String)>,
+    /// 容器独立网卡总接收/发送字节（`/proc/<pid>/net/dev`）
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TopoProbe {
     pub by_name: HashMap<String, ContainerProbe>,
+    /// OpenResty / Nginx 站点访问日志统计（键为小写站点名，`_global` 表示未分站的全局日志）
+    pub web_traffic: HashMap<String, WebSiteTraffic>,
+    /// helper 采样时间戳（Unix 毫秒）
+    pub ts_ms: u64,
     pub loaded: bool,
 }
 
 /// 单条只读 POSIX shell 脚本：
-/// 1) 批量 `docker inspect` 容器网络/IP/别名/挂载/重启/OOM/健康与环境变量；
-/// 2) 读取各运行中容器的 `/proc/$PID/net/tcp` 活跃 `ESTABLISHED` 连接（不依赖容器内 `ss`/`netstat`）。
+/// 1) 批量 `docker inspect` 容器网络/IP/别名/挂载/重启/OOM/健康/环境变量与宿主机端口绑定（停止态同样可读）；
+/// 2) 读取各运行中容器的 `/proc/$PID/net/tcp{,6}` 活跃 `ESTABLISHED` 出向连接与 `LISTEN` 监听端口（不依赖容器内 `ss`/`netstat`）。
 /// 注意：不在服务器上安装任何常驻组件；原始环境变量仅在本地解析时提取主机名与端口，敏感值立即丢弃。
+/// 拓扑探针采集脚本：
+/// - 优先直接执行服务器端一次性工具 `/opt/otter/bin/otter-helper topo`（纯 Rust 直连 docker.sock + /proc，零 shell 拼接，毫秒级返回单行 JSON）；
+/// - 若服务器上尚未安装或还是旧版 helper，自动退回只读 POSIX shell 兜底脚本，确保零中断。
 pub fn probe_script() -> String {
-    r#"set -u
+    format!(
+        r#"set -u
+if [ -x {h} ] && {h} topo 2>/dev/null; then
+  exit 0
+fi
 IDS=$(docker ps -aq 2>/dev/null || true)
 [ -z "$IDS" ] && exit 0
 echo "@@CT"
-docker inspect --format '{{.Name}}{{"\t"}}{{.RestartCount}}{{"\t"}}{{.State.OOMKilled}}{{"\t"}}{{if .State.Health}}{{.State.Health.Status}}{{end}}{{"\t"}}{{.State.Pid}}{{"\t"}}{{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}}|{{range $a := $v.Aliases}}{{$a}},{{end}};{{end}}{{"\t"}}{{range .Mounts}}{{.Type}}|{{if .Name}}{{.Name}}{{else}}{{.Source}}{{end}}=>{{.Destination}};{{end}}{{"\t"}}{{range .Config.Env}}{{.}}{{"\x1e"}}{{end}}' $IDS 2>/dev/null || true
+docker inspect --format '{{{{.Name}}}}{{{{"\t"}}}}{{{{.RestartCount}}}}{{{{"\t"}}}}{{{{.State.OOMKilled}}}}{{{{"\t"}}}}{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{end}}}}{{{{"\t"}}}}{{{{.State.Pid}}}}{{{{"\t"}}}}{{{{range $k,$v := .NetworkSettings.Networks}}}}{{{{$k}}}}={{{{$v.IPAddress}}}}|{{{{range $a := $v.Aliases}}}}{{{{$a}}}},{{{{end}}}};{{{{end}}}}{{{{"\t"}}}}{{{{range .Mounts}}}}{{{{.Type}}}}|{{{{if .Name}}}}{{{{.Name}}}}{{{{else}}}}{{{{.Source}}}}{{{{end}}}}=>{{{{.Destination}}}};{{{{end}}}}{{{{"\t"}}}}{{{{range .Config.Env}}}}{{{{.}}}}{{{{"\x1e"}}}}{{{{end}}}}' $IDS 2>/dev/null || true
+echo "@@PB"
+docker inspect --format '{{{{.Name}}}}{{{{"\t"}}}}{{{{range $k,$v := .HostConfig.PortBindings}}}}{{{{range $b := $v}}}}{{{{$b.HostIP}}}}:{{{{$b.HostPort}}}}->{{{{$k}}}};{{{{end}}}}{{{{end}}}}' $IDS 2>/dev/null || true
 echo "@@TCP"
-docker inspect --format '{{.Name}} {{.State.Pid}}' $IDS 2>/dev/null | while read -r n p; do
-  n="${n#/}"
-  [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null && [ -r "/proc/$p/net/tcp" ] || continue
-  peers=$(awk 'NR>1 && $4=="01" { if (!seen[$3]++) printf "%s,", $3 }' "/proc/$p/net/tcp" 2>/dev/null || true)
-  [ -n "$peers" ] && printf '%s\t%s\n' "$n" "$peers"
+host_ns=$(readlink /proc/1/ns/pid 2>/dev/null || true)
+docker inspect --format '{{{{.Name}}}} {{{{.State.Pid}}}} {{{{.HostConfig.NetworkMode}}}}' $IDS 2>/dev/null | while read -r n p nm; do
+  n="${{n#/}}"
+  [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null || continue
+  if [ "$nm" = "host" ]; then
+    cns=$(readlink "/proc/$p/ns/pid" 2>/dev/null || true)
+    [ -n "$cns" ] && [ "$cns" != "$host_ns" ] && printf '@NS\t%s\t%s\n' "$cns" "$n"
+  else
+    if [ -r "/proc/$p/net/tcp" ]; then
+      peers=$(awk 'NR>1 && $4=="01" {{ if (!seen[$3]++) printf "%s,", $3 }}' "/proc/$p/net/tcp" 2>/dev/null || true)
+      [ -n "$peers" ] && printf '%s\t%s\n' "$n" "$peers"
+    fi
+    lports=""
+    for f in "/proc/$p/net/tcp" "/proc/$p/net/tcp6"; do
+      [ -r "$f" ] || continue
+      lp=$(awk 'NR>1 && $4=="0A" {{ split($2,a,":"); if (a[2]!="" && !seen[a[2]]++) printf "%s,", a[2] }}' "$f" 2>/dev/null || true)
+      lports="$lports$lp"
+    done
+    [ -n "$lports" ] && printf '@L\t%s\t%s\n' "$n" "$lports"
+  fi
 done
-"#
-    .to_string()
+if command -v ss >/dev/null 2>&1; then
+  ss -Hanpt 2>/dev/null | awk '($1=="LISTEN" || $1=="ESTAB") && match($0, /pid=[0-9]+/) {{
+    pid=substr($0, RSTART+4, RLENGTH-4);
+    addr=($1=="LISTEN" ? $4 : $5);
+    printf "%s\t%s\t%s\n", ($1=="LISTEN" ? "L" : "E"), pid, addr;
+  }}' | while read -r kind pid addr; do
+    cns=$(readlink "/proc/$pid/ns/pid" 2>/dev/null || true)
+    [ -n "$cns" ] && [ "$cns" != "$host_ns" ] && printf '@H%s\t%s\t%s\n' "$kind" "$cns" "$addr"
+  done
+fi
+"#,
+        h = crate::srvdata::HELPER
+    )
 }
 
 pub fn parse_probe(raw: &str) -> TopoProbe {
-    let mut out = TopoProbe { by_name: HashMap::new(), loaded: true };
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        if let Some(parsed) = parse_helper_json(trimmed) {
+            return parsed;
+        }
+    }
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), ts_ms: 0, loaded: true };
+    let mut ns_to_name: HashMap<String, String> = HashMap::new();
     let mut sec = "CT";
     for line in raw.lines() {
         let line = line.trim_end_matches('\r');
@@ -231,19 +402,82 @@ pub fn parse_probe(raw: &str) -> TopoProbe {
             sec = "CT";
             continue;
         }
+        if line == "@@PB" {
+            sec = "PB";
+            continue;
+        }
         if line == "@@TCP" {
             sec = "TCP";
             continue;
         }
+        if sec == "PB" {
+            let Some((name, pb_col)) = line.split_once('\t') else { continue };
+            let name = name.trim().trim_start_matches('/');
+            if let Some(cp) = out.by_name.get_mut(name) {
+                parse_port_bindings_into(pb_col, &mut cp.port_bindings);
+            }
+            continue;
+        }
         if sec == "TCP" {
+            if let Some(rest) = line.strip_prefix("@NS\t") {
+                if let Some((ns, name)) = rest.split_once('\t') {
+                    let ns = ns.trim();
+                    let name = name.trim().trim_start_matches('/');
+                    if !ns.is_empty() && !name.is_empty() {
+                        ns_to_name.insert(ns.to_string(), name.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("@HL\t") {
+                if let Some((ns, addr)) = rest.split_once('\t') {
+                    if let Some(name) = ns_to_name.get(ns.trim()) {
+                        if let Some((_, port)) = parse_ss_addr(addr) {
+                            if let Some(cp) = out.by_name.get_mut(name) {
+                                if !cp.host_listen_ports.contains(&port) {
+                                    cp.host_listen_ports.push(port);
+                                }
+                                if !cp.listen_ports.contains(&port) {
+                                    cp.listen_ports.push(port);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("@HE\t") {
+                if let Some((ns, addr)) = rest.split_once('\t') {
+                    if let Some(name) = ns_to_name.get(ns.trim()) {
+                        if let Some((ip, port)) = parse_ss_addr(addr) {
+                            if let Some(cp) = out.by_name.get_mut(name) {
+                                push_tcp_peer_conn(&mut cp.tcp_peers, ip, port);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("@L\t") {
+                let Some((name, ports)) = rest.split_once('\t') else { continue };
+                let name = name.trim().trim_start_matches('/');
+                if let Some(cp) = out.by_name.get_mut(name) {
+                    for hex in ports.split(',').filter(|s| !s.is_empty()) {
+                        if let Ok(port) = u16::from_str_radix(hex.trim(), 16) {
+                            if port > 0 && !cp.listen_ports.contains(&port) {
+                                cp.listen_ports.push(port);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some((name, peers)) = line.split_once('\t') else { continue };
             let name = name.trim().trim_start_matches('/');
             if let Some(cp) = out.by_name.get_mut(name) {
                 for tok in peers.split(',').filter(|s| !s.is_empty()) {
                     if let Some((ip, port)) = parse_proc_tcp_addr(tok) {
-                        if !cp.tcp_peers.contains(&(ip.clone(), port)) {
-                            cp.tcp_peers.push((ip, port));
-                        }
+                        push_tcp_peer_conn(&mut cp.tcp_peers, ip, port);
                     }
                 }
             }
@@ -318,12 +552,212 @@ pub fn parse_probe(raw: &str) -> TopoProbe {
             }
         }
 
+        let mut port_bindings = Vec::new();
+        if let Some(pb_col) = cols.get(8) {
+            parse_port_bindings_into(pb_col, &mut port_bindings);
+        }
+
         out.by_name.insert(
             name.clone(),
-            ContainerProbe { name, networks, ips, aliases, mounts, restarts, oom_killed, health, env_hosts, env_ports, tcp_peers: Vec::new() },
+            ContainerProbe {
+                name,
+                networks,
+                ips,
+                aliases,
+                mounts,
+                restarts,
+                oom_killed,
+                health,
+                env_hosts,
+                env_ports,
+                tcp_peers: Vec::new(),
+                listen_ports: Vec::new(),
+                host_listen_ports: Vec::new(),
+                port_bindings,
+                net_rx_bytes: 0,
+                net_tx_bytes: 0,
+            },
         );
     }
     out
+}
+
+fn push_tcp_peer_conn(peers: &mut Vec<TcpPeerMetric>, ip: String, port: u16) {
+    if let Some(existing) = peers.iter_mut().find(|p| p.ip == ip && p.port == port) {
+        existing.conns = existing.conns.saturating_add(1);
+    } else {
+        peers.push(TcpPeerMetric { ip, port, conns: 1, tx_bytes: 0, rx_bytes: 0 });
+    }
+}
+
+/// 解析 `otter-helper topo` 输出的单行 JSON
+fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
+    let v: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap_or(raw)).ok()?;
+    let arr = v.get("containers")?.as_array()?;
+    let ts_ms = v.get("ts_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if let Some(us) = v.get("elapsed_us").and_then(serde_json::Value::as_u64) {
+        crate::logs::push(crate::logs::Level::Debug, "helper", format!("topo: {} 个容器, helper 内部 {} µs", arr.len(), us));
+    }
+    let mut web_traffic = HashMap::new();
+    if let Some(wt_arr) = v.get("web_traffic").and_then(serde_json::Value::as_array) {
+        for w in wt_arr {
+            let Some(site) = w.get("site").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let st = WebSiteTraffic {
+                reqs_60s: w.get("reqs_60s").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                bytes_60s: w.get("bytes_60s").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                err5xx_60s: w.get("err5xx_60s").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                reqs_5m: w.get("reqs_5m").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                bytes_5m: w.get("bytes_5m").and_then(serde_json::Value::as_u64).unwrap_or(0),
+            };
+            web_traffic.insert(site.to_ascii_lowercase(), st);
+        }
+    }
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, ts_ms, loaded: true };
+    for item in arr {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let restarts = item.get("restarts").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+        let oom_killed = item.get("oom_killed").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let health = item.get("health").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let str_vec = |k: &str| -> Vec<String> {
+            item.get(k)
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let u16_vec = |k: &str| -> Vec<u16> {
+            item.get(k)
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok())).collect())
+                .unwrap_or_default()
+        };
+        let mounts: Vec<(String, String, String)> = item
+            .get("mounts")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| {
+                        let m = m.as_array()?;
+                        Some((m.first()?.as_str()?.to_string(), m.get(1)?.as_str()?.to_string(), m.get(2)?.as_str()?.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let port_bindings: Vec<(String, u16, String)> = item
+            .get("port_bindings")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|pb| {
+                        let pb = pb.as_array()?;
+                        let hip = pb.first()?.as_str()?.to_string();
+                        let hp = u16::try_from(pb.get(1)?.as_u64()?).ok()?;
+                        let cp = pb.get(2)?.as_str()?.to_string();
+                        Some((hip, hp, cp))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tcp_peers: Vec<TcpPeerMetric> = item
+            .get("tcp_peers")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|tp| {
+                        let tp = tp.as_array()?;
+                        let ip = tp.first()?.as_str()?.to_string();
+                        let port = u16::try_from(tp.get(1)?.as_u64()?).ok()?;
+                        let conns = tp.get(2).and_then(serde_json::Value::as_u64).unwrap_or(1).max(1) as u32;
+                        let tx_bytes = tp.get(3).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        let rx_bytes = tp.get(4).and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        Some(TcpPeerMetric { ip, port, conns, tx_bytes, rx_bytes })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let net_rx_bytes = item.get("net_rx_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let net_tx_bytes = item.get("net_tx_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+
+        let mut env_hosts = Vec::new();
+        let mut env_ports = Vec::new();
+        for kv in str_vec("env") {
+            let Some((k, val)) = kv.split_once('=') else { continue };
+            let k = k.trim();
+            if k.is_empty() || is_sensitive_env_key(k) {
+                continue;
+            }
+            let tokens = extract_host_tokens(val);
+            if !tokens.is_empty() {
+                env_hosts.push((k.to_string(), tokens));
+            }
+            for p in extract_env_ports(k, val) {
+                if !env_ports.iter().any(|(ek, ep)| ek == k && *ep == p) {
+                    env_ports.push((k.to_string(), p));
+                }
+            }
+        }
+
+        out.by_name.insert(
+            name.to_string(),
+            ContainerProbe {
+                name: name.to_string(),
+                networks: str_vec("networks"),
+                ips: str_vec("ips"),
+                aliases: str_vec("aliases"),
+                mounts,
+                restarts,
+                oom_killed,
+                health,
+                env_hosts,
+                env_ports,
+                tcp_peers,
+                listen_ports: u16_vec("listen_ports"),
+                host_listen_ports: u16_vec("host_listen_ports"),
+                port_bindings,
+                net_rx_bytes,
+                net_tx_bytes,
+            },
+        );
+    }
+    Some(out)
+}
+
+/// 解析 `ss -Hanpt` 输出的地址端口（如 `0.0.0.0:8080`、`127.0.0.1:5432`、`[::]:8080`、`[::ffff:127.0.0.1]:3000`、`*:80`）
+fn parse_ss_addr(s: &str) -> Option<(String, u16)> {
+    let s = s.trim();
+    let (host, port_s) = s.rsplit_once(':')?;
+    let port = port_s.trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let h = h.strip_prefix("::ffff:").unwrap_or(h);
+    let ip = match h {
+        "*" | "::" | "" => "127.0.0.1".to_string(),
+        "::1" => "127.0.0.1".to_string(),
+        other => other.split('%').next().unwrap_or(other).to_string(),
+    };
+    Some((ip, port))
+}
+
+fn parse_port_bindings_into(pb_col: &str, out: &mut Vec<(String, u16, String)>) {
+    for seg in pb_col.split(';').filter(|s| !s.is_empty()) {
+        let Some((left, cport)) = seg.split_once("->") else { continue };
+        let Some((hip, hport_s)) = left.rsplit_once(':') else { continue };
+        let Ok(hport) = hport_s.trim().parse::<u16>() else { continue };
+        if hport == 0 {
+            continue;
+        }
+        let hip = hip.trim().trim_start_matches('[').trim_end_matches(']').to_string();
+        let cport = cport.trim().split('/').next().unwrap_or(cport.trim()).to_string();
+        let item = (hip, hport, cport);
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
 }
 
 /// 解析 `/proc/<pid>/net/tcp` 的十六进制 `AABBCCDD:PPPP`（小端 IPv4 + 十六进制端口）
@@ -464,6 +898,13 @@ fn push_valid_host(raw: &str, out: &mut BTreeSet<String>) {
 
 fn is_data_image(image: &str) -> Option<&'static str> {
     let base = image.rsplit('/').next().unwrap_or(image).split(':').next().unwrap_or(image).to_ascii_lowercase();
+    // 效仿 Zeabur：排除指标采集器、管理后台和客户端工具，避免把 redis_exporter / mongo-express 误判成数据库
+    if ["exporter", "express", "admin", "commander", "insight", "bouncer", "backup", "client", "cli", "proxy"]
+        .iter()
+        .any(|ex| base.contains(ex))
+    {
+        return None;
+    }
     let table: &[(&str, &str)] = &[
         ("postgres", "PostgreSQL"),
         ("postgis", "PostgreSQL"),
@@ -499,16 +940,25 @@ fn is_data_image(image: &str) -> Option<&'static str> {
     None
 }
 
-fn is_infra_container(c: &Container) -> bool {
-    let n = c.name.to_ascii_lowercase();
-    n == "otter-openresty" || n == "otter-acme" || n.starts_with("otter-helper")
+fn is_gateway_image(image: &str) -> bool {
+    let base = image.rsplit('/').next().unwrap_or(image).split(':').next().unwrap_or(image).to_ascii_lowercase();
+    if base.contains("exporter") {
+        return false;
+    }
+    ["openresty", "nginx", "caddy", "traefik", "haproxy", "envoy", "httpd", "apache", "cloudflared"]
+        .iter()
+        .any(|pat| base == *pat || base.starts_with(&format!("{pat}-")) || base.starts_with(&format!("{pat}_")))
 }
 
-fn is_worker_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    ["worker", "queue", "cron", "celery", "scheduler", "consumer", "job", "sync", "bot", "beat", "poller"]
-        .iter()
-        .any(|k| l.contains(k))
+fn is_worker_role(name: &str, image: &str) -> bool {
+    let base = image.rsplit('/').next().unwrap_or(image).split(':').next().unwrap_or(image).to_ascii_lowercase();
+    let nl = name.to_ascii_lowercase();
+    let pats = [
+        "worker", "queue", "cron", "celery", "scheduler", "consumer", "job", "sync", "bot", "beat", "poller",
+        "watchtower", "ouroboros", "diun", "ofelia", "backup", "migrator", "seeder", "indexer", "crawler", "scraper",
+        "exporter", "collector", "promtail", "fluentbit", "fluent-bit", "filebeat", "telegraf", "cadvisor",
+    ];
+    pats.iter().any(|k| nl.contains(k) || base.contains(k))
 }
 
 fn short_image(img: &str) -> String {
@@ -527,11 +977,19 @@ pub fn build_graph(
     web: Option<&WebState>,
     probe: &TopoProbe,
     filter: TopoFilter,
-    show_infra: bool,
 ) -> TopoGraph {
     // 1. 整理 OpenResty 网站反代目标：container_name/port -> Vec<(domain, path)>
     let mut web_by_port: HashMap<u16, Vec<(String, String)>> = HashMap::new();
     let mut web_by_host: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // 按网关归属记录反代目标：(gateway_hint, 主域名, 候选站点日志键, 端口, 主机)
+    struct GwRoute {
+        gw_hint: Option<String>,
+        dom: String,
+        site_keys: Vec<String>,
+        port: Option<u16>,
+        host: Option<String>,
+    }
+    let mut gw_routes: Vec<GwRoute> = Vec::new();
     // 同一站点下多 location 路径映射（如 `/` -> 前端，`/api` -> 后端），用于建立显式反代依赖
     let mut site_routes: Vec<Vec<(String, Option<u16>, Option<String>)>> = Vec::new();
     if let Some(ws) = web {
@@ -539,21 +997,28 @@ pub fn build_graph(
             if !entry.enabled {
                 continue;
             }
+            let file_stem = entry.file.trim_end_matches(".conf").to_ascii_lowercase();
             if let Some(spec) = &entry.spec {
                 let domains = spec.domains();
                 let primary = domains.first().cloned().unwrap_or_else(|| spec.name.clone());
+                let mut keys = vec![spec.name.to_ascii_lowercase(), file_stem.clone()];
+                for d in &domains {
+                    keys.push(d.to_ascii_lowercase());
+                }
                 if let SiteKind::Proxy { ref locations, ref upstreams } = spec.kind {
                     let mut cur_routes = Vec::new();
                     for loc in locations {
                         match &loc.backend {
                             Backend::Url(u) if !u.trim().is_empty() => {
                                 let (p, h) = record_upstream_target(&primary, &loc.path, u, &mut web_by_port, &mut web_by_host);
+                                gw_routes.push(GwRoute { gw_hint: None, dom: primary.clone(), site_keys: keys.clone(), port: p, host: h.clone() });
                                 cur_routes.push((loc.path.clone(), p, h));
                             }
                             Backend::Group { name, .. } => {
                                 if let Some(up) = upstreams.iter().find(|u| &u.name == name) {
                                     for srv in &up.servers {
                                         let (p, h) = record_upstream_target(&primary, &loc.path, &srv.addr, &mut web_by_port, &mut web_by_host);
+                                        gw_routes.push(GwRoute { gw_hint: None, dom: primary.clone(), site_keys: keys.clone(), port: p, host: h.clone() });
                                         cur_routes.push((loc.path.clone(), p, h));
                                     }
                                 }
@@ -565,32 +1030,91 @@ pub fn build_graph(
                         site_routes.push(cur_routes);
                     }
                 }
-            } else if !entry.text.is_empty() {
-                // 兼容手工编辑/外部导入的无 spec 站点原文：抽取 server_name 与 proxy_pass
+            }
+            if entry.spec.is_none() || entry.modified {
+                // 兼容手工编辑/外部导入/手改的站点原文：抽取 upstream、server_name 与 proxy_pass
                 let mut primary = String::new();
+                let mut raw_domains: Vec<String> = Vec::new();
                 let mut cur_routes = Vec::new();
                 let mut cur_loc = "/".to_string();
+                let mut raw_upstreams: HashMap<String, Vec<String>> = HashMap::new();
+                let mut in_upstream: Option<String> = None;
                 for raw_line in entry.text.lines() {
-                    let line = raw_line.split('#').next().unwrap_or("").trim();
-                    if let Some(rest) = line.strip_prefix("server_name") {
-                        let first = rest.trim_end_matches(';').split_whitespace().find(|s| !s.is_empty() && *s != "_");
-                        if let Some(d) = first {
-                            if primary.is_empty() {
-                                primary = d.to_string();
+                    let clean = raw_line.split('#').next().unwrap_or("");
+                    for chunk in clean.split(['{', '}', ';']) {
+                        let line = chunk.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some(uname) = in_upstream.clone() {
+                            if let Some(rest) = line.strip_prefix("server") {
+                                if rest.starts_with(char::is_whitespace) {
+                                    if let Some(addr) = rest.trim().split_whitespace().next() {
+                                        if !addr.is_empty() {
+                                            raw_upstreams.entry(uname).or_default().push(addr.to_string());
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            // 遇到其它块/指令说明已离开 upstream 块
+                            if line.starts_with("server_name") || line.starts_with("location") || line.starts_with("listen") || line == "server" {
+                                in_upstream = None;
+                            } else {
+                                continue;
                             }
                         }
-                    } else if let Some(rest) = line.strip_prefix("location") {
-                        let tokens: Vec<&str> = rest.trim_end_matches('{').split_whitespace().collect();
-                        if let Some(p) = tokens.last() {
-                            cur_loc = (*p).to_string();
+                        if let Some(rest) = line.strip_prefix("upstream") {
+                            if rest.starts_with(char::is_whitespace) {
+                                if let Some(uname) = rest.trim().split_whitespace().next() {
+                                    if !uname.is_empty() {
+                                        in_upstream = Some(uname.to_string());
+                                    }
+                                }
+                            }
+                        } else if let Some(rest) = line.strip_prefix("server_name") {
+                            for d in rest.split_whitespace().filter(|s| !s.is_empty() && *s != "_") {
+                                if primary.is_empty() {
+                                    primary = d.to_string();
+                                }
+                                raw_domains.push(d.to_ascii_lowercase());
+                            }
+                        } else if let Some(rest) = line.strip_prefix("location") {
+                            let tokens: Vec<&str> = rest.split_whitespace().collect();
+                            if let Some(p) = tokens.last() {
+                                cur_loc = (*p).to_string();
+                            }
+                        } else if let Some(rest) = line.strip_prefix("proxy_pass") {
+                            let target = rest.trim();
+                            if !target.is_empty() && !target.starts_with('$') {
+                                let dom = if primary.is_empty() { entry.file.trim_end_matches(".conf").to_string() } else { primary.clone() };
+                                let mut keys = vec![file_stem.clone(), dom.to_ascii_lowercase()];
+                                keys.extend(raw_domains.iter().cloned());
+                                let bare_host = target
+                                    .trim_start_matches("http://")
+                                    .trim_start_matches("https://")
+                                    .split('/')
+                                    .next()
+                                    .unwrap_or("")
+                                    .split(':')
+                                    .next()
+                                    .unwrap_or("");
+                                if let Some(addrs) = raw_upstreams.get(bare_host) {
+                                    for addr in addrs {
+                                        let (p, h) = record_upstream_target(&dom, &cur_loc, addr, &mut web_by_port, &mut web_by_host);
+                                        gw_routes.push(GwRoute { gw_hint: None, dom: dom.clone(), site_keys: keys.clone(), port: p, host: h.clone() });
+                                        cur_routes.push((cur_loc.clone(), p, h));
+                                    }
+                                } else {
+                                    let (p, h) = record_upstream_target(&dom, &cur_loc, target, &mut web_by_port, &mut web_by_host);
+                                    gw_routes.push(GwRoute { gw_hint: None, dom, site_keys: keys, port: p, host: h.clone() });
+                                    cur_routes.push((cur_loc.clone(), p, h));
+                                }
+                            }
                         }
-                    } else if let Some(rest) = line.strip_prefix("proxy_pass") {
-                        let target = rest.trim().trim_end_matches(';').trim();
-                        if !target.is_empty() && !target.starts_with('$') {
-                            let dom = if primary.is_empty() { entry.file.trim_end_matches(".conf").to_string() } else { primary.clone() };
-                            let (p, h) = record_upstream_target(&dom, &cur_loc, target, &mut web_by_port, &mut web_by_host);
-                            cur_routes.push((cur_loc.clone(), p, h));
-                        }
+                    }
+                    if clean.contains('}') {
+                        in_upstream = None;
                     }
                 }
                 if cur_routes.len() >= 2 {
@@ -602,12 +1126,17 @@ pub fn build_graph(
             for ext in &ext_ng.sites {
                 if ext.kind == "反向代理" && !ext.target.trim().is_empty() {
                     if let Some(primary) = ext.names.first() {
-                        record_upstream_target(primary, "/", &ext.target, &mut web_by_port, &mut web_by_host);
+                        let (p, h) = record_upstream_target(primary, "/", &ext.target, &mut web_by_port, &mut web_by_host);
+                        let keys: Vec<String> = ext.names.iter().map(|n| n.to_ascii_lowercase()).collect();
+                        gw_routes.push(GwRoute { gw_hint: Some(ext_ng.name.clone()), dom: primary.clone(), site_keys: keys, port: p, host: h });
                     }
                 }
             }
         }
     }
+
+    // 当网关（如 otter-openresty）在画布上时，仅靠它反代暴露的后端留在 Internal，让流量从 Web(网关) → Internal(服务) → Data(存储) 顺畅排开
+    let otter_gw_visible = snap.containers.iter().any(|c| c.name.eq_ignore_ascii_case("otter-openresty"));
 
     // 2. 索引体积（Volume size lookup）
     let vol_sizes: HashMap<&str, &str> = snap
@@ -723,9 +1252,9 @@ pub fn build_graph(
 
             let lane = if is_data_image(&svc.image).is_some() {
                 TopoLane::Data
-            } else if !domains.is_empty() || svc.host_port > 0 {
+            } else if !domains.is_empty() || svc.host_port > 0 || is_gateway_image(&svc.image) {
                 TopoLane::Web
-            } else if svc.container_port == 0 || is_worker_name(&svc.name) {
+            } else if svc.container_port == 0 || is_worker_role(&svc.name, &svc.image) {
                 TopoLane::Worker
             } else {
                 TopoLane::Internal
@@ -759,7 +1288,6 @@ pub fn build_graph(
                 networks: nets.into_iter().collect(),
                 volumes: vols.into_values().take(3).collect(),
                 replicas: reps,
-                is_infra: false,
             });
         }
     }
@@ -804,6 +1332,7 @@ pub fn build_graph(
             &db_map,
             &web_by_port,
             &web_by_host,
+            otter_gw_visible,
             &mut host_to_node,
             &mut ip_to_node,
             &mut port_to_node,
@@ -835,6 +1364,7 @@ pub fn build_graph(
             &db_map,
             &web_by_port,
             &web_by_host,
+            otter_gw_visible,
             &mut host_to_node,
             &mut ip_to_node,
             &mut port_to_node,
@@ -842,20 +1372,10 @@ pub fn build_graph(
         nodes.push(node);
     }
 
-    // 6. 过滤基础设施容器（默认隐藏健康的基础设施，例如 otter-openresty；若异常则始终显示以便发现根因）
-    let mut hidden_infra = 0usize;
-    nodes.retain(|n| {
-        if n.is_infra && !show_infra && n.health == TopoHealth::Ok {
-            hidden_infra += 1;
-            false
-        } else {
-            true
-        }
-    });
-
-    // 7. 构建全部因果依赖边（先在未过滤全量节点上构建，确保关系准确）
+    // 6. 构建全部因果依赖边（先在未过滤全量节点上构建，确保关系准确）
     let node_by_id: HashMap<String, &TopoNode> = nodes.iter().map(|n| (n.id.clone(), n)).collect();
     let mut edge_map: BTreeMap<(String, String), (TopoEdgeKind, BTreeSet<String>)> = BTreeMap::new();
+    let mut edge_traffic_map: HashMap<(String, String), EdgeTraffic> = HashMap::new();
     let mut add_edge = |from: &str, to: &str, kind: TopoEdgeKind, reason: String, if_absent: bool| {
         if from == to || !node_by_id.contains_key(from) || !node_by_id.contains_key(to) {
             return;
@@ -919,14 +1439,16 @@ pub fn build_graph(
     for n in &nodes {
         for rep in &n.replicas {
             let Some(pr) = probe.by_name.get(&rep.name) else { continue };
-            // 活跃 ESTABLISHED TCP 连接
-            for (peer_ip, peer_port) in &pr.tcp_peers {
-                if let Some(tid) = ip_to_node.get(peer_ip) {
-                    add_edge(&n.id, tid, TopoEdgeKind::Declared, format!("实时连接 :{peer_port}"), false);
-                } else if is_local_or_private_host(peer_ip) {
-                    if let Some(tid) = port_to_node.get(peer_port) {
-                        add_edge(&n.id, tid, TopoEdgeKind::Declared, format!("实时连接 :{peer_port}"), false);
-                    }
+            // 活跃 ESTABLISHED TCP 连接及其连接数 / 累计收发字节数
+            for peer in &pr.tcp_peers {
+                let target_id = ip_to_node
+                    .get(&peer.ip)
+                    .or_else(|| if is_local_or_private_host(&peer.ip) { port_to_node.get(&peer.port) } else { None });
+                if let Some(tid) = target_id {
+                    add_edge(&n.id, tid, TopoEdgeKind::Declared, format!("实时连接 :{}", peer.port), false);
+                    let tr = edge_traffic_map.entry((n.id.clone(), tid.clone())).or_default();
+                    tr.active_conns = tr.active_conns.saturating_add(peer.conns.max(1));
+                    tr.total_bytes = tr.total_bytes.saturating_add(peer.tx_bytes.saturating_add(peer.rx_bytes));
                 }
             }
             // 环境变量主机引用
@@ -969,6 +1491,70 @@ pub fn build_graph(
                 if let Some(tid) = resolve(*p, h) {
                     add_edge(rid, tid, TopoEdgeKind::Declared, format!("同站反代路由 {path}"), false);
                 }
+            }
+        }
+    }
+
+    // 7b3. 若画布上存在对应的网关反代容器（otter-openresty 或外部 nginx/openresty），将其与反代的上游服务连起来（Declared）
+    //      并把 OpenResty 站点访问日志流量精准挂到对应的 `网关 → 后端` 边上
+    let otter_gw_id = nodes
+        .iter()
+        .find(|n| n.replicas.iter().any(|r| r.name.eq_ignore_ascii_case("otter-openresty")))
+        .map(|n| n.id.clone());
+    let mut matched_gw_edges: Vec<(String, String)> = Vec::new();
+    let mut matched_any_site_log = false;
+    let mut consumed_site_logs: HashSet<String> = HashSet::new();
+    for route in &gw_routes {
+        let gid = match &route.gw_hint {
+            None => otter_gw_id.as_ref(),
+            Some(cname) => host_to_node.get(&cname.to_ascii_lowercase()),
+        };
+        let Some(gid) = gid else { continue };
+        let tid = route
+            .host
+            .as_ref()
+            .and_then(|h| host_to_node.get(h).or_else(|| ip_to_node.get(h)))
+            .or_else(|| route.port.and_then(|p| port_to_node.get(&p)));
+        if let Some(tid) = tid {
+            if let Some(target) = node_by_id.get(tid) {
+                if !is_gateway_image(&target.image) {
+                    let dst = route
+                        .host
+                        .as_deref()
+                        .map(str::to_string)
+                        .or_else(|| route.port.map(|p| format!(":{p}")))
+                        .unwrap_or_default();
+                    add_edge(gid, tid, TopoEdgeKind::Declared, format!("反代 {} → {dst}", route.dom), false);
+                    let edge_key = (gid.clone(), tid.clone());
+                    if !matched_gw_edges.contains(&edge_key) {
+                        matched_gw_edges.push(edge_key.clone());
+                    }
+                    // 按站点名/域名匹配 OpenResty 访问日志流量（同一日志文件只归属一次，避免多 location 重复累加）
+                    if let Some((log_key, wt)) = find_site_traffic(&probe.web_traffic, &route.site_keys, &target.name) {
+                        matched_any_site_log = true;
+                        if consumed_site_logs.insert(format!("{log_key}->{tid}")) {
+                            let tr = edge_traffic_map.entry(edge_key).or_default();
+                            merge_web_traffic_into_edge(tr, wt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 兜底：若用户未开分站日志、全部请求打到了统一 access.log（`_global`），按网关下游均分基础入口流量
+    if !matched_any_site_log && !matched_gw_edges.is_empty() {
+        if let Some(wt) = probe.web_traffic.get("_global") {
+            let n = matched_gw_edges.len() as u64;
+            let share = WebSiteTraffic {
+                reqs_60s: ((wt.reqs_60s as u64 + n - 1) / n) as u32,
+                bytes_60s: wt.bytes_60s / n,
+                err5xx_60s: wt.err5xx_60s,
+                reqs_5m: ((wt.reqs_5m as u64 + n - 1) / n) as u32,
+                bytes_5m: wt.bytes_5m / n,
+            };
+            for edge_key in &matched_gw_edges {
+                let tr = edge_traffic_map.entry(edge_key.clone()).or_default();
+                merge_web_traffic_into_edge(tr, share);
             }
         }
     }
@@ -1030,12 +1616,17 @@ pub fn build_graph(
     let mut edges: Vec<TopoEdge> = edge_map
         .into_iter()
         .enumerate()
-        .map(|(i, ((from, to), (kind, reasons)))| TopoEdge {
-            id: format!("e:{i}:{from}->{to}"),
-            from,
-            to,
-            kind,
-            evidence: reasons.into_iter().take(2).collect::<Vec<_>>().join(" · "),
+        .map(|(i, ((from, to), (kind, reasons)))| {
+            let mut traffic = edge_traffic_map.remove(&(from.clone(), to.clone())).unwrap_or_default();
+            traffic.recompute_intensity();
+            TopoEdge {
+                id: format!("e:{i}:{from}->{to}"),
+                from,
+                to,
+                kind,
+                evidence: reasons.into_iter().take(2).collect::<Vec<_>>().join(" · "),
+                traffic,
+            }
         })
         .collect();
 
@@ -1081,7 +1672,68 @@ pub fn build_graph(
     let valid_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
     edges.retain(|e| valid_ids.contains(e.from.as_str()) && valid_ids.contains(e.to.as_str()));
 
-    TopoGraph { nodes, edges, hidden_infra }
+    TopoGraph { nodes, edges }
+}
+
+/// 将外部基于两次采样差值计算出的实时字节速率叠加到拓扑边上，并重算归一化流量强度
+pub fn apply_edge_rates(graph: &mut TopoGraph, live_bps: &HashMap<(String, String), f64>) {
+    for e in &mut graph.edges {
+        if let Some(&bps) = live_bps.get(&(e.from.clone(), e.to.clone())) {
+            if bps.is_finite() && bps > e.traffic.bytes_per_sec {
+                e.traffic.bytes_per_sec = bps;
+            }
+        }
+        e.traffic.recompute_intensity();
+    }
+}
+
+fn find_site_traffic(
+    web_traffic: &HashMap<String, WebSiteTraffic>,
+    site_keys: &[String],
+    target_name: &str,
+) -> Option<(String, WebSiteTraffic)> {
+    if web_traffic.is_empty() {
+        return None;
+    }
+    for key in site_keys {
+        let k = key.trim().to_ascii_lowercase();
+        if k.is_empty() || k == "_" {
+            continue;
+        }
+        if let Some(&wt) = web_traffic.get(&k) {
+            return Some((k, wt));
+        }
+        let norm = crate::srvdata::name_of_domain(&k);
+        if let Some(&wt) = web_traffic.get(&norm) {
+            return Some((norm, wt));
+        }
+        if let Some(stripped) = k.strip_prefix("www.") {
+            if let Some(&wt) = web_traffic.get(stripped) {
+                return Some((stripped.to_string(), wt));
+            }
+        }
+    }
+    let tn = target_name.trim().to_ascii_lowercase();
+    if !tn.is_empty() {
+        if let Some(&wt) = web_traffic.get(&tn) {
+            return Some((tn, wt));
+        }
+    }
+    None
+}
+
+fn merge_web_traffic_into_edge(dst: &mut EdgeTraffic, wt: WebSiteTraffic) {
+    if wt.reqs_60s > 0 || wt.bytes_60s > 0 {
+        dst.reqs_per_min = dst.reqs_per_min.saturating_add(wt.reqs_60s);
+        dst.bytes_per_sec += wt.bytes_60s as f64 / 60.0;
+        dst.err_5xx = dst.err_5xx.saturating_add(wt.err5xx_60s);
+        dst.total_bytes = dst.total_bytes.saturating_add(wt.bytes_60s);
+    } else if wt.reqs_5m > 0 || wt.bytes_5m > 0 {
+        // 最近 60s 恰好无请求但 5 分钟内有流量：折算温和余温，避免刚访问完立刻变暗
+        dst.reqs_per_min = dst.reqs_per_min.saturating_add((wt.reqs_5m / 5).max(1));
+        dst.bytes_per_sec += wt.bytes_5m as f64 / 300.0;
+        dst.total_bytes = dst.total_bytes.saturating_add(wt.bytes_5m);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1097,6 +1749,7 @@ fn build_container_group_node(
     db_map: &HashMap<String, String>,
     web_by_port: &HashMap<u16, Vec<(String, String)>>,
     web_by_host: &HashMap<String, Vec<(String, String)>>,
+    otter_gw_visible: bool,
     host_to_node: &mut HashMap<String, String>,
     ip_to_node: &mut HashMap<String, String>,
     port_to_node: &mut HashMap<u16, String>,
@@ -1108,15 +1761,13 @@ fn build_container_group_node(
     let mut host_ports = BTreeSet::new();
     let mut first_host_port: Option<u16> = None;
     let mut any_public_port = false;
-    let mut any_port = false;
+    let mut any_local_publish = false;
+    let mut any_exposed_port = false;
+    let mut any_listen_port = false;
     let mut is_db = matches!(kind, TopoKind::Database { .. });
-    let mut is_infra = false;
     let image = cts.first().map(|c| c.image.clone()).unwrap_or_default();
 
     for ct in cts {
-        if is_infra_container(ct) {
-            is_infra = true;
-        }
         if db_map.contains_key(&ct.name) || is_data_image(&ct.image).is_some() {
             is_db = true;
         }
@@ -1127,10 +1778,10 @@ fn build_container_group_node(
             }
         }
         if !ct.ports.is_empty() {
-            any_port = true;
+            any_exposed_port = true;
         }
         for pubp in &ct.publish {
-            any_port = true;
+            any_local_publish = true;
             if pubp.wildcard() {
                 any_public_port = true;
             }
@@ -1151,6 +1802,35 @@ fn build_container_group_node(
         if let Some(pr) = p {
             for n in &pr.networks {
                 nets.insert(n.clone());
+            }
+            if !pr.listen_ports.is_empty() {
+                any_listen_port = true;
+            }
+            // host 网络容器在宿主机上直接监听的端口并入 port_to_node，供 OpenResty 反代与本机连接解析
+            for &hp in &pr.host_listen_ports {
+                port_to_node.entry(hp).or_insert_with(|| nid.to_string());
+                if let Some(hits) = web_by_port.get(&hp) {
+                    for (d, _) in hits {
+                        domains.insert(d.clone());
+                    }
+                }
+            }
+            // 从 docker inspect 的 HostConfig.PortBindings 补齐宿主机端口（容器停止时 docker ps 不会输出 Ports）
+            for (hip, hp, cport) in &pr.port_bindings {
+                any_local_publish = true;
+                if hip.is_empty() || hip == "0.0.0.0" || hip == "::" {
+                    any_public_port = true;
+                }
+                host_ports.insert(format!(":{hp} → {cport}"));
+                if first_host_port.is_none() {
+                    first_host_port = Some(*hp);
+                }
+                port_to_node.insert(*hp, nid.to_string());
+                if let Some(hits) = web_by_port.get(hp) {
+                    for (d, _) in hits {
+                        domains.insert(d.clone());
+                    }
+                }
             }
             for ip in &pr.ips {
                 ip_to_node.insert(ip.clone(), nid.to_string());
@@ -1209,16 +1889,26 @@ fn build_container_group_node(
 
     let desired = reps.len();
     let ready = reps.iter().filter(|r| r.running() && r.health != "unhealthy").count();
+    let any_running = reps.iter().any(|r| r.running());
+    let is_host_net = nets.iter().any(|n| n == "host");
     let (health, status_word, issue) = summarize_replicas(&reps, desired);
 
+    // 效仿 Zeabur 角色语义并适配 Docker：
+    // 1. Data：数据库/缓存/存储镜像（已排除 exporter / 管理工具）；
+    // 2. Web：绑定域名、公网端口映射（含停止态 PortBindings）或网关反代镜像（openresty/nginx/caddy 等）；
+    // 3. Worker：明确后台任务/守护镜像（worker/cron/watchtower 等），不受 Dockerfile EXPOSE 干扰；
+    // 4. Internal：有真实监听端口（/proc/net/tcp LISTEN）、本机映射、EXPOSE、host 网络，或暂未探针/已停止的常规服务；
+    // 5. 其余运行中且无任何监听端口的静默后台进程归入 Worker。
     let lane = if is_db {
         TopoLane::Data
-    } else if !domains.is_empty() || any_public_port {
+    } else if any_public_port || is_gateway_image(&image) || (!domains.is_empty() && !otter_gw_visible) {
         TopoLane::Web
-    } else if !any_port || is_worker_name(name) {
+    } else if is_worker_role(name, &image) {
         TopoLane::Worker
-    } else {
+    } else if any_listen_port || any_local_publish || any_exposed_port || is_host_net || !domains.is_empty() || !probe.loaded || !any_running {
         TopoLane::Internal
+    } else {
+        TopoLane::Worker
     };
 
     let domains_vec: Vec<String> = domains.into_iter().collect();
@@ -1254,7 +1944,6 @@ fn build_container_group_node(
         networks: nets.into_iter().collect(),
         volumes: vols.into_values().take(2).collect(),
         replicas: reps,
-        is_infra,
     }
 }
 
@@ -1324,7 +2013,9 @@ fn record_upstream_target(
         Some((h, p)) => (h.trim(), p.parse::<u16>().ok()),
         None => (host_port.trim(), None),
     };
-    if matches!(host, "127.0.0.1" | "localhost" | "host.docker.internal" | "0.0.0.0") {
+    if matches!(host, "127.0.0.1" | "localhost" | "host.docker.internal" | "gateway.docker.internal" | "0.0.0.0")
+        || (host.starts_with("172.") && host.ends_with(".0.1"))
+    {
         if let Some(p) = port {
             by_port.entry(p).or_default().push((domain.to_string(), path.to_string()));
             return (Some(p), None);
@@ -1665,21 +2356,33 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
         }
 
         for (r, dids) in after {
-            let top = if r < 0 {
-                row_top.first().copied().unwrap_or(0.0) - 48.0
-            } else {
+            let count = dids.len();
+            if r < 0 {
+                // 上方穿行：严格绕过分组虚线顶边与标题栏（frame_top = first_row_top - FRAME_PAD - FRAME_HEAD）
+                let frame_top = row_top.first().copied().unwrap_or(0.0) - FRAME_PAD - FRAME_HEAD;
+                for (i, did) in dids.into_iter().enumerate() {
+                    let rank_from_bottom = (count - 1 - i) as f32;
+                    let gy = frame_top - 16.0 - rank_from_bottom * 12.0;
+                    passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD - 6.0, right: cursor_x + width + FRAME_PAD + 6.0 });
+                }
+            } else if ((r + 1) as usize) >= rows.len() {
+                // 下方穿行：严格绕过分组虚线底边（frame_bottom = last_row_bottom + FRAME_PAD）
                 let ru = r as usize;
-                row_top.get(ru).copied().unwrap_or(0.0) + rows.get(ru).copied().unwrap_or(CARD_H)
-            };
-            let bottom = if (r + 1) >= 0 && ((r + 1) as usize) < rows.len() {
-                row_top[(r + 1) as usize]
+                let frame_bottom = row_top.get(ru).copied().unwrap_or(0.0) + rows.get(ru).copied().unwrap_or(CARD_H) + FRAME_PAD;
+                for (i, did) in dids.into_iter().enumerate() {
+                    let gy = frame_bottom + 16.0 + (i as f32) * 12.0;
+                    passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD - 6.0, right: cursor_x + width + FRAME_PAD + 6.0 });
+                }
             } else {
-                top + 48.0
-            };
-            let count = dids.len() as f32;
-            for (i, did) in dids.into_iter().enumerate() {
-                let gy = top + ((i as f32 + 1.0) * (bottom - top)) / (count + 1.0);
-                passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD, right: cursor_x + width + FRAME_PAD });
+                // 中间卡片行间隙穿行
+                let ru = r as usize;
+                let top = row_top.get(ru).copied().unwrap_or(0.0) + rows.get(ru).copied().unwrap_or(CARD_H);
+                let bottom = row_top[(r + 1) as usize];
+                let cf = count as f32;
+                for (i, did) in dids.into_iter().enumerate() {
+                    let gy = top + ((i as f32 + 1.0) * (bottom - top)) / (cf + 1.0);
+                    passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD, right: cursor_x + width + FRAME_PAD });
+                }
             }
         }
 
@@ -1825,6 +2528,28 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
         max_x = max_x.max(n.x + n.w);
         max_y = max_y.max(n.y + n.h);
     }
+    for e in &laid_edges {
+        for seg in &e.segs {
+            match *seg {
+                PathSeg::Line(a, b) => {
+                    for p in [a, b] {
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                    }
+                }
+                PathSeg::Cubic(p0, p1, p2, p3) => {
+                    for p in [p0, p1, p2, p3] {
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                    }
+                }
+            }
+        }
+    }
 
     TopoLayout { nodes: laid_nodes, edges: laid_edges, frames, min_x, min_y, max_x, max_y }
 }
@@ -1930,15 +2655,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut probe = TopoProbe { by_name: HashMap::new(), loaded: true };
+        let mut probe = TopoProbe { by_name: HashMap::new(), loaded: true, ..Default::default() };
         probe.by_name.insert(
             "pg-main".into(),
             ContainerProbe { name: "pg-main".into(), networks: vec!["db-net".into()], mounts: vec![("volume".into(), "pgdata".into(), "/var/lib/postgresql/data".into())], ..Default::default() },
         );
 
-        let g = build_graph(&snap, &apps, None, &probe, TopoFilter::All, false);
-        assert_eq!(g.hidden_infra, 1);
-        assert_eq!(g.nodes.len(), 2);
+        let g = build_graph(&snap, &apps, None, &probe, TopoFilter::All);
+        assert_eq!(g.nodes.len(), 3);
         let web_node = g.nodes.iter().find(|n| n.id == "app:shop:web").unwrap();
         assert_eq!(web_node.lane, TopoLane::Web);
         assert_eq!(web_node.ready, 2);
@@ -1958,7 +2682,7 @@ mod tests {
 
         let raw = "@@CT\n/admin\t0\tfalse\t\t123\tbridge=172.17.0.2|;\t\tREDIS_PORT=6379\x1e\n/otter-mysql\t0\tfalse\t\t456\tbridge=172.17.0.3|;\tvolume|mysql-data=>/var/lib/mysql;\t\n@@TCP\nadmin\t0100007F:0CEA,\n";
         let probe = parse_probe(raw);
-        assert_eq!(probe.by_name["admin"].tcp_peers, vec![("127.0.0.1".into(), 3306)]);
+        assert_eq!(probe.by_name["admin"].tcp_peers, vec![TcpPeerMetric { ip: "127.0.0.1".into(), port: 3306, conns: 1, tx_bytes: 0, rx_bytes: 0 }]);
         assert_eq!(probe.by_name["admin"].env_ports, vec![("REDIS_PORT".into(), 6379)]);
 
         let snap = Snapshot {
@@ -1969,7 +2693,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let g = build_graph(&snap, &AppsSnapshot::default(), None, &probe, TopoFilter::All, false);
+        let g = build_graph(&snap, &AppsSnapshot::default(), None, &probe, TopoFilter::All);
         let names: Vec<&str> = g.nodes.iter().map(|n| n.name.as_str()).collect();
         assert!(names.contains(&"mysql"), "expected mysql in {names:?}");
         assert!(names.contains(&"redis"), "expected redis in {names:?}");
@@ -1983,15 +2707,14 @@ mod tests {
     fn sugiyama_layout_places_4_lanes_and_inserts_dummies() {
         let g = TopoGraph {
             nodes: vec![
-                TopoNode { id: "w".into(), name: "web".into(), subtitle: "a.com".into(), group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], is_infra: false },
-                TopoNode { id: "i".into(), name: "api".into(), subtitle: "api:1".into(), group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], is_infra: false },
-                TopoNode { id: "d".into(), name: "db".into(), subtitle: "postgres:16".into(), group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![TopoVolume { name: "pgdata".into(), target: "/var/lib/postgresql/data".into(), size: Some("2.1 GB".into()) }], replicas: vec![], is_infra: false },
+                TopoNode { id: "w".into(), name: "web".into(), subtitle: "a.com".into(), group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "i".into(), name: "api".into(), subtitle: "api:1".into(), group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "d".into(), name: "db".into(), subtitle: "postgres:16".into(), group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![TopoVolume { name: "pgdata".into(), target: "/var/lib/postgresql/data".into(), size: Some("2.1 GB".into()) }], replicas: vec![] },
             ],
             edges: vec![
-                TopoEdge { id: "e1".into(), from: "w".into(), to: "i".into(), kind: TopoEdgeKind::Declared, evidence: "反代".into() },
-                TopoEdge { id: "e2".into(), from: "w".into(), to: "d".into(), kind: TopoEdgeKind::Inferred, evidence: "共享网络".into() },
+                TopoEdge { id: "e1".into(), from: "w".into(), to: "i".into(), kind: TopoEdgeKind::Declared, evidence: "反代".into(), traffic: EdgeTraffic::default() },
+                TopoEdge { id: "e2".into(), from: "w".into(), to: "d".into(), kind: TopoEdgeKind::Inferred, evidence: "共享网络".into(), traffic: EdgeTraffic::default() },
             ],
-            hidden_infra: 0,
         };
         let l = layout_graph(&g);
         assert_eq!(l.frames.len(), 3);
@@ -2021,5 +2744,121 @@ mod tests {
             })
             .expect("sh -n");
         assert!(out.status.success(), "probe_script syntax error: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn lane_classification_handles_watchtower_stopped_openresty_and_listen_ports() {
+        let raw = concat!(
+            "@@CT\n",
+            "/openresty\t0\tfalse\t\t0\tweb=|\t\t\n",
+            "/watchtower\t0\tfalse\t\t100\tbridge=172.17.0.2|;\t\t\n",
+            "/velum-server\t0\tfalse\t\t101\tapp=172.18.0.2|;\t\t\n",
+            "/silent-bg\t0\tfalse\t\t102\tapp=172.18.0.3|;\t\t\n",
+            "/redis-exporter\t0\tfalse\t\t103\tapp=172.18.0.4|;\t\t\n",
+            "@@PB\n",
+            "/openresty\t0.0.0.0:80->80/tcp;\n",
+            "@@TCP\n",
+            "@L\tvelum-server\t1F90,\n",
+        );
+        let probe = parse_probe(raw);
+        assert_eq!(probe.by_name["velum-server"].listen_ports, vec![8080]);
+        assert_eq!(probe.by_name["openresty"].port_bindings, vec![("0.0.0.0".into(), 80, "80".into())]);
+
+        let snap = Snapshot {
+            containers: vec![
+                Container { id: "1".into(), name: "openresty".into(), image: "openresty:1.31.8.1-2-1-noble".into(), state: "exited".into(), status: "Exited (0) 3h ago".into(), ..Default::default() },
+                Container { id: "2".into(), name: "watchtower".into(), image: "containrrr/watchtower:latest".into(), state: "running".into(), status: "Up 5d".into(), ports: vec!["8080/tcp".into()], ..Default::default() },
+                Container { id: "3".into(), name: "velum-server".into(), image: "velum-server:latest".into(), state: "running".into(), status: "Up 5d".into(), ..Default::default() },
+                Container { id: "4".into(), name: "silent-bg".into(), image: "custom/runner-x:1".into(), state: "running".into(), status: "Up 5d".into(), ..Default::default() },
+                Container { id: "5".into(), name: "redis-exporter".into(), image: "oliver006/redis_exporter:v1".into(), state: "running".into(), status: "Up 5d".into(), ports: vec!["9121/tcp".into()], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let g = build_graph(&snap, &AppsSnapshot::default(), None, &probe, TopoFilter::All);
+        let lane_of = |name: &str| g.nodes.iter().find(|n| n.name == name).unwrap().lane;
+        assert_eq!(lane_of("openresty"), TopoLane::Web);
+        assert_eq!(lane_of("watchtower"), TopoLane::Worker);
+        assert_eq!(lane_of("velum-server"), TopoLane::Internal);
+        assert_eq!(lane_of("silent-bg"), TopoLane::Worker);
+        assert_eq!(lane_of("redis-exporter"), TopoLane::Worker);
+    }
+
+    #[test]
+    fn host_network_ss_probe_links_openresty_and_bypass_edges_clear_lane_frames() {
+        let raw = concat!(
+            "@@CT\n",
+            "/otter-openresty\t0\tfalse\t\t10\thost=|\t\t\n",
+            "/velum-server\t0\tfalse\t\t20\thost=|\t\t\n",
+            "/postgresql\t0\tfalse\t\t30\tbridge=172.17.0.3|;\t\t\n",
+            "@@PB\n",
+            "/postgresql\t127.0.0.1:5432->5432/tcp;\n",
+            "@@TCP\n",
+            "@NS\tpid:[111]\totter-openresty\n",
+            "@NS\tpid:[222]\tvelum-server\n",
+            "@HL\tpid:[111]\t0.0.0.0:80\n",
+            "@HL\tpid:[222]\t[::]:8080\n",
+            "@HE\tpid:[222]\t127.0.0.1:5432\n",
+        );
+        let probe = parse_probe(raw);
+        assert_eq!(probe.by_name["velum-server"].host_listen_ports, vec![8080]);
+        assert!(probe.by_name["otter-openresty"].tcp_peers.is_empty());
+
+        let snap = Snapshot {
+            containers: vec![
+                Container { id: "1".into(), name: "otter-openresty".into(), image: "openresty/openresty:alpine".into(), state: "running".into(), status: "Up 5d".into(), ..Default::default() },
+                Container { id: "2".into(), name: "velum-server".into(), image: "velum-server:latest".into(), state: "running".into(), status: "Up 5d".into(), ..Default::default() },
+                Container { id: "3".into(), name: "postgresql".into(), image: "postgres:18-alpine".into(), state: "running".into(), status: "Up 5d".into(), publish: crate::docker::parse_publish("127.0.0.1:5432->5432/tcp"), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut ws = crate::web::WebState::default();
+        ws.sites.push(crate::web::SiteEntry {
+            file: "velum.conf".into(),
+            enabled: true,
+            spec: None,
+            modified: false,
+            from_conf: false,
+            lost: vec![],
+            text: "server {\n  server_name velum.example.com;\n  location / { proxy_pass http://127.0.0.1:8080; }\n}\n".into(),
+            sha256: None,
+        });
+        let g = build_graph(&snap, &AppsSnapshot::default(), Some(&ws), &probe, TopoFilter::All);
+        assert!(g.edges.iter().any(|e| e.from == "ct:otter-openresty" && e.to == "ct:velum-server" && e.kind == TopoEdgeKind::Declared));
+        assert!(g.edges.iter().any(|e| e.from == "ct:velum-server" && e.to == "ct:postgresql" && e.kind == TopoEdgeKind::Declared));
+        assert!(!g.edges.iter().any(|e| e.from == "ct:otter-openresty" && e.to == "ct:postgresql"));
+
+        // 验证跨泳道顶部/底部穿行边不压过中间泳道边框
+        let g2 = TopoGraph {
+            nodes: vec![
+                TopoNode { id: "w".into(), name: "web".into(), subtitle: "".into(), group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "i".into(), name: "api".into(), subtitle: "".into(), group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "d".into(), name: "db".into(), subtitle: "".into(), group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+            ],
+            edges: vec![TopoEdge { id: "e1".into(), from: "w".into(), to: "d".into(), kind: TopoEdgeKind::Declared, evidence: "test".into(), traffic: EdgeTraffic::default() }],
+        };
+        let l = layout_graph(&g2);
+        let mid_frame = l.frames.iter().find(|f| f.lane == TopoLane::Internal).unwrap();
+        let pass_y = match l.edges[0].segs[1] {
+            PathSeg::Line(a, _) => a.y,
+            _ => panic!("expected straight pass segment"),
+        };
+        assert!(pass_y < mid_frame.y || pass_y > mid_frame.y + mid_frame.h, "pass_y={pass_y} collided with frame {}..{}", mid_frame.y, mid_frame.y + mid_frame.h);
+    }
+
+    #[test]
+    fn parse_probe_accepts_helper_topo_json() {
+        let json = r#"{"ts_ms":1700000000000,"elapsed_us":1840,"containers":[{"name":"velum-server","restarts":1,"oom_killed":false,"health":"healthy","networks":["host"],"ips":[],"aliases":[],"mounts":[["bind","/data","/data"]],"env":["DB_URL=postgres://u:p@127.0.0.1:5432/v"],"port_bindings":[],"listen_ports":[8080],"host_listen_ports":[8080],"tcp_peers":[["127.0.0.1",5432,6,120000,980000]],"net_rx_bytes":500,"net_tx_bytes":700}],"web_traffic":[{"site":"velum.example.com","reqs_60s":120,"bytes_60s":2400000,"err5xx_60s":0,"reqs_5m":500,"bytes_5m":9000000}]}"#;
+        let p = parse_probe(json);
+        let c = &p.by_name["velum-server"];
+        assert_eq!(c.restarts, 1);
+        assert_eq!(c.health, "healthy");
+        assert_eq!(c.host_listen_ports, vec![8080]);
+        assert_eq!(
+            c.tcp_peers,
+            vec![TcpPeerMetric { ip: "127.0.0.1".into(), port: 5432, conns: 6, tx_bytes: 120000, rx_bytes: 980000 }]
+        );
+        assert_eq!(c.env_ports, vec![("DB_URL".into(), 5432)]);
+        assert_eq!(p.web_traffic["velum.example.com"].reqs_60s, 120);
+        assert_eq!(p.web_traffic["velum.example.com"].bytes_60s, 2400000);
     }
 }

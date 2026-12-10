@@ -1,0 +1,919 @@
+//! `otter-helper topo`：一次性只读采集服务器拓扑与实时流量探针数据。
+//!
+//! 全部在单进程内纯 Rust 完成（不依赖 `docker` CLI、`ss`、`awk`）：
+//! 1. 通过 `/var/run/docker.sock` 直接读取全部容器的详细配置（网络/IP/别名/挂载/PortBindings/重启/OOM/健康/非敏感环境变量）；
+//! 2. 直接读取 `/proc/<pid>/net/tcp{,6}` + Linux `NETLINK_SOCK_DIAG` (`tcp_info`)：
+//!    - 统计每对 `(remote_ip, remote_port)` 的活跃 `ESTABLISHED` 连接数及累计收发字节数（`tcpi_bytes_acked` / `tcpi_bytes_received`）；
+//!    - `host` 网络容器按 `/proc/<pid>/ns/pid` + `/proc/<pid>/fd` socket inode 精确归属，杜绝宿主机其他进程串台；
+//! 3. 轻量读取 OpenResty / Nginx 站点 `access_log` 末尾（单文件最多 256 KB），统计最近 60s 与 5m 的请求量、字节吞吐与 5xx 异常数；
+//! 4. 输出单行 JSON 到标准输出（永不输出敏感密码/密钥环境变量）。
+
+use crate::docker_sock::DockerSock;
+use crate::util::{R, op};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+#[derive(Default)]
+struct PeerStat {
+    conns: u32,
+    tx_bytes: u64,
+    rx_bytes: u64,
+}
+
+struct CtRaw {
+    name: String,
+    image: String,
+    restarts: u32,
+    oom_killed: bool,
+    health: String,
+    pid: u32,
+    network_mode: String,
+    networks: Vec<String>,
+    ips: Vec<String>,
+    aliases: Vec<String>,
+    mounts: Vec<(String, String, String)>,
+    env: Vec<String>,
+    port_bindings: Vec<(String, u16, String)>,
+    listen_ports: Vec<u16>,
+    host_listen_ports: Vec<u16>,
+    tcp_peers: BTreeMap<(String, u16), PeerStat>,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct SiteTraffic {
+    reqs_60s: u32,
+    bytes_60s: u64,
+    err5xx_60s: u32,
+    reqs_5m: u32,
+    bytes_5m: u64,
+}
+
+pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
+    let t0 = Instant::now();
+    let sock = DockerSock::new(sock_path);
+    let timeout = Duration::from_secs(timeout_secs.clamp(3, 60));
+
+    let list_resp = sock.get("/containers/json?all=1", &[], timeout)?;
+    if list_resp.status >= 400 {
+        return Err(op(format!("列出容器失败: {}", list_resp.error_message())));
+    }
+    let list_json = list_resp.json()?;
+    let items = list_json.as_array().ok_or_else(|| op("Docker /containers/json 返回非数组"))?;
+
+    let mut cts: Vec<CtRaw> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("Id").and_then(Value::as_str) else { continue };
+        let Ok(resp) = sock.get(&format!("/containers/{id}/json"), &[], timeout) else { continue };
+        if resp.status >= 400 {
+            continue;
+        }
+        let Ok(v) = resp.json() else { continue };
+        if let Some(ct) = parse_inspect_json(&v) {
+            cts.push(ct);
+        }
+    }
+
+    // 读取 /proc 与 NETLINK_SOCK_DIAG 获取实时 TCP 监听端口、连接数及单连接字节吞吐
+    collect_proc_sockets(&mut cts);
+
+    // 轻量读取 OpenResty / Nginx 站点访问日志末尾，汇总最近 60s / 5m 流量
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let web_traffic = collect_web_traffic(&cts, now_unix);
+
+    let out_cts: Vec<Value> = cts
+        .into_iter()
+        .map(|c| {
+            let mounts: Vec<Value> = c.mounts.into_iter().map(|(t, s, d)| json!([t, s, d])).collect();
+            let port_bindings: Vec<Value> = c.port_bindings.into_iter().map(|(ip, hp, cp)| json!([ip, hp, cp])).collect();
+            let tcp_peers: Vec<Value> = c
+                .tcp_peers
+                .into_iter()
+                .map(|((ip, p), st)| json!([ip, p, st.conns, st.tx_bytes, st.rx_bytes]))
+                .collect();
+            json!({
+                "name": c.name,
+                "restarts": c.restarts,
+                "oom_killed": c.oom_killed,
+                "health": c.health,
+                "networks": c.networks,
+                "ips": c.ips,
+                "aliases": c.aliases,
+                "mounts": mounts,
+                "env": c.env,
+                "port_bindings": port_bindings,
+                "listen_ports": c.listen_ports,
+                "host_listen_ports": c.host_listen_ports,
+                "tcp_peers": tcp_peers,
+                "net_rx_bytes": c.net_rx_bytes,
+                "net_tx_bytes": c.net_tx_bytes,
+            })
+        })
+        .collect();
+
+    let out_web: Vec<Value> = web_traffic
+        .into_iter()
+        .map(|(site, st)| {
+            json!({
+                "site": site,
+                "reqs_60s": st.reqs_60s,
+                "bytes_60s": st.bytes_60s,
+                "err5xx_60s": st.err5xx_60s,
+                "reqs_5m": st.reqs_5m,
+                "bytes_5m": st.bytes_5m,
+            })
+        })
+        .collect();
+
+    let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let payload = json!({
+        "ts_ms": ts_ms,
+        "elapsed_us": t0.elapsed().as_micros() as u64,
+        "containers": out_cts,
+        "web_traffic": out_web,
+    });
+    println!("{payload}");
+    Ok(())
+}
+
+fn parse_inspect_json(v: &Value) -> Option<CtRaw> {
+    let name = v.get("Name").and_then(Value::as_str)?.trim().trim_start_matches('/').to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let image = v.get("Config").and_then(|c| c.get("Image")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let restarts = v.get("RestartCount").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let state = v.get("State");
+    let oom_killed = state.and_then(|s| s.get("OOMKilled")).and_then(Value::as_bool).unwrap_or(false);
+    let health = state
+        .and_then(|s| s.get("Health"))
+        .and_then(|h| h.get("Status"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let pid = state.and_then(|s| s.get("Pid")).and_then(Value::as_u64).unwrap_or(0) as u32;
+
+    let hc = v.get("HostConfig");
+    let network_mode = hc.and_then(|h| h.get("NetworkMode")).and_then(Value::as_str).unwrap_or("").to_string();
+
+    let mut networks = Vec::new();
+    let mut ips = Vec::new();
+    let mut aliases = Vec::new();
+    if let Some(nets) = v.get("NetworkSettings").and_then(|n| n.get("Networks")).and_then(Value::as_object) {
+        for (net_name, nv) in nets {
+            if !net_name.is_empty() && !networks.iter().any(|x| x == net_name) {
+                networks.push(net_name.clone());
+            }
+            if let Some(ip) = nv.get("IPAddress").and_then(Value::as_str) {
+                let ip = ip.trim();
+                if !ip.is_empty() && !ips.iter().any(|x| x == ip) {
+                    ips.push(ip.to_string());
+                }
+            }
+            if let Some(arr) = nv.get("Aliases").and_then(Value::as_array) {
+                for a in arr.iter().filter_map(Value::as_str) {
+                    let a = a.trim();
+                    if !a.is_empty() && !aliases.iter().any(|x| x == a) {
+                        aliases.push(a.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut mounts = Vec::new();
+    if let Some(arr) = v.get("Mounts").and_then(Value::as_array) {
+        for m in arr {
+            let mtype = m.get("Type").and_then(Value::as_str).unwrap_or("bind").trim();
+            let src = m
+                .get("Name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| m.get("Source").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            let dst = m.get("Destination").and_then(Value::as_str).unwrap_or("").trim();
+            if !dst.is_empty() {
+                mounts.push((mtype.to_string(), src.to_string(), dst.to_string()));
+            }
+        }
+    }
+
+    let mut env = Vec::new();
+    if let Some(arr) = v.get("Config").and_then(|c| c.get("Env")).and_then(Value::as_array) {
+        for item in arr.iter().filter_map(Value::as_str) {
+            let Some((k, val)) = item.split_once('=') else { continue };
+            let k = k.trim();
+            if k.is_empty() || val.len() > 512 || is_sensitive_env_key(k) {
+                continue;
+            }
+            env.push(item.to_string());
+        }
+    }
+
+    let mut port_bindings = Vec::new();
+    if let Some(pbs) = hc.and_then(|h| h.get("PortBindings")).and_then(Value::as_object) {
+        for (cport_key, list) in pbs {
+            let cport = cport_key.split('/').next().unwrap_or(cport_key).trim().to_string();
+            let Some(arr) = list.as_array() else { continue };
+            for b in arr {
+                let hip = b.get("HostIp").and_then(Value::as_str).unwrap_or("").trim().trim_start_matches('[').trim_end_matches(']').to_string();
+                let Ok(hp) = b.get("HostPort").and_then(Value::as_str).unwrap_or("").trim().parse::<u16>() else { continue };
+                if hp == 0 {
+                    continue;
+                }
+                let entry = (hip, hp, cport.clone());
+                if !port_bindings.contains(&entry) {
+                    port_bindings.push(entry);
+                }
+            }
+        }
+    }
+
+    Some(CtRaw {
+        name,
+        image,
+        restarts,
+        oom_killed,
+        health,
+        pid,
+        network_mode,
+        networks,
+        ips,
+        aliases,
+        mounts,
+        env,
+        port_bindings,
+        listen_ports: Vec::new(),
+        host_listen_ports: Vec::new(),
+        tcp_peers: BTreeMap::new(),
+        net_rx_bytes: 0,
+        net_tx_bytes: 0,
+    })
+}
+
+fn is_sensitive_env_key(k: &str) -> bool {
+    let u = k.to_ascii_uppercase();
+    if u.ends_with("_URL")
+        || u.ends_with("_URI")
+        || u.ends_with("_DSN")
+        || u.ends_with("_HOST")
+        || u.ends_with("_HOSTS")
+        || u.ends_with("_ADDR")
+        || u.ends_with("_ENDPOINT")
+        || u.ends_with("_PORT")
+    {
+        return false;
+    }
+    ["PASSWORD", "PASSWD", "SECRET", "TOKEN", "PRIVATE", "API_KEY", "APIKEY", "CERT", "CREDENTIAL"]
+        .iter()
+        .any(|pat| u.contains(pat))
+}
+
+fn collect_proc_sockets(cts: &mut [CtRaw]) {
+    let host_ns = fs::read_link("/proc/1/ns/pid").ok().map(|p| p.to_string_lossy().into_owned());
+    let mut ns_to_idx: HashMap<String, usize> = HashMap::new();
+    // 缓存独立 netns 的 NETLINK_SOCK_DIAG 字节映射（共享同一 netns 的容器只查一次）
+    let mut netns_diag_cache: HashMap<String, HashMap<u64, (u64, u64)>> = HashMap::new();
+
+    for (idx, ct) in cts.iter_mut().enumerate() {
+        if ct.pid == 0 {
+            continue;
+        }
+        if ct.network_mode == "host" {
+            if let Ok(link) = fs::read_link(format!("/proc/{}/ns/pid", ct.pid)) {
+                let ns = link.to_string_lossy().into_owned();
+                if host_ns.as_deref() != Some(ns.as_str()) {
+                    ns_to_idx.insert(ns, idx);
+                }
+            }
+        } else {
+            // 读取容器独立网卡收发总字节
+            if let Ok(dev_text) = fs::read_to_string(format!("/proc/{}/net/dev", ct.pid)) {
+                let (rx, tx) = parse_proc_net_dev(&dev_text);
+                ct.net_rx_bytes = rx;
+                ct.net_tx_bytes = tx;
+            }
+            let net_ns_path = format!("/proc/{}/ns/net", ct.pid);
+            let diag_map = if let Ok(link) = fs::read_link(&net_ns_path) {
+                let key = link.to_string_lossy().into_owned();
+                netns_diag_cache.entry(key).or_insert_with(|| query_netns_tcp_bytes(Some(Path::new(&net_ns_path))))
+            } else {
+                netns_diag_cache.entry(String::new()).or_default()
+            };
+
+            let mut lset = HashSet::new();
+            for path in [format!("/proc/{}/net/tcp", ct.pid), format!("/proc/{}/net/tcp6", ct.pid)] {
+                let Ok(text) = fs::read_to_string(&path) else { continue };
+                let is_v6 = path.ends_with("tcp6");
+                for row in parse_proc_net_tcp(&text, is_v6) {
+                    if row.state == 0x0A {
+                        if row.local_port > 0 && lset.insert(row.local_port) {
+                            ct.listen_ports.push(row.local_port);
+                        }
+                    } else if row.state == 0x01 {
+                        if let Some(ip) = row.remote_ip {
+                            if row.remote_port > 0 {
+                                let (tx, rx) = diag_map.get(&row.inode).copied().unwrap_or((0, 0));
+                                let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
+                                st.conns = st.conns.saturating_add(1);
+                                st.tx_bytes = st.tx_bytes.saturating_add(tx);
+                                st.rx_bytes = st.rx_bytes.saturating_add(rx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 针对 host 网络容器：通过 /proc/<pid>/ns/pid + /proc/<pid>/fd socket inode 精确归属 /proc/1/net/tcp{,6}
+    if ns_to_idx.is_empty() {
+        return;
+    }
+    let mut inode_to_idx: HashMap<u64, usize> = HashMap::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else { continue };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let pdir = entry.path();
+            let Ok(link) = fs::read_link(pdir.join("ns/pid")) else { continue };
+            let ns = link.to_string_lossy();
+            let Some(&idx) = ns_to_idx.get(ns.as_ref()) else { continue };
+            collect_fd_inodes(&pdir.join("fd"), idx, &mut inode_to_idx);
+        }
+    }
+    if inode_to_idx.is_empty() {
+        return;
+    }
+
+    // 一次性查询宿主机 netns 的全部 ESTABLISHED TCP socket 累计收发字节
+    let host_diag = query_netns_tcp_bytes(None);
+
+    for (path, is_v6) in [("/proc/1/net/tcp", false), ("/proc/1/net/tcp6", true)] {
+        let Ok(text) = fs::read_to_string(path) else { continue };
+        for row in parse_proc_net_tcp(&text, is_v6) {
+            let Some(&idx) = inode_to_idx.get(&row.inode) else { continue };
+            let ct = &mut cts[idx];
+            if row.state == 0x0A {
+                if row.local_port > 0 {
+                    if !ct.host_listen_ports.contains(&row.local_port) {
+                        ct.host_listen_ports.push(row.local_port);
+                    }
+                    if !ct.listen_ports.contains(&row.local_port) {
+                        ct.listen_ports.push(row.local_port);
+                    }
+                }
+            } else if row.state == 0x01 {
+                if let Some(ip) = row.remote_ip {
+                    if row.remote_port > 0 {
+                        let (tx, rx) = host_diag.get(&row.inode).copied().unwrap_or((0, 0));
+                        let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
+                        st.conns = st.conns.saturating_add(1);
+                        st.tx_bytes = st.tx_bytes.saturating_add(tx);
+                        st.rx_bytes = st.rx_bytes.saturating_add(rx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_proc_net_dev(text: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in text.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else { continue };
+        let iface = iface.trim();
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() >= 10 {
+            let rx = cols[0].parse::<u64>().unwrap_or(0);
+            let tx = cols[8].parse::<u64>().unwrap_or(0);
+            rx_total = rx_total.saturating_add(rx);
+            tx_total = tx_total.saturating_add(tx);
+        }
+    }
+    (rx_total, tx_total)
+}
+
+fn collect_fd_inodes(fd_dir: &Path, idx: usize, out: &mut HashMap<u64, usize>) {
+    let Ok(entries) = fs::read_dir(fd_dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(link) = fs::read_link(entry.path()) else { continue };
+        let s = link.to_string_lossy();
+        if let Some(inner) = s.strip_prefix("socket:[").and_then(|x| x.strip_suffix(']')) {
+            if let Ok(ino) = inner.parse::<u64>() {
+                if ino > 0 {
+                    out.entry(ino).or_insert(idx);
+                }
+            }
+        }
+    }
+}
+
+// ---- Linux NETLINK_SOCK_DIAG (`tcp_info`) 单连接字节量查询 --------------------
+
+#[cfg(target_os = "linux")]
+fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64)> {
+    use std::os::unix::io::AsRawFd;
+
+    struct NetNsGuard(Option<File>);
+    impl Drop for NetNsGuard {
+        fn drop(&mut self) {
+            if let Some(ref f) = self.0 {
+                unsafe {
+                    libc::setns(f.as_raw_fd(), libc::CLONE_NEWNET);
+                }
+            }
+        }
+    }
+
+    let _guard = if let Some(path) = netns_path {
+        let Ok(orig) = File::open("/proc/self/ns/net") else { return HashMap::new() };
+        let Ok(target) = File::open(path) else { return HashMap::new() };
+        let rc = unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) };
+        if rc != 0 {
+            return HashMap::new();
+        }
+        NetNsGuard(Some(orig))
+    } else {
+        NetNsGuard(None)
+    };
+
+    let mut out = HashMap::new();
+    for family in [libc::AF_INET as u8, libc::AF_INET6 as u8] {
+        query_sock_diag_family(family, &mut out);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64)>) {
+    const NETLINK_SOCK_DIAG: libc::c_int = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_DUMP: u16 = 0x0300;
+    const NLMSG_DONE: u16 = 3;
+    const NLMSG_ERROR: u16 = 2;
+    const INET_DIAG_INFO: u16 = 2;
+    const TCP_ESTABLISHED_BIT: u32 = 1 << 1;
+
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, NETLINK_SOCK_DIAG) };
+    if fd < 0 {
+        return;
+    }
+
+    // 设置极短超时避免任何意外阻塞
+    let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    // 构造 nlmsghdr (16B) + inet_diag_req_v2 (56B) = 72B
+    let mut req = [0u8; 72];
+    req[0..4].copy_from_slice(&72u32.to_ne_bytes());
+    req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    req[16] = family;
+    req[17] = libc::IPPROTO_TCP as u8;
+    req[18] = 1 << (INET_DIAG_INFO - 1); // 请求 INET_DIAG_INFO (struct tcp_info)
+    req[20..24].copy_from_slice(&TCP_ESTABLISHED_BIT.to_ne_bytes());
+
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+
+    let sent = unsafe {
+        libc::sendto(
+            fd,
+            req.as_ptr().cast(),
+            req.len(),
+            0,
+            (&addr as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        unsafe { libc::close(fd) };
+        return;
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        let mut done = false;
+        while off + 16 <= n {
+            let nl_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let nl_type = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
+            if nl_len < 16 || off + nl_len > n {
+                done = true;
+                break;
+            }
+            if nl_type == NLMSG_DONE || nl_type == NLMSG_ERROR {
+                done = true;
+                break;
+            }
+            // inet_diag_msg 固定 72 字节：idiag_inode 位于 offset 68..72
+            if nl_type == SOCK_DIAG_BY_FAMILY && nl_len >= 16 + 72 {
+                let msg = &buf[off + 16..off + nl_len];
+                let inode = u32::from_ne_bytes(msg[68..72].try_into().unwrap()) as u64;
+                if inode > 0 {
+                    // 遍历紧跟在 inet_diag_msg 后的 rtattr 列表
+                    let mut aoff = 72usize;
+                    while aoff + 4 <= msg.len() {
+                        let rta_len = u16::from_ne_bytes(msg[aoff..aoff + 2].try_into().unwrap()) as usize;
+                        let rta_type = u16::from_ne_bytes(msg[aoff + 2..aoff + 4].try_into().unwrap());
+                        if rta_len < 4 || aoff + rta_len > msg.len() {
+                            break;
+                        }
+                        if rta_type == INET_DIAG_INFO {
+                            let info = &msg[aoff + 4..aoff + rta_len];
+                            // struct tcp_info (Linux 4.2+, x86_64/aarch64):
+                            // tcpi_bytes_acked @ 120..128, tcpi_bytes_received @ 128..136
+                            if info.len() >= 136 {
+                                let acked = u64::from_ne_bytes(info[120..128].try_into().unwrap());
+                                let recvd = u64::from_ne_bytes(info[128..136].try_into().unwrap());
+                                out.insert(inode, (acked, recvd));
+                            }
+                            break;
+                        }
+                        aoff += (rta_len + 3) & !3;
+                    }
+                }
+            }
+            off += (nl_len + 3) & !3;
+        }
+        if done {
+            break;
+        }
+    }
+    unsafe { libc::close(fd) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn query_netns_tcp_bytes(_netns_path: Option<&Path>) -> HashMap<u64, (u64, u64)> {
+    HashMap::new()
+}
+
+// ---- OpenResty / Nginx 站点访问日志轻量流量统计 --------------------------------
+
+fn is_gateway_container(ct: &CtRaw) -> bool {
+    let n = ct.name.to_ascii_lowercase();
+    let img = ct.image.to_ascii_lowercase();
+    ["openresty", "nginx", "caddy", "traefik", "haproxy"]
+        .iter()
+        .any(|k| n.contains(k) || img.contains(k))
+}
+
+fn collect_web_traffic(cts: &[CtRaw], now_unix: i64) -> BTreeMap<String, SiteTraffic> {
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from("/opt/otter/websites/logs")];
+    let mut seen_dirs: HashSet<PathBuf> = dirs.iter().cloned().collect();
+
+    for ct in cts {
+        if !is_gateway_container(ct) {
+            continue;
+        }
+        for (mtype, src, dst) in &ct.mounts {
+            if mtype != "bind" || !src.starts_with('/') {
+                continue;
+            }
+            let dl = dst.to_ascii_lowercase();
+            let sl = src.to_ascii_lowercase();
+            if dl.contains("log") || sl.contains("log") {
+                let p = PathBuf::from(src);
+                if p.is_dir() && seen_dirs.insert(p.clone()) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || !seen_files.insert(p.clone()) {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            let low = fname.to_ascii_lowercase();
+            if low.contains("error") || low.ends_with(".gz") || low.ends_with(".zst") {
+                continue;
+            }
+            if let Some(site) = fname.strip_suffix(".access.log").or_else(|| fname.strip_suffix("_access.log")) {
+                if !site.is_empty() {
+                    files.push((site.to_string(), p));
+                }
+            } else if low == "access.log" {
+                files.push(("_global".to_string(), p));
+            }
+        }
+    }
+
+    // 兼容 1Panel / 传统多站点目录：/www/sites/<site>/log/access.log
+    if let Ok(entries) = fs::read_dir("/www/sites") {
+        for entry in entries.flatten() {
+            let site_dir = entry.path();
+            if !site_dir.is_dir() {
+                continue;
+            }
+            let logp = site_dir.join("log/access.log");
+            if logp.is_file() && seen_files.insert(logp.clone()) {
+                if let Some(site) = site_dir.file_name().and_then(|s| s.to_str()) {
+                    files.push((site.to_string(), logp));
+                }
+            }
+        }
+    }
+
+    let mut out: BTreeMap<String, SiteTraffic> = BTreeMap::new();
+    for (site, path) in files {
+        // 先用 mtime 快速过滤掉 5 分钟内无写入的冷日志，避免无谓读盘
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(mtime) = meta.modified() {
+                let m_unix = mtime.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                if now_unix - m_unix > 310 {
+                    continue;
+                }
+            }
+        }
+        let Ok(tail) = read_log_tail(&path, MAX_LOG_TAIL_BYTES) else { continue };
+        let st = parse_access_log_window(&tail, now_unix);
+        if st.reqs_5m > 0 || st.reqs_60s > 0 {
+            let acc = out.entry(site).or_default();
+            acc.reqs_60s = acc.reqs_60s.saturating_add(st.reqs_60s);
+            acc.bytes_60s = acc.bytes_60s.saturating_add(st.bytes_60s);
+            acc.err5xx_60s = acc.err5xx_60s.saturating_add(st.err5xx_60s);
+            acc.reqs_5m = acc.reqs_5m.saturating_add(st.reqs_5m);
+            acc.bytes_5m = acc.bytes_5m.saturating_add(st.bytes_5m);
+        }
+    }
+    out
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let skip_first_line = len > max_bytes;
+    if skip_first_line {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    f.read_to_end(&mut buf)?;
+    let s = String::from_utf8_lossy(&buf);
+    if skip_first_line {
+        if let Some((_, rest)) = s.split_once('\n') {
+            return Ok(rest.to_string());
+        }
+    }
+    Ok(s.into_owned())
+}
+
+fn parse_access_log_window(text: &str, now_unix: i64) -> SiteTraffic {
+    let mut st = SiteTraffic::default();
+    for line in text.lines() {
+        let Some((ts, status, bytes)) = parse_nginx_log_line(line) else { continue };
+        let age = now_unix - ts;
+        if !(-15..=300).contains(&age) {
+            continue;
+        }
+        st.reqs_5m = st.reqs_5m.saturating_add(1);
+        st.bytes_5m = st.bytes_5m.saturating_add(bytes);
+        if age <= 60 {
+            st.reqs_60s = st.reqs_60s.saturating_add(1);
+            st.bytes_60s = st.bytes_60s.saturating_add(bytes);
+            if status >= 500 {
+                st.err5xx_60s = st.err5xx_60s.saturating_add(1);
+            }
+        }
+    }
+    st
+}
+
+/// 解析标准 Nginx / OpenResty combined/main 日志行：
+/// `1.2.3.4 - - [10/Dec/2026:16:02:15 +0800] "GET /api HTTP/2.0" 200 15432 "-" "curl" 0.012`
+fn parse_nginx_log_line(line: &str) -> Option<(i64, u16, u64)> {
+    let lb = line.find('[')?;
+    let rb_rel = line[lb + 1..].find(']')?;
+    let ts_str = &line[lb + 1..lb + 1 + rb_rel];
+    let ts = parse_nginx_time_local(ts_str)?;
+
+    let after_ts = &line[lb + 1 + rb_rel + 1..];
+    let q1 = after_ts.find('"')?;
+    let req_rest = &after_ts[q1 + 1..];
+    // 跳过请求字符串中的转义引号
+    let mut esc = false;
+    let mut q2 = None;
+    for (i, b) in req_rest.bytes().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if b == b'\\' {
+            esc = true;
+        } else if b == b'"' {
+            q2 = Some(i);
+            break;
+        }
+    }
+    let q2 = q2?;
+    let mut tail = req_rest[q2 + 1..].split_whitespace();
+    let status = tail.next()?.parse::<u16>().ok()?;
+    if !(100..=599).contains(&status) {
+        return None;
+    }
+    let bytes = match tail.next() {
+        Some("-") | None => 0,
+        Some(s) => s.parse::<u64>().unwrap_or(0),
+    };
+    Some((ts, status, bytes))
+}
+
+/// 解析 Nginx `$time_local`：`10/Dec/2026:16:02:15 +0800` → Unix epoch 秒
+fn parse_nginx_time_local(s: &str) -> Option<i64> {
+    let (dt, tz) = s.trim().split_once(' ')?;
+    let (date_part, time_part) = dt.split_once(':')?;
+    let mut dp = date_part.split('/');
+    let day = dp.next()?.parse::<u32>().ok()?;
+    let mon = match dp.next()? {
+        "Jan" => 1u32,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = dp.next()?.parse::<i32>().ok()?;
+
+    let mut tp = time_part.split(':');
+    let hour = tp.next()?.parse::<i64>().ok()?;
+    let min = tp.next()?.parse::<i64>().ok()?;
+    let sec = tp.next()?.parse::<i64>().ok()?;
+
+    let tz = tz.trim();
+    if tz.len() != 5 {
+        return None;
+    }
+    let sign = match tz.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let tz_h = tz[1..3].parse::<i64>().ok()?;
+    let tz_m = tz[3..5].parse::<i64>().ok()?;
+    let tz_offset = sign * (tz_h * 3600 + tz_m * 60);
+
+    let days = days_from_civil(year, mon, day);
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset)
+}
+
+/// Howard Hinnant 算法：公历年月日 → 距 1970-01-01 的天数
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = (year - if month <= 2 { 1 } else { 0 }) as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+struct ProcTcpRow {
+    local_port: u16,
+    remote_ip: Option<String>,
+    remote_port: u16,
+    state: u8,
+    inode: u64,
+}
+
+fn parse_proc_net_tcp(text: &str, is_v6: bool) -> Vec<ProcTcpRow> {
+    let mut rows = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let Ok(state) = u8::from_str_radix(cols[3], 16) else { continue };
+        if state != 0x0A && state != 0x01 {
+            continue;
+        }
+        let local_port = cols[1].split_once(':').and_then(|(_, p)| u16::from_str_radix(p, 16).ok()).unwrap_or(0);
+        let (remote_ip, remote_port) = parse_proc_endpoint(cols[2], is_v6);
+        let inode = cols[9].parse::<u64>().unwrap_or(0);
+        rows.push(ProcTcpRow { local_port, remote_ip, remote_port, state, inode });
+    }
+    rows
+}
+
+fn parse_proc_endpoint(ep: &str, is_v6: bool) -> (Option<String>, u16) {
+    let Some((ip_hex, port_hex)) = ep.split_once(':') else { return (None, 0) };
+    let port = u16::from_str_radix(port_hex, 16).unwrap_or(0);
+    if !is_v6 {
+        if ip_hex.len() == 8 {
+            let b0 = u8::from_str_radix(&ip_hex[6..8], 16).ok();
+            let b1 = u8::from_str_radix(&ip_hex[4..6], 16).ok();
+            let b2 = u8::from_str_radix(&ip_hex[2..4], 16).ok();
+            let b3 = u8::from_str_radix(&ip_hex[0..2], 16).ok();
+            if let (Some(a), Some(b), Some(c), Some(d)) = (b0, b1, b2, b3) {
+                return (Some(format!("{a}.{b}.{c}.{d}")), port);
+            }
+        }
+        return (None, port);
+    }
+    // IPv6：支持 ::1（映射为 127.0.0.1）与 IPv4-mapped ::ffff:a.b.c.d
+    if ip_hex.len() == 32 {
+        if ip_hex == "00000000000000000000000001000000" {
+            return (Some("127.0.0.1".to_string()), port);
+        }
+        // Linux /proc/net/tcp6 按 4 个小端 u32 存放，::ffff:a.b.c.d 前三组为 00000000 00000000 FFFF0000
+        if &ip_hex[0..16] == "0000000000000000" && ip_hex[16..24].eq_ignore_ascii_case("FFFF0000") {
+            let v4 = &ip_hex[24..32];
+            let b0 = u8::from_str_radix(&v4[6..8], 16).ok();
+            let b1 = u8::from_str_radix(&v4[4..6], 16).ok();
+            let b2 = u8::from_str_radix(&v4[2..4], 16).ok();
+            let b3 = u8::from_str_radix(&v4[0..2], 16).ok();
+            if let (Some(a), Some(b), Some(c), Some(d)) = (b0, b1, b2, b3) {
+                return (Some(format!("{a}.{b}.{c}.{d}")), port);
+            }
+        }
+    }
+    (None, port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_net_tcp_v4_and_v6_mapped() {
+        let v4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0\n   1: 0100007F:C350 0100007F:1538 01 00000000:00000000 00:00000000 00:00000000     0        0 67890 1 0\n";
+        let rows = parse_proc_net_tcp(v4, false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, 0x0A);
+        assert_eq!(rows[0].local_port, 8080);
+        assert_eq!(rows[0].inode, 12345);
+        assert_eq!(rows[1].state, 0x01);
+        assert_eq!(rows[1].remote_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(rows[1].remote_port, 5432);
+        assert_eq!(rows[1].inode, 67890);
+
+        let v6 = "  sl  local_address rem_address st tx rx tr tm retr uid timeout inode\n   0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 99999\n   1: 0000000000000000FFFF00000100007F:A000 0000000000000000FFFF00000100007F:1538 01 0:0 0:0 0 0 0 88888\n";
+        let r6 = parse_proc_net_tcp(v6, true);
+        assert_eq!(r6[0].local_port, 3000);
+        assert_eq!(r6[1].remote_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(r6[1].remote_port, 5432);
+    }
+
+    #[test]
+    fn parses_nginx_access_log_and_time_window() {
+        assert_eq!(parse_nginx_time_local("01/Jan/1970:00:00:00 +0000"), Some(0));
+        let now = parse_nginx_time_local("10/Dec/2026:16:05:00 +0800").unwrap();
+        let log = concat!(
+            "10.0.0.1 - - [10/Dec/2026:16:04:40 +0800] \"GET /api/list HTTP/2.0\" 200 12000 \"-\" \"Mozilla/5.0\" 0.012\n",
+            "10.0.0.2 - - [10/Dec/2026:16:04:55 +0800] \"POST /api/save HTTP/1.1\" 502 512 \"-\" \"curl\" 0.500\n",
+            "10.0.0.3 - - [10/Dec/2026:16:02:00 +0800] \"GET /old HTTP/1.1\" 200 4096 \"-\" \"curl\" 0.01\n",
+            "10.0.0.4 - - [10/Dec/2026:15:50:00 +0800] \"GET /too-old HTTP/1.1\" 200 99999 \"-\" \"curl\" 0.01\n",
+        );
+        let st = parse_access_log_window(log, now);
+        assert_eq!(st.reqs_60s, 2);
+        assert_eq!(st.bytes_60s, 12512);
+        assert_eq!(st.err5xx_60s, 1);
+        assert_eq!(st.reqs_5m, 3);
+        assert_eq!(st.bytes_5m, 16608);
+    }
+}

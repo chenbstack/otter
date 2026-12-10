@@ -9,11 +9,11 @@ use gpui_kit::*;
 
 use crate::mock::SPARK_N;
 
-// ---- 色板(来自 theme.ts,略微拉开层次)---------------------------------------
+// ---- 色板(中性碳黑点阵底 + 碳灰控件 + 克制品牌靛紫强调色)------------------------
 pub mod c {
     use gpui_kit::{Rgba, rgb, rgba};
-    // 配色:Velum "Nocturne" 暗色(墨黑底 + 光晕 + 烟熏玻璃卡片)。表面色是半透明白/黑,叠在 `backdrop` 上
-    pub fn bg() -> Rgba { rgb(0x0B0A0F) }
+    pub fn bg() -> Rgba { rgb(0x0F0E11) }
+    pub fn backdrop_dot() -> Rgba { rgba(0xFFFFFF22) }
     pub fn chrome() -> Rgba { rgba(0x0B0A0F6B) }
     pub fn raised() -> Rgba { rgba(0xFFFFFF1B) }
     pub fn raised_hi() -> Rgba { rgba(0xFFFFFF2B) }
@@ -26,9 +26,11 @@ pub mod c {
     pub fn secondary() -> Rgba { rgb(0xC9C8D0) }
     pub fn muted() -> Rgba { rgb(0x9E9DA9) }
     pub fn ghost() -> Rgba { rgb(0x605F6C) }
-    /// 强调色(按钮、选中、焦点);绿色 `online` 只表示成功/运行中/已连接
-    pub fn accent() -> Rgba { rgb(0x8B80FF) }
-    pub fn accent_soft() -> Rgba { rgba(0x8B80FF38) }
+    /// 强调色(主按钮、选中图标、页签下划线、焦点);绿色 `online` 只表示成功/运行中/已连接
+    pub fn accent() -> Rgba { rgb(0x7C72F5) }
+    pub fn accent_soft() -> Rgba { rgba(0x7C72F528) }
+    /// 分段控件选中项底色(中性亮碳灰，避免紫上加紫)
+    pub fn seg_active() -> Rgba { rgb(0x2B2A32) }
     pub fn online() -> Rgba { rgb(0x46D9A0) }
     pub fn warn() -> Rgba { rgb(0xFFB24A) }
     pub fn danger() -> Rgba { rgb(0xFF5C6C) }
@@ -40,16 +42,16 @@ pub mod c {
     pub fn net() -> Rgba { rgb(0x3fd0c9) }
     pub fn disk() -> Rgba { rgb(0xe8964c) }
     // 弹窗、抽屉:要盖住下层内容,所以不透明
-    pub fn dialog() -> Rgba { rgb(0x15141F) }
-    /// 半透明的弹窗底(确认框用):和节点卡片同一色系的靛紫,约 93% 不透明,隐约透出下层
-    pub fn dialog_glass() -> Rgba { rgba(0x1C1B32EE) }
-    /// 抽屉底:不透明的深墨紫,比弹窗底再偏黑
-    pub fn drawer() -> Rgba { rgb(0x111019) }
-    pub fn dialog_border() -> Rgba { rgba(0x9A94E02A) }
-    pub fn line() -> Rgba { rgba(0x9A94E016) }
-    pub fn field() -> Rgba { rgba(0x9A94E00A) }
-    pub fn field_hover() -> Rgba { rgba(0x9A94E014) }
-    pub fn field_border() -> Rgba { rgba(0x9A94E022) }
+    pub fn dialog() -> Rgba { rgb(0x161519) }
+    /// 半透明的弹窗底(确认框用):约 94% 不透明的中性碳黑,隐约透出下层
+    pub fn dialog_glass() -> Rgba { rgba(0x19181DF0) }
+    /// 抽屉底:不透明的深碳黑
+    pub fn drawer() -> Rgba { rgb(0x131216) }
+    pub fn dialog_border() -> Rgba { rgba(0xFFFFFF1C) }
+    pub fn line() -> Rgba { rgba(0xFFFFFF12) }
+    pub fn field() -> Rgba { rgba(0xFFFFFF08) }
+    pub fn field_hover() -> Rgba { rgba(0xFFFFFF10) }
+    pub fn field_border() -> Rgba { rgba(0xFFFFFF18) }
     pub fn on_accent() -> Rgba { rgb(0xFFFFFF) }
     // 遮罩
     pub fn scrim_dialog() -> Rgba { rgba(0x0000008C) }
@@ -107,8 +109,8 @@ pub struct GlassStyle {
 }
 
 impl GlassStyle {
-    pub const CARD: Self = Self { fill_top: 0x201F3A78, fill_bottom: 0x201F3A78, hover_top: 0x2C2B4E90, hover_bottom: 0x2C2B4E90, border: 0x9A94E024, hover_border: 0x9A94E045, sheen: 0.0, shadow: false, flat: true };
-    pub const CONTROL: Self = Self { fill_top: 0x2A295098, fill_bottom: 0x2A295098, hover_top: 0x34335CB0, hover_bottom: 0x34335CB0, border: 0x9A94E030, hover_border: 0x9A94E050, sheen: 0.0, shadow: false, flat: true };
+    pub const CARD: Self = Self { fill_top: 0x17161BE6, fill_bottom: 0x17161BE6, hover_top: 0x201F26F0, hover_bottom: 0x201F26F0, border: 0xFFFFFF14, hover_border: 0xFFFFFF26, sheen: 0.0, shadow: false, flat: true };
+    pub const CONTROL: Self = Self { fill_top: 0x1B1A1FE8, fill_bottom: 0x1B1A1FE8, hover_top: 0x25242BF2, hover_bottom: 0x25242BF2, border: 0xFFFFFF1A, hover_border: 0xFFFFFF2C, sheen: 0.0, shadow: false, flat: true };
 }
 
 fn glass_fill(top: u32, bottom: u32) -> ::gpui::Background {
@@ -481,6 +483,7 @@ pub fn drawer(
                 .bg(c::drawer())
                 .shadow(vec![::gpui::BoxShadow { color: ::gpui::Hsla::from(rgba(0x00000073)), offset: point(px(-14.0), px(0.0)), blur_radius: px(36.0), spread_radius: px(0.0), inset: false }])
                 .on_click(|_, _, cx| cx.stop_propagation())
+                .child(backdrop())
                 .children(content)
                 .with_animation((id, 3usize), overlay_enter(), move |d, t| d.left(px(width * (1.0 - t)))),
         )
@@ -1440,25 +1443,43 @@ thread_local! {
     static TRIGGER_BOUNDS: std::cell::RefCell<std::collections::HashMap<&'static str, gpui_kit::Bounds<gpui_kit::Pixels>>> = Default::default();
 }
 
-/// 窗口底:墨黑上铺三团光晕(玫红、紫、蓝),各区域的半透明表面叠在它上面。
-/// GPUI 没有径向渐变,用一摞半透明同心圆近似。
+/// 窗口底:碳墨黑上铺 `22px × 22px` 细密点阵,按窗口坐标对齐,吸顶条局部重绘也能严丝合缝。
 pub fn backdrop() -> Div {
-    use gpui_kit::{Rgba, rgba};
-    const LAYERS: usize = 40;
-    fn blob(x: f32, y: f32, radius: f32, hex: u32) -> impl Iterator<Item = Div> {
-        (0..LAYERS).map(move |i| {
-            let r = radius * (1.0 - i as f32 / LAYERS as f32);
-            let color: Rgba = rgba((hex << 8) | 0x07);
-            div().absolute().left(relative(x)).top(relative(y)).ml(px(-r)).mt(px(-r)).size(px(r * 2.0)).rounded_full().bg(color)
-        })
-    }
-    div()
-        .absolute()
-        .inset_0()
-        .overflow_hidden()
-        .children(blob(0.06, 0.0, 640.0, 0x240F1A))
-        .children(blob(1.0, 0.08, 600.0, 0x171229))
-        .children(blob(0.72, 1.05, 680.0, 0x0D1830))
+    let dots = gpui::canvas(
+        |_, _, _| (),
+        |b, _, window, _| {
+            let ox = f32::from(b.origin.x);
+            let oy = f32::from(b.origin.y);
+            let vw = f32::from(b.size.width);
+            let vh = f32::from(b.size.height);
+            if !ox.is_finite() || !oy.is_finite() || !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 || vw > 16384.0 || vh > 16384.0 {
+                return;
+            }
+            const STEP: f32 = 22.0;
+            const OFFSET: f32 = 11.0;
+            const DOT: f32 = 1.5;
+            let color = c::backdrop_dot();
+            let start_x = ox + (OFFSET - ox).rem_euclid(STEP);
+            let start_y = oy + (OFFSET - oy).rem_euclid(STEP);
+            let max_x = ox + vw;
+            let max_y = oy + vh;
+            let mut y = start_y;
+            while y < max_y {
+                let mut x = start_x;
+                while x < max_x {
+                    window.paint_quad(::gpui::fill(
+                        Bounds::new(point(px(x), px(y)), size(px(DOT), px(DOT))),
+                        color,
+                    ));
+                    x += STEP;
+                }
+                y += STEP;
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    div().absolute().inset_0().overflow_hidden().child(dots)
 }
 
 /// 字号与圆角 token,标准值见 docs/design/tokens.md

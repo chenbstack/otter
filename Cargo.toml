@@ -79,5 +79,13 @@ flate2 = "1"
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
+[profile.dev]
+# macOS 上不把 DWARF 调试信息合并进二进制，减少增量链接耗时
+split-debuginfo = "unpacked"
+
+# 依赖用 -O2 保证日常运行时界面流畅，本 crate 保持 opt-level = 0 + 增量编译
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 debug = 1

@@ -413,7 +413,7 @@ impl Home {
         if !t.handle.ever_connected() && status != Status::Waiting {
             return self.connecting_view(t.handle.steps(), cx);
         }
-        self.term_canvas(t, matches!(status, Status::Closed(_)), cx)
+        self.term_canvas(t, matches!(status, Status::Closed(_)), cx).bg(c::bg())
     }
 
     /// 终端画布(含复制粘贴、高亮开关的快捷键)。`reconnect` 为真时右上角浮出「重新连接」;容器抽屉里的终端不要它。

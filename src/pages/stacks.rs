@@ -70,77 +70,87 @@ pub(crate) fn status_of(up: usize, total: usize) -> (&'static str, Rgba, Rgba) {
 impl Home {
     pub(crate) fn menu(&self, cx: &mut Context<Self>) -> Div {
         let node = self.node();
-        let mut col = div()
+        const GROUPS: &[(&str, &[Page])] = &[
+            ("总览", &[Page::Overview, Page::Apps, Page::Topology]),
+            ("运行时", &[Page::Containers, Page::Websites, Page::Database]),
+            ("主机", &[Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron]),
+            ("工具", &[Page::Store, Page::Toolbox]),
+        ];
+        let mut list = div().id("menu-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.0));
+        let mut idx = 0usize;
+        for (gi, (title, pages)) in GROUPS.iter().enumerate() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(if gi == 0 { 4.0 } else { 14.0 }))
+                    .pb(px(4.0))
+                    .text_size(px(t::TYPE_CAPTION))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c::ghost())
+                    .child(*title),
+            );
+            for &p in *pages {
+                let i = idx;
+                idx += 1;
+                let active = if p == Page::Containers { self.page.is_docker() } else { self.page == p };
+                let count = menu_count(node, &self.dock.snap, p);
+                list = list.child(
+                    div()
+                        .id(("m", i))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .cursor_pointer()
+                        .text_size(px(t::TYPE_BODY))
+                        .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                        .when(!active, |d| {
+                            d.border_1()
+                                .border_color(gpui_kit::transparent_black())
+                                .text_color(c::muted())
+                                .hover(|s| s.bg(c::hover()).text_color(c::secondary()))
+                        })
+                        .child(icon(p.icon(), 15.0, if active { c::accent() } else { c::ghost() }))
+                        .child(div().flex_1().child(p.label()))
+                        .when_some(count.filter(|n| *n > 0), |d, n| {
+                            d.child(
+                                div()
+                                    .min_w(px(20.0))
+                                    .h(px(18.0))
+                                    .px(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(if active { c::accent_soft() } else { c::idle_soft() })
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .font_family(MONO)
+                                    .text_color(if active { c::accent() } else { c::muted() })
+                                    .child(n.to_string()),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.page = p;
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        div()
             .w(px(MENU_W))
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(2.0))
             .p(px(12.0))
             .bg(c::chrome())
             .border_l_1()
             .border_r_1()
             .border_color(c::border())
-            .child(
-                div()
-                    .px(px(10.0))
-                    .pt(px(4.0))
-                    .pb(px(8.0))
-                    .text_size(px(t::TYPE_CAPTION))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c::ghost())
-                    .child("节点详情"),
-            );
-        // 侧边栏:概览,把容器/堆栈/镜像/存储卷合在一起的「容器」(里面用页签切换),以及服务器的运维页
-        for (i, p) in [Page::Overview, Page::Apps, Page::Topology, Page::Containers, Page::Websites, Page::Database, Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron, Page::Store, Page::Toolbox].into_iter().enumerate() {
-            let active = if p == Page::Containers { self.page.is_docker() } else { self.page == p };
-            let count = menu_count(node, &self.dock.snap, p);
-            col = col.child(
-                div()
-                    .id(("m", i))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .h(px(34.0))
-                    .px(px(10.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .cursor_pointer()
-                    .text_size(px(t::TYPE_BODY))
-                    .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
-                    .when(!active, |d| {
-                        d.border_1()
-                            .border_color(gpui_kit::transparent_black())
-                            .text_color(c::muted())
-                            .hover(|s| s.bg(c::hover()).text_color(c::secondary()))
-                    })
-                    .child(icon(p.icon(), 15.0, if active { c::accent() } else { c::ghost() }))
-                    .child(div().flex_1().child(p.label()))
-                    .when_some(count.filter(|n| *n > 0), |d, n| {
-                        d.child(
-                            div()
-                                .min_w(px(20.0))
-                                .h(px(18.0))
-                                .px(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(if active { c::accent_soft() } else { c::idle_soft() })
-                                .text_size(px(t::TYPE_MICRO))
-                                .font_family(MONO)
-                                .text_color(if active { c::accent() } else { c::muted() })
-                                .child(n.to_string()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = p;
-                        cx.notify();
-                    })),
-            );
-        }
-        col
+            .child(list)
     }
 
     pub(crate) fn content(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -275,10 +285,8 @@ impl Home {
         off > if self.has_page_tabs() { DOCK_HEAD_H - (14.0 - DOCK_HEAD_PB_TABS) } else { DOCK_HEAD_H }
     }
 
-    /// 吸顶条:页签 + 页头右侧的按钮/搜索,底是窗口底(底色 + 光晕)按窗口坐标对齐画的一份
+    /// 吸顶条:页签 + 页头右侧的按钮/搜索,底是窗口底(底色 + 按窗口坐标对齐的点阵)
     fn dock_sticky_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let vp = window.viewport_size();
-        let bg = div().absolute().left(px(-MENU_W)).top(px(-TITLEBAR_H)).w(vp.width).h(vp.height).child(backdrop());
         div()
             .absolute()
             .top_0()
@@ -288,7 +296,7 @@ impl Home {
             .bg(c::bg())
             // 吸顶条盖在列表上:点击、悬停不能透到下面的行(滚轮还要能滚动页面)
             .block_mouse_except_scroll()
-            .child(bg)
+            .child(backdrop())
             .child(
                 div()
                     .relative()
