@@ -7,7 +7,7 @@
 //! - 按需 `QuickLook` 抽屉：平时保持 100% 画布视野，点击卡片右侧滑出 380px 面板查看副本、上下游与直达操作（应用详情 / 日志 / 终端 / 文件 / 重启）。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ use crate::topo::{
 };
 
 const PROBE_TTL: Duration = Duration::from_secs(6);
+const HOVER_PROBE_TTL: Duration = Duration::from_secs(1);
+const TRAFFIC_HISTORY_LEN: usize = 20;
 
 #[derive(Clone, Copy, Debug)]
 struct DragState {
@@ -44,6 +46,10 @@ pub(crate) struct TopoUi {
     pub probing: bool,
     pub probe_started_at: Option<Instant>,
     pub probed_at: Option<Instant>,
+    /// 悬停连线时的 1 秒高频轻量流量探针状态
+    pub traffic_probing: bool,
+    pub traffic_probe_started_at: Option<Instant>,
+    pub traffic_probed_at: Option<Instant>,
     /// 直达拓扑页且尚未访问过「网站」页时，由拓扑页按需拉取的站点缓存
     pub web_cache: Option<crate::web::WebState>,
     pub web_loading: bool,
@@ -66,12 +72,14 @@ pub(crate) struct TopoUi {
     layout: Arc<TopoLayout>,
     /// 连线流动动画起始时间
     anim_epoch: Instant,
-    /// 上一次采样时各边的累计字节（用于计算两次探针之间的真实字节吞吐速率）
-    prev_edge_bytes: HashMap<(String, String), u64>,
+    /// 上一次采样时各边的累计字节 `(total, tx, rx)`（用于计算两次探针之间的真实字节吞吐速率）
+    prev_edge_bytes: HashMap<(String, String), (u64, u64, u64)>,
     prev_probe_ts: Option<Instant>,
     prev_helper_ts_ms: u64,
-    /// 平滑后的各边实时速率（bytes/sec）
-    live_bps: HashMap<(String, String), f64>,
+    /// 平滑后的各边实时速率（总/上行/下行 bytes/sec）
+    live_rates: HashMap<(String, String), topo::EdgeRateSnapshot>,
+    /// 各边最近 `TRAFFIC_HISTORY_LEN` 次采样的总吞吐速率（供悬浮卡片实时趋势柱状图使用）
+    edge_history: HashMap<(String, String), VecDeque<f64>>,
     /// 每条边的逐帧视觉缓冲状态（平滑强度 + 连续相位积分器）
     edge_anim: Rc<RefCell<HashMap<(String, String), EdgeAnimState>>>,
     /// 上一帧绘制时间戳（用于计算帧间隔 dt）
@@ -91,6 +99,9 @@ impl Default for TopoUi {
             probing: false,
             probe_started_at: None,
             probed_at: None,
+            traffic_probing: false,
+            traffic_probe_started_at: None,
+            traffic_probed_at: None,
             web_cache: None,
             web_loading: false,
             web_started_at: None,
@@ -111,7 +122,8 @@ impl Default for TopoUi {
             prev_edge_bytes: HashMap::new(),
             prev_probe_ts: None,
             prev_helper_ts_ms: 0,
-            live_bps: HashMap::new(),
+            live_rates: HashMap::new(),
+            edge_history: HashMap::new(),
             edge_anim: Rc::new(RefCell::new(HashMap::new())),
             last_frame_at: Rc::new(Cell::new(Instant::now())),
         }
@@ -162,11 +174,25 @@ impl Home {
         }
     }
 
+    pub(crate) fn topo_due(&self) -> bool {
+        if self.page != Page::Topology {
+            return false;
+        }
+        if self.dock.topo.hover_edge.is_some()
+            && self.dock.topo.probe.loaded
+            && !self.dock.topo.traffic_probing
+            && self.dock.topo.traffic_probed_at.is_none_or(|t| t.elapsed() >= HOVER_PROBE_TTL)
+        {
+            return true;
+        }
+        !self.dock.topo.probing && self.dock.topo.probed_at.is_none_or(|t| t.elapsed() >= PROBE_TTL)
+    }
+
     pub(crate) fn topo_sync(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
         if self.page != Page::Topology {
             return;
         }
-        // 超时兜底，防止偶发 SSH 中断导致刷新图标一直旋转
+        // 超时兜底，防止偶发 SSH 中断导致刷新图标一直旋转或轻量探针卡死
         if self.dock.topo.probing && self.dock.topo.probe_started_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(25)) {
             self.dock.topo.probing = false;
             self.dock.topo.probe_started_at = None;
@@ -175,8 +201,14 @@ impl Home {
             self.dock.topo.web_loading = false;
             self.dock.topo.web_started_at = None;
         }
-        // 拉取探针与按需网站结果
+        if self.dock.topo.traffic_probing && self.dock.topo.traffic_probe_started_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+            self.dock.topo.traffic_probing = false;
+            self.dock.topo.traffic_probe_started_at = None;
+        }
+        // 拉取探针、按需网站与轻量流量探针结果
         let mut probe_updated = false;
+        let mut web_updated = false;
+        let mut traffic_updated = false;
         let ready = if let Some(d) = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) {
             if let Some(res) = d.db_take("topo-probe") {
                 self.dock.topo.probing = false;
@@ -192,13 +224,24 @@ impl Home {
                 self.dock.topo.web_started_at = None;
                 if let Ok(out) = res {
                     self.dock.topo.web_cache = Some(crate::web::parse_state(&out));
+                    web_updated = true;
+                }
+            }
+            if let Some(res) = d.db_take("topo-traffic") {
+                self.dock.topo.traffic_probing = false;
+                self.dock.topo.traffic_probe_started_at = None;
+                self.dock.topo.traffic_probed_at = Some(Instant::now());
+                if let Ok(out) = res {
+                    if topo::merge_traffic_probe(&mut self.dock.topo.probe, &out) {
+                        traffic_updated = true;
+                    }
                 }
             }
             d.status() == docker::Status::Ready
         } else {
             false
         };
-        if probe_updated {
+        if probe_updated || traffic_updated {
             self.topo_update_live_rates();
         }
         // 首次进入或超过 TTL 时自动刷新一次只读探针（需等连接 Ready）
@@ -206,11 +249,57 @@ impl Home {
         if due {
             self.topo_refresh();
         }
-        // 同步重建布局
-        self.topo_rebuild_layout();
+        // 悬停连线时按 1s 频率发起静默轻量流量采样（或演示模式自然波动）
+        let hover_traffic_due = self.dock.topo.hover_edge.is_some()
+            && self.dock.topo.probe.loaded
+            && !self.dock.topo.traffic_probing
+            && !self.dock.topo.probing
+            && self.dock.topo.traffic_probed_at.is_none_or(|t| t.elapsed() >= HOVER_PROBE_TTL);
+        if hover_traffic_due {
+            if self.demo {
+                self.topo_demo_tick_hover_traffic();
+                traffic_updated = true;
+            } else if ready {
+                if let Some(d) = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) {
+                    self.dock.topo.traffic_probing = true;
+                    self.dock.topo.traffic_probe_started_at = Some(Instant::now());
+                    d.root_run_quiet("topo-traffic", topo::traffic_probe_script(), 8);
+                }
+            }
+        }
+        // 仅流量更新时原地刷新连线流量，跳过布局重算以避免画面与卡片抖动
+        if traffic_updated && !probe_updated && !web_updated && !self.dock.topo.layout.nodes.is_empty() {
+            self.topo_refresh_layout_traffic();
+        } else {
+            self.topo_rebuild_layout();
+        }
     }
 
-    /// 结合上次探针的累计字节快照，计算本次采样窗口内每条边的真实实时吞吐速率（bytes/sec）
+    fn push_edge_history(history: &mut HashMap<(String, String), VecDeque<f64>>, key: (String, String), bps: f64) {
+        let q = history.entry(key).or_insert_with(|| VecDeque::with_capacity(TRAFFIC_HISTORY_LEN));
+        if q.len() >= TRAFFIC_HISTORY_LEN {
+            q.pop_front();
+        }
+        q.push_back(if bps.is_finite() && bps > 0.0 { bps } else { 0.0 });
+    }
+
+    fn smooth_rate(cur: u64, prev: u64, old_bps: f64, dt_secs: f64) -> f64 {
+        if cur > prev {
+            let inst_bps = (cur - prev) as f64 / dt_secs;
+            if old_bps > 1.0 {
+                inst_bps * 0.45 + old_bps * 0.55
+            } else {
+                inst_bps
+            }
+        } else if old_bps > 1.0 {
+            let decayed = old_bps * 0.72;
+            if decayed >= 1.0 { decayed } else { 0.0 }
+        } else {
+            0.0
+        }
+    }
+
+    /// 结合上次探针的累计字节快照，计算本次采样窗口内每条边的真实实时吞吐速率（总/上行/下行 bytes/sec）
     fn topo_update_live_rates(&mut self) {
         let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
         let g = topo::build_graph(
@@ -223,41 +312,180 @@ impl Home {
         let now = Instant::now();
         let cur_ts_ms = self.dock.topo.probe.ts_ms;
         let dt_secs = if cur_ts_ms > self.dock.topo.prev_helper_ts_ms && self.dock.topo.prev_helper_ts_ms > 0 {
-            ((cur_ts_ms - self.dock.topo.prev_helper_ts_ms) as f64 / 1000.0).clamp(0.8, 120.0)
+            ((cur_ts_ms - self.dock.topo.prev_helper_ts_ms) as f64 / 1000.0).clamp(0.5, 120.0)
         } else if let Some(prev_t) = self.dock.topo.prev_probe_ts {
-            prev_t.elapsed().as_secs_f64().clamp(0.8, 120.0)
+            prev_t.elapsed().as_secs_f64().clamp(0.5, 120.0)
         } else {
             0.0
         };
 
-        let mut next_bytes: HashMap<(String, String), u64> = HashMap::new();
+        let mut next_bytes: HashMap<(String, String), (u64, u64, u64)> = HashMap::new();
         for e in &g.edges {
             let key = (e.from.clone(), e.to.clone());
-            let cur_b = e.traffic.total_bytes;
+            let cur_total = e.traffic.total_bytes;
+            let cur_tx = e.traffic.tx_bytes;
+            let cur_rx = e.traffic.rx_bytes;
             if dt_secs > 0.0 {
-                if let Some(&prev_b) = self.dock.topo.prev_edge_bytes.get(&key) {
-                    let old_bps = self.dock.topo.live_bps.get(&key).copied().unwrap_or(0.0);
-                    if cur_b > prev_b {
-                        let inst_bps = (cur_b - prev_b) as f64 / dt_secs;
-                        let smoothed = if old_bps > 1.0 { inst_bps * 0.45 + old_bps * 0.55 } else { inst_bps };
-                        self.dock.topo.live_bps.insert(key.clone(), smoothed);
-                    } else if old_bps > 1.0 {
-                        let decayed = old_bps * 0.72;
-                        if decayed >= 1.0 {
-                            self.dock.topo.live_bps.insert(key.clone(), decayed);
-                        } else {
-                            self.dock.topo.live_bps.remove(&key);
-                        }
+                if let Some(&(prev_total, prev_tx, prev_rx)) = self.dock.topo.prev_edge_bytes.get(&key) {
+                    let old = self.dock.topo.live_rates.get(&key).copied().unwrap_or_default();
+                    let total_bps = Self::smooth_rate(cur_total, prev_total, old.total_bps, dt_secs);
+                    let tx_bps = Self::smooth_rate(cur_tx, prev_tx, old.tx_bps, dt_secs);
+                    let rx_bps = Self::smooth_rate(cur_rx, prev_rx, old.rx_bps, dt_secs);
+                    if total_bps >= 1.0 || tx_bps >= 1.0 || rx_bps >= 1.0 {
+                        self.dock.topo.live_rates.insert(
+                            key.clone(),
+                            topo::EdgeRateSnapshot {
+                                total_bps,
+                                tx_bps,
+                                rx_bps,
+                            },
+                        );
+                    } else {
+                        self.dock.topo.live_rates.remove(&key);
                     }
                 }
             }
-            if cur_b > 0 {
-                next_bytes.insert(key, cur_b);
+            let live_total = self.dock.topo.live_rates.get(&key).map(|r| r.total_bps).unwrap_or(0.0);
+            let final_bps = live_total.max(e.traffic.bytes_per_sec);
+            Self::push_edge_history(&mut self.dock.topo.edge_history, key.clone(), final_bps);
+            if cur_total > 0 || cur_tx > 0 || cur_rx > 0 {
+                next_bytes.insert(key, (cur_total, cur_tx, cur_rx));
             }
         }
         self.dock.topo.prev_edge_bytes = next_bytes;
         self.dock.topo.prev_probe_ts = Some(now);
         self.dock.topo.prev_helper_ts_ms = cur_ts_ms;
+    }
+
+    fn topo_apply_demo_traffic(&self, g: &mut topo::TopoGraph) {
+        // 演示模式注入典型多档真实感流量，便于预览束状光纤的疏密层次与悬浮实时速度卡片
+        for (idx, e) in g.edges.iter_mut().enumerate() {
+            let key = (e.from.clone(), e.to.clone());
+            if e.kind == TopoEdgeKind::Declared && !e.traffic.has_signal() {
+                match idx % 4 {
+                    0 => {
+                        e.traffic.reqs_per_min = 340;
+                        e.traffic.bytes_per_sec = 2.4 * 1024.0 * 1024.0;
+                        e.traffic.tx_bytes_per_sec = 0.8 * 1024.0 * 1024.0;
+                        e.traffic.rx_bytes_per_sec = 1.6 * 1024.0 * 1024.0;
+                        e.traffic.total_bytes = 486 * 1024 * 1024;
+                        e.traffic.active_conns = 12;
+                        e.traffic.rtt_ms = Some(1.4);
+                    }
+                    1 => {
+                        e.traffic.reqs_per_min = 68;
+                        e.traffic.bytes_per_sec = 320.0 * 1024.0;
+                        e.traffic.tx_bytes_per_sec = 110.0 * 1024.0;
+                        e.traffic.rx_bytes_per_sec = 210.0 * 1024.0;
+                        e.traffic.total_bytes = 64 * 1024 * 1024;
+                        e.traffic.active_conns = 6;
+                        e.traffic.rtt_ms = Some(0.8);
+                    }
+                    2 => {
+                        e.traffic.bytes_per_sec = 42.0 * 1024.0;
+                        e.traffic.tx_bytes_per_sec = 16.0 * 1024.0;
+                        e.traffic.rx_bytes_per_sec = 26.0 * 1024.0;
+                        e.traffic.total_bytes = 12 * 1024 * 1024;
+                        e.traffic.active_conns = 3;
+                        e.traffic.rtt_ms = Some(0.4);
+                    }
+                    _ => {
+                        e.traffic.bytes_per_sec = 6.4 * 1024.0;
+                        e.traffic.tx_bytes_per_sec = 2.4 * 1024.0;
+                        e.traffic.rx_bytes_per_sec = 4.0 * 1024.0;
+                        e.traffic.total_bytes = 2 * 1024 * 1024;
+                        e.traffic.active_conns = 1;
+                        e.traffic.rtt_ms = Some(0.3);
+                    }
+                }
+            }
+            if let Some(rate) = self.dock.topo.live_rates.get(&key) {
+                if rate.total_bps.is_finite() && rate.total_bps > 0.0 {
+                    e.traffic.bytes_per_sec = rate.total_bps;
+                }
+                if rate.tx_bps.is_finite() && rate.tx_bps > 0.0 {
+                    e.traffic.tx_bytes_per_sec = rate.tx_bps;
+                }
+                if rate.rx_bps.is_finite() && rate.rx_bps > 0.0 {
+                    e.traffic.rx_bytes_per_sec = rate.rx_bps;
+                }
+            }
+            e.traffic.recompute_intensity();
+        }
+    }
+
+    /// 演示模式下的 1s 悬浮流量自然波动更新
+    fn topo_demo_tick_hover_traffic(&mut self) {
+        self.dock.topo.traffic_probed_at = Some(Instant::now());
+        let Some(eid) = self.dock.topo.hover_edge.as_deref() else {
+            return;
+        };
+        let Some((idx, le)) = self
+            .dock
+            .topo
+            .layout
+            .edges
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.edge.id == eid)
+        else {
+            return;
+        };
+        let key = (le.edge.from.clone(), le.edge.to.clone());
+        let base_bps = match idx % 4 {
+            0 => 2.4 * 1024.0 * 1024.0,
+            1 => 320.0 * 1024.0,
+            2 => 42.0 * 1024.0,
+            _ => 6.4 * 1024.0,
+        };
+        let t = self.dock.topo.anim_epoch.elapsed().as_secs_f64();
+        let phase = idx as f64 * 1.13;
+        let factor = (1.0 + 0.16 * (t * 0.85 + phase).sin() + 0.08 * (t * 2.1 + phase * 0.7).cos()).clamp(0.65, 1.35);
+        let total_bps = (base_bps * factor).max(256.0);
+        let tx_ratio = (0.34 + 0.07 * (t * 0.65 + phase).cos()).clamp(0.2, 0.5);
+        let tx_bps = total_bps * tx_ratio;
+        let rx_bps = (total_bps - tx_bps).max(0.0);
+        self.dock.topo.live_rates.insert(
+            key.clone(),
+            topo::EdgeRateSnapshot {
+                total_bps,
+                tx_bps,
+                rx_bps,
+            },
+        );
+        Self::push_edge_history(&mut self.dock.topo.edge_history, key, total_bps);
+    }
+
+    /// 原地刷新已有布局中每条连线的 `traffic`，不重跑 `layout_graph()` 以避免画面与卡片抖动
+    fn topo_refresh_layout_traffic(&mut self) {
+        if self.dock.topo.layout.edges.is_empty() {
+            return;
+        }
+        let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
+        let mut g = topo::build_graph(
+            &self.dock.snap,
+            &self.dock.apps.snap,
+            web,
+            &self.dock.topo.probe,
+            self.dock.topo.filter,
+        );
+        topo::apply_edge_rates(&mut g, &self.dock.topo.live_rates);
+        if self.demo {
+            self.topo_apply_demo_traffic(&mut g);
+        }
+        let traffic_by_key: HashMap<(String, String), topo::EdgeTraffic> = g
+            .edges
+            .into_iter()
+            .map(|e| ((e.from, e.to), e.traffic))
+            .collect();
+        let mut next = (*self.dock.topo.layout).clone();
+        for le in &mut next.edges {
+            let key = (le.edge.from.clone(), le.edge.to.clone());
+            if let Some(tr) = traffic_by_key.get(&key) {
+                le.edge.traffic = *tr;
+            }
+        }
+        self.dock.topo.layout = Arc::new(next);
     }
 
     fn topo_rebuild_layout(&mut self) {
@@ -269,33 +497,9 @@ impl Home {
             &self.dock.topo.probe,
             self.dock.topo.filter,
         );
-        topo::apply_edge_rates(&mut g, &self.dock.topo.live_bps);
+        topo::apply_edge_rates(&mut g, &self.dock.topo.live_rates);
         if self.demo {
-            // 演示模式注入典型多档真实感流量，便于预览束状光纤的疏密层次
-            for (idx, e) in g.edges.iter_mut().enumerate() {
-                if e.kind == TopoEdgeKind::Declared && !e.traffic.has_signal() {
-                    match idx % 4 {
-                        0 => {
-                            e.traffic.reqs_per_min = 340;
-                            e.traffic.bytes_per_sec = 2.4 * 1024.0 * 1024.0;
-                            e.traffic.active_conns = 12;
-                        }
-                        1 => {
-                            e.traffic.reqs_per_min = 68;
-                            e.traffic.bytes_per_sec = 320.0 * 1024.0;
-                            e.traffic.active_conns = 6;
-                        }
-                        2 => {
-                            e.traffic.bytes_per_sec = 42.0 * 1024.0;
-                            e.traffic.active_conns = 3;
-                        }
-                        _ => {
-                            e.traffic.active_conns = 1;
-                        }
-                    }
-                    e.traffic.recompute_intensity();
-                }
-            }
+            self.topo_apply_demo_traffic(&mut g);
         }
         // 如果已选节点不在当前过滤结果里，清除选中
         if let Some(ref sel) = self.dock.topo.selected {
@@ -598,48 +802,247 @@ impl Home {
             })
             .collect();
 
-        // 4. 悬停连线时的依据与实时流量浮标
+        // 4. 悬停连线时的实时速度卡片（含视口边界避让 + 20 点迷你趋势柱状图）
+        let vp_bounds = self.dock.topo.viewport.get();
+        let vp_w = f32::from(vp_bounds.size.width);
+        let vp_h = f32::from(vp_bounds.size.height);
         let edge_tip: Option<AnyElement> = hover_edge
             .as_deref()
             .and_then(|eid| layout.edges.iter().find(|e| e.edge.id == eid))
             .map(|le| {
+                const TIP_W: f32 = 288.0;
+                const TIP_EST_H: f32 = 136.0;
                 let sx = pan_x + le.mid.x * zoom;
-                let sy = pan_y + le.mid.y * zoom - 32.0;
+                let sy = pan_y + le.mid.y * zoom;
+                let tip_x = if vp_w > TIP_W + 24.0 {
+                    (sx - TIP_W * 0.5).clamp(12.0, vp_w - TIP_W - 12.0)
+                } else {
+                    12.0
+                };
+                let above_y = sy - TIP_EST_H - 16.0;
+                let raw_y = if above_y >= 12.0 { above_y } else { sy + 16.0 };
+                let tip_y = if vp_h > TIP_EST_H + 24.0 {
+                    raw_y.clamp(12.0, vp_h - TIP_EST_H - 12.0)
+                } else {
+                    12.0
+                };
+
+                let from_name = layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.node.id == le.edge.from)
+                    .map(|n| n.node.name.as_str())
+                    .unwrap_or(le.edge.from.as_str());
+                let to_name = layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.node.id == le.edge.to)
+                    .map(|n| n.node.name.as_str())
+                    .unwrap_or(le.edge.to.as_str());
+                let title = format!("{from_name} → {to_name}");
                 let tag = match le.edge.kind {
                     TopoEdgeKind::Declared => "已配置",
                     TopoEdgeKind::Inferred => "推断",
                 };
-                let traffic_summary = le.edge.traffic.summary_text();
-                let has_err = le.edge.traffic.err_5xx > 0;
+                let traffic = le.edge.traffic;
+                let has_err = traffic.err_5xx > 0;
+                let status_col = if has_err { c::warn() } else { c::online() };
+
+                let main_speed = if traffic.bytes_per_sec >= 1.0 {
+                    topo::format_bps(traffic.bytes_per_sec)
+                } else {
+                    "0 B/s".to_string()
+                };
+                let dir_speed = if traffic.tx_bytes_per_sec > 0.0 || traffic.rx_bytes_per_sec > 0.0 {
+                    format!(
+                        "↑ {} · ↓ {}",
+                        topo::format_bps(traffic.tx_bytes_per_sec),
+                        topo::format_bps(traffic.rx_bytes_per_sec)
+                    )
+                } else {
+                    "↑ 0 B/s · ↓ 0 B/s".to_string()
+                };
+
+                // 准备 20 根实时趋势柱（不足 20 个左侧补 0）
+                let key = (le.edge.from.clone(), le.edge.to.clone());
+                let mut samples = [0.0f64; TRAFFIC_HISTORY_LEN];
+                if let Some(hist) = self.dock.topo.edge_history.get(&key) {
+                    let take = hist.len().min(TRAFFIC_HISTORY_LEN);
+                    let start = TRAFFIC_HISTORY_LEN - take;
+                    for (offset, &v) in hist.iter().rev().take(take).rev().enumerate() {
+                        samples[start + offset] = v;
+                    }
+                } else if traffic.bytes_per_sec > 0.0 {
+                    samples[TRAFFIC_HISTORY_LEN - 1] = traffic.bytes_per_sec;
+                }
+                let peak = samples.iter().copied().fold(0.0f64, f64::max).max(1024.0);
+                let bar_base_col = if has_err { c::warn() } else { rgb(0x9E95FF) };
+                let spark_bars: Vec<AnyElement> = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let ratio = (v / peak).clamp(0.0, 1.0) as f32;
+                        let h = (ratio * 34.0).clamp(2.0, 34.0);
+                        let alpha = 0.30 + (i as f32 / (TRAFFIC_HISTORY_LEN - 1) as f32) * 0.65;
+                        div()
+                            .flex_1()
+                            .h(px(h))
+                            .rounded_t(px(1.5))
+                            .bg(bar_base_col.opacity(alpha))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                // 关键指标行
+                let mut metrics: Vec<AnyElement> = Vec::new();
+                if traffic.active_conns > 0 {
+                    metrics.push(div().child(format!("{} 条连接", traffic.active_conns)).into_any_element());
+                }
+                if let Some(ms) = traffic.rtt_ms {
+                    metrics.push(div().child(format!("RTT {}", topo::format_rtt_ms(ms))).into_any_element());
+                }
+                if traffic.total_bytes > 0 {
+                    metrics.push(div().child(format!("累计 {}", topo::format_bytes_short(traffic.total_bytes))).into_any_element());
+                }
+                if traffic.reqs_per_min > 0 {
+                    metrics.push(div().child(format!("{} req/min", traffic.reqs_per_min)).into_any_element());
+                }
+                if traffic.err_5xx > 0 {
+                    metrics.push(
+                        div()
+                            .text_color(c::warn())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{}×5xx", traffic.err_5xx))
+                            .into_any_element(),
+                    );
+                }
+
                 div()
                     .absolute()
-                    .left(px((sx - 96.0).max(12.0)))
-                    .top(px(sy.max(10.0)))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .left(px(tip_x))
+                    .top(px(tip_y))
+                    .w(px(TIP_W))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
                     .bg(c::dialog())
                     .border_1()
                     .border_color(if has_err { c::warn().opacity(0.6) } else { c::border_strong() })
+                    .shadow_lg()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .text_size(px(t::TYPE_MICRO))
-                    .child(div().text_color(c::muted()).child(tag))
-                    .child(div().text_color(c::text()).font_weight(FontWeight::MEDIUM).child(le.edge.evidence.clone()))
-                    .when_some(traffic_summary, |d, summary| {
-                        d.child(div().w(px(1.0)).h(px(10.0)).bg(c::line())).child(
+                    .flex_col()
+                    .gap(px(8.0))
+                    // 第 1 行：头部（源 → 目标 + 置信度标签 + 实时状态点）
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(t::TYPE_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c::text())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(c::idle_soft())
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(c::muted())
+                                            .child(tag),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(div().size(px(6.0)).rounded_full().bg(status_col))
+                                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(status_col).child("实时")),
+                                    ),
+                            ),
+                    )
+                    // 第 2 行：主速度 + 20 根实时趋势柱状图
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_end()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(t::TYPE_TITLE))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c::text())
+                                            .child(main_speed),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(c::muted())
+                                            .child(dir_speed),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(104.0))
+                                    .h(px(34.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_end()
+                                    .gap(px(2.0))
+                                    .flex_shrink_0()
+                                    .children(spark_bars),
+                            ),
+                    )
+                    // 第 3 行：细分隔线 + 关键指标行
+                    .child(div().h(px(1.0)).bg(c::line()))
+                    .when(!metrics.is_empty(), |d| {
+                        d.child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(5.0))
-                                .bg(if has_err { c::warn().opacity(0.16) } else { c::accent_soft() })
-                                .text_color(if has_err { c::warn() } else { rgb(0xCFC9FF) })
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(summary),
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(8.0))
+                                .gap_y(px(3.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::secondary())
+                                .children(metrics),
                         )
                     })
+                    // 第 4 行：底部连接依据
+                    .child(
+                        div()
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::muted())
+                            .truncate()
+                            .child(le.edge.evidence.clone()),
+                    )
                     .into_any_element()
             });
 
@@ -815,6 +1218,15 @@ impl Home {
                 let gy = (ly - this.dock.topo.pan_y) / k;
                 let hit = this.dock.topo.layout.hit_test_edge(gx, gy, 10.0 / k);
                 if hit != this.dock.topo.hover_edge {
+                    if hit.is_some()
+                        && this
+                            .dock
+                            .topo
+                            .traffic_probed_at
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        this.dock.topo.traffic_probed_at = None;
+                    }
                     this.dock.topo.hover_edge = hit;
                     cx.notify();
                 }

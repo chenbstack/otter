@@ -659,7 +659,7 @@ enum Cmd {
     /// 在服务器上跑一段无需 root 的只读脚本(如查镜像 tag),结果存进 `Shared.db[tag]`
     Shell { tag: String, script: String },
     /// 数据库备份/恢复:在服务器上以 root(docker 要 sudo 时)或登录用户跑一段脚本,长任务由脚本自己脱离运行,这里只等它「启动」;结果存进 `Shared.db[tag]`
-    HostSh { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>>, root: bool },
+    HostSh { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>>, root: bool, quiet: bool },
     /// 把服务器上的一个文件下载到本地(整个读进内存,上限 `FETCH_MAX`);结果是本地路径
     Fetch { tag: String, remote: String, local: std::path::PathBuf },
     /// 上传本地文件到服务器的备份目录(`gzip`:边读边压缩)
@@ -957,17 +957,22 @@ impl Docker {
 
     /// 备份/恢复脚本(见 `Cmd::HostSh`)
     pub fn host_run(&self, tag: &str, script: String, secs: u64) {
-        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: false });
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: false, quiet: false });
     }
 
     /// 同 `host_run`,另带 stdin(密码之类不进命令行的内容)
     pub fn host_run_in(&self, tag: &str, script: String, input: String, secs: u64) {
-        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: Some(zeroize::Zeroizing::new(input)), root: false });
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: Some(zeroize::Zeroizing::new(input)), root: false, quiet: false });
     }
 
     /// 同 `host_run`,但一定以 root 执行(登录用户能直接用 docker 时 `host_run` 是以登录用户身份跑的)
     pub fn root_run(&self, tag: &str, script: String, secs: u64) {
-        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true });
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true, quiet: false });
+    }
+
+    /// 同 `root_run`，但成功时不写入 Info 日志（供 1s 高频只读探针使用，避免刷屏）
+    pub fn root_run_quiet(&self, tag: &str, script: String, secs: u64) {
+        let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true, quiet: true });
     }
 
     /// 下载进度 (已下载, 总大小);没有在下载返回 None
@@ -2579,8 +2584,10 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         tokio::spawn(async move { sys_load(&r, &sh2, kind, &script, root).await });
                     }
                     // 没装 Docker 也要能给服务器放 otter-helper(进入服务器管理界面就同步,防火墙、网站等页面用得上)
-                    Cmd::HostSh { tag, script, secs, input, root } => {
-                        crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
+                    Cmd::HostSh { tag, script, secs, input, root, quiet } => {
+                        if !quiet {
+                            crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
+                        }
                         let (r, sh2) = (sys.clone(), sh.clone());
                         tokio::spawn(async move {
                             let t = Duration::from_secs(secs);
@@ -2592,7 +2599,11 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                                 Err(e) => Err(e),
                             };
                             match &res {
-                                Ok(_) => crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成")),
+                                Ok(_) => {
+                                    if !quiet {
+                                        crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成"));
+                                    }
+                                }
                                 Err(e) => crate::logs::push(crate::logs::Level::Warn, "任务", format!("{tag} 失败:{}", crate::logs::redact(e))),
                             }
                             sh2.db.lock().unwrap().insert(tag, res);
@@ -2693,8 +2704,10 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         });
                         continue;
                     }
-                    Cmd::HostSh { tag, script, secs, input, root } => {
-                        crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
+                    Cmd::HostSh { tag, script, secs, input, root, quiet } => {
+                        if !quiet {
+                            crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
+                        }
                         let (r, sh2) = (runner.clone(), sh.clone());
                         tokio::spawn(async move {
                             let t = Duration::from_secs(secs);
@@ -2706,7 +2719,11 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                                 Err(e) => Err(e),
                             };
                             match &res {
-                                Ok(_) => crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成")),
+                                Ok(_) => {
+                                    if !quiet {
+                                        crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成"));
+                                    }
+                                }
                                 Err(e) => crate::logs::push(crate::logs::Level::Warn, "任务", format!("{tag} 失败:{}", crate::logs::redact(e))),
                             }
                             sh2.db.lock().unwrap().insert(tag, res);

@@ -24,6 +24,28 @@ struct PeerStat {
     conns: u32,
     tx_bytes: u64,
     rx_bytes: u64,
+    rtt_us_sum: u64,
+    rtt_samples: u32,
+}
+
+impl PeerStat {
+    fn record(&mut self, tx: u64, rx: u64, rtt_us: u32) {
+        self.conns = self.conns.saturating_add(1);
+        self.tx_bytes = self.tx_bytes.saturating_add(tx);
+        self.rx_bytes = self.rx_bytes.saturating_add(rx);
+        if rtt_us > 0 {
+            self.rtt_us_sum = self.rtt_us_sum.saturating_add(rtt_us as u64);
+            self.rtt_samples = self.rtt_samples.saturating_add(1);
+        }
+    }
+
+    fn avg_rtt_us(&self) -> u32 {
+        if self.rtt_samples > 0 {
+            (self.rtt_us_sum / self.rtt_samples as u64) as u32
+        } else {
+            0
+        }
+    }
 }
 
 struct CtRaw {
@@ -56,12 +78,13 @@ struct SiteTraffic {
     bytes_5m: u64,
 }
 
-pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
+pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
     let t0 = Instant::now();
     let sock = DockerSock::new(sock_path);
     let timeout = Duration::from_secs(timeout_secs.clamp(3, 60));
 
-    let list_resp = sock.get("/containers/json?all=1", &[], timeout)?;
+    let list_path = if traffic_only { "/containers/json" } else { "/containers/json?all=1" };
+    let list_resp = sock.get(list_path, &[], timeout)?;
     if list_resp.status >= 400 {
         return Err(op(format!("列出容器失败: {}", list_resp.error_message())));
     }
@@ -76,45 +99,67 @@ pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
             continue;
         }
         let Ok(v) = resp.json() else { continue };
-        if let Some(ct) = parse_inspect_json(&v) {
+        if let Some(ct) = parse_inspect_json(&v, traffic_only) {
             cts.push(ct);
         }
     }
 
-    // 读取 /proc 与 NETLINK_SOCK_DIAG 获取实时 TCP 监听端口、连接数及单连接字节吞吐
+    // 读取 /proc 与 NETLINK_SOCK_DIAG 获取实时 TCP 监听端口、连接数、单连接字节吞吐及 RTT
     collect_proc_sockets(&mut cts);
 
     // 轻量读取 OpenResty / Nginx 站点访问日志末尾，汇总最近 60s / 5m 流量
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let web_traffic = collect_web_traffic(&cts, now_unix);
 
+    let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let payload = build_output_payload(cts, web_traffic, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
+    println!("{payload}");
+    Ok(())
+}
+
+fn build_output_payload(
+    cts: Vec<CtRaw>,
+    web_traffic: BTreeMap<String, SiteTraffic>,
+    ts_ms: u64,
+    elapsed_us: u64,
+    traffic_only: bool,
+) -> Value {
     let out_cts: Vec<Value> = cts
         .into_iter()
         .map(|c| {
-            let mounts: Vec<Value> = c.mounts.into_iter().map(|(t, s, d)| json!([t, s, d])).collect();
-            let port_bindings: Vec<Value> = c.port_bindings.into_iter().map(|(ip, hp, cp)| json!([ip, hp, cp])).collect();
             let tcp_peers: Vec<Value> = c
                 .tcp_peers
                 .into_iter()
-                .map(|((ip, p), st)| json!([ip, p, st.conns, st.tx_bytes, st.rx_bytes]))
+                .map(|((ip, p), st)| json!([ip, p, st.conns, st.tx_bytes, st.rx_bytes, st.avg_rtt_us()]))
                 .collect();
-            json!({
-                "name": c.name,
-                "restarts": c.restarts,
-                "oom_killed": c.oom_killed,
-                "health": c.health,
-                "networks": c.networks,
-                "ips": c.ips,
-                "aliases": c.aliases,
-                "mounts": mounts,
-                "env": c.env,
-                "port_bindings": port_bindings,
-                "listen_ports": c.listen_ports,
-                "host_listen_ports": c.host_listen_ports,
-                "tcp_peers": tcp_peers,
-                "net_rx_bytes": c.net_rx_bytes,
-                "net_tx_bytes": c.net_tx_bytes,
-            })
+            if traffic_only {
+                json!({
+                    "name": c.name,
+                    "tcp_peers": tcp_peers,
+                    "net_rx_bytes": c.net_rx_bytes,
+                    "net_tx_bytes": c.net_tx_bytes,
+                })
+            } else {
+                let mounts: Vec<Value> = c.mounts.into_iter().map(|(t, s, d)| json!([t, s, d])).collect();
+                let port_bindings: Vec<Value> = c.port_bindings.into_iter().map(|(ip, hp, cp)| json!([ip, hp, cp])).collect();
+                json!({
+                    "name": c.name,
+                    "restarts": c.restarts,
+                    "oom_killed": c.oom_killed,
+                    "health": c.health,
+                    "networks": c.networks,
+                    "ips": c.ips,
+                    "aliases": c.aliases,
+                    "mounts": mounts,
+                    "env": c.env,
+                    "port_bindings": port_bindings,
+                    "listen_ports": c.listen_ports,
+                    "host_listen_ports": c.host_listen_ports,
+                    "tcp_peers": tcp_peers,
+                    "net_rx_bytes": c.net_rx_bytes,
+                    "net_tx_bytes": c.net_tx_bytes,
+                })
+            }
         })
         .collect();
 
@@ -132,25 +177,80 @@ pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
         })
         .collect();
 
-    let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let payload = json!({
-        "ts_ms": ts_ms,
-        "elapsed_us": t0.elapsed().as_micros() as u64,
-        "containers": out_cts,
-        "web_traffic": out_web,
-    });
-    println!("{payload}");
-    Ok(())
+    if traffic_only {
+        json!({
+            "traffic_only": true,
+            "ts_ms": ts_ms,
+            "elapsed_us": elapsed_us,
+            "containers": out_cts,
+            "web_traffic": out_web,
+        })
+    } else {
+        json!({
+            "ts_ms": ts_ms,
+            "elapsed_us": elapsed_us,
+            "containers": out_cts,
+            "web_traffic": out_web,
+        })
+    }
 }
 
-fn parse_inspect_json(v: &Value) -> Option<CtRaw> {
+fn parse_inspect_json(v: &Value, traffic_only: bool) -> Option<CtRaw> {
     let name = v.get("Name").and_then(Value::as_str)?.trim().trim_start_matches('/').to_string();
     if name.is_empty() {
         return None;
     }
     let image = v.get("Config").and_then(|c| c.get("Image")).and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let restarts = v.get("RestartCount").and_then(Value::as_u64).unwrap_or(0) as u32;
     let state = v.get("State");
+    let pid = state.and_then(|s| s.get("Pid")).and_then(Value::as_u64).unwrap_or(0) as u32;
+    let hc = v.get("HostConfig");
+    let network_mode = hc.and_then(|h| h.get("NetworkMode")).and_then(Value::as_str).unwrap_or("").to_string();
+
+    let mut mounts = Vec::new();
+    let need_mounts = !traffic_only || is_gateway_name_or_image(&name, &image);
+    if need_mounts {
+        if let Some(arr) = v.get("Mounts").and_then(Value::as_array) {
+            for m in arr {
+                let mtype = m.get("Type").and_then(Value::as_str).unwrap_or("bind").trim();
+                let src = m
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| m.get("Source").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .trim();
+                let dst = m.get("Destination").and_then(Value::as_str).unwrap_or("").trim();
+                if !dst.is_empty() {
+                    mounts.push((mtype.to_string(), src.to_string(), dst.to_string()));
+                }
+            }
+        }
+    }
+
+    if traffic_only {
+        return Some(CtRaw {
+            name,
+            image,
+            restarts: 0,
+            oom_killed: false,
+            health: String::new(),
+            pid,
+            network_mode,
+            networks: Vec::new(),
+            ips: Vec::new(),
+            aliases: Vec::new(),
+            mounts,
+            env: Vec::new(),
+            port_bindings: Vec::new(),
+            listen_ports: Vec::new(),
+            host_listen_ports: Vec::new(),
+            tcp_peers: BTreeMap::new(),
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+        });
+    }
+
+    let restarts = v.get("RestartCount").and_then(Value::as_u64).unwrap_or(0) as u32;
     let oom_killed = state.and_then(|s| s.get("OOMKilled")).and_then(Value::as_bool).unwrap_or(false);
     let health = state
         .and_then(|s| s.get("Health"))
@@ -158,10 +258,6 @@ fn parse_inspect_json(v: &Value) -> Option<CtRaw> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let pid = state.and_then(|s| s.get("Pid")).and_then(Value::as_u64).unwrap_or(0) as u32;
-
-    let hc = v.get("HostConfig");
-    let network_mode = hc.and_then(|h| h.get("NetworkMode")).and_then(Value::as_str).unwrap_or("").to_string();
 
     let mut networks = Vec::new();
     let mut ips = Vec::new();
@@ -184,24 +280,6 @@ fn parse_inspect_json(v: &Value) -> Option<CtRaw> {
                         aliases.push(a.to_string());
                     }
                 }
-            }
-        }
-    }
-
-    let mut mounts = Vec::new();
-    if let Some(arr) = v.get("Mounts").and_then(Value::as_array) {
-        for m in arr {
-            let mtype = m.get("Type").and_then(Value::as_str).unwrap_or("bind").trim();
-            let src = m
-                .get("Name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or_else(|| m.get("Source").and_then(Value::as_str))
-                .unwrap_or("")
-                .trim();
-            let dst = m.get("Destination").and_then(Value::as_str).unwrap_or("").trim();
-            if !dst.is_empty() {
-                mounts.push((mtype.to_string(), src.to_string(), dst.to_string()));
             }
         }
     }
@@ -280,8 +358,8 @@ fn is_sensitive_env_key(k: &str) -> bool {
 fn collect_proc_sockets(cts: &mut [CtRaw]) {
     let host_ns = fs::read_link("/proc/1/ns/pid").ok().map(|p| p.to_string_lossy().into_owned());
     let mut ns_to_idx: HashMap<String, usize> = HashMap::new();
-    // 缓存独立 netns 的 NETLINK_SOCK_DIAG 字节映射（共享同一 netns 的容器只查一次）
-    let mut netns_diag_cache: HashMap<String, HashMap<u64, (u64, u64)>> = HashMap::new();
+    // 缓存独立 netns 的 NETLINK_SOCK_DIAG 字节与 RTT 映射（共享同一 netns 的容器只查一次）
+    let mut netns_diag_cache: HashMap<String, HashMap<u64, (u64, u64, u32)>> = HashMap::new();
 
     for (idx, ct) in cts.iter_mut().enumerate() {
         if ct.pid == 0 {
@@ -321,11 +399,9 @@ fn collect_proc_sockets(cts: &mut [CtRaw]) {
                     } else if row.state == 0x01 {
                         if let Some(ip) = row.remote_ip {
                             if row.remote_port > 0 {
-                                let (tx, rx) = diag_map.get(&row.inode).copied().unwrap_or((0, 0));
+                                let (tx, rx, rtt_us) = diag_map.get(&row.inode).copied().unwrap_or((0, 0, 0));
                                 let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
-                                st.conns = st.conns.saturating_add(1);
-                                st.tx_bytes = st.tx_bytes.saturating_add(tx);
-                                st.rx_bytes = st.rx_bytes.saturating_add(rx);
+                                st.record(tx, rx, rtt_us);
                             }
                         }
                     }
@@ -377,11 +453,9 @@ fn collect_proc_sockets(cts: &mut [CtRaw]) {
             } else if row.state == 0x01 {
                 if let Some(ip) = row.remote_ip {
                     if row.remote_port > 0 {
-                        let (tx, rx) = host_diag.get(&row.inode).copied().unwrap_or((0, 0));
+                        let (tx, rx, rtt_us) = host_diag.get(&row.inode).copied().unwrap_or((0, 0, 0));
                         let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
-                        st.conns = st.conns.saturating_add(1);
-                        st.tx_bytes = st.tx_bytes.saturating_add(tx);
-                        st.rx_bytes = st.rx_bytes.saturating_add(rx);
+                        st.record(tx, rx, rtt_us);
                     }
                 }
             }
@@ -427,7 +501,7 @@ fn collect_fd_inodes(fd_dir: &Path, idx: usize, out: &mut HashMap<u64, usize>) {
 // ---- Linux NETLINK_SOCK_DIAG (`tcp_info`) 单连接字节量查询 --------------------
 
 #[cfg(target_os = "linux")]
-fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64)> {
+fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u32)> {
     use std::os::unix::io::AsRawFd;
 
     struct NetNsGuard(Option<File>);
@@ -461,7 +535,7 @@ fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64)> 
 }
 
 #[cfg(target_os = "linux")]
-fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64)>) {
+fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64, u32)>) {
     const NETLINK_SOCK_DIAG: libc::c_int = 4;
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const NLM_F_REQUEST: u16 = 0x0001;
@@ -553,11 +627,12 @@ fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64)>) {
                         if rta_type == INET_DIAG_INFO {
                             let info = &msg[aoff + 4..aoff + rta_len];
                             // struct tcp_info (Linux 4.2+, x86_64/aarch64):
-                            // tcpi_bytes_acked @ 120..128, tcpi_bytes_received @ 128..136
+                            // tcpi_rtt @ 68..72 (us), tcpi_bytes_acked @ 120..128, tcpi_bytes_received @ 128..136
                             if info.len() >= 136 {
+                                let rtt_us = u32::from_ne_bytes(info[68..72].try_into().unwrap());
                                 let acked = u64::from_ne_bytes(info[120..128].try_into().unwrap());
                                 let recvd = u64::from_ne_bytes(info[128..136].try_into().unwrap());
-                                out.insert(inode, (acked, recvd));
+                                out.insert(inode, (acked, recvd, rtt_us));
                             }
                             break;
                         }
@@ -575,18 +650,22 @@ fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64)>) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn query_netns_tcp_bytes(_netns_path: Option<&Path>) -> HashMap<u64, (u64, u64)> {
+fn query_netns_tcp_bytes(_netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u32)> {
     HashMap::new()
 }
 
 // ---- OpenResty / Nginx 站点访问日志轻量流量统计 --------------------------------
 
-fn is_gateway_container(ct: &CtRaw) -> bool {
-    let n = ct.name.to_ascii_lowercase();
-    let img = ct.image.to_ascii_lowercase();
+fn is_gateway_name_or_image(name: &str, image: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let img = image.to_ascii_lowercase();
     ["openresty", "nginx", "caddy", "traefik", "haproxy"]
         .iter()
         .any(|k| n.contains(k) || img.contains(k))
+}
+
+fn is_gateway_container(ct: &CtRaw) -> bool {
+    is_gateway_name_or_image(&ct.name, &ct.image)
 }
 
 fn collect_web_traffic(cts: &[CtRaw], now_unix: i64) -> BTreeMap<String, SiteTraffic> {
@@ -915,5 +994,108 @@ mod tests {
         assert_eq!(st.err5xx_60s, 1);
         assert_eq!(st.reqs_5m, 3);
         assert_eq!(st.bytes_5m, 16608);
+    }
+
+    #[test]
+    fn peer_stat_averages_nonzero_rtt_samples() {
+        let mut st = PeerStat::default();
+        assert_eq!(st.avg_rtt_us(), 0);
+
+        st.record(100, 200, 0);
+        assert_eq!(st.conns, 1);
+        assert_eq!(st.tx_bytes, 100);
+        assert_eq!(st.rx_bytes, 200);
+        assert_eq!(st.rtt_samples, 0);
+        assert_eq!(st.avg_rtt_us(), 0);
+
+        st.record(300, 400, 1200);
+        st.record(500, 600, 1800);
+        st.record(50, 50, 0);
+        assert_eq!(st.conns, 4);
+        assert_eq!(st.tx_bytes, 950);
+        assert_eq!(st.rx_bytes, 1250);
+        assert_eq!(st.rtt_samples, 2);
+        assert_eq!(st.avg_rtt_us(), 1500);
+    }
+
+    #[test]
+    fn traffic_only_inspect_and_payload_keep_lightweight_fields() {
+        let app_v = json!({
+            "Name": "/api-server",
+            "RestartCount": 2,
+            "State": { "Pid": 1234, "OOMKilled": true, "Health": { "Status": "healthy" } },
+            "Config": { "Image": "myorg/api:latest", "Env": ["DB_HOST=pg", "SECRET_KEY=abc"] },
+            "HostConfig": {
+                "NetworkMode": "bridge",
+                "PortBindings": { "8080/tcp": [{ "HostIp": "0.0.0.0", "HostPort": "8080" }] }
+            },
+            "NetworkSettings": {
+                "Networks": { "appnet": { "IPAddress": "172.18.0.2", "Aliases": ["api"] } }
+            },
+            "Mounts": [{ "Type": "bind", "Source": "/data/api", "Destination": "/app/data" }]
+        });
+        let gw_v = json!({
+            "Name": "/openresty",
+            "State": { "Pid": 5678 },
+            "Config": { "Image": "openresty/openresty:alpine" },
+            "HostConfig": { "NetworkMode": "host" },
+            "Mounts": [{ "Type": "bind", "Source": "/var/log/nginx", "Destination": "/var/log/nginx" }]
+        });
+
+        let mut app = parse_inspect_json(&app_v, true).unwrap();
+        assert_eq!(app.name, "api-server");
+        assert_eq!(app.pid, 1234);
+        assert_eq!(app.network_mode, "bridge");
+        assert!(app.env.is_empty());
+        assert!(app.port_bindings.is_empty());
+        assert!(app.aliases.is_empty());
+        assert!(app.networks.is_empty());
+        assert!(app.mounts.is_empty());
+
+        let gw = parse_inspect_json(&gw_v, true).unwrap();
+        assert_eq!(gw.mounts.len(), 1);
+        assert_eq!(gw.mounts[0].1, "/var/log/nginx");
+
+        let mut peer = PeerStat::default();
+        peer.record(1024, 2048, 800);
+        peer.record(512, 1024, 1200);
+        app.tcp_peers.insert(("10.0.0.5".to_string(), 5432), peer);
+        app.net_rx_bytes = 9999;
+        app.net_tx_bytes = 8888;
+
+        let payload = build_output_payload(vec![app], BTreeMap::new(), 1700000000000, 420, true);
+        assert_eq!(payload["traffic_only"], json!(true));
+        assert_eq!(payload["ts_ms"], json!(1700000000000u64));
+        assert_eq!(payload["elapsed_us"], json!(420u64));
+        assert!(payload["web_traffic"].is_array());
+
+        let ct_obj = payload["containers"][0].as_object().unwrap();
+        assert_eq!(ct_obj.len(), 4);
+        assert_eq!(ct_obj.get("name"), Some(&json!("api-server")));
+        assert_eq!(ct_obj.get("net_rx_bytes"), Some(&json!(9999)));
+        assert_eq!(ct_obj.get("net_tx_bytes"), Some(&json!(8888)));
+        assert_eq!(
+            ct_obj.get("tcp_peers"),
+            Some(&json!([["10.0.0.5", 5432, 2, 1536, 3072, 1000]]))
+        );
+        assert!(!ct_obj.contains_key("env"));
+        assert!(!ct_obj.contains_key("networks"));
+        assert!(!ct_obj.contains_key("port_bindings"));
+
+        // 完整模式仍保留完整字段且 tcp_peers 为 6 元素，顶层不含 traffic_only
+        let mut full_app = parse_inspect_json(&app_v, false).unwrap();
+        let mut full_peer = PeerStat::default();
+        full_peer.record(10, 20, 500);
+        full_app.tcp_peers.insert(("10.0.0.5".to_string(), 5432), full_peer);
+        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), 1700000000000, 800, false);
+        assert!(full_payload.get("traffic_only").is_none());
+        let full_ct = full_payload["containers"][0].as_object().unwrap();
+        assert!(full_ct.contains_key("env"));
+        assert!(full_ct.contains_key("networks"));
+        assert!(full_ct.contains_key("port_bindings"));
+        assert_eq!(
+            full_ct.get("tcp_peers"),
+            Some(&json!([["10.0.0.5", 5432, 1, 10, 20, 500]]))
+        );
     }
 }
