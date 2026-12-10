@@ -1,17 +1,17 @@
 //! DNS-01:把验证用的 TXT 记录写到用户选的 DNS 服务商(Cloudflare、阿里云、DNSPod),验证完删掉。
 //! 密钥来自 `secrets/dns/<id>.env`;接口地址写死(决策 0017),测试可换 `base`。
-use crate::acme::Solver;
 use crate::http::{Http, form};
 use crate::util::*;
 use crate::{b64, util};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::Duration;
 
 pub trait Provider {
     /// 在 `fqdn`(如 `_acme-challenge.example.com`)下加一条 TXT,返回删除时要用的句柄
     fn add(&mut self, fqdn: &str, value: &str) -> R<String>;
     fn del(&mut self, handle: &str) -> R<()>;
+    /// 只读连通性测试:校验密钥和权限,不改动任何 DNS 记录,返回给人看的简短结果
+    fn test(&self) -> R<String>;
 }
 
 /// `_acme-challenge.a.b.example.com` → 候选 zone:a.b.example.com、b.example.com、example.com(最长优先,至少两段)
@@ -65,41 +65,17 @@ pub fn provider(env: &HashMap<String, String>, http: Http) -> R<Box<dyn Provider
     })
 }
 
-/// 把 [`Provider`] 接成 ACME 的 DNS-01 [`Solver`]
-pub struct DnsSolver {
-    pub prov: Box<dyn Provider>,
-    pub wait: Duration,
-    records: Vec<String>,
+/// 用给定的密钥变量测试 DNS 服务商连通性(只读,不改动记录)
+pub fn test_env(env: &HashMap<String, String>) -> Result<String, String> {
+    let http = Http::new(None).map_err(|(_, m)| m)?;
+    let p = provider(env, http).map_err(|(_, m)| m)?;
+    p.test().map_err(|(_, m)| m)
 }
 
-impl DnsSolver {
-    pub fn new(prov: Box<dyn Provider>, wait: Duration) -> Self {
-        DnsSolver { prov, wait, records: vec![] }
-    }
-}
-
-impl Solver for DnsSolver {
-    fn kind(&self) -> &'static str {
-        "dns-01"
-    }
-    fn present(&mut self, domain: &str, _token: &str, key_auth: &str) -> R<()> {
-        let value = b64::url(ring::digest::digest(&ring::digest::SHA256, key_auth.as_bytes()).as_ref());
-        let h = self.prov.add(&format!("_acme-challenge.{domain}"), &value)?;
-        self.records.push(h);
-        Ok(())
-    }
-    fn ready(&mut self) {
-        if !self.records.is_empty() {
-            println!("==> 等 {} 秒让 DNS 记录生效", self.wait.as_secs());
-            std::thread::sleep(self.wait);
-        }
-    }
-    fn cleanup(&mut self) {
-        for h in self.records.drain(..) {
-            if let Err((_, m)) = self.prov.del(&h) {
-                eprintln!("WARN 删除 TXT 记录失败(请到 DNS 服务商处手工清理 _acme-challenge): {m}");
-            }
-        }
+pub(crate) fn ok_domains(n: Option<u64>) -> String {
+    match n {
+        Some(n) => format!("连接正常,共 {n} 个域名"),
+        None => "连接正常".into(),
     }
 }
 
@@ -152,6 +128,11 @@ impl Provider for Cloudflare {
         let (zone, id) = h.split_once('/').ok_or_else(|| op("记录句柄不对"))?;
         self.call("DELETE", &format!("/zones/{zone}/dns_records/{id}"), None).map(|_| ())
     }
+    fn test(&self) -> R<String> {
+        let j = self.call("GET", "/zones?per_page=1", None)?;
+        let n = j["result_info"]["total_count"].as_u64().or_else(|| j["result"].as_array().map(|a| a.len() as u64));
+        Ok(ok_domains(n))
+    }
 }
 
 // ---------------------------------------------------------------- DNSPod(老接口 dnsapi.cn)
@@ -197,6 +178,17 @@ impl Provider for DnsPod {
     fn del(&mut self, h: &str) -> R<()> {
         let (did, rid) = h.split_once('/').ok_or_else(|| op("记录句柄不对"))?;
         self.call("Record.Remove", &[("domain_id", did), ("record_id", rid)]).map(|_| ())
+    }
+    fn test(&self) -> R<String> {
+        match self.call("Domain.List", &[("offset", "0"), ("length", "1")]) {
+            Ok(j) => {
+                let n = j["info"]["domain_total"].as_u64().or_else(|| j["info"]["domain_total"].as_str().and_then(|s| s.parse().ok()));
+                Ok(ok_domains(n))
+            }
+            // code=9 表示账号有效但域名列表为空
+            Err((_, m)) if m.contains("(9):") => Ok(ok_domains(Some(0))),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -258,6 +250,10 @@ impl Provider for Aliyun {
     fn del(&mut self, h: &str) -> R<()> {
         self.call("DeleteDomainRecord", &[("RecordId", h)]).map(|_| ())
     }
+    fn test(&self) -> R<String> {
+        let j = self.call("DescribeDomains", &[("PageSize", "1")])?;
+        Ok(ok_domains(j["TotalCount"].as_u64()))
+    }
 }
 
 // ---------------------------------------------------------------- 测试专用:Pebble 的 challtestsrv
@@ -280,6 +276,9 @@ impl Provider for ChallTest {
     }
     fn del(&mut self, h: &str) -> R<()> {
         self.http.post(&format!("{}/clear-txt", self.base), &[], "application/json", json!({"host": h}).to_string().as_bytes()).map(|_| ())
+    }
+    fn test(&self) -> R<String> {
+        Ok("连接正常".into())
     }
 }
 
@@ -454,29 +453,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn solver_cleans_up() {
-        struct P(Arc<Mutex<Vec<String>>>);
-        impl Provider for P {
-            fn add(&mut self, f: &str, v: &str) -> R<String> {
-                self.0.lock().unwrap().push(format!("add {f} {v}"));
-                Ok(f.to_string())
+    fn cloudflare_and_aliyun_test_readonly() {
+        let (base, _) = mock(|req| {
+            if req.starts_with("GET /zones?per_page=1") {
+                r#"{"success":true,"result":[],"result_info":{"total_count":3}}"#.into()
+            } else {
+                r#"{"success":false,"errors":[{"message":"bad"}]}"#.into()
             }
-            fn del(&mut self, h: &str) -> R<()> {
-                self.0.lock().unwrap().push(format!("del {h}"));
-                Ok(())
+        });
+        let cf = Cloudflare { http: Http::new(None).unwrap(), base, token: "tok".into(), email: String::new() };
+        assert_eq!(cf.test().unwrap(), "连接正常,共 3 个域名");
+
+        let (base, _) = mock(|req| {
+            if req.contains("Action=DescribeDomains") {
+                r#"{"TotalCount":2,"Domains":{"Domain":[]}}"#.into()
+            } else {
+                r#"{"Code":"Err","Message":"bad"}"#.into()
             }
-        }
-        let log = Arc::new(Mutex::new(vec![]));
-        let mut s = DnsSolver::new(Box::new(P(log.clone())), Duration::from_millis(1));
-        s.present("example.com", "tok", "tok.thumb").unwrap();
-        s.present("example.com", "tok2", "tok2.thumb").unwrap();
-        s.ready();
-        s.cleanup();
-        s.cleanup();
-        let l = log.lock().unwrap();
-        assert_eq!(l.len(), 4);
-        assert!(l[0].starts_with("add _acme-challenge.example.com ") && l[2] == "del _acme-challenge.example.com");
-        // 值是 base64url(sha256(keyAuth)),43 个字符
-        assert_eq!(l[0].rsplit(' ').next().unwrap().len(), 43);
+        });
+        let ali = Aliyun { http: Http::new(None).unwrap(), base: format!("{base}/"), key: "k".into(), secret: "s".into() };
+        assert_eq!(ali.test().unwrap(), "连接正常,共 2 个域名");
     }
 }

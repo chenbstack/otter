@@ -56,8 +56,6 @@ pub(crate) struct CtUi {
     cfg_loaded: bool,
     cfg_loading: bool,
     pub(crate) cfg_saving: bool,
-    /// `/etc/cron.d/otter-docker-update` 里的 cron 计划表达式
-    pub(crate) cron_sched: Option<String>,
     /// 容器页「检查更新 | ⌄」拆分按钮的下拉菜单展开态
     pub(crate) check_menu: bool,
 }
@@ -98,7 +96,6 @@ impl Home {
         self.dock.ct.cfg_loaded = false;
         self.dock.ct.cfg_loading = false;
         self.dock.ct.cfg_saving = false;
-        self.dock.ct.cron_sched = None;
         self.dock.ct.check_menu = false;
         self.dock.edit = super::ctedit::CtEditUi::default();
     }
@@ -160,9 +157,8 @@ impl Home {
         }
         let Some(d) = self.ct_docker() else { return };
         let script = format!(
-            "printf '@@CFG\\n'; cat {cfg} 2>/dev/null || true; printf '\\n@@CRON\\n'; cat {cron} 2>/dev/null || true; printf '\\n@@CACHE\\n'; cat {cache} 2>/dev/null || true",
+            "printf '@@CFG\\n'; cat {cfg} 2>/dev/null || true; printf '\\n@@CACHE\\n'; cat {cache} 2>/dev/null || true",
             cfg = crate::srvdata::DOCKER_UPDATE_JSON,
-            cron = crontasks::UPDATE_CROND,
             cache = crate::srvdata::DOCKER_CHECK_CACHE
         );
         d.root_run("ct:upd:cfg", script, 20);
@@ -179,12 +175,6 @@ impl Home {
         let mut cfg = self.dock.ct.cfg.clone().unwrap_or_default();
         cfg.auto_check = !cfg.auto_check;
         self.ct_save_upd_cfg(cfg, cx);
-    }
-
-    pub(crate) fn ct_open_update_cron(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sched = self.dock.ct.cron_sched.as_deref().unwrap_or(crontasks::UPDATE_DEFAULT_SCHED).to_string();
-        self.dock.ct.check_menu = false;
-        self.cron_open_file(crontasks::UPDATE_CROND, &sched, &format!("{} {}", crontasks::UPDATE_SH, crontasks::UPDATE_MARK), window, cx);
     }
 
     fn ct_save_upd_cfg(&mut self, cfg: UpdateCfg, cx: &mut Context<Self>) {
@@ -262,11 +252,9 @@ impl Home {
             self.dock.ct.cfg_loading = false;
             self.dock.ct.cfg_loaded = true;
             if let Ok(out) = res {
-                let (before_cache, cache_txt) = out.split_once("@@CACHE\n").unwrap_or((&out, ""));
-                let (cfg_txt, cron_txt) = before_cache.split_once("@@CRON\n").unwrap_or((before_cache, ""));
+                let (cfg_txt, cache_txt) = out.split_once("@@CACHE\n").unwrap_or((&out, ""));
                 let cfg_txt = cfg_txt.strip_prefix("@@CFG\n").unwrap_or(cfg_txt);
                 self.dock.ct.cfg = Some(UpdateCfg::parse(cfg_txt));
-                self.dock.ct.cron_sched = parse_cron_sched(cron_txt);
                 let cached = parse_check_cache_json(cache_txt);
                 if !cached.is_empty() && self.dock.ct.checking.is_none() {
                     self.dock.ct.checks = cached;
@@ -552,23 +540,6 @@ fn parse_check_cache_json(text: &str) -> HashMap<String, CheckRecord> {
         map.insert(name.clone(), CheckRecord { info, container_id, image });
     }
     map
-}
-
-fn parse_cron_sched(cron_text: &str) -> Option<String> {
-    for line in cron_text.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = l.split_whitespace().collect();
-        if parts.len() >= 6 && parts[5] == "root" {
-            return Some(parts[..5].join(" "));
-        }
-        if parts.len() >= 2 && parts[0].starts_with('@') {
-            return Some(parts[0].to_string());
-        }
-    }
-    None
 }
 
 // ---- 演示数据 ----

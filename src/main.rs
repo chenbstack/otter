@@ -24,6 +24,7 @@ mod ctfiles;
 mod docker;
 mod docker_install;
 mod srvdata;
+mod apps;
 mod backupstore;
 mod backupstore_browse;
 mod backupstore_ui;
@@ -82,6 +83,7 @@ use mock::{Group, Node, NodeId, Running, SPARK_N, Service, Stack};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Overview,
+    Apps,
     Containers,
     Database,
     Stacks,
@@ -100,8 +102,9 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 16] = [
+    const ALL: [Page; 17] = [
         Page::Overview,
+        Page::Apps,
         Page::Containers,
         Page::Database,
         Page::Stacks,
@@ -124,7 +127,7 @@ impl Page {
     }
     /// 整页(页头 + 内容)一起滚动的列表页;配置页有定高的编辑器、堆栈页是虚拟列表,不在其中
     fn scrolls_whole(self) -> bool {
-        matches!(self, Page::Containers | Page::Images | Page::Volumes | Page::Registry | Page::Database | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox)
+        matches!(self, Page::Apps | Page::Containers | Page::Images | Page::Volumes | Page::Registry | Page::Database | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox)
     }
     /// 服务器运维页:读 SSH 命令的输出,不依赖 Docker
     fn is_sys(self) -> bool {
@@ -133,6 +136,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Overview => "概览",
+            Page::Apps => "应用",
             Page::Containers => "容器",
             Page::Database => "数据库",
             Page::Stacks => "堆栈",
@@ -153,6 +157,7 @@ impl Page {
     fn icon(self) -> IconName {
         match self {
             Page::Overview => IconName::Activity,
+            Page::Apps => IconName::Layers,
             Page::Containers => IconName::Box,
             Page::Database => IconName::Database,
             Page::Stacks => IconName::Layers,

@@ -3,24 +3,19 @@
 //! 退出码:0 成功,2 参数错,3 连不上存储/CA/DNS 或认证失败,4 操作失败,5 配置缺失或不全,6 CA 拒绝(限流、验证失败等)。
 
 mod acme;
-mod b64;
 mod cert;
 mod container;
 mod der;
-mod dns;
-mod dns_more;
 mod docker_sock;
-mod http;
 mod keys;
 mod md5crypt;
 mod panel1;
 mod sample;
 mod sqlite;
 mod state;
-mod util;
 mod x509;
 
-use otter_helper::{config, s3};
+use otter_helper::{b64, config, dns, http, s3, util};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
@@ -257,15 +252,20 @@ fn container_cmd(args: &[String]) -> R {
             container::run_check(&api, &names, all, opt(&o, "cache").map(Path::new))
         }
         "update" => {
-            let (o, p) = split_args(rest, &["image", "cache", "socket", "timeout", "no-pull", "force", "prune-old", "no-cascade", "dry-run"])?;
+            let (o, p) = split_args(rest, &["image", "cache", "socket", "timeout", "health-timeout", "no-pull", "force", "prune-old", "no-cascade", "dry-run"])?;
             let [target] = p[..] else { return Err(usage("container update 需要 <容器名或ID>")) };
             let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
             let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let health_timeout: u64 = opt(&o, "health-timeout")
+                .map(|v| v.parse().map_err(|_| usage("--health-timeout 要是秒数")))
+                .transpose()?
+                .unwrap_or(container::DEFAULT_HEALTH_TIMEOUT);
             let api = container::RealDocker::new(sock, timeout);
             let opts = container::UpdateOpts {
                 target: target.to_string(),
                 new_image: opt(&o, "image").map(String::from),
                 stop_timeout: timeout,
+                health_timeout,
                 no_pull: opt(&o, "no-pull").is_some(),
                 force: opt(&o, "force").is_some(),
                 prune_old: opt(&o, "prune-old").is_some(),
@@ -349,7 +349,7 @@ fn container_cmd(args: &[String]) -> R {
             Ok(())
         }
         "edit" => {
-            let (o, p) = split_args(rest, &["spec", "pull", "prune-old", "cache", "socket", "timeout"])?;
+            let (o, p) = split_args(rest, &["spec", "pull", "prune-old", "cache", "socket", "timeout", "health-timeout"])?;
             let [target] = p[..] else { return Err(usage("container edit 需要 <容器名或ID>")) };
             let spec_src = need(&o, "spec")?;
             let raw = if spec_src == "-" {
@@ -363,6 +363,10 @@ fn container_cmd(args: &[String]) -> R {
             let spec = container::parse_edit_spec(&raw)?;
             let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
             let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let health_timeout: u64 = opt(&o, "health-timeout")
+                .map(|v| v.parse().map_err(|_| usage("--health-timeout 要是秒数")))
+                .transpose()?
+                .unwrap_or(container::DEFAULT_HEALTH_TIMEOUT);
             let api = container::RealDocker::new(sock, timeout);
             let opts = container::EditOpts {
                 target: target.to_string(),
@@ -370,6 +374,7 @@ fn container_cmd(args: &[String]) -> R {
                 pull: opt(&o, "pull").is_some(),
                 prune_old: opt(&o, "prune-old").is_some(),
                 stop_timeout: timeout,
+                health_timeout,
                 cache_path: opt(&o, "cache").map(std::path::PathBuf::from),
             };
             match container::edit_container(&api, &opts)? {
@@ -390,15 +395,19 @@ fn container_cmd(args: &[String]) -> R {
             Ok(())
         }
         "auto-update" => {
-            let (o, p) = split_args(rest, &["config", "cache", "socket", "timeout"])?;
+            let (o, p) = split_args(rest, &["config", "cache", "socket", "timeout", "health-timeout"])?;
             if !p.is_empty() {
                 return Err(usage("auto-update 不需要位置参数"));
             }
             let cfg = Path::new(need(&o, "config")?);
             let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
             let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
+            let health_timeout: u64 = opt(&o, "health-timeout")
+                .map(|v| v.parse().map_err(|_| usage("--health-timeout 要是秒数")))
+                .transpose()?
+                .unwrap_or(container::DEFAULT_HEALTH_TIMEOUT);
             let api = container::RealDocker::new(sock, timeout);
-            container::run_auto_update(&api, cfg, opt(&o, "cache").map(Path::new))
+            container::run_auto_update(&api, cfg, opt(&o, "cache").map(Path::new), health_timeout)
         }
         other => Err(usage(format!("不认识的 container 子命令 {other}"))),
     }

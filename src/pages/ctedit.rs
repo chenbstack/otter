@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::super::*;
 use super::ctpanel::CheckInfo;
-use crate::crontasks::UpdateItem;
+use crate::crontasks::{UpdateItem, UpdateSchedule};
 use crate::sysops::quote;
 
 const DLG_W: f32 = 800.0;
@@ -138,6 +138,54 @@ enum EditPhase {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum AutoSchedKind {
+    #[default]
+    Daily,
+    Hours,
+    Minutes,
+}
+
+impl AutoSchedKind {
+    const OPTS: [(Self, &'static str); 3] = [
+        (Self::Daily, "每天"),
+        (Self::Hours, "每 N 小时"),
+        (Self::Minutes, "每 N 分钟"),
+    ];
+
+    fn from_sched(s: UpdateSchedule) -> (Self, String) {
+        match s {
+            UpdateSchedule::Daily { hour, minute } => (Self::Daily, format!("{hour:02}:{minute:02}")),
+            UpdateSchedule::EveryHours(n) => (Self::Hours, n.max(1).to_string()),
+            UpdateSchedule::EveryMinutes(n) => (Self::Minutes, n.max(1).to_string()),
+        }
+    }
+
+    fn default_input(self) -> &'static str {
+        match self {
+            Self::Daily => "03:00",
+            Self::Hours => "6",
+            Self::Minutes => "30",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Daily => "03:00",
+            Self::Hours => "6",
+            Self::Minutes => "30",
+        }
+    }
+
+    fn suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Daily => None,
+            Self::Hours => Some("小时"),
+            Self::Minutes => Some("分钟"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CtEditUi {
     pub(crate) open: Option<String>,
@@ -161,6 +209,10 @@ pub(crate) struct CtEditUi {
     prune_old: bool,
     auto_update: bool,
     auto_update_orig: bool,
+    auto_kind: AutoSchedKind,
+    auto_val_in: Option<Entity<InputState>>,
+    auto_sched_orig: UpdateSchedule,
+    auto_kind_open: bool,
     auto_update_dirty: bool,
     restart_name: String,
     restart_open: bool,
@@ -323,10 +375,16 @@ impl Home {
             && !name.is_empty()
             && let Some(cfg) = &self.dock.ct.cfg
         {
-            let cur = cfg.get(name).auto;
-            if self.dock.edit.auto_update_orig != cur {
-                self.dock.edit.auto_update_orig = cur;
-                self.dock.edit.auto_update = cur;
+            let cur = cfg.get(name);
+            if self.dock.edit.auto_update_orig != cur.auto || self.dock.edit.auto_sched_orig != cur.schedule {
+                let (kind, val) = AutoSchedKind::from_sched(cur.schedule);
+                self.dock.edit.auto_update_orig = cur.auto;
+                self.dock.edit.auto_update = cur.auto;
+                self.dock.edit.auto_sched_orig = cur.schedule;
+                self.dock.edit.auto_kind = kind;
+                if let Some(inp) = self.dock.edit.auto_val_in.clone() {
+                    inp.update(cx, |s, cx| s.set_value(&val, window, cx));
+                }
             }
         }
         let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) else {
@@ -496,16 +554,23 @@ impl Home {
             })
             .collect();
 
-        let init_auto = if self.dock.edit.creating {
-            false
+        let init_upd = if self.dock.edit.creating {
+            UpdateItem::default()
         } else {
-            self.dock.ct.cfg.as_ref().map(|c| c.get(&orig.name).auto).unwrap_or(false)
+            self.dock.ct.cfg.as_ref().map(|c| c.get(&orig.name)).unwrap_or_default()
         };
+        let (auto_kind, auto_val) = AutoSchedKind::from_sched(init_upd.schedule);
+        let auto_val_in = cx.new(|cx| InputState::new(window, cx).placeholder(auto_kind.placeholder()));
+        auto_val_in.update(cx, |s, cx| s.set_value(&auto_val, window, cx));
         let ed = &mut self.dock.edit;
         ed.name_in = Some(name_in);
         ed.image_in = Some(image_in);
-        ed.auto_update = init_auto;
-        ed.auto_update_orig = init_auto;
+        ed.auto_update = init_upd.auto;
+        ed.auto_update_orig = init_upd.auto;
+        ed.auto_kind = auto_kind;
+        ed.auto_val_in = Some(auto_val_in);
+        ed.auto_sched_orig = init_upd.schedule;
+        ed.auto_kind_open = false;
         ed.auto_update_dirty = false;
         ed.restart_name = orig.restart_name.clone();
         ed.restart_retry_in = Some(retry_in);
@@ -672,13 +737,39 @@ impl Home {
                 hot.push("连接网络");
             }
         }
-        if ed.auto_update != ed.auto_update_orig {
+        let auto_sched_changed = ed.auto_update && self.ct_edit_parse_auto_sched(cx).ok() != Some(ed.auto_sched_orig);
+        if ed.auto_update != ed.auto_update_orig || auto_sched_changed {
             hot.push("自动更新");
         }
         if !hot.is_empty() {
             DiffKind::HotUpdate(hot)
         } else {
             DiffKind::NoChange
+        }
+    }
+
+    fn ct_edit_parse_auto_sched(&self, cx: &App) -> Result<UpdateSchedule, String> {
+        let ed = &self.dock.edit;
+        let raw = ed.auto_val_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        match ed.auto_kind {
+            AutoSchedKind::Daily => {
+                let (h, m) = crate::crontasks::parse_daily_time(&raw)?;
+                Ok(UpdateSchedule::Daily { hour: h, minute: m })
+            }
+            AutoSchedKind::Hours => {
+                let n: u32 = raw.parse().map_err(|_| "小时数需为 1 到 168 之间的整数".to_string())?;
+                if !(1..=168).contains(&n) {
+                    return Err("小时数需在 1 到 168 之间".into());
+                }
+                Ok(UpdateSchedule::EveryHours(n))
+            }
+            AutoSchedKind::Minutes => {
+                let n: u32 = raw.parse().map_err(|_| "分钟数需为 1 到 1440 之间的整数".to_string())?;
+                if !(1..=1440).contains(&n) {
+                    return Err("分钟数需在 1 到 1440 之间".into());
+                }
+                Ok(UpdateSchedule::EveryMinutes(n))
+            }
         }
     }
 
@@ -694,16 +785,32 @@ impl Home {
 
         let creating = self.dock.edit.creating;
         let diff = if creating { DiffKind::Recreate(vec!["新建"]) } else { self.ct_edit_diff(cx) };
-        let auto_changed = if creating {
-            self.dock.edit.auto_update
-        } else {
-            self.dock.edit.auto_update != self.dock.edit.auto_update_orig
-        };
         let auto_next = self.dock.edit.auto_update;
-        // 如果只修改了「自动更新」开关而没有改容器本身配置，直接保存 update.json 并关闭弹窗
+        let auto_sched_parsed = if auto_next {
+            match self.ct_edit_parse_auto_sched(cx) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    self.dock.edit.save_err = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let auto_changed = if creating {
+            auto_next
+        } else {
+            auto_next != self.dock.edit.auto_update_orig
+                || (auto_next && auto_sched_parsed != Some(self.dock.edit.auto_sched_orig))
+        };
+        // 如果只修改了「自动更新」设置而没有改容器本身配置，直接保存 update.json 并关闭弹窗
         if !creating && matches!(&diff, DiffKind::HotUpdate(items) if items.len() == 1 && items[0] == "自动更新") {
-            let mut item = self.dock.ct.cfg.as_ref().map(|c| c.get(&target)).unwrap_or(UpdateItem { auto: false, prune_old: false, cascade: true });
+            let mut item = self.dock.ct.cfg.as_ref().map(|c| c.get(&target)).unwrap_or_default();
             item.auto = auto_next;
+            if let Some(sched) = auto_sched_parsed {
+                item.schedule = sched;
+            }
             self.ct_save_upd_item(&target, item, cx);
             self.dock.edit = CtEditUi::default();
             cx.notify();
@@ -803,8 +910,11 @@ impl Home {
         }
 
         if auto_changed {
-            let mut item = self.dock.ct.cfg.as_ref().map(|c| c.get(&name)).unwrap_or(UpdateItem { auto: false, prune_old: false, cascade: true });
+            let mut item = self.dock.ct.cfg.as_ref().map(|c| c.get(&name)).unwrap_or_default();
             item.auto = auto_next;
+            if let Some(sched) = auto_sched_parsed {
+                item.schedule = sched;
+            }
             self.ct_save_upd_item(&name, item, cx);
         }
         let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) else {
@@ -1123,7 +1233,7 @@ impl Home {
     // ---- 7 个分组表单 ----
 
     fn ct_edit_tab_image(&self, name: &str, orig: &EditOrig, cx: &mut Context<Self>) -> Div {
-        use crate::ui::{button_busy, form_body, form_check, form_field, form_link, text_field};
+        use crate::ui::{FIELD_H, MenuItem, button_busy, form_body, form_check, form_field, form_link, select_sized, text_field};
         let ed = &self.dock.edit;
         let checking = self.dock.ct.checking.as_deref().is_some_and(|w| w == "all" || w == name);
         let check_info = self.dock.ct.checks.get(name).map(|r| r.info.clone());
@@ -1154,10 +1264,6 @@ impl Home {
                 })),
             );
 
-        let sched_note = match self.dock.ct.cron_sched.as_deref() {
-            Some(s) => format!("当前计划：{}", crate::sysops::describe(s)),
-            None => "首次开启后自动创建统一计划（默认每 6 小时，最短支持 1 分钟）".to_string(),
-        };
         let pinned = orig.image.contains("@sha256:");
 
         let mut body = form_body();
@@ -1226,33 +1332,108 @@ impl Home {
                 })),
             );
         }
+        let kind_idx = AutoSchedKind::OPTS.iter().position(|(k, _)| *k == ed.auto_kind).unwrap_or(0);
+        let kind_items: Vec<MenuItem> = AutoSchedKind::OPTS.iter().map(|(_, label)| MenuItem::new(*label)).collect();
+        let (ie1, ie2, ie3) = (cx.entity(), cx.entity(), cx.entity());
+        let kind_sel = select_sized(
+            FIELD_H,
+            "ct-ed-auto-kind",
+            IconName::Clock,
+            kind_items,
+            kind_idx,
+            ed.auto_kind_open,
+            move |_, cx| {
+                ie1.update(cx, |this, cx| {
+                    this.dock.edit.auto_kind_open = !this.dock.edit.auto_kind_open;
+                    cx.notify();
+                });
+            },
+            move |i, window, cx| {
+                if let Some((kind, _)) = AutoSchedKind::OPTS.get(i) {
+                    ie2.update(cx, |this, cx| {
+                        let changed = this.dock.edit.auto_kind != *kind;
+                        this.dock.edit.auto_kind = *kind;
+                        if changed && let Some(inp) = this.dock.edit.auto_val_in.clone() {
+                            inp.update(cx, |s, cx| {
+                                s.set_value(kind.default_input(), window, cx);
+                                s.set_placeholder(kind.placeholder(), window, cx);
+                            });
+                        }
+                        this.dock.edit.auto_update_dirty = true;
+                        this.dock.edit.auto_kind_open = false;
+                        cx.notify();
+                    });
+                }
+            },
+            move |_, cx| {
+                ie3.update(cx, |this, cx| {
+                    this.dock.edit.auto_kind_open = false;
+                    cx.notify();
+                });
+            },
+            None,
+        );
+
+        let mut auto_box = div().flex().flex_col().gap(px(10.0)).child(
+            form_check(
+                "ct-ed-auto",
+                ed.auto_update,
+                "自动更新此容器",
+                if pinned {
+                    "镜像已锁定 @sha256 摘要，自动更新会自动跳过"
+                } else {
+                    "按此容器的更新频率检查远端摘要，有新版才拉取并重建（带回滚）"
+                },
+            )
+            .when(!pinned, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.edit.auto_update = !this.dock.edit.auto_update;
+                    if !this.dock.edit.auto_update {
+                        this.dock.edit.auto_kind_open = false;
+                    }
+                    this.dock.edit.auto_update_dirty = true;
+                    cx.notify();
+                }))
+            }),
+        );
+        if ed.auto_update && !pinned {
+            let val_field = ed.auto_val_in.as_ref().map(|inp| {
+                let mut tf = text_field(inp).mono(true);
+                if let Some(unit) = ed.auto_kind.suffix() {
+                    tf = tf.suffix(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(unit));
+                }
+                div().w(px(130.0)).child(tf)
+            });
+            let row_label = match ed.auto_kind {
+                AutoSchedKind::Daily => "检查与更新频率（服务器本地时间）",
+                AutoSchedKind::Hours | AutoSchedKind::Minutes => "检查与更新频率",
+            };
+            auto_box = auto_box.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(row_label))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(136.0)).child(kind_sel))
+                            .children(val_field),
+                    ),
+            );
+        }
+
         body = body
             .child(div().h(px(1.0)).bg(c::line()))
             .child(
                 form_field("自动更新")
-                    .note(sched_note)
-                    .action(form_link("ct-ed-cron", Some(IconName::CalendarClock), "调整计划时间").on_click(cx.listener(|this, _, window, cx| {
-                        this.ct_open_update_cron(window, cx);
-                    })))
-                    .child(
-                        form_check(
-                            "ct-ed-auto",
-                            ed.auto_update,
-                            "自动更新此容器",
-                            if pinned {
-                                "镜像已锁定 @sha256 摘要，自动更新会自动跳过"
-                            } else {
-                                "由服务器统一计划任务先检查远端摘要，有新版才拉取并重建（带回滚）"
-                            },
-                        )
-                        .when(!pinned, |d| {
-                            d.on_click(cx.listener(|this, _, _, cx| {
-                                this.dock.edit.auto_update = !this.dock.edit.auto_update;
-                                this.dock.edit.auto_update_dirty = true;
-                                cx.notify();
-                            }))
-                        }),
-                    ),
+                    .note("由固定每分钟的系统调度任务按各容器频率分别触发")
+                    .child(auto_box),
             );
         body
     }

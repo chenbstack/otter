@@ -9,6 +9,10 @@ pub const ROOT: &str = "/opt/otter";
 pub const LAYOUT: u32 = 1;
 pub const WEB: &str = "/opt/otter/websites";
 pub const DB: &str = "/opt/otter/databases";
+/// 单机「应用（App）」目录：每个应用一个 `<app-id>/` 子目录（含 app.json、compose.yml、revisions/、secrets/）
+pub const APPS: &str = "/opt/otter/apps";
+/// Otter 共享边缘网络名：otter-openresty 与对外暴露域名的应用服务接入此网络，通过 Docker 内置 DNS 一跳直达多副本
+pub const EDGE_NET: &str = "otter-edge";
 pub const JOBS: &str = "/opt/otter/jobs";
 pub const TMP: &str = "/opt/otter/tmp";
 pub const LOCK: &str = "/opt/otter/.lock";

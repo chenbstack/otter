@@ -1,11 +1,11 @@
 //! 其余 DNS 服务商:腾讯云(TC3 签名)、GoDaddy、Name.com、NameSilo、华为云、火山引擎、百度云。
 //! 接口地址写死(决策 0017),测试可换 `base`。接口细节参照 lego 与各家文档;
 //! 真实服务商只能由用户账号验证,这里的单测校验签名算法和请求形状。
-use crate::dns::{Provider, relative, zone_candidates};
+use crate::dns::{Provider, ok_domains, relative, zone_candidates};
 use crate::http::Http;
+use crate::sign::{hex, sha256_hex, uri_encode};
 use crate::util::*;
 use crate::{b64, util};
-use otter_helper::sign::{hex, sha256_hex, uri_encode};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -110,6 +110,13 @@ impl Provider for Tencent {
         let id: i64 = id.parse().map_err(|_| op("记录句柄不对"))?;
         self.call("DeleteRecord", json!({"Domain": zone, "RecordId": id})).map(|_| ())
     }
+    fn test(&self) -> R<String> {
+        match self.call("DescribeDomainList", json!({"Limit": 1})) {
+            Ok(j) => Ok(ok_domains(j["DomainCountInfo"]["DomainTotal"].as_u64())),
+            Err((_, m)) if m.contains("ResourceNotFound.NoDataOfDomain") => Ok(ok_domains(Some(0))),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- GoDaddy
@@ -150,6 +157,16 @@ impl Provider for GoDaddy {
         let r = self.http.delete(&format!("{}/v1/domains/{}/records/TXT/{}", self.base, pct(zone), pct(name)), &[("authorization", auth.as_str())])?;
         if matches!(r.status, 200 | 204 | 404) { Ok(()) } else { Err(op(format!("GoDaddy 删记录失败(HTTP {})", r.status))) }
     }
+    fn test(&self) -> R<String> {
+        let auth = format!("sso-key {}:{}", self.key, self.secret);
+        let h = [("authorization", auth.as_str()), ("accept", "application/json")];
+        let r = self.http.get(&format!("{}/v1/domains?limit=1", self.base), &h)?;
+        match r.status {
+            200 => Ok("连接正常".into()),
+            401 | 403 => Err(net(format!("GoDaddy 认证失败(HTTP {}):检查 API Key/Secret", r.status))),
+            s => Err(op(format!("GoDaddy 接口失败(HTTP {s}):{}", r.json()["message"].as_str().unwrap_or("")))),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Name.com
@@ -185,6 +202,15 @@ impl Provider for NameCom {
         let auth = format!("Basic {}", b64::std(format!("{}:{}", self.user, self.token).as_bytes()));
         let r = self.http.delete(&format!("{}/v4/domains/{}/records/{id}", self.base, pct(zone)), &[("authorization", auth.as_str())])?;
         if r.status == 200 { Ok(()) } else { Err(op(format!("Name.com 删记录失败(HTTP {})", r.status))) }
+    }
+    fn test(&self) -> R<String> {
+        let auth = format!("Basic {}", b64::std(format!("{}:{}", self.user, self.token).as_bytes()));
+        let r = self.http.get(&format!("{}/v4/domains?perPage=1", self.base), &[("authorization", auth.as_str())])?;
+        match r.status {
+            200 => Ok("连接正常".into()),
+            401 | 403 => Err(net(format!("Name.com 认证失败(HTTP {}):检查用户名和 API Token", r.status))),
+            s => Err(op(format!("Name.com 接口失败(HTTP {s}):{}", r.json()["message"].as_str().unwrap_or("")))),
+        }
     }
 }
 
@@ -237,6 +263,10 @@ impl Provider for NameSilo {
     fn del(&mut self, h: &str) -> R<()> {
         let (zone, id) = pair(h)?;
         self.call("dnsDeleteRecord", &[("domain", zone), ("rrid", id)]).map(|_| ())
+    }
+    fn test(&self) -> R<String> {
+        self.call("listDomains", &[])?;
+        Ok("连接正常".into())
     }
 }
 
@@ -328,6 +358,10 @@ impl Provider for Huawei {
             self.call("PUT", &path, &[], Some(json!({"records": left, "ttl": 300}))).map(|_| ())
         }
     }
+    fn test(&self) -> R<String> {
+        let j = self.call("GET", "/v2/zones", &[("limit", "1"), ("type", "public")], None)?;
+        Ok(ok_domains(j["metadata"]["total_count"].as_u64()))
+    }
 }
 
 // ---------------------------------------------------------------- 火山引擎(HMAC-SHA256 v4)
@@ -387,6 +421,10 @@ impl Provider for Volc {
     }
     fn del(&mut self, h: &str) -> R<()> {
         self.call("DeleteRecord", json!({"RecordID": h})).map(|_| ())
+    }
+    fn test(&self) -> R<String> {
+        let j = self.call("ListZones", json!({"PageSize": 1}))?;
+        Ok(ok_domains(j["Total"].as_u64()))
     }
 }
 
@@ -461,6 +499,10 @@ impl Provider for Baidu {
     fn del(&mut self, h: &str) -> R<()> {
         let (zone, id) = pair(h)?;
         self.call("DELETE", &format!("/v1/dns/zone/{zone}/record/{id}"), &[], None).map(|_| ())
+    }
+    fn test(&self) -> R<String> {
+        self.call("GET", "/v1/dns/zone", &[("maxKeys", "1")], None)?;
+        Ok("连接正常".into())
     }
 }
 

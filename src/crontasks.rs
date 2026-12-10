@@ -18,7 +18,11 @@ pub const UPDATE_CROND: &str = srvdata::DOCKER_UPDATE_CRON;
 pub const UPDATE_SH: &str = "/opt/otter/docker/bin/container-update.sh";
 pub const UPDATE_LOG: &str = "/opt/otter/docker/logs/update.log";
 pub const UPDATE_MARK: &str = "# otter:docker-update";
-pub const UPDATE_DEFAULT_SCHED: &str = "0 */6 * * *";
+/// 容器自动更新统一调度器固定频率(每分钟一次,不可修改;各容器由自身 schedule 独立控制)
+pub const UPDATE_FIXED_SCHED: &str = "* * * * *";
+/// 单个容器自动更新默认计划:每天 03:00
+pub const UPDATE_DEFAULT_DAILY_HOUR: u8 = 3;
+pub const UPDATE_DEFAULT_DAILY_MINUTE: u8 = 0;
 /// 容器自动更新脚本的版本;改脚本内容必须加一(`scriptsync`)
 pub const UPDATE_LAYOUT: u32 = 2;
 
@@ -202,12 +206,144 @@ pub fn renew_log() -> String {
 
 // ---- 容器自动更新(统一计划任务 + /opt/otter/docker/update.json)------------------
 
+/// 单个容器的自动更新周期
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateSchedule {
+    /// 每天固定时刻(服务器本地时间)
+    Daily { hour: u8, minute: u8 },
+    /// 每 N 小时(N >= 1)
+    EveryHours(u32),
+    /// 每 N 分钟(N >= 1)
+    EveryMinutes(u32),
+}
+
+impl Default for UpdateSchedule {
+    fn default() -> Self {
+        Self::Daily { hour: UPDATE_DEFAULT_DAILY_HOUR, minute: UPDATE_DEFAULT_DAILY_MINUTE }
+    }
+}
+
+impl UpdateSchedule {
+    pub fn describe(self) -> String {
+        match self {
+            Self::Daily { hour, minute } => format!("每天 {:02}:{:02}", hour.min(23), minute.min(59)),
+            Self::EveryHours(n) => format!("每 {} 小时", n.max(1)),
+            Self::EveryMinutes(n) => format!("每 {} 分钟", n.max(1)),
+        }
+    }
+
+    pub fn to_json_value(self) -> serde_json::Value {
+        match self {
+            Self::Daily { hour, minute } => serde_json::json!({
+                "kind": "daily",
+                "hour": hour.min(23),
+                "minute": minute.min(59),
+            }),
+            Self::EveryHours(n) => serde_json::json!({
+                "kind": "hours",
+                "every": n.max(1),
+            }),
+            Self::EveryMinutes(n) => serde_json::json!({
+                "kind": "minutes",
+                "every": n.max(1),
+            }),
+        }
+    }
+
+    pub fn parse_from_item(c: &serde_json::Value) -> Self {
+        if let Some(sc) = c.get("schedule").and_then(|x| x.as_object()) {
+            match sc.get("kind").and_then(|x| x.as_str()).unwrap_or("") {
+                "daily" => {
+                    let hour = sc
+                        .get("hour")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|n| u8::try_from(n).ok())
+                        .filter(|&h| h < 24)
+                        .unwrap_or(UPDATE_DEFAULT_DAILY_HOUR);
+                    let minute = sc
+                        .get("minute")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|n| u8::try_from(n).ok())
+                        .filter(|&m| m < 60)
+                        .unwrap_or(UPDATE_DEFAULT_DAILY_MINUTE);
+                    return Self::Daily { hour, minute };
+                }
+                "hours" => {
+                    let every = sc
+                        .get("every")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n >= 1)
+                        .unwrap_or(6);
+                    return Self::EveryHours(every);
+                }
+                "minutes" => {
+                    let every = sc
+                        .get("every")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n >= 1)
+                        .unwrap_or(30);
+                    return Self::EveryMinutes(every);
+                }
+                _ => {}
+            }
+        }
+        // 兼容旧版 interval_mins
+        if let Some(mins) = c
+            .get("interval_mins")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+        {
+            if mins >= 60 && mins % 60 == 0 {
+                return Self::EveryHours(mins / 60);
+            }
+            return Self::EveryMinutes(mins);
+        }
+        Self::default()
+    }
+}
+
+/// 解析每日时刻输入:支持 `HH:MM`(如 `03:00`、`3:5`)或纯小时数字(如 `3` -> `03:00`)
+pub fn parse_daily_time(s: &str) -> Result<(u8, u8), String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("请输入每天检查时间，例如 03:00".into());
+    }
+    if let Some((h_str, m_str)) = s.split_once(':').or_else(|| s.split_once('：')) {
+        let h: u8 = h_str.trim().parse().map_err(|_| "时间格式应为 HH:MM，例如 03:00".to_string())?;
+        let m: u8 = m_str.trim().parse().map_err(|_| "时间格式应为 HH:MM，例如 03:00".to_string())?;
+        if h >= 24 || m >= 60 {
+            return Err("时间范围应为 00:00 到 23:59".into());
+        }
+        return Ok((h, m));
+    }
+    let h: u8 = s.parse().map_err(|_| "时间格式应为 HH:MM，例如 03:00".to_string())?;
+    if h >= 24 {
+        return Err("小时应在 0 到 23 之间".into());
+    }
+    Ok((h, 0))
+}
+
 /// 单个容器的自动更新策略
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateItem {
     pub auto: bool,
+    pub schedule: UpdateSchedule,
     pub prune_old: bool,
     pub cascade: bool,
+}
+
+impl Default for UpdateItem {
+    fn default() -> Self {
+        Self {
+            auto: false,
+            schedule: UpdateSchedule::default(),
+            prune_old: false,
+            cascade: true,
+        }
+    }
 }
 
 /// 服务器 `/opt/otter/docker/update.json` 的结构(全局自动检查 + 按容器名索引的自动更新策略)
@@ -226,6 +362,7 @@ impl UpdateCfg {
         for (name, c) in map {
             let item = UpdateItem {
                 auto: c.get("auto").and_then(|x| x.as_bool()).unwrap_or(false),
+                schedule: UpdateSchedule::parse_from_item(c),
                 prune_old: c.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(false),
                 cascade: c.get("cascade").and_then(|x| x.as_bool()).unwrap_or(true),
             };
@@ -244,6 +381,7 @@ impl UpdateCfg {
                     name.clone(),
                     serde_json::json!({
                         "auto": true,
+                        "schedule": item.schedule.to_json_value(),
                         "prune_old": item.prune_old,
                         "cascade": item.cascade,
                     }),
@@ -260,7 +398,7 @@ impl UpdateCfg {
     }
 
     pub fn get(&self, name: &str) -> UpdateItem {
-        self.containers.get(name).cloned().unwrap_or(UpdateItem { auto: false, prune_old: false, cascade: true })
+        self.containers.get(name).cloned().unwrap_or_default()
     }
 
     pub fn set(&mut self, name: &str, item: UpdateItem) {
@@ -321,33 +459,30 @@ fi
     )
 }
 
-/// 安装或修改统一容器更新计划任务(支持任意合法 cron 表达式,最短 1 分钟)
-pub fn update_cron_install(sched: &str) -> Result<String, String> {
-    let body = update_script();
-    install("container-update.sh", &body, UPDATE_CROND, sched, &format!("@@BIN@@/container-update.sh {UPDATE_MARK}"))
-}
-
 /// 删除统一容器更新计划任务(保留 update.json 里的单容器设置)
 pub fn update_cron_remove() -> String {
     format!("{}\nrm -f '{UPDATE_CROND}'", srvdata::lock_or_fail())
 }
 
-/// 写入 `/opt/otter/docker/update.json`(0640);若开启了至少一个容器且 cron 尚未安装,自动安装默认 `30 3 * * *` 任务
+/// 写入 `/opt/otter/docker/update.json`(0640);若开启了至少一个容器或全局检查,自动安装/对齐固定每分钟一次的统一调度任务
 pub fn save_update_cfg_script(cfg: &UpdateCfg) -> Result<String, String> {
     let json = cfg.to_json();
     if json.contains("OTTER_EOF") {
         return Err("配置内容包含非法标记".into());
     }
     let body = update_script();
+    let cron_line = format!("{UPDATE_FIXED_SCHED} root {UPDATE_SH} {UPDATE_MARK}");
     let ensure_cron = if cfg.any_enabled() {
         format!(
             r#"
-if [ ! -f '{UPDATE_CROND}' ]; then
-  mkdir -p {BIN} {LOGS} || exit 1
+mkdir -p {BIN} {LOGS} || exit 1
+if [ ! -f '{UPDATE_SH}' ]; then
   cat >'{UPDATE_SH}.tmp' <<'OTTER_EOF' || exit 1
 {body}OTTER_EOF
   chmod 700 '{UPDATE_SH}.tmp' && mv -f '{UPDATE_SH}.tmp' '{UPDATE_SH}' || exit 1
-  printf '%s root %s %s\n' '{UPDATE_DEFAULT_SCHED}' '{UPDATE_SH}' '{UPDATE_MARK}' >'{UPDATE_CROND}.tmp' || exit 1
+fi
+if [ ! -f '{UPDATE_CROND}' ] || [ "$(cat '{UPDATE_CROND}' 2>/dev/null)" != '{cron_line}' ]; then
+  printf '%s\n' '{cron_line}' >'{UPDATE_CROND}.tmp' || exit 1
   chmod 644 '{UPDATE_CROND}.tmp' && mv -f '{UPDATE_CROND}.tmp' '{UPDATE_CROND}' || exit 1
 fi"#
         )
@@ -396,19 +531,32 @@ mod tests {
         sh_ok(&prune_script(&PruneOpts { all_images: true, days: 0, ..Default::default() }).unwrap());
         assert!(prune_script(&PruneOpts { dangling: false, ..Default::default() }).is_err());
         sh_ok(&update_script());
-        assert!(update_cron_install("* * * * *").is_ok());
         assert!(is_container_update(UPDATE_CROND, &format!("{UPDATE_SH} {UPDATE_MARK}")));
     }
 
     #[test]
     fn update_cfg_round_trip() {
         let mut cfg = UpdateCfg::default();
-        cfg.set("nginx", UpdateItem { auto: true, prune_old: true, cascade: true });
-        cfg.set("redis", UpdateItem { auto: false, prune_old: false, cascade: true });
-        assert_eq!(cfg.enabled_count(), 1);
+        cfg.set("nginx", UpdateItem { auto: true, schedule: UpdateSchedule::EveryMinutes(15), prune_old: true, cascade: true });
+        cfg.set("api", UpdateItem { auto: true, schedule: UpdateSchedule::Daily { hour: 4, minute: 30 }, prune_old: false, cascade: true });
+        cfg.set("redis", UpdateItem { auto: false, schedule: UpdateSchedule::EveryHours(2), prune_old: false, cascade: true });
+        assert_eq!(cfg.enabled_count(), 2);
         let parsed = UpdateCfg::parse(&cfg.to_json());
         assert_eq!(parsed, cfg);
-        assert!(save_update_cfg_script(&cfg).unwrap().contains(UPDATE_CROND));
+        assert_eq!(parsed.get("nginx").schedule, UpdateSchedule::EveryMinutes(15));
+        assert_eq!(parsed.get("api").schedule, UpdateSchedule::Daily { hour: 4, minute: 30 });
+        assert_eq!(parsed.get("api").schedule.describe(), "每天 04:30");
+        assert_eq!(parse_daily_time("03:15").unwrap(), (3, 15));
+        assert_eq!(parse_daily_time("4").unwrap(), (4, 0));
+        assert!(parse_daily_time("25:00").is_err());
+        // 兼容旧版未带 schedule 的配置
+        let legacy = UpdateCfg::parse(r#"{"version":1,"auto_check":false,"containers":{"app":{"auto":true},"fast":{"auto":true,"interval_mins":120}}}"#);
+        assert_eq!(legacy.get("app").schedule, UpdateSchedule::Daily { hour: 3, minute: 0 });
+        assert_eq!(legacy.get("fast").schedule, UpdateSchedule::EveryHours(2));
+        let sh = save_update_cfg_script(&cfg).unwrap();
+        assert!(sh.contains(UPDATE_CROND));
+        assert!(sh.contains(UPDATE_FIXED_SCHED));
+        sh_ok(&sh);
     }
 
     #[test]

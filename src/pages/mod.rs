@@ -22,4 +22,5 @@ pub mod ctedit;
 pub(crate) mod logpane;
 pub mod composeedit;
 pub mod spacelens;
+pub mod appspage;
 pub mod websites;

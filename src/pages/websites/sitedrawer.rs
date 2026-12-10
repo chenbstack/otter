@@ -367,7 +367,7 @@ impl SiteDrawer {
         }
         let https_port: u16 = if self.https() { val(&self.https_port, cx).parse().map_err(|_| "HTTPS 端口要填 1–65535 的数字".to_string())? } else { 443 };
         for (i, f) in self.ls.iter().enumerate() {
-            let port: u16 = val(&f.port, cx).parse().map_err(|_| format!("第 {} 组监听的 HTTP 端口要填 1–65535 的数字", i + 1))?;
+            let port: u16 = val(&f.port, cx).parse().map_err(|_| format!("第 {} 组域名的 HTTP 端口要填 1–65535 的数字", i + 1))?;
             let domains = web::split_domains(&f.domains.read(cx).value());
             // 这组开了 HTTPS:按「HTTP 访问」决定明文监听是跳转、直接访问还是不监听
             if !(f.ssl && self.http_mode == 2) {
@@ -684,14 +684,12 @@ impl Home {
     // ---------------------------------------------------------------- 表格与编辑窗口的公用部件
 
     pub(super) fn web_sd_edit(&mut self, kind: EdKind, slot: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let (hp, sp) = self.web_target().ports;
+        let (hp, _) = self.web_target().ports;
         let Some(sd) = self.sd() else { return };
         let draft = match (kind, slot) {
             (EdKind::Listener, Some(i)) => sd.ls.get(i).map(|f| Draft::L(dup_l(f, window, cx))),
             (EdKind::Listener, None) => {
-                let used: Vec<u16> = sd.ls.iter().filter_map(|f| val(&f.port, cx).parse().ok()).collect();
-                let port = [hp, sp, 8080, 8443, 8000, 3000].into_iter().find(|p| !used.contains(p)).unwrap_or(8081);
-                Some(Draft::L(LForm { domains: mk_in("example.com,多个用空格分隔", "", window, cx), port: mk_in("", &port.to_string(), window, cx), ssl: false, cert: None, force: false }))
+                Some(Draft::L(LForm { domains: mk_in("example.com,多个用空格分隔", "", window, cx), port: mk_in("", &hp.to_string(), window, cx), ssl: false, cert: None, force: false }))
             }
             (EdKind::Loc, Some(i)) => sd.locs.get(i).map(|l| Draft::Loc(dup_loc(l, window, cx))),
             (EdKind::Loc, None) => {
@@ -878,7 +876,7 @@ impl Home {
         let ed = sd.ed.as_ref()?;
         let new = ed.slot.is_none();
         let (title, sub): (&'static str, &'static str) = match ed.kind {
-            EdKind::Listener => (if new { "添加监听" } else { "编辑监听" }, "一组域名 + HTTP 端口,可同时开启 HTTPS"),
+            EdKind::Listener => (if new { "添加域名" } else { "编辑域名" }, "一组域名 + HTTP 端口,可同时开启 HTTPS"),
             EdKind::Loc => (if new { "添加路径" } else { "编辑路径" }, "按路径把请求转发到后端;最长的路径优先匹配"),
             EdKind::Up => (if new { "添加后端组" } else { "编辑后端组" }, "把一组后端定义成 upstream,多条路径可以共用"),
             k => extra::dialog_title(k, new),
@@ -1138,7 +1136,7 @@ impl Home {
                             }
                             cx.notify();
                         })),
-                        "删除这组监听",
+                        "删除这组域名",
                     ))
                 });
             rows.push(
@@ -1155,9 +1153,9 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(section("域名设置", "每组监听 = 一组域名 + 一个端口;HTTPS 在「HTTPS」里按监听开启"))
+            .child(section("域名设置", "每组 = 一组域名 + 一个 HTTP 端口;HTTPS 在「HTTPS」里按组开启"))
             .child(table_flow(header, rows, true))
-            .child(add_btn("web-sd-l-add", "添加监听").on_click(cx.listener(|this, _, window, cx| this.web_sd_edit(EdKind::Listener, None, window, cx))))
+            .child(add_btn("web-sd-l-add", "添加域名").on_click(cx.listener(|this, _, window, cx| this.web_sd_edit(EdKind::Listener, None, window, cx))))
             .into_any_element()
     }
 

@@ -116,7 +116,7 @@ fn spec(p: Page) -> Option<(Kind, &'static str)> {
         Page::Storage => Some((Kind::Storage, sysops::STORAGE_SCRIPT)),
         Page::Cron => Some((Kind::Cron, sysops::CRON_SCRIPT)),
         Page::Firewall => Some((Kind::Firewall, crate::firewall::READ_SCRIPT)),
-        // 网站页的脚本是动态生成的(见 `sys_sync`)
+        // 网站页和拓扑页的脚本是动态生成的(见 `sys_sync`)
         Page::Websites => Some((Kind::Web, "")),
         _ => None,
     }
@@ -221,6 +221,13 @@ impl Home {
         if let Some((path, total, as_root)) = root {
             self.lens_begin_as(&path, total, as_root);
         }
+    }
+
+    /// Docker/SSH 连接被替换或重建:旧连接上尚未返回的运维页请求永远不会再回调,清掉在途标记与挂起的忙态
+    pub(crate) fn sys_reconnected(&mut self) {
+        self.dock.sys.asked.clear();
+        self.dock.sys.inflight.clear();
+        self.web_reconnected();
     }
 
     /// 进程页在前台、上一次读取已经返回且过了刷新间隔:需要重绘来触发下一次读取
@@ -366,7 +373,7 @@ impl Home {
         for (k, r) in got {
             self.sys_store(k, r, window, cx);
         }
-        if kind == Kind::Web {
+        if kind == Kind::Web && page == Page::Websites {
             self.web_entered(window.is_window_active());
         }
         // 窗口在后台不读;重新获得焦点时重读一次(类似 SWR 的 revalidate on focus)
@@ -876,15 +883,18 @@ impl Home {
                         }, cx));
                     }
                 }
-                // root 装的任务(/etc/cron.d 里 Otter 生成的):定时备份、Docker 清理、容器更新、网站证书续期,都能编辑、删除
+                // root 装的任务(/etc/cron.d 里 Otter 生成的):定时备份、Docker 清理、容器更新、网站证书续期;
+                // 其中容器更新调度固定每分钟一次(不可编辑),各容器频率在容器编辑里单独控制
                 let task = crate::dbinst::parse_sched(&j.cmd);
                 let ptask = crate::crontasks::parse_prune(&j.cmd);
                 let upd = crate::crontasks::is_container_update(&j.source, &j.cmd);
                 let cert = crate::crontasks::is_cert_renew(&j.source, &j.cmd);
                 let managed = j.line.is_none() && (task.is_some() && j.source.starts_with(crate::dbinst::SCHED_CROND) || ptask.is_some() && j.source.starts_with(crate::crontasks::PRUNE_CROND) || upd || cert);
                 if managed && !running {
-                    let (file, sc, cm) = (j.source.clone(), j.schedule.clone(), j.cmd.clone());
-                    act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open_file(&file, &sc, &cm, window, cx))));
+                    if !upd {
+                        let (file, sc, cm) = (j.source.clone(), j.schedule.clone(), j.cmd.clone());
+                        act = act.child(tip(icon_btn(("cj-edit", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.cron_open_file(&file, &sc, &cm, window, cx))));
+                    }
                     let file = j.source.clone();
                     // 运行日志的位置:备份在备份目录的 .schedule.log,清理在 prune.log,容器更新在 update.log,证书续期在 renew.log
                     let log_target: Option<(String, String)> = if let Some(tk) = &task {

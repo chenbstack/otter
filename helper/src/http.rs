@@ -137,7 +137,7 @@ pub fn form(pairs: &[(&str, &str)]) -> String {
     pairs.iter().map(|(k, v)| format!("{}={}", pct(k), pct(v))).collect::<Vec<_>>().join("&")
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn mock_resp(status: u16, body: &str) -> Resp {
     Resp { status, headers: vec![], body: body.as_bytes().to_vec() }
 }

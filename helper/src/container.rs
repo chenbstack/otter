@@ -1164,17 +1164,117 @@ pub fn run_check(api: &(dyn DockerApi + Sync), targets: &[String], all: bool, ca
 
 // ---- 业务流程 2: 容器更新与级联回滚 (`container update`) -----------------------
 
+pub const DEFAULT_HEALTH_TIMEOUT: u64 = 60;
+const DEFAULT_STABLE_SECS: u64 = 3;
+
 #[derive(Clone, Debug)]
 pub struct UpdateOpts {
     pub target: String,
     pub new_image: Option<String>,
     pub stop_timeout: u64,
+    pub health_timeout: u64,
     pub no_pull: bool,
     pub force: bool,
     pub prune_old: bool,
     pub cascade: bool,
     pub dry_run: bool,
     pub cache_path: Option<PathBuf>,
+}
+
+fn has_healthcheck(ct: &Value) -> bool {
+    if ct.get("State").and_then(|s| s.get("Health")).is_some() {
+        return true;
+    }
+    let Some(test) = ct.get("Config").and_then(|c| c.get("Healthcheck")).and_then(|h| h.get("Test")).and_then(|t| t.as_array()) else {
+        return false;
+    };
+    !test.is_empty() && test.first().and_then(|v| v.as_str()) != Some("NONE")
+}
+
+fn last_health_log(ct: &Value) -> String {
+    let Some(arr) = ct.get("State").and_then(|s| s.get("Health")).and_then(|h| h.get("Log")).and_then(|l| l.as_array()) else {
+        return String::new();
+    };
+    let Some(out) = arr.last().and_then(|item| item.get("Output")).and_then(|v| v.as_str()) else {
+        return String::new();
+    };
+    let s = out.trim().replace('\n', " ");
+    if s.chars().count() > 160 {
+        format!("{}...", s.chars().take(160).collect::<String>())
+    } else {
+        s
+    }
+}
+
+fn verify_container_started(api: &dyn DockerApi, id: &str, name: &str, health_timeout: u64) -> R<()> {
+    verify_container_started_with_poll(api, id, name, health_timeout, DEFAULT_STABLE_SECS, Duration::from_secs(1))
+}
+
+fn verify_container_started_with_poll(api: &dyn DockerApi, id: &str, name: &str, health_timeout: u64, stable_secs: u64, poll: Duration) -> R<()> {
+    if health_timeout == 0 {
+        return Ok(());
+    }
+    let first = api.inspect_container(id)?;
+    let with_hc = has_healthcheck(&first);
+    if with_hc {
+        println!("==> 等待容器 {name} 健康检查通过(最多 {health_timeout}s)");
+    } else {
+        println!("==> 检查容器 {name} 启动稳定性({stable_secs}s)");
+    }
+    let max_ticks = if with_hc { health_timeout } else { stable_secs };
+    let mut cur = first;
+    for tick in 0..=max_ticks {
+        if tick > 0 {
+            if !poll.is_zero() {
+                std::thread::sleep(poll);
+            }
+            cur = api.inspect_container(id)?;
+        }
+        let state = cur.get("State").unwrap_or(&Value::Null);
+        let running = state.get("Running").and_then(|v| v.as_bool()).unwrap_or(false);
+        let restarting = state.get("Restarting").and_then(|v| v.as_bool()).unwrap_or(false);
+        let restart_count = cur.get("RestartCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        if restarting || restart_count > 0 {
+            return Err(op(format!("新容器 {name} 启动后异常重启(RestartCount={restart_count})")));
+        }
+        if !running {
+            let oom = state.get("OOMKilled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let exit_code = state.get("ExitCode").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let err_msg = state.get("Error").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if oom {
+                return Err(op(format!("新容器 {name} 启动后因内存溢出(OOM)退出")));
+            }
+            let detail = if err_msg.is_empty() {
+                format!("ExitCode={exit_code}")
+            } else {
+                format!("ExitCode={exit_code}, {err_msg}")
+            };
+            return Err(op(format!("新容器 {name} 启动后意外退出({detail})")));
+        }
+        if with_hc {
+            let hc_status = state.get("Health").and_then(|h| h.get("Status")).and_then(|v| v.as_str()).unwrap_or("");
+            match hc_status {
+                "healthy" => {
+                    println!("==> 容器 {name} 健康检查通过");
+                    return Ok(());
+                }
+                "unhealthy" => {
+                    let log = last_health_log(&cur);
+                    if log.is_empty() {
+                        return Err(op(format!("新容器 {name} 健康检查失败(unhealthy)")));
+                    }
+                    return Err(op(format!("新容器 {name} 健康检查失败(unhealthy): {log}")));
+                }
+                _ => {
+                    if tick >= max_ticks {
+                        return Err(op(format!("新容器 {name} 健康检查超时({health_timeout}s 内未变为 healthy)")));
+                    }
+                }
+            }
+        }
+    }
+    println!("==> 容器 {name} 启动稳定");
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1285,6 +1385,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
         if root_running {
             println!("==> 启动新容器 {orig_name}");
             api.start_container(&new_root_id)?;
+            verify_container_started(api, &new_root_id, &orig_name, opts.health_timeout)?;
         }
         id_map.insert(old_id.clone(), new_root_id.clone());
 
@@ -1308,6 +1409,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
             moved.last_mut().unwrap().new_id = Some(new_dep_id.clone());
             if d_running {
                 api.start_container(&new_dep_id)?;
+                verify_container_started(api, &new_dep_id, &dep.name, opts.health_timeout)?;
             }
             id_map.insert(dep.id.clone(), new_dep_id);
         }
@@ -1387,9 +1489,33 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
 
 // ---- 业务流程 3: 统一计划任务批处理 (`container auto-update`) ------------------
 
-#[derive(Clone, Debug)]
+/// 单个容器自动更新默认计划:每天 03:00(服务器本地时间)
+pub const DEFAULT_DAILY_HOUR: u8 = 3;
+pub const DEFAULT_DAILY_MINUTE: u8 = 0;
+/// 全局自动检查更新(`auto_check`)默认节流间隔(分钟):固定每分钟 cron 下按 6 小时全量刷新一次缓存
+const AUTO_CHECK_INTERVAL_MINS: u32 = 360;
+/// 周期到期判定的时钟抖动容差(秒),避免 cron 触发略早 1~2 秒导致多等一分钟
+const SCHEDULE_JITTER_SECS: u64 = 15;
+/// 每日固定时刻触发的宽容窗口(分钟),避免某分钟持锁跳过导致整天漏跑
+const DAILY_WINDOW_MINS: u16 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoSchedule {
+    Daily { hour: u8, minute: u8 },
+    EveryHours(u32),
+    EveryMinutes(u32),
+}
+
+impl Default for AutoSchedule {
+    fn default() -> Self {
+        Self::Daily { hour: DEFAULT_DAILY_HOUR, minute: DEFAULT_DAILY_MINUTE }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoItem {
     pub name: String,
+    pub schedule: AutoSchedule,
     pub prune_old: bool,
     pub cascade: bool,
 }
@@ -1398,6 +1524,164 @@ pub struct AutoItem {
 pub struct AutoConfig {
     pub auto_check: bool,
     pub items: Vec<AutoItem>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalClock {
+    ts: u64,
+    ymd: u32,
+    hour: u8,
+    minute: u8,
+}
+
+impl LocalClock {
+    fn now() -> Self {
+        let ts = u64::try_from(now()).unwrap_or(0);
+        if let Ok(out) = Command::new("date").arg("+%Y%m%d %H %M").output()
+            && out.status.success()
+            && let Ok(s) = std::str::from_utf8(&out.stdout)
+        {
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            if parts.len() == 3
+                && let (Ok(ymd), Ok(h), Ok(m)) = (parts[0].parse::<u32>(), parts[1].parse::<u8>(), parts[2].parse::<u8>())
+                && h < 24
+                && m < 60
+            {
+                return Self { ts, ymd, hour: h, minute: m };
+            }
+        }
+        // 极端情况下 date 不可用,退化为 UTC 粗略计算
+        let secs_day = ts % 86_400;
+        Self {
+            ts,
+            ymd: (ts / 86_400) as u32,
+            hour: (secs_day / 3600) as u8,
+            minute: ((secs_day % 3600) / 60) as u8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AutoState {
+    auto_check_at: u64,
+    containers: BTreeMap<String, u64>,
+    daily_runs: BTreeMap<String, u32>,
+}
+
+fn load_auto_state(path: &Path) -> AutoState {
+    let Ok(text) = std::fs::read_to_string(path) else { return AutoState::default() };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return AutoState::default() };
+    let mut out = AutoState {
+        auto_check_at: v.get("auto_check_at").and_then(|x| x.as_u64()).unwrap_or(0),
+        containers: BTreeMap::new(),
+        daily_runs: BTreeMap::new(),
+    };
+    if let Some(map) = v.get("containers").and_then(|x| x.as_object()) {
+        for (name, ts) in map {
+            if let Some(t) = ts.as_u64() {
+                out.containers.insert(name.clone(), t);
+            }
+        }
+    }
+    if let Some(map) = v.get("daily_runs").and_then(|x| x.as_object()) {
+        for (name, ymd) in map {
+            if let Some(d) = ymd.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                out.daily_runs.insert(name.clone(), d);
+            }
+        }
+    }
+    out
+}
+
+fn save_auto_state(path: &Path, state: &AutoState) {
+    let mut map = Map::new();
+    for (name, ts) in &state.containers {
+        map.insert(name.clone(), json!(ts));
+    }
+    let mut daily = Map::new();
+    for (name, ymd) in &state.daily_runs {
+        daily.insert(name.clone(), json!(ymd));
+    }
+    let root = json!({
+        "version": 1,
+        "auto_check_at": state.auto_check_at,
+        "containers": map,
+        "daily_runs": daily,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+        let _ = write_atomic(path, &bytes, 0o640);
+    }
+}
+
+fn is_interval_due(last_ts: u64, now_ts: u64, interval_mins: u32) -> bool {
+    if last_ts == 0 || now_ts < last_ts {
+        return true;
+    }
+    let need = u64::from(interval_mins.max(1)) * 60;
+    now_ts - last_ts >= need.saturating_sub(SCHEDULE_JITTER_SECS)
+}
+
+fn is_daily_due(last_ymd: u32, clock: LocalClock, hour: u8, minute: u8) -> bool {
+    if last_ymd == clock.ymd {
+        return false;
+    }
+    let cur = u16::from(clock.hour) * 60 + u16::from(clock.minute);
+    let target = u16::from(hour.min(23)) * 60 + u16::from(minute.min(59));
+    cur >= target && cur <= target + DAILY_WINDOW_MINS
+}
+
+fn parse_item_schedule(cfg: &Value) -> AutoSchedule {
+    if let Some(sc) = cfg.get("schedule").and_then(|x| x.as_object()) {
+        match sc.get("kind").and_then(|x| x.as_str()).unwrap_or("") {
+            "daily" => {
+                let hour = sc
+                    .get("hour")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|&h| h < 24)
+                    .unwrap_or(DEFAULT_DAILY_HOUR);
+                let minute = sc
+                    .get("minute")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|&m| m < 60)
+                    .unwrap_or(DEFAULT_DAILY_MINUTE);
+                return AutoSchedule::Daily { hour, minute };
+            }
+            "hours" => {
+                let every = sc
+                    .get("every")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n >= 1)
+                    .unwrap_or(6);
+                return AutoSchedule::EveryHours(every);
+            }
+            "minutes" => {
+                let every = sc
+                    .get("every")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n >= 1)
+                    .unwrap_or(30);
+                return AutoSchedule::EveryMinutes(every);
+            }
+            _ => {}
+        }
+    }
+    // 兼容旧版 interval_mins 字段
+    if let Some(mins) = cfg
+        .get("interval_mins")
+        .and_then(|x| x.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n >= 1)
+    {
+        if mins >= 60 && mins % 60 == 0 {
+            return AutoSchedule::EveryHours(mins / 60);
+        }
+        return AutoSchedule::EveryMinutes(mins);
+    }
+    AutoSchedule::default()
 }
 
 pub fn parse_auto_config(text: &str) -> R<AutoConfig> {
@@ -1409,6 +1693,7 @@ pub fn parse_auto_config(text: &str) -> R<AutoConfig> {
             if cfg.get("auto").and_then(|x| x.as_bool()).unwrap_or(false) {
                 items.push(AutoItem {
                     name: name.clone(),
+                    schedule: parse_item_schedule(cfg),
                     prune_old: cfg.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(false),
                     cascade: cfg.get("cascade").and_then(|x| x.as_bool()).unwrap_or(true),
                 });
@@ -1437,7 +1722,11 @@ fn readable_compose(ct: &Value) -> Option<(String, String, Vec<String>, String)>
     }
 }
 
-pub fn run_auto_update(api: &(dyn DockerApi + Sync), config_path: &Path, cache_path: Option<&Path>) -> R<()> {
+pub fn run_auto_update(api: &(dyn DockerApi + Sync), config_path: &Path, cache_path: Option<&Path>, health_timeout: u64) -> R<()> {
+    run_auto_update_at(api, config_path, cache_path, health_timeout, LocalClock::now())
+}
+
+fn run_auto_update_at(api: &(dyn DockerApi + Sync), config_path: &Path, cache_path: Option<&Path>, health_timeout: u64, clock: LocalClock) -> R<()> {
     let text = match std::fs::read_to_string(config_path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1447,19 +1736,60 @@ pub fn run_auto_update(api: &(dyn DockerApi + Sync), config_path: &Path, cache_p
         Err(e) => return Err(op(format!("读取配置 {} 失败: {e}", config_path.display()))),
     };
     let cfg = parse_auto_config(&text)?;
+    let state_path = config_path.with_file_name("update-state.json");
+    let mut state = load_auto_state(&state_path);
+    let mut state_dirty = false;
+
+    let active: HashSet<&str> = cfg.items.iter().map(|i| i.name.as_str()).collect();
+    let old_len = state.containers.len() + state.daily_runs.len();
+    state.containers.retain(|k, _| active.contains(k.as_str()));
+    state.daily_runs.retain(|k, _| active.contains(k.as_str()));
+    if state.containers.len() + state.daily_runs.len() != old_len {
+        state_dirty = true;
+    }
+
     let (mut upd, mut lat, mut skp, mut fl) = (0usize, 0usize, 0usize, 0usize);
 
-    // 若开启了全局自动检查更新,先并发检查全部容器并刷新 check-cache.json,后续自动更新直接复用结果
+    // 若开启了全局自动检查更新,按固定节流周期并发检查全部容器并刷新 check-cache.json,后续自动更新直接复用结果
     let mut prechecked: HashMap<String, CheckStatus> = HashMap::new();
-    if cfg.auto_check {
+    if cfg.auto_check && is_interval_due(state.auto_check_at, clock.ts, AUTO_CHECK_INTERVAL_MINS) {
         let entries = check_many(api, &[], true, cache_path)?;
         for e in entries {
             prechecked.insert(e.name, e.status);
         }
+        state.auto_check_at = clock.ts;
+        state_dirty = true;
     }
 
     for item in cfg.items {
-        // 先做不拉取镜像层的远端 digest 检查,避免高频 cron(如 1 分钟)消耗 Docker Hub pull 限额
+        let due = match item.schedule {
+            AutoSchedule::Daily { hour, minute } => {
+                let last_ymd = state.daily_runs.get(&item.name).copied().unwrap_or(0);
+                is_daily_due(last_ymd, clock, hour, minute)
+            }
+            AutoSchedule::EveryHours(h) => {
+                let last_ts = state.containers.get(&item.name).copied().unwrap_or(0);
+                is_interval_due(last_ts, clock.ts, h.saturating_mul(60))
+            }
+            AutoSchedule::EveryMinutes(m) => {
+                let last_ts = state.containers.get(&item.name).copied().unwrap_or(0);
+                is_interval_due(last_ts, clock.ts, m)
+            }
+        };
+        if !due {
+            continue;
+        }
+        match item.schedule {
+            AutoSchedule::Daily { .. } => {
+                state.daily_runs.insert(item.name.clone(), clock.ymd);
+            }
+            AutoSchedule::EveryHours(_) | AutoSchedule::EveryMinutes(_) => {
+                state.containers.insert(item.name.clone(), clock.ts);
+            }
+        }
+        state_dirty = true;
+
+        // 先做不拉取镜像层的远端 digest 检查,避免高频调度消耗 Docker Hub pull 限额
         let chk = match prechecked.remove(&item.name) {
             Some(s) => s,
             None => check_one(api, &item.name).1,
@@ -1504,6 +1834,7 @@ pub fn run_auto_update(api: &(dyn DockerApi + Sync), config_path: &Path, cache_p
             target: item.name.clone(),
             new_image: None,
             stop_timeout: 30,
+            health_timeout,
             no_pull: false,
             force: false,
             prune_old: item.prune_old,
@@ -1526,6 +1857,9 @@ pub fn run_auto_update(api: &(dyn DockerApi + Sync), config_path: &Path, cache_p
                 fl += 1;
             }
         }
+    }
+    if state_dirty {
+        save_auto_state(&state_path, &state);
     }
     println!("OK updated={upd} latest={lat} skipped={skp} failed={fl}");
     Ok(())
@@ -2154,6 +2488,7 @@ pub struct EditOpts {
     pub pull: bool,
     pub prune_old: bool,
     pub stop_timeout: u64,
+    pub health_timeout: u64,
     pub cache_path: Option<PathBuf>,
 }
 
@@ -2272,6 +2607,7 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
                 if root_running {
                     println!("==> 启动新容器 {target_name}");
                     api.start_container(&new_root_id)?;
+                    verify_container_started(api, &new_root_id, &target_name, opts.health_timeout)?;
                 }
                 id_map.insert(old_id.clone(), new_root_id.clone());
 
@@ -2294,6 +2630,7 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
                     moved.last_mut().unwrap().new_id = Some(new_dep_id.clone());
                     if d_running {
                         api.start_container(&new_dep_id)?;
+                        verify_container_started(api, &new_dep_id, &dep.name, opts.health_timeout)?;
                     }
                     id_map.insert(dep.id.clone(), new_dep_id);
                 }
@@ -2684,6 +3021,7 @@ mod tests {
 
     struct MockDocker {
         containers: RefCell<HashMap<String, Value>>,
+        inspect_seq: RefCell<HashMap<String, VecDeque<Value>>>,
         images: RefCell<HashMap<String, Value>>,
         remote_digests: HashMap<String, Vec<String>>,
         pulled_id: String,
@@ -2728,6 +3066,7 @@ mod tests {
             remote_digests.insert("gluetun:latest".into(), vec!["sha256:999".into()]);
             Self {
                 containers: RefCell::new(containers),
+                inspect_seq: RefCell::new(HashMap::new()),
                 images: RefCell::new(images),
                 remote_digests,
                 pulled_id: "sha256:new_vpn_img".into(),
@@ -2739,6 +3078,16 @@ mod tests {
 
     impl DockerApi for MockDocker {
         fn inspect_container(&self, id_or_name: &str) -> R<Value> {
+            {
+                let mut seqs = self.inspect_seq.borrow_mut();
+                if let Some(q) = seqs.get_mut(id_or_name) {
+                    if q.len() > 1 {
+                        return Ok(q.pop_front().unwrap());
+                    } else if let Some(last) = q.front() {
+                        return Ok(last.clone());
+                    }
+                }
+            }
             let map = self.containers.borrow();
             map.values()
                 .find(|c| c["Id"] == id_or_name || clean_name(c["Name"].as_str().unwrap_or("")) == clean_name(id_or_name))
@@ -2827,6 +3176,7 @@ mod tests {
             target: "vpn".into(),
             new_image: None,
             stop_timeout: 10,
+            health_timeout: 0,
             no_pull: false,
             force: false,
             prune_old: true,
@@ -2874,6 +3224,7 @@ mod tests {
             pull: false,
             prune_old: false,
             stop_timeout: 10,
+            health_timeout: 0,
             cache_path: None,
         }).unwrap();
         assert!(matches!(res, EditOutcome::HotUpdated { .. }));
@@ -2895,6 +3246,7 @@ mod tests {
             pull: false,
             prune_old: false,
             stop_timeout: 10,
+            health_timeout: 0,
             cache_path: None,
         }).unwrap();
         assert!(matches!(res2, EditOutcome::Recreated { name, cascaded: 1, .. } if name == "vpn-new"));
@@ -2929,5 +3281,227 @@ mod tests {
         assert!(ops.iter().any(|o| o == "create:my-web:nm=bridge"));
         assert!(ops.iter().any(|o| o == "connect:mynet:new_my-web_999999"));
         assert!(ops.iter().any(|o| o == "start:new_my-web_999999"));
+    }
+
+    #[test]
+    fn health_verify_modes_and_update_rollback() {
+        // 1. 有 HEALTHCHECK: starting -> starting -> healthy 通过
+        let mock = MockDocker::new();
+        mock.inspect_seq.borrow_mut().insert(
+            "ct1".into(),
+            VecDeque::from([
+                json!({"State": {"Running": true, "Health": {"Status": "starting"}}}),
+                json!({"State": {"Running": true, "Health": {"Status": "starting"}}}),
+                json!({"State": {"Running": true, "Health": {"Status": "healthy"}}}),
+            ]),
+        );
+        verify_container_started_with_poll(&mock, "ct1", "app", 5, 3, Duration::ZERO).unwrap();
+
+        // 2. 有 HEALTHCHECK: unhealthy 失败并带上最后一次检查输出
+        let mock_bad = MockDocker::new();
+        mock_bad.inspect_seq.borrow_mut().insert(
+            "ct2".into(),
+            VecDeque::from([
+                json!({"State": {"Running": true, "Health": {"Status": "starting"}}}),
+                json!({"State": {"Running": true, "Health": {"Status": "unhealthy", "Log": [{"Output": "curl: (7) Failed to connect\n"}]}}}),
+            ]),
+        );
+        let err = verify_container_started_with_poll(&mock_bad, "ct2", "app", 5, 3, Duration::ZERO).unwrap_err();
+        assert!(err.1.contains("unhealthy"));
+        assert!(err.1.contains("Failed to connect"));
+
+        // 3. 有 HEALTHCHECK: 一直 starting 超时失败
+        let mock_to = MockDocker::new();
+        mock_to.inspect_seq.borrow_mut().insert(
+            "ct3".into(),
+            VecDeque::from([json!({"State": {"Running": true, "Health": {"Status": "starting"}}})]),
+        );
+        let err = verify_container_started_with_poll(&mock_to, "ct3", "app", 2, 3, Duration::ZERO).unwrap_err();
+        assert!(err.1.contains("超时"));
+
+        // 4. 无 HEALTHCHECK: 稳定运行通过 / 启动后 OOM 退出失败 / RestartCount>0 失败
+        let mock_ok = MockDocker::new();
+        mock_ok.inspect_seq.borrow_mut().insert(
+            "ct4".into(),
+            VecDeque::from([json!({"State": {"Running": true, "Restarting": false}, "RestartCount": 0})]),
+        );
+        verify_container_started_with_poll(&mock_ok, "ct4", "app", 5, 3, Duration::ZERO).unwrap();
+
+        let mock_oom = MockDocker::new();
+        mock_oom.inspect_seq.borrow_mut().insert(
+            "ct5".into(),
+            VecDeque::from([
+                json!({"State": {"Running": true, "Restarting": false}, "RestartCount": 0}),
+                json!({"State": {"Running": false, "OOMKilled": true, "ExitCode": 137}, "RestartCount": 0}),
+            ]),
+        );
+        let err = verify_container_started_with_poll(&mock_oom, "ct5", "app", 5, 3, Duration::ZERO).unwrap_err();
+        assert!(err.1.contains("OOM"));
+
+        let mock_rst = MockDocker::new();
+        mock_rst.inspect_seq.borrow_mut().insert(
+            "ct6".into(),
+            VecDeque::from([json!({"State": {"Running": true, "Restarting": false}, "RestartCount": 1})]),
+        );
+        let err = verify_container_started_with_poll(&mock_rst, "ct6", "app", 5, 3, Duration::ZERO).unwrap_err();
+        assert!(err.1.contains("异常重启"));
+
+        // 5. 端到端: update_container 中新容器健康检查失败(unhealthy)自动回滚旧容器
+        let mock_rb = MockDocker::new();
+        mock_rb.inspect_seq.borrow_mut().insert(
+            "new_vpn_999999".into(),
+            VecDeque::from([json!({"State": {"Running": true, "Health": {"Status": "unhealthy", "Log": [{"Output": "bad config"}]}}})]),
+        );
+        let err = update_container(
+            &mock_rb,
+            &UpdateOpts {
+                target: "vpn".into(),
+                new_image: None,
+                stop_timeout: 10,
+                health_timeout: 5,
+                no_pull: false,
+                force: false,
+                prune_old: false,
+                cascade: true,
+                dry_run: false,
+                cache_path: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.1.contains("unhealthy"));
+        assert!(err.1.contains("已回滚"));
+        let ops = mock_rb.ops.borrow();
+        assert!(ops.iter().any(|o| o == "rm:new_vpn_999999"));
+        assert!(ops.iter().any(|o| o == "rename:old_vpn_111111->vpn"));
+        assert!(ops.iter().any(|o| o == "start:old_vpn_111111"));
+        assert!(ops.iter().any(|o| o == "start:old_qb_222222"));
+    }
+
+    #[test]
+    fn auto_update_per_container_interval() {
+        let cfg = parse_auto_config(
+            r#"{
+                "version": 1,
+                "auto_check": false,
+                "containers": {
+                    "vpn": {"auto": true, "schedule": {"kind": "minutes", "every": 5}},
+                    "qb": {"auto": true, "schedule": {"kind": "daily", "hour": 3, "minute": 30}},
+                    "legacy_h": {"auto": true, "interval_mins": 180},
+                    "legacy_empty": {"auto": true}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.items.len(), 4);
+        assert_eq!(cfg.items[0].name, "legacy_empty");
+        assert_eq!(cfg.items[0].schedule, AutoSchedule::Daily { hour: 3, minute: 0 });
+        assert_eq!(cfg.items[1].name, "legacy_h");
+        assert_eq!(cfg.items[1].schedule, AutoSchedule::EveryHours(3));
+        assert_eq!(cfg.items[2].name, "qb");
+        assert_eq!(cfg.items[2].schedule, AutoSchedule::Daily { hour: 3, minute: 30 });
+        assert_eq!(cfg.items[3].name, "vpn");
+        assert_eq!(cfg.items[3].schedule, AutoSchedule::EveryMinutes(5));
+
+        assert!(is_interval_due(0, 1000, 5));
+        assert!(!is_interval_due(1000, 1100, 5));
+        assert!(is_interval_due(1000, 1285, 5)); // 5*60 - 15 = 285
+        assert!(is_interval_due(1000, 900, 5)); // 时钟回拨
+
+        let c_before = LocalClock { ts: 10_000, ymd: 20261210, hour: 3, minute: 29 };
+        let c_hit = LocalClock { ts: 10_060, ymd: 20261210, hour: 3, minute: 30 };
+        let c_win = LocalClock { ts: 10_180, ymd: 20261210, hour: 3, minute: 32 };
+        let c_next_day = LocalClock { ts: 96_460, ymd: 20261211, hour: 3, minute: 30 };
+        assert!(!is_daily_due(0, c_before, 3, 30));
+        assert!(is_daily_due(0, c_hit, 3, 30));
+        assert!(!is_daily_due(20261210, c_win, 3, 30));
+        assert!(is_daily_due(20261210, c_next_day, 3, 30));
+
+        let dir = std::env::temp_dir().join(format!("otter-helper-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("update.json");
+        let state_path = dir.join("update-state.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                "version": 1,
+                "auto_check": false,
+                "containers": {
+                    "vpn": {"auto": true, "schedule": {"kind": "minutes", "every": 5}},
+                    "qb": {"auto": true, "schedule": {"kind": "daily", "hour": 3, "minute": 30}}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        struct SyncMockDocker {
+            containers: HashMap<String, Value>,
+            images: HashMap<String, Value>,
+            remote_digests: HashMap<String, Vec<String>>,
+        }
+        impl DockerApi for SyncMockDocker {
+            fn list_containers(&self) -> R<Vec<ContainerBrief>> {
+                Ok(vec![
+                    ContainerBrief { id: "old_vpn_111111".into(), name: "vpn".into(), network_mode: "bridge".into() },
+                    ContainerBrief { id: "old_qb_222222".into(), name: "qb".into(), network_mode: "bridge".into() },
+                ])
+            }
+            fn list_networks(&self) -> R<Vec<String>> { Ok(vec!["bridge".into()]) }
+            fn inspect_container(&self, id_or_name: &str) -> R<Value> {
+                self.containers.get(id_or_name).cloned().ok_or_else(|| op(format!("未找到容器 {id_or_name}")))
+            }
+            fn inspect_image(&self, id_or_name: &str) -> R<Value> {
+                self.images.get(id_or_name).cloned().ok_or_else(|| op(format!("未找到镜像 {id_or_name}")))
+            }
+            fn distribution_digests(&self, image_ref: &ImageRef) -> R<Vec<String>> {
+                self.remote_digests.get(&image_ref.raw).cloned().ok_or_else(|| op("no remote"))
+            }
+            fn pull_image(&self, _image: &str) -> R<()> { Ok(()) }
+            fn create_container(&self, _name: &str, _body: &Value) -> R<String> { Ok("new".into()) }
+            fn update_container_resources(&self, _id: &str, _body: &Value) -> R<()> { Ok(()) }
+            fn connect_network(&self, _net: &str, _cid: &str, _body: &Value) -> R<()> { Ok(()) }
+            fn disconnect_network(&self, _net: &str, _cid: &str) -> R<()> { Ok(()) }
+            fn stop_container(&self, _id: &str, _timeout: u64) -> R<()> { Ok(()) }
+            fn start_container(&self, _id: &str) -> R<()> { Ok(()) }
+            fn rename_container(&self, _id: &str, _new_name: &str) -> R<()> { Ok(()) }
+            fn remove_container(&self, _id: &str, _force: bool) -> R<()> { Ok(()) }
+            fn remove_image(&self, _id: &str) -> R<()> { Ok(()) }
+            fn compose_up_service(&self, _proj: &str, _dir: &str, _files: &[String], _svc: &str) -> R<()> { Ok(()) }
+        }
+
+        let base = MockDocker::new();
+        let mut remote_digests = HashMap::new();
+        remote_digests.insert("gluetun:latest".into(), vec!["sha256:111".into()]);
+        remote_digests.insert("qb:latest".into(), vec!["sha256:222".into()]);
+        let mock = SyncMockDocker {
+            containers: base.containers.into_inner(),
+            images: base.images.into_inner(),
+            remote_digests,
+        };
+
+        // 03:29: vpn 首次到期, qb(03:30) 未到点
+        run_auto_update_at(&mock, &cfg_path, None, 5, c_before).unwrap();
+        let st1 = load_auto_state(&state_path);
+        assert_eq!(st1.containers.get("vpn"), Some(&10_000));
+        assert_eq!(st1.daily_runs.get("qb"), None);
+
+        // 03:30 (+1分钟): vpn 未到期, qb 到点执行
+        run_auto_update_at(&mock, &cfg_path, None, 5, c_hit).unwrap();
+        let st2 = load_auto_state(&state_path);
+        assert_eq!(st2.containers.get("vpn"), Some(&10_000));
+        assert_eq!(st2.daily_runs.get("qb"), Some(&20261210));
+
+        // 03:32: qb 当天已跑过不再重复
+        run_auto_update_at(&mock, &cfg_path, None, 5, c_win).unwrap();
+        let st3 = load_auto_state(&state_path);
+        assert_eq!(st3.daily_runs.get("qb"), Some(&20261210));
+
+        // 次日 03:30: 两者都再次到期
+        run_auto_update_at(&mock, &cfg_path, None, 5, c_next_day).unwrap();
+        let st4 = load_auto_state(&state_path);
+        assert_eq!(st4.containers.get("vpn"), Some(&96_460));
+        assert_eq!(st4.daily_runs.get("qb"), Some(&20261211));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

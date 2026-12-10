@@ -1775,18 +1775,29 @@ impl InstallSpec {
         Target { container: self.container.clone(), ports: (self.http, self.https), ..Target::own() }
     }
 
-    /// `compose.yml` 文本(host 网络,所以没有 `ports`;端口由站点配置里的 `listen` 决定)
+    /// `compose.yml` 文本(接入共享边缘网络 `otter-edge` + 显式端口映射,支持应用多副本一跳直达)
     pub fn compose(&self) -> String {
         let w = srvdata::WEB;
-        let mut s = String::from("# managed by otter (layout 1)\nservices:\n  openresty:\n");
-        s += &format!("    image: {}\n    container_name: {}\n    network_mode: host\n    restart: unless-stopped\n", self.image(), self.container);
+        let edge = srvdata::EDGE_NET;
+        let mut s = String::from("# managed by otter (layout 2)\nservices:\n  openresty:\n");
+        s += &format!(
+            "    image: {}\n    container_name: {}\n    restart: unless-stopped\n    ports:\n      - \"{}:{}\"\n      - \"{}:{}\"\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    networks:\n      - {edge}\n",
+            self.image(),
+            self.container,
+            self.http,
+            self.http,
+            self.https,
+            self.https,
+        );
         if !self.cpus.is_empty() {
             s += &format!("    cpus: \"{}\"\n", self.cpus);
         }
         if !self.memory.is_empty() {
             s += &format!("    mem_limit: {}\n", self.memory.to_ascii_lowercase());
         }
-        s += &format!("    labels:\n      otter.managed: websites\n    volumes:\n      - {w}/conf/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro\n      - {w}/conf/conf.d:/etc/nginx/conf.d:ro\n      - {w}/certs:/etc/otter/certs:ro\n      - {w}/sites:/www/sites:ro\n      - {w}/acme-webroot:/www/acme:ro\n      - {w}/logs:/var/log/nginx\n");
+        s += &format!(
+            "    labels:\n      otter.managed: websites\n    volumes:\n      - {w}/conf/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro\n      - {w}/conf/conf.d:/etc/nginx/conf.d:ro\n      - {w}/certs:/etc/otter/certs:ro\n      - {w}/sites:/www/sites:ro\n      - {w}/acme-webroot:/www/acme:ro\n      - {w}/logs:/var/log/nginx\nnetworks:\n  {edge}:\n    external: true\n"
+        );
         s
     }
 }
@@ -3018,6 +3029,36 @@ pub fn dns_providers() -> [DnsProv; 10] {
     ]
 }
 
+/// 为新建的 DNS 账号生成不碰撞的合法 id:保留 ASCII 别名,纯非 ASCII(如中文名)用短哈希区分,与已有账号冲突时自动加 `-2`/`-3`
+pub fn dns_acct_id(provider: &str, name: &str, existing: &[DnsAcct]) -> String {
+    let prov = crate::srvdata::name_of_domain(provider);
+    let slug = crate::srvdata::name_of_domain(name);
+    let slug = slug.trim_matches(['-', '.']);
+    let suffix = if slug.is_empty() {
+        // FNV-1a 64-bit 取低 32 位 hex:简短、确定性,不同中文名不会全部退化成 `prov-----`
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in name.trim().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{:08x}", h as u32)
+    } else {
+        slug.to_string()
+    };
+    let base: String = format!("{prov}-{suffix}").chars().take(56).collect();
+    let taken = |cand: &str| existing.iter().any(|a| a.id == cand);
+    if !taken(&base) {
+        return base;
+    }
+    for i in 2u32.. {
+        let cand = format!("{base}-{i}");
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    base
+}
+
 /// 保存 DNS 账号:密钥写进 `secrets/dns/<id>.env`(0600),索引写进 `accounts/dns.json`
 pub fn dns_account_script(id: &str, provider: &str, name: &str, values: [&str; 2], all: &[DnsAcct]) -> Result<String, String> {
     if !valid_name(id) {
@@ -3040,7 +3081,7 @@ pub fn dns_account_script(id: &str, provider: &str, name: &str, values: [&str; 2
     Ok(format!(
         "{}\n{}",
         srvdata::lock_prelude(),
-        fill("W=@W@; umask 077; mkdir -p $W/secrets/dns $W/accounts; chmod 700 $W/secrets\n@ENV@\n@IDX@\necho OK\n")
+        fill("W=@W@; umask 077; mkdir -p $W/secrets/dns $W/accounts && chmod 700 $W/secrets || { echo 'ERR:创建账号目录失败'; exit 0; }\n{ @ENV@; } || { echo 'ERR:写入 DNS 密钥失败'; exit 0; }\n{ @IDX@; } || { echo 'ERR:写入 DNS 账号列表失败'; exit 0; }\necho OK\n")
             .replace("@ENV@", &write_file_cmd(&format!("{}/secrets/dns/{id}.env", srvdata::WEB), &env, "600"))
             .replace("@IDX@", &write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640"))
     ))
@@ -3064,7 +3105,11 @@ pub fn dns_account_rename_script(id: &str, name: &str, all: &[DnsAcct]) -> Resul
     }
     let list: Vec<Value> = all.iter().map(|a| json!({"id": a.id, "name": if a.id == id { name.trim() } else { a.name.as_str() }, "provider": a.provider})).collect();
     let idx = serde_json::to_string_pretty(&list).unwrap_or_default() + "\n";
-    Ok(format!("{}\n{}\necho OK\n", srvdata::lock_prelude(), write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640")))
+    Ok(format!(
+        "{}\n{{ {}; }} || {{ echo 'ERR:写入 DNS 账号列表失败'; exit 0; }}\necho OK\n",
+        srvdata::lock_prelude(),
+        write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640")
+    ))
 }
 
 pub fn dns_account_delete_script(id: &str, all: &[DnsAcct]) -> Result<String, String> {
@@ -3074,7 +3119,7 @@ pub fn dns_account_delete_script(id: &str, all: &[DnsAcct]) -> Result<String, St
     let list: Vec<Value> = all.iter().filter(|a| a.id != id).map(|a| json!({"id": a.id, "name": a.name, "provider": a.provider})).collect();
     let idx = serde_json::to_string_pretty(&list).unwrap_or_default() + "\n";
     Ok(format!(
-        "{}\nrm -f {}/secrets/dns/{id}.env\n{}\necho OK\n",
+        "{}\nrm -f {}/secrets/dns/{id}.env\n{{ {}; }} || {{ echo 'ERR:写入 DNS 账号列表失败'; exit 0; }}\necho OK\n",
         srvdata::lock_prelude(),
         srvdata::WEB,
         write_file_cmd(&format!("{}/accounts/dns.json", srvdata::WEB), &idx, "640")
@@ -3372,12 +3417,13 @@ mkdir -p @DIR@
 echo "==> 拉取镜像 @IMAGE@"
 docker pull @IMAGE@
 echo "==> 启动容器"
+docker network inspect otter-edge >/dev/null 2>&1 || docker network create otter-edge >/dev/null
 cd @DIR@
 if docker compose version >/dev/null 2>&1; then docker compose up -d
 elif command -v docker-compose >/dev/null 2>&1; then docker-compose up -d
 else
   docker rm -f $N >/dev/null 2>&1 || true
-  docker run -d --name $N --network host --restart unless-stopped@LIMITS@ --label otter.managed=websites -v $W/conf/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro -v $W/conf/conf.d:/etc/nginx/conf.d:ro -v $W/certs:/etc/otter/certs:ro -v $W/sites:/www/sites:ro -v $W/acme-webroot:/www/acme:ro -v $W/logs:/var/log/nginx @IMAGE@
+  docker run -d --name $N --network otter-edge -p @HTTP@:@HTTP@ -p @HTTPS@:@HTTPS@ --add-host host.docker.internal:host-gateway --restart unless-stopped@LIMITS@ --label otter.managed=websites -v $W/conf/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro -v $W/conf/conf.d:/etc/nginx/conf.d:ro -v $W/certs:/etc/otter/certs:ro -v $W/sites:/www/sites:ro -v $W/acme-webroot:/www/acme:ro -v $W/logs:/var/log/nginx @IMAGE@
 fi
 sleep 2
 docker exec $N nginx -t
@@ -4496,7 +4542,7 @@ mod tests {
         assert!(InstallSpec { cpus: "x".into(), ..ok.clone() }.validate(&[], &[]).is_err());
         assert!(InstallSpec { version: "a b".into(), ..ok.clone() }.validate(&[], &[]).is_err());
         let y = InstallSpec { version: "1.27.1.2-alpine".into(), cpus: "1.5".into(), memory: "512M".into(), ..ok }.compose();
-        assert!(y.contains("image: openresty/openresty:1.27.1.2-alpine") && y.contains("cpus: \"1.5\"") && y.contains("mem_limit: 512m") && y.contains("network_mode: host"));
+        assert!(y.contains("image: openresty/openresty:1.27.1.2-alpine") && y.contains("cpus: \"1.5\"") && y.contains("mem_limit: 512m") && y.contains("otter-edge"));
         let plain = InstallSpec::default().compose();
         assert!(!plain.contains("cpus") && !plain.contains("mem_limit"));
     }
@@ -4603,6 +4649,22 @@ mod tests {
     }
 
     /// 把真实脚本写到 `$OTTER_DUMP` 目录,供在真机上跑(`cargo test dump_scripts -- --ignored`)
+    #[test]
+    fn dns_acct_id_avoids_collisions() {
+        assert_eq!(dns_acct_id("cloudflare", "cf-zh", &[]), "cloudflare-cf-zh");
+        let a = dns_acct_id("tencent", "张浩腾讯云", &[]);
+        let b = dns_acct_id("tencent", "公司腾讯云", &[]);
+        assert!(valid_name(&a) && valid_name(&b) && a != b, "不同中文名不应碰撞: {a} vs {b}");
+        assert!(!a.ends_with("--"), "不应退化成连字符: {a}");
+        let existing = vec![
+            DnsAcct { id: "cloudflare-cf-zh".into(), name: "cf-zh".into(), provider: "cloudflare".into() },
+            DnsAcct { id: "cloudflare-cf-zh-2".into(), name: "cf-zh".into(), provider: "cloudflare".into() },
+        ];
+        assert_eq!(dns_acct_id("cloudflare", "cf-zh", &existing), "cloudflare-cf-zh-3");
+        let long = dns_acct_id("cloudflare", &"a".repeat(80), &[]);
+        assert!(valid_name(&long) && long.len() <= 64, "{long}");
+    }
+
     #[test]
     #[ignore]
     fn dump_scripts() {

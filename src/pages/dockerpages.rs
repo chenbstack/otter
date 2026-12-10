@@ -70,6 +70,7 @@ pub(crate) struct DockUi {
     pub sys: super::syspages::SysUi,
     pub ct: super::ctpanel::CtUi,
     pub(super) edit: super::ctedit::CtEditUi,
+    pub(super) apps: super::appspage::AppsUi,
     sort: (SortKey, bool),
     /// 容器行「⋯」菜单开着的容器名
     ct_menu: Option<String>,
@@ -102,7 +103,7 @@ const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -264,6 +265,7 @@ impl Home {
             // 运维页(进程、服务、存储、计划任务、网站)的数据属于某一台服务器,换标签要清掉,否则会显示上一台的
             self.sys_clear();
             self.ct_reset_node();
+            self.apps_reset();
         }
         if self.demo {
             self.dock.snap = Arc::new(docker::demo_snapshot(&self.node().stacks));
@@ -272,6 +274,7 @@ impl Home {
             self.reg_sync(window, cx);
             self.sys_sync(window, cx);
             self.ct_sync(window, cx);
+            self.apps_sync(window, cx);
             self.comp_sync(window, cx);
             if self.dock.dbm_dbg.is_some() && self.dbm_current().is_some() {
                 if let Some(k) = self.dock.dbm_dbg.take() {
@@ -285,6 +288,7 @@ impl Home {
         let stale = self.workspace.tabs[a].docker.as_ref().and_then(|d| d.epoch()).zip(term.as_ref().map(|t| t.2)).is_some_and(|(e, g)| e != g) || self.workspace.tabs[a].docker.as_ref().is_some_and(|d| d.is_dead());
         if stale {
             self.workspace.tabs[a].docker = None;
+            self.sys_reconnected();
         }
         if self.workspace.tabs[a].docker.is_none() {
             let shared = match term {
@@ -294,6 +298,7 @@ impl Home {
             };
             let conn = self.conn_for(id);
             self.workspace.tabs[a].docker = Some(Docker::connect(conn, shared));
+            self.sys_reconnected();
         }
         let want_sizes = self.page == Page::Volumes;
         let Some(d) = self.workspace.tabs[a].docker.as_ref() else { return };
@@ -335,6 +340,7 @@ impl Home {
             self.dbm_leave();
         }
         self.ct_sync(window, cx);
+            self.apps_sync(window, cx);
         self.comp_sync(window, cx);
     }
 
@@ -683,6 +689,24 @@ impl Home {
                 None => {}
             }
         }
+        if self.page == Page::Apps {
+            let split_h = crate::ui::SEARCH_H;
+            v.push(
+                button("apps-refresh", IconName::RefreshCw, "刷新")
+                    .h(px(split_h))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apps_load();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+            v.push(
+                button("apps-create", IconName::Plus, "新建应用")
+                    .h(px(split_h))
+                    .on_click(cx.listener(|this, _, window, cx| this.apps_open_create(window, cx)))
+                    .into_any_element(),
+            );
+        }
         if self.page == Page::Containers {
             let checking = self.dock.ct.checking.is_some();
             let auto_on = self.dock.ct.cfg.as_ref().is_some_and(|c| c.auto_check);
@@ -750,17 +774,15 @@ impl Home {
                             .h(px(0.0))
                             .child(crate::ui::dropdown_menu_compact(
                                 "dock-check-menu",
-                                vec![toggle_item, crate::ui::MenuItem::new("调整计划时间").icon(IconName::CalendarClock)],
+                                vec![toggle_item],
                                 None,
                                 crate::ui::MenuSide::Below,
                                 0.0,
-                                move |i, window, cx| {
+                                move |i, _, cx| {
                                     t1.update(cx, |this, cx| {
                                         this.dock.ct.check_menu = false;
                                         if i == 0 {
                                             this.ct_toggle_auto_check(cx);
-                                        } else {
-                                            this.ct_open_update_cron(window, cx);
                                         }
                                     })
                                 },
@@ -917,6 +939,7 @@ impl Home {
         let n = &self.node().name;
         match self.page {
             Page::Overview => format!("{n} 的系统资源"),
+            Page::Apps => format!("{n} 的单机应用（镜像、多副本、域名与证书）"),
             Page::Containers => self.docker_info_line(),
             Page::Database => format!("{n} 上的数据库容器"),
             Page::Store => "一键安装常用应用;列表来自 GitHub 上的应用目录".to_string(),
@@ -932,6 +955,7 @@ impl Home {
     pub(crate) fn docker_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             Page::Overview => self.overview_page(cx),
+            Page::Apps => self.apps_page(cx),
             Page::Containers => self.containers_page(cx),
             Page::Database => self.database_page(cx),
             Page::Store => self.store_page(cx),
@@ -984,6 +1008,7 @@ impl Home {
         if let Some(m) = self.ct_edit_dialog(cx) {
             v.push(m.into_any_element());
         }
+        v.extend(self.apps_dialog(window, cx));
         if let Some(m) = self.cron_dialog(cx) {
             v.push(m.into_any_element());
         }
@@ -1425,6 +1450,28 @@ impl Home {
                                     .child(div().min_w_0().truncate().text_color(c::secondary()).child(img_name))
                                     .when(!img_tag.is_empty(), |d| d.child(div().flex_shrink_0().text_color(c::ghost()).child(format!(":{img_tag}")))),
                             )
+                            .when_some(self.dock.ct.cfg.as_ref().map(|c| c.get(&ct.name)).filter(|it| it.auto), |d, it| {
+                                let n_a = name.clone();
+                                let tip_txt = format!("自动更新：{}", it.schedule.describe());
+                                d.child(
+                                    div()
+                                        .id(("ct-auto-upd", i))
+                                        .flex_shrink_0()
+                                        .size(px(18.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(t::RADIUS_XS))
+                                        .bg(c::accent_soft())
+                                        .cursor_pointer()
+                                        .child(icon(IconName::RefreshCw, 10.0, c::accent()))
+                                        .tooltip(move |_, cx| cx.new(|_| crate::files::Tip(tip_txt.clone())).into())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.ct_edit_open(n_a.clone(), super::ctedit::CtEditTab::Image, window, cx);
+                                        })),
+                                )
+                            })
                             .when(self.dock.ct.checks.get(&ct.name).is_some_and(|r| matches!(r.info, super::ctpanel::CheckInfo::Update { .. })), |d| {
                                 let n_u = name.clone();
                                 d.child(

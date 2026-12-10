@@ -228,6 +228,12 @@ pub(crate) struct WebUi {
     d_secret: Option<String>,
     /// 正在从服务器读取密钥(眼睛转圈)
     d_loading: bool,
+    /// 正在本机直连测试 DNS 账号
+    d_testing: bool,
+    /// 测试请求编号(关窗/切换服务商后旧结果丢弃)
+    d_test_req: u64,
+    /// 最近一次测试结果
+    d_test_res: Option<Result<String, String>>,
     // 日志抽屉
     logs: LogPane,
     /// 发出去还没回来的读取是哪份日志 (站点, 错误日志):切换后旧结果要丢掉
@@ -547,6 +553,14 @@ impl Home {
     /// 离开网站页:下次进来要重读一次
     pub(super) fn web_page_left(&mut self) {
         self.web_mut().seen = None;
+    }
+
+    /// 连接重建:清掉旧连接上挂起未返回的忙态
+    pub(super) fn web_reconnected(&mut self) {
+        let w = self.web_mut();
+        w.busy = None;
+        w.d_loading = false;
+        w.helper = None;
     }
 
     /// 每次渲染前(`sys_sync` 调用):窗口在后台不读;重新获得焦点、或进入网站页、窗口重新获得焦点时,马上重读一次(类似 SWR 的 revalidate on focus)
@@ -927,10 +941,14 @@ impl Home {
     fn web_open_dns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.web_push();
         self.web_inputs(&["如 主域名", "", ""], &[1, 2], window, cx);
-        self.web_mut().d_prov = 0;
-        self.web_mut().d_edit = None;
-        self.web_mut().d_show = false;
-        self.web_mut().dlg = Some(Dlg::Dns);
+        let w = self.web_mut();
+        w.d_prov = 0;
+        w.d_edit = None;
+        w.d_show = false;
+        w.d_testing = false;
+        w.d_test_res = None;
+        w.d_test_req = w.d_test_req.wrapping_add(1);
+        w.dlg = Some(Dlg::Dns);
         cx.notify();
     }
 
@@ -947,6 +965,9 @@ impl Home {
         w.d_prov = web::dns_providers().iter().position(|p| p.0 == a.provider).unwrap_or(0);
         w.d_edit = Some(a.id.clone());
         w.d_show = false;
+        w.d_testing = false;
+        w.d_test_res = None;
+        w.d_test_req = w.d_test_req.wrapping_add(1);
         w.dlg = Some(Dlg::Dns);
         crate::logs::push(crate::logs::Level::Info, "网站", format!("编辑 DNS 账号 {},读取已保存的密钥", a.id));
         // 先显示窗口,密钥在后台读;读完前眼睛转圈
@@ -954,6 +975,55 @@ impl Home {
             self.web_mut().d_loading = true;
             self.web_run("读取密钥", web::dns_secret_script(&a.id), OpTag::DnsSecret, cx);
         }
+        cx.notify();
+    }
+
+    /// 本机直连测试当前表单里的 DNS 账号密钥(只读查询,不改动任何 DNS 记录)
+    fn web_test_dns(&mut self, cx: &mut Context<Self>) {
+        let w = self.web_ui();
+        if w.d_testing || w.d_loading || w.busy.is_some() {
+            return;
+        }
+        if self.demo {
+            let w = self.web_mut();
+            w.err = None;
+            w.d_test_res = Some(Ok("演示模式,未真实请求".into()));
+            cx.notify();
+            return;
+        }
+        let provs = web::dns_providers();
+        let prov = provs[w.d_prov.min(provs.len() - 1)];
+        let vals = [self.web_val(1, cx), self.web_val(2, cx)];
+        let mut env = std::collections::HashMap::new();
+        for (k, v) in prov.2.iter().zip(vals.iter()) {
+            if k.is_empty() {
+                continue;
+            }
+            let v = v.trim();
+            if v.is_empty() || v.contains(['\n', '\r', '\'', '"', ' ']) {
+                let w = self.web_mut();
+                w.err = Some("密钥不能为空,也不能含空格、引号或换行".into());
+                w.d_test_res = None;
+                cx.notify();
+                return;
+            }
+            env.insert((*k).to_string(), v.to_string());
+        }
+        let w = self.web_mut();
+        w.d_test_req = w.d_test_req.wrapping_add(1);
+        let req = w.d_test_req;
+        w.d_testing = true;
+        w.d_test_res = None;
+        w.err = None;
+        Self::net_spawn(cx, move || otter_helper::dns::test_env(&env), move |h, r, cx| {
+            let w = h.web_mut();
+            if w.d_test_req != req || !matches!(w.dlg, Some(Dlg::Dns)) {
+                return;
+            }
+            w.d_testing = false;
+            w.d_test_res = Some(r);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -1152,7 +1222,7 @@ impl Home {
                     }
                 } else {
                     let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
-                    let id = crate::srvdata::name_of_domain(&format!("{}-{}", prov.0, name));
+                    let id = web::dns_acct_id(prov.0, &name, &all);
                     self.web_mut().i_acct = Some(id.clone());
                     web::dns_account_script(&id, prov.0, &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                 }
@@ -3388,6 +3458,10 @@ impl Home {
                     let w = h.web_mut();
                     w.d_prov = i;
                     w.d_prov_open = false;
+                    w.d_testing = false;
+                    w.d_test_res = None;
+                    w.d_test_req = w.d_test_req.wrapping_add(1);
+                    w.err = None;
                     cx.notify();
                 })
             },
@@ -3431,9 +3505,21 @@ impl Home {
         if !keys[1].is_empty() {
             body = body.child(crate::ui::form_field(keys[1]).required().hint(hints[1]).child(secret_in(2)));
         }
-        let err = w.err.clone().map(|e| (e, c::danger()));
         let hint = if editing { "密钥默认隐藏,点右侧的眼睛查看;改了就会整体重写" } else { "密钥存在服务器上(权限 600),之后不再显示" };
-        let foot = self.web_footer(err.or(Some((hint.into(), c::ghost()))), "保存", !self.web_val(0, cx).is_empty() && (editing || !self.web_val(1, cx).is_empty()), cx);
+        let left: (SharedString, Rgba) = match (&w.err, &w.d_test_res, w.d_testing) {
+            (Some(e), _, _) => (e.clone().into(), c::danger()),
+            (_, _, true) => ("正在本机直连测试…".into(), c::muted()),
+            (_, Some(Ok(msg)), _) => (msg.clone().into(), c::online()),
+            (_, Some(Err(e)), _) => (e.clone().into(), c::danger()),
+            _ => (hint.into(), c::ghost()),
+        };
+        let can_test = !w.d_testing && !w.d_loading && w.busy.is_none() && !self.web_val(1, cx).is_empty() && (keys[1].is_empty() || !self.web_val(2, cx).is_empty());
+        let test = crate::node_form::ctl_btn("wd-test", Some(IconName::Zap), if w.d_testing { "测试中…" } else { "测试连接" }, 34.0)
+            .when(!can_test, |d| d.opacity(0.45))
+            .when(can_test, |d| d.on_click(cx.listener(|this, _, _, cx| this.web_test_dns(cx))));
+        let can_save = !self.web_val(0, cx).is_empty() && (editing || !self.web_val(1, cx).is_empty());
+        let (cancel, ok) = self.web_btns("保存", can_save, cx);
+        let foot = crate::ui::form_foot(Some(left), [test.into_any_element(), cancel.into_any_element(), ok.into_any_element()]);
         self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title(if editing { "编辑 DNS 账号" } else { "添加 DNS 账号" }, "用于 DNS 验证和泛域名证书。密钥保存在服务器 /opt/otter/websites/secrets/dns/,Otter 不开着服务器也能自动续期", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 

@@ -4,7 +4,8 @@
 //!   <work>/accounts/acme.json                               账号索引(App 写;续期时旧账号重注册要读邮箱)
 //!   <certs>/<名>/{fullchain.pem,privkey.pem,meta.json}      meta.json 由 App 写,helper 只读
 use crate::acme::{self, Acme, Solver};
-use crate::dns::{self, DnsSolver};
+use crate::b64;
+use crate::dns;
 use crate::http::Http;
 use crate::keys::{Key, pem_decode};
 use crate::{der, util::*};
@@ -12,6 +13,44 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// 把 [`dns::Provider`] 接成 ACME 的 DNS-01 [`Solver`]
+pub struct DnsSolver {
+    pub prov: Box<dyn dns::Provider>,
+    pub wait: Duration,
+    records: Vec<String>,
+}
+
+impl DnsSolver {
+    pub fn new(prov: Box<dyn dns::Provider>, wait: Duration) -> Self {
+        DnsSolver { prov, wait, records: vec![] }
+    }
+}
+
+impl Solver for DnsSolver {
+    fn kind(&self) -> &'static str {
+        "dns-01"
+    }
+    fn present(&mut self, domain: &str, _token: &str, key_auth: &str) -> R<()> {
+        let value = b64::url(ring::digest::digest(&ring::digest::SHA256, key_auth.as_bytes()).as_ref());
+        let h = self.prov.add(&format!("_acme-challenge.{domain}"), &value)?;
+        self.records.push(h);
+        Ok(())
+    }
+    fn ready(&mut self) {
+        if !self.records.is_empty() {
+            println!("==> 等 {} 秒让 DNS 记录生效", self.wait.as_secs());
+            std::thread::sleep(self.wait);
+        }
+    }
+    fn cleanup(&mut self) {
+        for h in self.records.drain(..) {
+            if let Err((_, m)) = self.prov.del(&h) {
+                eprintln!("WARN 删除 TXT 记录失败(请到 DNS 服务商处手工清理 _acme-challenge): {m}");
+            }
+        }
+    }
+}
 
 /// 测试专用的网络参数:自定义 CA 目录和额外信任的根证书(界面不暴露)
 #[derive(Clone, Default)]

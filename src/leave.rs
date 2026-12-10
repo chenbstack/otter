@@ -33,6 +33,7 @@ fn mode_from(c: char) -> NodeMode {
 fn page_code(p: Page) -> &'static str {
     match p {
         Page::Overview => "ov",
+        Page::Apps => "app",
         Page::Containers => "ct",
         Page::Database => "db",
         Page::Stacks => "st",
@@ -52,7 +53,7 @@ fn page_code(p: Page) -> &'static str {
 }
 
 fn page_from(c: &str) -> Option<Page> {
-    [Page::Overview, Page::Containers, Page::Database, Page::Stacks, Page::Images, Page::Volumes, Page::Registry, Page::Config, Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron, Page::Websites, Page::Store, Page::Toolbox].into_iter().find(|p| page_code(*p) == c)
+    [Page::Overview, Page::Apps, Page::Containers, Page::Database, Page::Stacks, Page::Images, Page::Volumes, Page::Registry, Page::Config, Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron, Page::Websites, Page::Store, Page::Toolbox].into_iter().find(|p| page_code(*p) == c)
 }
 
 impl Home {

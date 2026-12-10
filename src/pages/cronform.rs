@@ -23,8 +23,6 @@ pub(crate) enum TaskType {
     Prune,
     /// 网站模块装的证书续期(只能改时间,不能新建)
     Cert,
-    /// 容器自动更新(统一计划任务,支持最短 1 分钟与自定义 cron)
-    Update,
     Custom,
 }
 
@@ -171,8 +169,6 @@ impl Home {
                 self.dock.sys.cf.freq.minute = m;
                 ins[2].update(cx, |s, cx| s.set_value(&hhmm(h, m), window, cx));
             }
-        } else if crontasks::is_container_update(file, cmd) {
-            cf.ty = TaskType::Update;
         }
     }
 
@@ -329,20 +325,6 @@ impl Home {
                 self.dock.sys.cron_form = None;
                 return self.sys_run(job, cx);
             }
-            TaskType::Update => match crontasks::update_cron_install(&sched) {
-                Ok(script) => {
-                    let label = if self.dock.ct.cron_sched.is_some() { "修改容器更新计划" } else { "创建容器更新计划" };
-                    let job = Job { label: label.into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
-                    self.dock.ct.cron_sched = Some(sched);
-                    self.dock.sys.cron_form = None;
-                    return self.sys_run(job, cx);
-                }
-                Err(e) => {
-                    self.dock.notice = Some((e.into(), Instant::now()));
-                    cx.notify();
-                    return;
-                }
-            },
             TaskType::Prune => {
                 let cf = &self.dock.sys.cf;
                 let id = cf.id.clone();
@@ -480,7 +462,7 @@ impl Home {
 
     /// 新增/编辑计划任务的窗口(没打开时是 None)
     pub(crate) fn cron_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        if self.page != Page::Cron && self.dock.sys.cf.ty != TaskType::Update {
+        if self.page != Page::Cron {
             return None;
         }
         let line = self.dock.sys.cron_form?;
@@ -500,7 +482,7 @@ impl Home {
                 (_, false) => (false, "至少选一项要清理的内容".into()),
                 (Ok(s), _) => (true, format!("{},清理{}", sysops::describe(s), cf.prune.describe())),
             }
-        } else if matches!(cf.ty, TaskType::Cert | TaskType::Update) {
+        } else if cf.ty == TaskType::Cert {
             match &sched {
                 Ok(s) => (true, format!("含义:{}", sysops::describe(s))),
                 Err(e) => (false, e.clone()),
@@ -549,9 +531,6 @@ impl Home {
             // 和新建时同一种选项卡片;类型固定,只有一张
             let card = option_card("cron-ty-cert", IconName::ShieldCheck, "证书续期", format!("检查网站证书,不到 {} 天到期的自动续期", crate::web::RENEW_DAYS), true).cursor_default();
             body = body.child(form_field("任务类型").hint("由网站模块安装,这里只能改每天检查的时间").child(option_cards([card])));
-        } else if cf.ty == TaskType::Update {
-            let card = option_card("cron-ty-upd", IconName::RefreshCw, "容器更新", "检查已开启自动更新的容器镜像,有新版本时自动重建(带回滚)", true).cursor_default();
-            body = body.child(form_field("任务类型").hint("单个容器的开关在「容器」页抽屉的「更新」里设置;这里调整统一检查频率(最短 1 分钟)").child(option_cards([card])));
         } else {
             let types = [
                 (TaskType::Backup, IconName::DatabaseBackup, "备份数据库", "定时导出,保留最近几份"),
@@ -759,13 +738,6 @@ impl Home {
         let (heading, sub) = match cf.ty {
             TaskType::Custom => (if editing { "编辑计划任务" } else { "新增计划任务" }, "写进当前登录用户的 crontab,注释和其他任务保持不变"),
             TaskType::Backup => (if editing { "编辑计划任务" } else { "新增计划任务" }, "在服务器上定时运行,App 关着也照常备份;备份可在「数据库」页下载、恢复"),
-            TaskType::Update => {
-                if self.dock.ct.cron_sched.is_some() {
-                    ("调整容器更新计划", "统一控制所有容器的自动检查与自动更新频率,App 关着也会照常执行")
-                } else {
-                    ("创建容器更新计划", "当前尚未创建计划任务,保存后会按此时间创建;未开启自动检查或容器自动更新前不会拉取镜像")
-                }
-            }
             _ => (if editing { "编辑计划任务" } else { "新增计划任务" }, "在服务器上定时运行,App 关着也会照常执行"),
         };
         let title = crate::ui::form_head(heading, sub, cx.listener(move |this, _, _, cx| close(this, cx)));

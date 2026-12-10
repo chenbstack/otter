@@ -181,7 +181,7 @@ impl Home {
         }
     }
 
-    fn node_by_id(&self, id: NodeId) -> Option<&Node> {
+    pub(crate) fn node_by_id(&self, id: NodeId) -> Option<&Node> {
         self.groups.iter().flat_map(|g| g.nodes.iter()).find(|n| n.id == id)
     }
 
