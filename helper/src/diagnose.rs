@@ -9,7 +9,7 @@
 use crate::docker_sock::DockerSock;
 use crate::util::{R, op};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -546,31 +546,30 @@ fn collect_firewall() -> Value {
 
     if cmd_exists("nft") {
         installed.push("nftables");
-        if Command::new("nft")
+        let nft_active = Command::new("nft")
             .args(["list", "table", "inet", "otter"])
             .output()
             .is_ok_and(|o| o.status.success())
-        {
+            || Command::new("nft")
+                .args(["list", "ruleset"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .is_some_and(|o| nft_ruleset_active(&String::from_utf8_lossy(&o.stdout)));
+        if nft_active {
             backends.push("nftables");
         }
     }
 
     if cmd_exists("iptables") {
         installed.push("iptables");
-        let otter_chain = Command::new("iptables")
-            .args(["-w", "-C", "INPUT", "-j", "OTTER-INPUT"])
-            .status()
-            .is_ok_and(|st| st.success());
-        let strict_policy = Command::new("iptables")
-            .args(["-w", "-S", "INPUT"])
+        let ipt_active = Command::new("iptables")
+            .args(["-w", "-S"])
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .is_some_and(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.lines().any(|l| l == "-P INPUT DROP" || l == "-P INPUT REJECT")
-            });
-        if otter_chain || strict_policy {
+            .is_some_and(|o| iptables_filter_active(&String::from_utf8_lossy(&o.stdout)));
+        if ipt_active {
             backends.push("iptables");
         }
     }
@@ -581,6 +580,102 @@ fn collect_firewall() -> Value {
         "backends": backends,
         "installed": installed,
     })
+}
+
+/// 判断 `iptables -S`（filter 表）中 `INPUT` 链是否处于有效拦截状态：
+/// - `INPUT` 默认策略为 DROP/REJECT
+/// - `INPUT` 挂载了 `OTTER-INPUT`
+/// - `INPUT` 或从 `INPUT` 可达的任意自定义跳转链（如 1PANEL_BASIC / YJ-FIREWALL-INPUT / f2b-* 等）包含 DROP/REJECT 规则
+fn iptables_filter_active(rules: &str) -> bool {
+    let mut jumps: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut has_drop_or_reject: HashSet<&str> = HashSet::new();
+
+    for raw in rules.lines() {
+        let line = raw.trim();
+        if line == "-P INPUT DROP" || line == "-P INPUT REJECT" {
+            return true;
+        }
+        let Some(rest) = line.strip_prefix("-A ") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(chain) = parts.next() else {
+            continue;
+        };
+        let mut target: Option<&str> = None;
+        while let Some(tok) = parts.next() {
+            if tok == "-j" || tok == "--jump" || tok == "-g" || tok == "--goto" {
+                target = parts.next();
+                break;
+            }
+        }
+        let Some(t) = target else {
+            continue;
+        };
+        if chain == "INPUT" && t == "OTTER-INPUT" {
+            return true;
+        }
+        if t == "DROP" || t == "REJECT" {
+            has_drop_or_reject.insert(chain);
+        } else if !matches!(t, "ACCEPT" | "RETURN" | "LOG" | "NFLOG" | "MARK" | "CONNMARK") {
+            jumps.entry(chain).or_default().push(t);
+        }
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: Vec<&str> = vec!["INPUT"];
+    while let Some(cur) = queue.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if has_drop_or_reject.contains(cur) {
+            return true;
+        }
+        if let Some(nexts) = jumps.get(cur) {
+            for &nx in nexts {
+                if !visited.contains(nx) {
+                    queue.push(nx);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 判断 `nft list ruleset` 中是否存在生效的 input 拦截链（policy drop 或含 drop/reject 规则）
+fn nft_ruleset_active(ruleset: &str) -> bool {
+    let mut in_input_chain = false;
+    let mut depth = 0i32;
+    for raw in ruleset.lines() {
+        let line = raw.trim();
+        if !in_input_chain {
+            if line.contains("hook input") {
+                if line.contains("policy drop") || line.contains("policy reject") {
+                    return true;
+                }
+                in_input_chain = true;
+                depth = 1;
+            }
+        } else {
+            if line.contains('{') {
+                depth += line.matches('{').count() as i32;
+            }
+            if line.contains("policy drop")
+                || line.contains("policy reject")
+                || line.split_whitespace().any(|tok| tok == "drop" || tok == "reject")
+            {
+                return true;
+            }
+            if line.contains('}') {
+                depth -= line.matches('}').count() as i32;
+                if depth <= 0 {
+                    in_input_chain = false;
+                    depth = 0;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn cmd_exists(bin: &str) -> bool {
@@ -862,5 +957,33 @@ Dec 11 10:00:01 srv sshd[300]: Accepted publickey for deploy from 198.51.100.10 
         assert_eq!(recent[0].1, "deploy");
         assert_eq!(recent[1].0, "2026-12-11 09:12");
         assert_eq!(recent[1].3, "password");
+    }
+
+    #[test]
+    fn iptables_and_nft_detect_third_party_chains() {
+        let empty = "-P INPUT ACCEPT\n-P FORWARD DROP\n-P OUTPUT ACCEPT\n-A FORWARD -j DOCKER-USER\n";
+        assert!(!iptables_filter_active(empty));
+
+        let orphan = "-P INPUT ACCEPT\n-N UNUSED_CHAIN\n-A UNUSED_CHAIN -j DROP\n";
+        assert!(!iptables_filter_active(orphan));
+
+        let panel_and_yj = "\
+-P INPUT ACCEPT
+-N 1PANEL_BASIC_BEFORE
+-N 1PANEL_BASIC
+-N YJ-FIREWALL-INPUT
+-A INPUT -j 1PANEL_BASIC_BEFORE
+-A INPUT -j 1PANEL_BASIC
+-A INPUT -j YJ-FIREWALL-INPUT
+-A 1PANEL_BASIC -p tcp --dport 443 -j ACCEPT
+-A YJ-FIREWALL-INPUT -s 117.137.24.4/32 -p tcp --dport 22 -j REJECT
+";
+        assert!(iptables_filter_active(panel_and_yj));
+
+        let nft_open = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy accept;\n  }\n}\n";
+        assert!(!nft_ruleset_active(nft_open));
+
+        let nft_drop = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy drop;\n  }\n}\n";
+        assert!(nft_ruleset_active(nft_drop));
     }
 }

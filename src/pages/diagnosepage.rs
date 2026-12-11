@@ -243,137 +243,172 @@ impl Home {
             (c::online(), "服务器状态健康，全部 6 个维度正常".to_string())
         };
 
-        // 1. 顶部 Hero 仪表盘：左健康评分卡 + 右三列 KPI 数字卡
-        let mut fact_pills = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+        // 1. 一体化实心顶部摘要条（左评分与单行节点事实 + 右侧极细竖分 3 格严重度统计，无胶囊堆叠、无零散卡片）
+        let mut fact_items: Vec<(String, Rgba)> = Vec::new();
         if let Some(m) = &self.dock.mon {
             if !m.now.host.os.is_empty() {
-                fact_pills = fact_pills.child(fact_chip(IconName::Server, m.now.host.os.clone()));
+                fact_items.push((m.now.host.os.clone(), c::muted()));
             }
-            fact_pills = fact_pills.child(fact_chip(IconName::Cpu, format!("CPU {:.0}%", m.now.cpu)));
+            fact_items.push((format!("CPU {:.0}%", m.now.cpu), c::muted()));
             if m.now.mem_total > 0 {
                 let pct = (m.now.mem_used as f64 / m.now.mem_total as f64) * 100.0;
-                fact_pills = fact_pills.child(fact_chip(IconName::HardDrive, format!("内存 {:.0}%", pct)));
+                fact_items.push((format!("内存 {:.0}%", pct), c::muted()));
             }
         }
-        fact_pills = fact_pills.child(fact_chip(IconName::Box, format!("容器 {running_cts}/{total_cts}")));
+        fact_items.push((format!("容器 {running_cts}/{total_cts}"), c::muted()));
         if self.dock.diag.probe.firewall.checked {
             let fw_on = self.dock.diag.probe.firewall.active;
             let fw_label = if fw_on {
                 format!("防火墙 {}", self.dock.diag.probe.firewall.backends.join("/"))
             } else {
-                "防火墙 未启用".to_string()
+                "防火墙未启用".to_string()
             };
-            fact_pills = fact_pills.child(status_chip(
-                IconName::Shield,
-                fw_label,
-                if fw_on { c::online() } else { c::warn() },
-            ));
+            fact_items.push((fw_label, if fw_on { c::online() } else { c::warn() }));
         }
         if report.deep_loaded {
             let brute = self.dock.diag.probe.ssh_brute.failed_24h;
-            let (b_txt, b_col) = if brute == 0 {
-                ("SSH 24h 无爆破".to_string(), c::online())
-            } else if brute >= 500 {
-                (format!("SSH 爆破 {brute} 次/24h"), c::danger())
-            } else if brute >= 50 {
-                (format!("SSH 爆破 {brute} 次/24h"), c::warn())
-            } else {
-                (format!("SSH 失败 {brute} 次/24h"), c::secondary())
-            };
-            fact_pills = fact_pills.child(status_chip(IconName::ShieldAlert, b_txt, b_col));
+            if brute >= 50 {
+                fact_items.push((
+                    format!("SSH 爆破 {brute} 次/24h"),
+                    if brute >= 500 { c::danger() } else { c::warn() },
+                ));
+            }
+            fact_items.push(("完整巡检".to_string(), c::online()));
+        } else {
+            fact_items.push(("基础巡检".to_string(), c::ghost()));
         }
-        fact_pills = fact_pills.child(
-            div()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(6.0))
-                .bg(if report.deep_loaded { c::online().opacity(0.10) } else { c::bg() })
-                .border_1()
-                .border_color(if report.deep_loaded { c::online().opacity(0.28) } else { c::line() })
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(t::TYPE_MICRO))
-                .text_color(if report.deep_loaded { c::online() } else { c::muted() })
-                .child(div().size(px(5.0)).rounded_full().bg(if report.deep_loaded { c::online() } else { c::muted() }))
-                .child(if report.deep_loaded { "完整巡检" } else { "仅基础检查" }),
-        );
 
-        // 左侧双层微光评分徽章
+        let mut facts_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .font_family(MONO)
+            .text_size(px(t::TYPE_MICRO));
+        for (fi, (txt, col)) in fact_items.into_iter().enumerate() {
+            if fi > 0 {
+                facts_row = facts_row.child(div().text_color(c::ghost()).child("·"));
+            }
+            facts_row = facts_row.child(div().text_color(col).child(txt));
+        }
+
         let score_badge = div()
-            .size(px(60.0))
+            .size(px(48.0))
             .rounded_full()
-            .bg(status_color.opacity(0.10))
+            .bg(status_color.opacity(0.12))
             .border_1()
-            .border_color(status_color.opacity(0.32))
+            .border_color(status_color.opacity(0.4))
             .flex()
             .items_center()
             .justify_center()
             .flex_shrink_0()
             .child(
                 div()
-                    .size(px(46.0))
-                    .rounded_full()
-                    .bg(status_color.opacity(0.16))
-                    .border_1()
-                    .border_color(status_color.opacity(0.45))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .font_family(MONO)
-                            .text_size(px(17.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(status_color)
-                            .child(score.to_string()),
-                    ),
+                    .font_family(MONO)
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(status_color)
+                    .child(score.to_string()),
             );
 
-        let hero_left = div()
-            .flex_1()
-            .min_w(px(360.0))
-            .p(px(16.0))
+        let stat_cell = |label: &'static str, count: usize, col: Rgba, first: bool| {
+            let lit = count > 0;
+            div()
+                .w(px(88.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .when(!first, |d| d.border_l_1().border_color(c::line()))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if lit { col } else { c::ghost() })
+                        .child(count.to_string()),
+                )
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(label))
+        };
+
+        let hero = div()
             .glass(t::RADIUS_LG, GlassStyle::CARD)
+            .overflow_hidden()
             .flex()
             .flex_row()
-            .items_center()
-            .gap(px(16.0))
-            .child(score_badge)
+            .flex_wrap()
+            .items_stretch()
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(360.0))
+                    .px(px(18.0))
+                    .py(px(14.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(score_badge)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(headline)),
-                    )
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(report.summary_line()))
-                    .child(div().pt(px(2.0)).child(fact_pills)),
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(div().text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(headline))
+                            .child(facts_row),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .border_l_1()
+                    .border_color(c::line())
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .child(stat_cell("严重", report.critical_count, c::danger(), true))
+                    .child(stat_cell("告警", report.warn_count, c::warn(), false))
+                    .child(stat_cell("提示", report.info_count, c::secondary(), false)),
             );
 
-        let hero_kpis = div()
+        // 2. 单行极简维度筛选条（告别 6 块厚重截断卡片）
+        let total_n = report.items.len();
+        let all_active = filter.is_none();
+        let mut filter_bar = div()
             .flex()
             .flex_row()
-            .gap(px(10.0))
-            .flex_shrink_0()
-            .child(kpi_card("严重问题", report.critical_count, c::danger(), "需立即排查"))
-            .child(kpi_card("告警项", report.warn_count, c::warn(), "建议尽快处理"))
-            .child(kpi_card("优化提示", report.info_count, rgb(0x9E95FF), "资源与清理"));
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("diag-dim-all")
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .bg(if all_active { c::seg_active() } else { c::bg().opacity(0.0) })
+                    .border_1()
+                    .border_color(if all_active { c::border_strong().opacity(0.55) } else { c::bg().opacity(0.0) })
+                    .cursor_pointer()
+                    .hover(|s| if all_active { s } else { s.bg(c::hover()) })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dock.diag.filter = None;
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if all_active { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(if all_active { c::text() } else { c::muted() }).child("全部"))
+                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(if all_active { c::secondary() } else { c::ghost() }).child(total_n.to_string())),
+            );
 
-        let hero = div().flex().flex_row().flex_wrap().items_stretch().gap(px(12.0)).child(hero_left).child(hero_kpis);
-
-        // 2. 6 维度巡检矩阵（类似拓扑 4 泳道的秩序感，点击筛选对应层）
-        let mut matrix = div().flex().flex_row().flex_wrap().gap(px(8.0));
         for (idx, layer) in RootLayer::ALL.iter().enumerate() {
             let l = *layer;
             let count = report.items.iter().filter(|i| i.layer == l).count();
@@ -385,118 +420,39 @@ impl Home {
             } else if has_warn {
                 c::warn()
             } else if count > 0 {
-                rgb(0x9E95FF)
+                c::secondary()
             } else {
                 c::online()
             };
-            let status_txt = if count == 0 {
-                "正常".to_string()
-            } else {
-                format!("{count} 项")
-            };
-            let accent = layer_accent(l);
 
-            matrix = matrix.child(
+            filter_bar = filter_bar.child(
                 div()
                     .id(("diag-dim", idx))
-                    .flex_1()
-                    .min_w(px(140.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .bg(if active { c::accent_soft() } else { rgb(0x15151A) })
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .bg(if active { c::seg_active() } else { c::bg().opacity(0.0) })
                     .border_1()
-                    .border_color(if active {
-                        c::accent().opacity(0.75)
-                    } else if has_crit {
-                        c::danger().opacity(0.35)
-                    } else {
-                        c::border()
-                    })
+                    .border_color(if active { c::border_strong().opacity(0.55) } else { c::bg().opacity(0.0) })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x1C1B23)).border_color(c::border_strong()))
+                    .hover(|s| if active { s } else { s.bg(c::hover()) })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dock.diag.filter = if this.dock.diag.filter == Some(l) { None } else { Some(l) };
                         cx.notify();
                     }))
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .size(px(22.0))
-                                            .rounded(px(6.0))
-                                            .bg(accent.opacity(0.14))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(layer_icon(l), 12.0, accent)),
-                                    )
-                                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(l.label())),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(div().size(px(6.0)).rounded_full().bg(dot_col))
-                                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(dot_col).child(status_txt)),
-                            ),
-                    )
-                    .child(div().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(l.subtitle())),
-            );
-        }
-
-        let mut root = div().flex().flex_col().gap(px(16.0)).pb(px(32.0)).child(hero).child(matrix);
-
-        // 当前有筛选时显示清晰的筛选提示条
-        if let Some(f) = filter {
-            root = root.child(
-                div()
-                    .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .bg(c::accent_soft().opacity(0.65))
-                    .border_1()
-                    .border_color(c::accent().opacity(0.35))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(format!("当前仅显示「{}」维度诊断", f.label())))
-                    .child(
-                        div()
-                            .id("diag-clear-flt")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(c::bg().opacity(0.6))
-                            .text_size(px(t::TYPE_MICRO))
-                            .text_color(c::secondary())
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(c::text()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dock.diag.filter = None;
-                                cx.notify();
-                            }))
-                            .child("显示全部"),
-                    ),
+                    .gap(px(6.0))
+                    .child(div().size(px(5.5)).rounded_full().bg(dot_col))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(if active { c::text() } else { c::muted() }).child(l.label()))
+                    .when(count > 0, |d| {
+                        d.child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(dot_col).child(count.to_string()))
+                    }),
             );
         }
+
+        let mut root = div().flex().flex_col().gap(px(14.0)).pb(px(32.0)).child(hero).child(filter_bar);
 
         // 3. 空状态（全部健康或当前维度正常）
         let visible_items: Vec<&DiagItem> = report
@@ -509,7 +465,7 @@ impl Home {
             let (title_txt, desc_txt) = if report.items.is_empty() {
                 ("所有 6 个巡检维度均通过", "宿主机资源、核心组件、应用容器、证书配置与后台任务均无异常。")
             } else {
-                ("该维度状态正常", "当前筛选的根因维度未发现异常，可点击上方卡片切换其他维度或查看全部。")
+                ("该维度状态正常", "当前筛选的根因维度未发现异常，可切换其他维度或查看全部。")
             };
             root = root.child(
                 div()
@@ -521,7 +477,7 @@ impl Home {
                     .gap(px(10.0))
                     .child(
                         div()
-                            .size(px(48.0))
+                            .size(px(44.0))
                             .rounded_full()
                             .bg(c::online().opacity(0.12))
                             .border_1()
@@ -529,7 +485,7 @@ impl Home {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(IconName::ShieldCheck, 22.0, c::online())),
+                            .child(icon(IconName::ShieldCheck, 20.0, c::online())),
                     )
                     .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(title_txt))
                     .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(desc_txt))
@@ -545,7 +501,8 @@ impl Home {
             return root.into_any_element();
         }
 
-        // 4. 按根因层分组展示诊断卡片
+        // 4. 按根因层分组：每组一张通透玻璃列表卡，条目紧凑平铺、原因与建议左右并排以充分利用横向空间
+        let mut flat_idx = 0usize;
         for layer in RootLayer::ALL {
             if filter.is_some_and(|f| f != layer) {
                 continue;
@@ -554,104 +511,101 @@ impl Home {
             if group.is_empty() {
                 continue;
             }
-            let l_accent = layer_accent(layer);
-            let mut section = div()
+            let group_len = group.len();
+            let mut list_card = div()
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+            for (idx, item) in group.into_iter().enumerate() {
+                let row = self.render_diag_card(item, flat_idx, cx);
+                flat_idx += 1;
+                list_card = list_card.child(if idx + 1 < group_len {
+                    row.border_b_1().border_color(c::line())
+                } else {
+                    row
+                });
+            }
+
+            let section = div()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(7.0))
                         .pt(px(2.0))
-                        .child(div().size(px(7.0)).rounded_full().bg(l_accent))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(layer.label()))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(10.0))
-                                .bg(c::idle_soft())
-                                .font_family(MONO)
-                                .text_size(px(t::TYPE_MICRO))
-                                .text_color(c::muted())
-                                .child(group.len().to_string()),
-                        )
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(layer.subtitle())),
-                );
-
-            for (idx, item) in group.into_iter().enumerate() {
-                section = section.child(self.render_diag_card(item, idx, cx));
-            }
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(layer.label()))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("· {group_len}"))),
+                )
+                .child(list_card);
             root = root.child(section);
         }
 
         root.into_any_element()
     }
 
-    fn render_diag_card(&self, item: &DiagItem, idx: usize, cx: &mut Context<Self>) -> Div {
+    fn render_diag_card(&self, item: &DiagItem, idx: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let sev_col = match item.severity {
             Severity::Critical => c::danger(),
             Severity::Warn => c::warn(),
-            Severity::Info => rgb(0x9E95FF),
+            Severity::Info => c::secondary(),
         };
         let is_open = self.dock.diag.expanded.contains(&item.id);
         let item_id_toggle = item.id.clone();
-        let has_ev = !item.evidence.is_empty();
+        let item_id_row = item.id.clone();
+        let ev_lines: Vec<&str> = item.evidence.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        let has_ev = !ev_lines.is_empty();
         let action_opt = item.action.clone();
         let copy_item = item.clone();
         let host_label = self.node().name.clone();
-        let l_icon = layer_icon(item.layer);
 
-        let mut header_right = div().flex().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
+        let mut header_right = div().flex().flex_row().items_center().gap(px(4.0)).flex_shrink_0();
         if has_ev {
             header_right = header_right.child(
                 div()
                     .id(("diag-ev-btn", idx))
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .bg(rgb(0x1C1C22))
-                    .border_1()
-                    .border_color(c::border())
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(t::RADIUS_XS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::hover()).text_color(c::text()))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(4.0))
                     .text_size(px(t::TYPE_MICRO))
-                    .text_color(c::secondary())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c::hover()).text_color(c::text()))
+                    .text_color(c::muted())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         if !this.dock.diag.expanded.remove(&item_id_toggle) {
                             this.dock.diag.expanded.insert(item_id_toggle.clone());
                         }
                         cx.notify();
                     }))
-                    .child(if is_open { "收起证据" } else { "证据" })
+                    .child(if is_open { "收起" } else { "详情" })
                     .child(icon(if is_open { IconName::ChevronUp } else { IconName::ChevronDown }, 11.0, c::muted())),
             );
         }
         header_right = header_right.child(
             div()
                 .id(("diag-copy-one", idx))
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(t::RADIUS_SM))
-                .bg(rgb(0x1C1C22))
-                .border_1()
-                .border_color(c::border())
+                .h(px(24.0))
+                .px(px(7.0))
+                .rounded(px(t::RADIUS_XS))
+                .cursor_pointer()
+                .hover(|s| s.bg(c::hover()).text_color(c::text()))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
                 .text_size(px(t::TYPE_MICRO))
-                .text_color(c::secondary())
-                .cursor_pointer()
-                .hover(|s| s.bg(c::hover()).text_color(c::text()))
+                .text_color(c::muted())
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     let env_keys = this
                         .dock
                         .diag
@@ -683,70 +637,45 @@ impl Home {
                     cx.notify();
                 }))
                 .child(icon(IconName::Copy, 11.0, c::muted()))
-                .child("复制诊断"),
+                .child("复制"),
         );
         if let Some(act) = action_opt {
             let label = act.label();
             header_right = header_right.child(
                 div()
                     .id(("diag-act", idx))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .bg(c::accent_soft())
+                    .ml(px(4.0))
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .rounded(px(t::RADIUS_XS))
+                    .bg(c::field())
                     .border_1()
-                    .border_color(c::accent().opacity(0.45))
+                    .border_color(c::border())
                     .text_size(px(t::TYPE_MICRO))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xDDD8FF))
+                    .text_color(c::text())
                     .cursor_pointer()
-                    .hover(|s| s.bg(c::accent().opacity(0.32)).text_color(c::text()))
+                    .hover(|s| s.bg(c::hover()).border_color(c::border_strong()))
+                    .flex()
+                    .items_center()
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.diag_run_action(act.clone(), window, cx);
                     }))
                     .child(format!("{label} →")),
             );
         }
 
-        // 内嵌结构化「原因 / 建议」信息面板
-        let detail_panel = div()
-            .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(t::RADIUS_SM))
-            .bg(rgb(0x111116))
-            .border_1()
-            .border_color(c::line())
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .text_size(px(t::TYPE_CAPTION))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(div().w(px(34.0)).flex_shrink_0().text_color(c::muted()).child("原因"))
-                    .child(div().flex_1().text_color(c::text()).child(item.why.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(div().w(px(34.0)).flex_shrink_0().text_color(c::muted()).child("建议"))
-                    .child(div().flex_1().text_color(c::secondary()).child(item.fix.clone())),
-            );
-
         let mut body = div()
             .flex_1()
             .min_w_0()
-            .p(px(14.0))
+            .px(px(14.0))
+            .py(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(7.0))
             .child(
+                // 第一行：严重度 + 标题 + 目标 + 操作
                 div()
                     .flex()
                     .flex_row()
@@ -759,191 +688,127 @@ impl Home {
                             .min_w_0()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(7.0))
                             .child(
                                 div()
-                                    .size(px(30.0))
-                                    .rounded(px(8.0))
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
                                     .bg(sev_col.opacity(0.14))
-                                    .border_1()
-                                    .border_color(sev_col.opacity(0.32))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sev_col)
                                     .flex_shrink_0()
-                                    .child(icon(l_icon, 14.0, sev_col)),
+                                    .child(item.severity.label()),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(t::TYPE_BODY))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(c::text())
-                                                    .child(item.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
-                                                    .rounded(px(4.0))
-                                                    .bg(sev_col.opacity(0.16))
-                                                    .text_size(px(t::TYPE_MICRO))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(sev_col)
-                                                    .flex_shrink_0()
-                                                    .child(item.severity.label()),
-                                            )
-                                            .when(item.impact_count > 0, |d| {
-                                                d.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.5))
-                                                        .rounded(px(4.0))
-                                                        .bg(c::warn().opacity(0.16))
-                                                        .text_size(px(t::TYPE_MICRO))
-                                                        .text_color(c::warn())
-                                                        .flex_shrink_0()
-                                                        .child(format!("归并 {} 项受影响站点", item.impact_count)),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO)
-                                            .text_size(px(t::TYPE_MICRO))
-                                            .text_color(c::muted())
-                                            .child(format!("目标：{}", item.target)),
-                                    ),
-                            ),
+                                    .truncate()
+                                    .text_size(px(t::TYPE_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c::text())
+                                    .child(item.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::ghost())
+                                    .child(format!("· {}", item.target)),
+                            )
+                            .when(item.impact_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(c::warn().opacity(0.14))
+                                        .text_size(px(10.5))
+                                        .text_color(c::warn())
+                                        .flex_shrink_0()
+                                        .child(format!("归并 {} 项", item.impact_count)),
+                                )
+                            }),
                     )
                     .child(header_right),
             )
-            .child(detail_panel);
+            .child(
+                // 第二行：原因与建议左右并排，充分利用横向空间
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(16.0))
+                    .text_size(px(t::TYPE_CAPTION))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(7.0))
+                            .child(div().flex_shrink_0().text_color(c::ghost()).child("原因"))
+                            .child(div().flex_1().min_w_0().text_color(c::secondary()).child(item.why.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pl(px(14.0))
+                            .border_l_1()
+                            .border_color(c::line())
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(7.0))
+                            .child(div().flex_shrink_0().text_color(c::ghost()).child("建议"))
+                            .child(div().flex_1().min_w_0().text_color(c::muted()).child(item.fix.clone())),
+                    ),
+            );
 
         if is_open && has_ev {
             let mut ev_box = div()
-                .p(px(10.0))
+                .mt(px(2.0))
+                .px(px(10.0))
+                .py(px(8.0))
                 .rounded(px(t::RADIUS_SM))
-                .bg(rgb(0x0B0B0F))
+                .bg(c::sunken().opacity(0.65))
                 .border_1()
                 .border_color(c::line())
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(c::ghost())
-                        .child("诊断证据 · 已脱敏"),
-                );
-            for line in &item.evidence {
+                .gap(px(3.5))
+                .child(div().text_size(px(10.0)).text_color(c::ghost()).child("诊断详情 · 已脱敏"));
+            for line in &ev_lines {
                 ev_box = ev_box.child(
                     div()
                         .font_family(MONO)
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(c::secondary())
-                        .child(line.clone()),
+                        .child((*line).to_string()),
                 );
             }
             body = body.child(ev_box);
         }
 
-        // 外框：深色玻璃卡 + 左侧 3px 状态发光竖条
+        // 条目行：通透悬停 + 左侧 2.5px 语义竖条（有详情时整行可点击展开/收起）
         div()
-            .rounded(px(t::RADIUS_LG))
-            .overflow_hidden()
-            .bg(rgb(0x16161C))
-            .border_1()
-            .border_color(if item.severity == Severity::Critical {
-                c::danger().opacity(0.38)
-            } else if item.severity == Severity::Warn {
-                c::warn().opacity(0.28)
-            } else {
-                c::border()
+            .id(("diag-row", idx))
+            .when(has_ev, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.dock.diag.expanded.remove(&item_id_row) {
+                        this.dock.diag.expanded.insert(item_id_row.clone());
+                    }
+                    cx.notify();
+                }))
             })
+            .hover(|s| s.bg(c::hover().opacity(0.28)))
             .flex()
             .flex_row()
-            .child(div().w(px(3.5)).bg(sev_col).flex_shrink_0())
+            .child(div().w(px(2.5)).bg(sev_col).flex_shrink_0())
             .child(body)
     }
-}
-
-fn fact_chip(ic: IconName, text: impl Into<SharedString>) -> Div {
-    div()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(rgb(0x121217))
-        .border_1()
-        .border_color(c::line())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(t::TYPE_MICRO))
-        .text_color(c::secondary())
-        .child(icon(ic, 11.0, c::muted()))
-        .child(text.into())
-}
-
-fn status_chip(ic: IconName, text: impl Into<SharedString>, color: Rgba) -> Div {
-    div()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(color.opacity(0.10))
-        .border_1()
-        .border_color(color.opacity(0.28))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(t::TYPE_MICRO))
-        .text_color(color)
-        .child(icon(ic, 11.0, color))
-        .child(text.into())
-}
-
-fn kpi_card(label: &'static str, count: usize, color: Rgba, sub: &'static str) -> Div {
-    let active = count > 0;
-    div()
-        .w(px(116.0))
-        .p(px(12.0))
-        .glass(t::RADIUS_LG, GlassStyle::CARD)
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(label))
-                .child(div().size(px(6.0)).rounded_full().bg(if active { color } else { c::ghost() })),
-        )
-        .child(
-            div()
-                .font_family(MONO)
-                .text_size(px(24.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(if active { color } else { c::muted() })
-                .child(count.to_string()),
-        )
-        .child(div().text_size(px(10.0)).text_color(c::ghost()).child(sub))
 }

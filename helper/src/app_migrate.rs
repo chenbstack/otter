@@ -17,6 +17,7 @@ type R<T = ()> = Result<T, (i32, String)>;
 struct MigratePlan {
     app_id: String,
     app_dir: PathBuf,
+    append_to_existing: bool,
     revision: u64,
     app_json: String,
     source_container: String,
@@ -75,7 +76,12 @@ struct MountPlan {
 
 struct RollbackGuard {
     app_id: String,
+    svc_name: String,
     app_dir: PathBuf,
+    append_to_existing: bool,
+    orig_app_json: Option<Vec<u8>>,
+    created_rev_file: Option<PathBuf>,
+    created_env_file: Option<PathBuf>,
     internal_net: String,
     source_container: String,
     edge_container: String,
@@ -89,14 +95,24 @@ struct RollbackGuard {
 
 impl RollbackGuard {
     fn new(p: &MigratePlan) -> Self {
+        let bak_name = if p.append_to_existing {
+            format!("conf.d.migrated-app-{}-{}", p.app_id, p.service.name)
+        } else {
+            format!("conf.d.migrated-app-{}", p.app_id)
+        };
         Self {
             app_id: p.app_id.clone(),
+            svc_name: p.service.name.clone(),
             app_dir: p.app_dir.clone(),
+            append_to_existing: p.append_to_existing,
+            orig_app_json: None,
+            created_rev_file: None,
+            created_env_file: None,
             internal_net: format!("otter-app-{}", p.app_id),
             source_container: p.source_container.clone(),
             edge_container: p.edge_container.clone(),
             websites_dir: p.websites_dir.clone(),
-            mig_bak_dir: p.websites_dir.join("conf").join(format!("conf.d.migrated-app-{}", p.app_id)),
+            mig_bak_dir: p.websites_dir.join("conf").join(bak_name),
             app_created: false,
             confs_moved: false,
             old_stopped: false,
@@ -114,35 +130,38 @@ impl RollbackGuard {
         }
         self.committed = true;
 
-        // 1. 清理新建的应用容器
-        if let Ok(out) = Command::new("docker")
-            .args([
-                "ps",
-                "-aq",
-                "--filter",
-                "label=otter.managed=app",
-                "--filter",
-                &format!("label=otter.app={}", self.app_id),
-            ])
-            .output()
-        {
+        // 1. 清理新建的应用容器（增量迁入已有应用时仅清理本次新增的服务容器，绝不碰已有服务）
+        let app_filter = format!("label=otter.app={}", self.app_id);
+        let svc_filter = format!("label=otter.service={}", self.svc_name);
+        let mut ps_args = vec!["ps", "-aq", "--filter", "label=otter.managed=app", "--filter", &app_filter];
+        if self.append_to_existing {
+            ps_args.push("--filter");
+            ps_args.push(&svc_filter);
+        }
+        if let Ok(out) = Command::new("docker").args(&ps_args).output() {
             for cid in String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
                 let _ = Command::new("docker").args(["rm", "-f", cid]).output();
             }
         }
 
-        // 2. 清理新建的应用内网
-        let _ = Command::new("docker").args(["network", "rm", &self.internal_net]).output();
+        // 2. 清理新建的应用内网（仅新建应用时）
+        if !self.append_to_existing {
+            let _ = Command::new("docker").args(["network", "rm", &self.internal_net]).output();
+        }
 
-        // 3. 清理新写入的 app-<id>-*.conf
+        // 3. 清理新写入的站点配置（增量迁入时仅清理本次服务的 conf）
         let conf_d = self.websites_dir.join("conf").join("conf.d");
-        let prefix = format!("app-{}-", self.app_id);
-        if let Ok(entries) = fs::read_dir(&conf_d) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let s = name.to_string_lossy();
-                if s.starts_with(&prefix) && s.ends_with(".conf") {
-                    let _ = fs::remove_file(entry.path());
+        if self.append_to_existing {
+            let _ = fs::remove_file(conf_d.join(format!("app-{}-{}.conf", self.app_id, self.svc_name)));
+        } else {
+            let prefix = format!("app-{}-", self.app_id);
+            if let Ok(entries) = fs::read_dir(&conf_d) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with(&prefix) && s.ends_with(".conf") {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
         }
@@ -162,8 +181,18 @@ impl RollbackGuard {
         }
         let _ = reload_openresty(&self.edge_container);
 
-        // 5. 清理新建的应用目录
-        if self.app_created {
+        // 5. 清理新建目录或恢复已有应用的 app.json
+        if self.append_to_existing {
+            if let Some(orig) = &self.orig_app_json {
+                let _ = fs::write(self.app_dir.join("app.json"), orig);
+            }
+            if let Some(rf) = &self.created_rev_file {
+                let _ = fs::remove_file(rf);
+            }
+            if let Some(ef) = &self.created_env_file {
+                let _ = fs::remove_file(ef);
+            }
+        } else if self.app_created {
             let _ = fs::remove_dir_all(&self.app_dir);
         }
 
@@ -205,6 +234,7 @@ fn parse_plan(raw: &str) -> R<MigratePlan> {
 
     let app_id = s("app_id")?;
     let app_dir = PathBuf::from(s("app_dir")?);
+    let append_to_existing = v.get("append_to_existing").and_then(Value::as_bool).unwrap_or(false);
     let revision = v.get("revision").and_then(Value::as_u64).unwrap_or(1);
     let app_json = v
         .get("app_json")
@@ -368,6 +398,7 @@ fn parse_plan(raw: &str) -> R<MigratePlan> {
     Ok(MigratePlan {
         app_id,
         app_dir,
+        append_to_existing,
         revision,
         app_json,
         source_container,
@@ -384,7 +415,11 @@ fn parse_plan(raw: &str) -> R<MigratePlan> {
 
 fn execute(plan: &MigratePlan) -> R {
     // 0. 前置校验
-    if plan.app_dir.exists() {
+    if plan.append_to_existing {
+        if !plan.app_dir.join("app.json").is_file() {
+            return Err((4, format!("目标应用「{}」不存在或配置缺失", plan.app_id)));
+        }
+    } else if plan.app_dir.exists() {
         return Err((4, format!("应用目录已存在（应用标识「{}」已被占用），请更换应用标识", plan.app_id)));
     }
     let inspect = docker(&["inspect", &plan.source_container]);
@@ -394,15 +429,22 @@ fn execute(plan: &MigratePlan) -> R {
 
     let mut guard = RollbackGuard::new(plan);
 
-    // 1. 创建应用目录与权限
+    // 1. 创建或校验应用目录与权限
     let rev_dir = plan.app_dir.join("revisions");
     let sec_dir = plan.app_dir.join("secrets");
-    fs::create_dir_all(&rev_dir).map_err(|e| (4, format!("创建应用目录失败: {e}")))?;
-    guard.app_created = true;
-    fs::create_dir_all(&sec_dir).map_err(|e| (4, format!("创建密钥目录失败: {e}")))?;
-    set_mode(&plan.app_dir, 0o750)?;
-    set_mode(&rev_dir, 0o750)?;
-    set_mode(&sec_dir, 0o700)?;
+    if plan.append_to_existing {
+        let orig = fs::read(plan.app_dir.join("app.json")).map_err(|e| (4, format!("读取目标应用配置失败: {e}")))?;
+        guard.orig_app_json = Some(orig);
+        fs::create_dir_all(&rev_dir).map_err(|e| (4, format!("创建修订目录失败: {e}")))?;
+        fs::create_dir_all(&sec_dir).map_err(|e| (4, format!("创建密钥目录失败: {e}")))?;
+    } else {
+        fs::create_dir_all(&rev_dir).map_err(|e| (4, format!("创建应用目录失败: {e}")))?;
+        guard.app_created = true;
+        fs::create_dir_all(&sec_dir).map_err(|e| (4, format!("创建密钥目录失败: {e}")))?;
+        set_mode(&plan.app_dir, 0o750)?;
+        set_mode(&rev_dir, 0o750)?;
+        set_mode(&sec_dir, 0o700)?;
+    }
 
     // 2. 确保应用内网与 otter-edge 边缘网络就绪
     let internal_net = format!("otter-app-{}", plan.app_id);
@@ -434,6 +476,7 @@ fn execute(plan: &MigratePlan) -> R {
         }
         fs::write(&env_file_path, lines).map_err(|e| (4, format!("写入环境变量文件失败: {e}")))?;
         set_mode(&env_file_path, 0o600)?;
+        guard.created_env_file = Some(env_file_path.clone());
     }
 
     // 4. 原子写入 app.json 与修订快照
@@ -444,6 +487,7 @@ fn execute(plan: &MigratePlan) -> R {
     fs::rename(&app_json_tmp, &app_json_path).map_err(|e| (4, format!("保存 app.json 失败: {e}")))?;
     let rev_file = rev_dir.join(format!("{:04}-app.json", plan.revision));
     fs::copy(&app_json_path, &rev_file).map_err(|e| (4, format!("写入修订快照失败: {e}")))?;
+    guard.created_rev_file = Some(rev_file);
 
     // 5. 模式 B：先停旧容器释放存储锁/端口
     if plan.stop_old_first {
@@ -771,7 +815,11 @@ fn read_source_env(src: &str) -> HashMap<String, String> {
 
 fn sync_auto_update_json(plan: &MigratePlan) -> R {
     let path = &plan.docker_update_json;
-    let prefix = format!("otter-app-{}-", plan.app_id);
+    let prefix = if plan.append_to_existing {
+        format!("otter-app-{}-{}-", plan.app_id, plan.service.name)
+    } else {
+        format!("otter-app-{}-", plan.app_id)
+    };
     let mut data = if path.is_file() {
         fs::read_to_string(path)
             .ok()

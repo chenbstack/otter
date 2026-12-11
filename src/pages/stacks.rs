@@ -200,17 +200,33 @@ impl Home {
 
         let full = self.dock.gate_full.get();
         let header = self.dock_head(gated, cx);
-        let head_in_list = self.page == Page::Stacks && !gated && !self.node().stacks.is_empty();
+        let head_in_list = (self.page == Page::Stacks && !gated && !self.node().stacks.is_empty())
+            || (!gated && self.apps_detail_fills_height());
         let scroll_header = !gated && (self.page == Page::Overview || self.page.scrolls_whole() || self.conf_scrolls_whole());
+        let hide_app_detail_head = !gated && self.apps_in_detail();
 
         let tabs = (self.has_page_tabs() && !gated).then(|| self.docker_tabs_slot(window, cx).into_any_element());
-        let sticky = (!gated && self.dock_stuck()).then(|| self.dock_sticky_bar(window, cx));
+        let sticky = (!gated && !hide_app_detail_head && self.dock_stuck()).then(|| self.dock_sticky_bar(window, cx));
         let inner: Vec<AnyElement> = if head_in_list {
             vec![body]
         } else if scroll_header {
             // 配置页表单模式:保存栏钉在滚动区下面
             let pinned = if self.page == Page::Config { self.dock.conf.bar.take() } else { None };
-            let mut v = vec![div().id("overview-scroll").flex_1().min_h_0().mx(px(-CONTENT_PAD)).px(px(CONTENT_PAD)).overflow_y_scroll().track_scroll(&self.page_scroll).on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify())).flex().flex_col().child(header).children(tabs).child(body).into_any_element()];
+            let mut sc = div()
+                .id("overview-scroll")
+                .flex_1()
+                .min_h_0()
+                .mx(px(-CONTENT_PAD))
+                .px(px(CONTENT_PAD))
+                .overflow_y_scroll()
+                .track_scroll(&self.page_scroll)
+                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                .flex()
+                .flex_col();
+            if !hide_app_detail_head {
+                sc = sc.child(header);
+            }
+            let mut v = vec![sc.children(tabs).child(body).into_any_element()];
             v.extend(pinned);
             v
         } else {

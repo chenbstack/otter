@@ -1341,6 +1341,12 @@ for f in '{apps}'/*/app.json; do
     cat "$rf"
     printf '\n'
   done
+  for sf in "$(dirname "$f")/secrets/"*.env; do
+    [ -f "$sf" ] || continue
+    printf '@@ENV %s\n' "$(basename "$sf" .env)"
+    cat "$sf"
+    printf '\n'
+  done
 done
 "#
     )
@@ -1458,11 +1464,40 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
     snap.certs.sort();
 
     let mut cur_app: Option<AppRecord> = None;
-    let mut mode: Option<&str> = None; // "app" | "rev"
+    let mut mode: Option<&str> = None; // "app" | "rev" | "env"
+    let mut env_svc: Option<String> = None;
     let mut buf = String::new();
-    let flush = |cur: &mut Option<AppRecord>, mode: &mut Option<&str>, buf: &mut String| {
+    let flush = |cur: &mut Option<AppRecord>, mode: &mut Option<&str>, env_svc: &mut Option<String>, buf: &mut String| {
         if let (Some(rec), Some(m)) = (cur.as_mut(), *mode) {
-            if let Some(spec) = AppSpec::from_json(buf) {
+            if m == "env" {
+                if let (Some(spec), Some(sname)) = (rec.spec.as_mut(), env_svc.take())
+                    && let Some(svc) = spec.services.iter_mut().find(|s| s.name == sname)
+                {
+                    for raw in buf.lines() {
+                        let line = raw.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        if let Some((k, v)) = line.split_once('=') {
+                            let key = k.trim();
+                            if key.is_empty() {
+                                continue;
+                            }
+                            if let Some(entry) = svc.env.iter_mut().find(|e| e.key == key) {
+                                entry.value = v.to_string();
+                                entry.has_saved = true;
+                            } else {
+                                svc.env.push(AppEnv {
+                                    key: key.to_string(),
+                                    value: v.to_string(),
+                                    secret: true,
+                                    has_saved: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else if let Some(spec) = AppSpec::from_json(buf) {
                 if m == "app" {
                     rec.spec = Some(spec);
                 } else {
@@ -1472,11 +1507,12 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
         }
         buf.clear();
         *mode = None;
+        *env_svc = None;
     };
 
     for line in apps_sec.lines() {
         if line.starts_with("@@APP ") {
-            flush(&mut cur_app, &mut mode, &mut buf);
+            flush(&mut cur_app, &mut mode, &mut env_svc, &mut buf);
             if let Some(rec) = cur_app.take()
                 && rec.spec.is_some()
             {
@@ -1485,14 +1521,18 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
             cur_app = Some(AppRecord::default());
             mode = Some("app");
         } else if line.starts_with("@@REV ") {
-            flush(&mut cur_app, &mut mode, &mut buf);
+            flush(&mut cur_app, &mut mode, &mut env_svc, &mut buf);
             mode = Some("rev");
+        } else if let Some(sname) = line.strip_prefix("@@ENV ") {
+            flush(&mut cur_app, &mut mode, &mut env_svc, &mut buf);
+            mode = Some("env");
+            env_svc = Some(sname.trim().to_string());
         } else if mode.is_some() {
             buf.push_str(line);
             buf.push('\n');
         }
     }
-    flush(&mut cur_app, &mut mode, &mut buf);
+    flush(&mut cur_app, &mut mode, &mut env_svc, &mut buf);
     if let Some(rec) = cur_app.take()
         && rec.spec.is_some()
     {
@@ -2001,6 +2041,8 @@ pub struct ImportPlan {
     pub legacy_conf_files: Vec<String>,
     /// true = 先停旧容器再启新容器（适合有可写挂载/SQLite/独占锁服务）；false = 热切换（先启新容器就绪后再切流并停旧容器）
     pub stop_old_first: bool,
+    /// true = 将新服务增量迁入已有应用（`spec.services.last()` 为本次新增服务）；false = 创建全新应用
+    pub append_to_existing: bool,
 }
 
 /// 判断容器是否属于可迁入的业务容器（默认排除 `otter.managed=app/websites/db` 及常见数据库/基础设施容器）
@@ -2234,6 +2276,7 @@ impl ImportCandidate {
             source_container: self.container_name.clone(),
             legacy_conf_files: self.legacy_conf_files.clone(),
             stop_old_first: self.default_stop_old_first(),
+            append_to_existing: false,
         }
     }
 }
@@ -2925,8 +2968,11 @@ pub fn import_migrate_helper_request(plan: &ImportPlan, edge: &EdgeStatus) -> Re
     }
 
     let mut spec = plan.spec.clone();
-    if spec.services.len() != 1 {
+    if !plan.append_to_existing && spec.services.len() != 1 {
         return Err("每次仅支持迁入单个服务".into());
+    }
+    if plan.append_to_existing && spec.services.len() < 2 {
+        return Err("增量迁入已有应用时目标应用必须已包含原服务与新增服务".into());
     }
     for svc in &mut spec.services {
         if svc.has_writable_mounts() {
@@ -2935,7 +2981,11 @@ pub fn import_migrate_helper_request(plan: &ImportPlan, edge: &EdgeStatus) -> Re
     }
     spec.validate()?;
 
-    let svc = &spec.services[0];
+    let svc = if plan.append_to_existing {
+        spec.services.last().ok_or_else(|| "缺少待迁入服务".to_string())?
+    } else {
+        &spec.services[0]
+    };
     let cmd_args = if svc.command.trim().is_empty() {
         Vec::new()
     } else {
@@ -2946,6 +2996,7 @@ pub fn import_migrate_helper_request(plan: &ImportPlan, edge: &EdgeStatus) -> Re
     let payload = json!({
         "app_id": spec.id,
         "app_dir": spec.dir(),
+        "append_to_existing": plan.append_to_existing,
         "revision": spec.revision,
         "app_json": spec.to_json(),
         "source_container": src,
@@ -3748,6 +3799,7 @@ server {
             source_container: "tally-web".into(),
             legacy_conf_files: vec!["tally.puzizi.cn.conf".into(), "tally.velumapp.cn.conf".into()],
             stop_old_first: false,
+            append_to_existing: false,
         };
 
         // 未就绪边缘网络必须拒绝迁入
@@ -3788,6 +3840,7 @@ server {
             source_container: "tmdb".into(),
             legacy_conf_files: vec!["tmdb.example.com.conf".into()],
             stop_old_first: true,
+            append_to_existing: false,
         };
         let sh_stop = import_migrate_script(&plan_stop_first, &ready).unwrap();
         sh_ok(&sh_stop);
