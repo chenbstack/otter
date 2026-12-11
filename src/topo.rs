@@ -141,13 +141,15 @@ pub struct TopoNode {
 }
 
 impl TopoNode {
-    /// 根据卡片实际内容动态计算主卡片高度：常规内容保持紧凑 `CARD_H`，存在额外异常横幅时自动增高避免裁切
+    /// 根据卡片实际内容动态计算主卡片高度：常规内容保持紧凑 `CARD_H`，多域名或异常横幅时自动增高避免裁切
     pub fn card_height(&self) -> f32 {
-        if self.issue.is_some() {
-            CARD_H + 28.0
+        let extra_dom_lines = if matches!(self.kind, TopoKind::Database { .. }) || self.domains.len() <= 1 {
+            0
         } else {
-            CARD_H
-        }
+            (self.domains.len().min(3) - 1) as u32
+        };
+        let extra_issue = if self.issue.is_some() { 28.0 } else { 0.0 };
+        CARD_H + (extra_dom_lines as f32) * 16.0 + extra_issue
     }
 }
 

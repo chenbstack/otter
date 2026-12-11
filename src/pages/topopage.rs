@@ -1534,13 +1534,37 @@ impl Home {
                                     }),
                             )
                             .when(!compact && !n.subtitle.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px((10.5 * k).clamp(8.0, 12.0)))
-                                        .text_color(c::muted())
-                                        .child(n.subtitle.clone()),
-                                )
+                                if !matches!(n.kind, TopoKind::Database { .. }) && n.domains.len() > 1 {
+                                    let shown = n.domains.len().min(3);
+                                    let extra = n.domains.len().saturating_sub(shown);
+                                    let mut lines: Vec<String> = n.domains.iter().take(shown).cloned().collect();
+                                    if extra > 0
+                                        && let Some(last) = lines.last_mut()
+                                    {
+                                        *last = format!("{last} (+{extra})");
+                                    }
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5 * k))
+                                            .children(lines.into_iter().map(|dom| {
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px((10.5 * k).clamp(8.0, 12.0)))
+                                                    .text_color(c::muted())
+                                                    .child(dom)
+                                            })),
+                                    )
+                                } else {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px((10.5 * k).clamp(8.0, 12.0)))
+                                            .text_color(c::muted())
+                                            .child(n.subtitle.clone()),
+                                    )
+                                }
                             })
                             .when_some((!compact).then_some(n.listen_line.as_ref()).flatten(), |d, port_line| {
                                 d.child(
