@@ -16,11 +16,11 @@ use crate::web::{Backend, SiteKind, WebState};
 // ---- 布局常量（对齐 Zeabur 紧凑工程比例）---------------------------------------
 
 pub const CARD_W: f32 = 224.0;
-pub const CARD_H: f32 = 92.0;
+pub const CARD_H: f32 = 104.0;
 pub const VOL_H: f32 = 24.0;
-pub const GAP_X: f32 = 96.0;
-pub const GAP_Y: f32 = 18.0;
-pub const GAP_COL: f32 = 20.0;
+pub const GAP_X: f32 = 112.0;
+pub const GAP_Y: f32 = 26.0;
+pub const GAP_COL: f32 = 28.0;
 pub const ROWS_PER_COL: usize = 6;
 pub const MAX_COLS: usize = 3;
 pub const FRAME_PAD: f32 = 16.0;
@@ -42,7 +42,7 @@ impl TopoLane {
     pub fn label(self) -> &'static str {
         match self {
             Self::Web => "对外入口",
-            Self::Internal => "内部服务",
+            Self::Internal => "业务服务",
             Self::Worker => "后台任务",
             Self::Data => "数据存储",
         }
@@ -51,7 +51,7 @@ impl TopoLane {
     pub fn sub_en(self) -> &'static str {
         match self {
             Self::Web => "Web",
-            Self::Internal => "Internal",
+            Self::Internal => "Services",
             Self::Worker => "Worker",
             Self::Data => "Data",
         }
@@ -122,6 +122,8 @@ pub struct TopoNode {
     pub id: String,
     pub name: String,
     pub subtitle: String,
+    /// 单独一行的端口监听信息（如 `:3103` 表示全网卡、`127.0.0.1:3103` 表示仅本机、`内网 :3103` 表示仅容器内监听）
+    pub listen_line: Option<String>,
     pub group_label: Option<String>,
     pub lane: TopoLane,
     pub kind: TopoKind,
@@ -136,6 +138,17 @@ pub struct TopoNode {
     pub networks: Vec<String>,
     pub volumes: Vec<TopoVolume>,
     pub replicas: Vec<TopoReplica>,
+}
+
+impl TopoNode {
+    /// 根据卡片实际内容动态计算主卡片高度：常规内容保持紧凑 `CARD_H`，存在额外异常横幅时自动增高避免裁切
+    pub fn card_height(&self) -> f32 {
+        if self.issue.is_some() {
+            CARD_H + 28.0
+        } else {
+            CARD_H
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +349,10 @@ pub struct ContainerProbe {
     /// 容器独立网卡总接收/发送字节（`/proc/<pid>/net/dev`）
     pub net_rx_bytes: u64,
     pub net_tx_bytes: u64,
+    /// 容器是否声明了 Traefik Docker Labels 路由（`traefik.enable=true` 或 `traefik.http.routers.*.rule`）
+    pub traefik_enabled: bool,
+    /// 从 Traefik Docker Labels 提取出的反代域名（如 `Host(\`a.example.com\`)`）
+    pub traefik_hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -343,6 +360,8 @@ pub struct TopoProbe {
     pub by_name: HashMap<String, ContainerProbe>,
     /// OpenResty / Nginx 站点访问日志统计（键为小写站点名，`_global` 表示未分站的全局日志）
     pub web_traffic: HashMap<String, WebSiteTraffic>,
+    /// 从 OpenResty / Nginx 网关挂载目录（含 1Panel `include .../proxy/*.conf`）解析出的 `(gw_name, domain, target_url)`
+    pub gw_routes: Vec<(String, String, String)>,
     /// helper 采样时间戳（Unix 毫秒）
     pub ts_ms: u64,
     pub loaded: bool,
@@ -465,7 +484,7 @@ pub fn parse_probe(raw: &str) -> TopoProbe {
             return parsed;
         }
     }
-    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), ts_ms: 0, loaded: true };
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), gw_routes: Vec::new(), ts_ms: 0, loaded: true };
     let mut ns_to_name: HashMap<String, String> = HashMap::new();
     let mut sec = "CT";
     for line in raw.lines() {
@@ -651,6 +670,8 @@ pub fn parse_probe(raw: &str) -> TopoProbe {
                 port_bindings,
                 net_rx_bytes: 0,
                 net_tx_bytes: 0,
+                traefik_enabled: false,
+                traefik_hosts: Vec::new(),
             },
         );
     }
@@ -714,7 +735,23 @@ fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
         crate::logs::push(crate::logs::Level::Debug, "helper", format!("topo: {} 个容器, helper 内部 {} µs", arr.len(), us));
     }
     let web_traffic = parse_web_traffic_json(&v);
-    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, ts_ms, loaded: true };
+    let gw_routes: Vec<(String, String, String)> = v
+        .get("gw_routes")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let a = item.as_array()?;
+                    Some((
+                        a.first()?.as_str()?.to_string(),
+                        a.get(1)?.as_str()?.to_string(),
+                        a.get(2)?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, gw_routes, ts_ms, loaded: true };
     for item in arr {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
@@ -803,6 +840,8 @@ fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
                 port_bindings,
                 net_rx_bytes,
                 net_tx_bytes,
+                traefik_enabled: item.get("traefik_enabled").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                traefik_hosts: str_vec("traefik_hosts"),
             },
         );
     }
@@ -1045,6 +1084,17 @@ fn is_worker_role(name: &str, image: &str) -> bool {
     pats.iter().any(|k| nl.contains(k) || base.contains(k))
 }
 
+fn format_bind_port(ip: &str, port: u16) -> String {
+    let ip = ip.trim().trim_matches(|c| c == '[' || c == ']');
+    if ip.is_empty() || ip == "0.0.0.0" || ip == "::" {
+        format!(":{port}")
+    } else if ip == "127.0.0.1" || ip == "::1" {
+        format!("127.0.0.1:{port}")
+    } else {
+        format!("{ip}:{port}")
+    }
+}
+
 fn short_image(img: &str) -> String {
     let no_digest = img.split('@').next().unwrap_or(img);
     no_digest.rsplit('/').next().unwrap_or(no_digest).to_string()
@@ -1122,6 +1172,7 @@ pub fn build_graph(
                 let mut cur_routes = Vec::new();
                 let mut cur_loc = "/".to_string();
                 let mut raw_upstreams: HashMap<String, Vec<String>> = HashMap::new();
+                let mut raw_vars: HashMap<String, String> = HashMap::new();
                 let mut in_upstream: Option<String> = None;
                 for raw_line in entry.text.lines() {
                     let clean = raw_line.split('#').next().unwrap_or("");
@@ -1157,9 +1208,11 @@ pub fn build_graph(
                                 }
                             }
                         } else if let Some(rest) = line.strip_prefix("server_name") {
+                            let mut first_in_block = true;
                             for d in rest.split_whitespace().filter(|s| !s.is_empty() && *s != "_") {
-                                if primary.is_empty() {
+                                if first_in_block {
                                     primary = d.to_string();
+                                    first_in_block = false;
                                 }
                                 raw_domains.push(d.to_ascii_lowercase());
                             }
@@ -1168,8 +1221,22 @@ pub fn build_graph(
                             if let Some(p) = tokens.last() {
                                 cur_loc = (*p).to_string();
                             }
+                        } else if let Some(rest) = line.strip_prefix("set") {
+                            if rest.starts_with(char::is_whitespace) {
+                                let mut parts = rest.trim().split_whitespace();
+                                if let (Some(var), Some(val)) = (parts.next(), parts.next())
+                                    && var.starts_with('$')
+                                {
+                                    raw_vars.insert(var.to_string(), val.trim_matches(['"', '\'']).to_string());
+                                }
+                            }
                         } else if let Some(rest) = line.strip_prefix("proxy_pass") {
-                            let target = rest.trim();
+                            let raw_t = rest.trim();
+                            let target = if raw_t.starts_with('$') {
+                                raw_vars.get(raw_t).map(String::as_str).unwrap_or("")
+                            } else {
+                                raw_t
+                            };
                             if !target.is_empty() && !target.starts_with('$') {
                                 let dom = if primary.is_empty() { entry.file.trim_end_matches(".conf").to_string() } else { primary.clone() };
                                 let mut keys = vec![file_stem.clone(), dom.to_ascii_lowercase()];
@@ -1219,8 +1286,24 @@ pub fn build_graph(
         }
     }
 
-    // 当网关（如 otter-openresty）在画布上时，仅靠它反代暴露的后端留在 Internal，让流量从 Web(网关) → Internal(服务) → Data(存储) 顺畅排开
-    let otter_gw_visible = snap.containers.iter().any(|c| c.name.eq_ignore_ascii_case("otter-openresty"));
+    // 1b. 合并深度探针从外部 OpenResty / Nginx（含 1Panel `include .../proxy/*.conf`）解析出的反代路由
+    for (gw_name, dom, target) in &probe.gw_routes {
+        let (p, h) = record_upstream_target(dom, "/", target, &mut web_by_port, &mut web_by_host);
+        let keys = vec![dom.to_ascii_lowercase()];
+        gw_routes.push(GwRoute {
+            gw_hint: Some(gw_name.clone()),
+            dom: dom.clone(),
+            site_keys: keys,
+            port: p,
+            host: h,
+        });
+    }
+
+    // 当网关（如 otter-openresty / traefik / nginx）在画布上时，仅靠它反代暴露的后端留在 Internal，让流量从 Web(网关) → Internal(服务) → Data(存储) 顺畅排开
+    let otter_gw_visible = snap
+        .containers
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case("otter-openresty") || is_gateway_image(&c.image));
 
     // 2. 索引体积（Volume size lookup）
     let vol_sizes: HashMap<&str, &str> = snap
@@ -1328,15 +1411,23 @@ pub fn build_graph(
             let (health, status_word, issue) = summarize_replicas(&reps, desired);
 
             let domains: Vec<String> = svc.domains.iter().map(|d| d.host.clone()).collect();
-            let subtitle = domains
-                .first()
-                .cloned()
-                .or_else(|| host_ports.iter().next().cloned())
-                .unwrap_or_else(|| short_image(&svc.image));
+            let subtitle = if domains.is_empty() {
+                short_image(&svc.image)
+            } else {
+                domains.join(" · ")
+            };
+            let listen_line = if svc.host_port > 0 {
+                Some(format!(":{}", svc.host_port))
+            } else {
+                None
+            };
 
             let lane = if is_data_image(&svc.image).is_some() {
                 TopoLane::Data
-            } else if !domains.is_empty() || svc.host_port > 0 || is_gateway_image(&svc.image) {
+            } else if is_gateway_image(&svc.image)
+                || matches!(svc.host_port, 80 | 443)
+                || (!domains.is_empty() && !otter_gw_visible)
+            {
                 TopoLane::Web
             } else if svc.container_port == 0 || is_worker_role(&svc.name, &svc.image) {
                 TopoLane::Worker
@@ -1358,6 +1449,7 @@ pub fn build_graph(
                 id: nid,
                 name: display_name,
                 subtitle,
+                listen_line,
                 group_label: Some(app.name.clone()),
                 lane,
                 kind: TopoKind::AppService { app_id: app.id.clone(), svc_name: svc.name.clone() },
@@ -1591,11 +1683,34 @@ pub fn build_graph(
 
     // 7b3. 若画布上存在对应的网关反代容器（otter-openresty 或外部 nginx/openresty），将其与反代的上游服务连起来（Declared）
     //      并把 OpenResty 站点访问日志流量精准挂到对应的 `网关 → 后端` 边上
-    let otter_gw_id = nodes
-        .iter()
-        .find(|n| n.replicas.iter().any(|r| r.name.eq_ignore_ascii_case("otter-openresty")))
-        .map(|n| n.id.clone());
+    let web_gw_name = web.map(|w| w.target.container.trim()).filter(|s| !s.is_empty());
+    let otter_gw_id = web_gw_name
+        .and_then(|cname| {
+            nodes
+                .iter()
+                .find(|n| {
+                    n.replicas.iter().any(|r| r.name.eq_ignore_ascii_case(cname))
+                        || n.name.eq_ignore_ascii_case(cname)
+                })
+                .map(|n| n.id.clone())
+        })
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|n| n.replicas.iter().any(|r| r.name.eq_ignore_ascii_case("otter-openresty")))
+                .map(|n| n.id.clone())
+        })
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|n| {
+                    let img = n.image.to_ascii_lowercase();
+                    img.contains("openresty") || img.contains("nginx")
+                })
+                .map(|n| n.id.clone())
+        });
     let mut matched_gw_edges: Vec<(String, String)> = Vec::new();
+    let mut gw_edge_doms: HashMap<(String, String), (Vec<String>, String)> = HashMap::new();
     let mut matched_any_site_log = false;
     let mut consumed_site_logs: HashSet<String> = HashSet::new();
     for route in &gw_routes {
@@ -1610,16 +1725,19 @@ pub fn build_graph(
             .and_then(|h| host_to_node.get(h).or_else(|| ip_to_node.get(h)))
             .or_else(|| route.port.and_then(|p| port_to_node.get(&p)));
         if let Some(tid) = tid {
-            if let Some(target) = node_by_id.get(tid) {
-                if !is_gateway_image(&target.image) {
+            if gid != tid {
+                if let Some(target) = node_by_id.get(tid) {
                     let dst = route
                         .host
                         .as_deref()
                         .map(str::to_string)
                         .or_else(|| route.port.map(|p| format!(":{p}")))
                         .unwrap_or_default();
-                    add_edge(gid, tid, TopoEdgeKind::Declared, format!("反代 {} → {dst}", route.dom), false);
                     let edge_key = (gid.clone(), tid.clone());
+                    let entry = gw_edge_doms.entry(edge_key.clone()).or_insert_with(|| (Vec::new(), dst.clone()));
+                    if !route.dom.is_empty() && !entry.0.iter().any(|d| d.eq_ignore_ascii_case(&route.dom)) {
+                        entry.0.push(route.dom.clone());
+                    }
                     if !matched_gw_edges.contains(&edge_key) {
                         matched_gw_edges.push(edge_key.clone());
                     }
@@ -1633,6 +1751,16 @@ pub fn build_graph(
                     }
                 }
             }
+        }
+    }
+    for (gid, tid) in &matched_gw_edges {
+        if let Some((doms, dst)) = gw_edge_doms.get(&(gid.clone(), tid.clone())) {
+            let reason = if doms.is_empty() {
+                format!("反代 → {dst}")
+            } else {
+                doms.iter().map(|d| format!("反代 {d} → {dst}")).collect::<Vec<_>>().join("\n")
+            };
+            add_edge(gid, tid, TopoEdgeKind::Declared, reason, false);
         }
     }
     // 兜底：若用户未开分站日志、全部请求打到了统一 access.log（`_global`），按网关下游均分基础入口流量
@@ -1649,6 +1777,62 @@ pub fn build_graph(
             for edge_key in &matched_gw_edges {
                 let tr = edge_traffic_map.entry(edge_key.clone()).or_default();
                 merge_web_traffic_into_edge(tr, share);
+            }
+        }
+    }
+
+    // 7b4. Traefik Docker Labels 显式反代连接（Declared）
+    let traefik_gw_ids: Vec<String> = nodes
+        .iter()
+        .filter(|n| {
+            let img = n.image.to_ascii_lowercase();
+            let nm = n.name.to_ascii_lowercase();
+            img.contains("traefik") || nm == "traefik" || nm.starts_with("traefik-") || nm.starts_with("traefik_")
+        })
+        .map(|n| n.id.clone())
+        .collect();
+    if !traefik_gw_ids.is_empty() {
+        for n in &nodes {
+            if is_gateway_image(&n.image) || traefik_gw_ids.contains(&n.id) {
+                continue;
+            }
+            let mut tf_enabled = false;
+            let mut tf_hosts: Vec<String> = Vec::new();
+            for rep in &n.replicas {
+                let Some(pr) = probe.by_name.get(&rep.name) else { continue };
+                if pr.traefik_enabled {
+                    tf_enabled = true;
+                }
+                for h in &pr.traefik_hosts {
+                    if !tf_hosts.iter().any(|x| x == h) {
+                        tf_hosts.push(h.clone());
+                    }
+                }
+            }
+            if !tf_enabled && tf_hosts.is_empty() {
+                continue;
+            }
+            let reason = if tf_hosts.is_empty() {
+                "Traefik 标签路由".to_string()
+            } else {
+                format!("Traefik 反代 {}", tf_hosts.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+            };
+            // 若有多个 Traefik 实例，优先连共享自定义网络的实例；否则连全部（通常只有 1 个）
+            let matched_gws: Vec<&String> = traefik_gw_ids
+                .iter()
+                .filter(|gid| {
+                    node_by_id.get(*gid).is_some_and(|gw| {
+                        gw.networks.iter().any(|net| is_custom_network(net) && n.networks.iter().any(|x| x == net))
+                    })
+                })
+                .collect();
+            let targets: Vec<&String> = if matched_gws.is_empty() {
+                traefik_gw_ids.iter().take(1).collect()
+            } else {
+                matched_gws
+            };
+            for gid in targets {
+                add_edge(gid, &n.id, TopoEdgeKind::Declared, reason.clone(), false);
             }
         }
     }
@@ -1712,6 +1896,51 @@ pub fn build_graph(
             if let Some(tr) = edge_traffic_map.get_mut(&key) {
                 tr.rtt_ms = Some((rtt_us_sum as f64 / rtt_weight as f64 / 1000.0) as f32);
             }
+        }
+    }
+
+    // 合并同一对节点之间的反向边（如 host 网络容器在 /proc/net/tcp 中同时产生的 A→B 与 B→A），
+    // 统一归并为主方向（泳道靠前者 → 靠后者，或有「反代」依据的一方），反向收发字节折算并入主方向，
+    // 保证每对服务在逻辑与悬停交互上始终是一条边（视觉上由画布统一绘制双色双向流光）。
+    let all_pairs: Vec<(String, String)> = edge_map.keys().cloned().collect();
+    let mut removed_rev: HashSet<(String, String)> = HashSet::new();
+    for (a, b) in all_pairs {
+        let rev_key = (b.clone(), a.clone());
+        if removed_rev.contains(&(a.clone(), b.clone())) || !edge_map.contains_key(&rev_key) {
+            continue;
+        }
+        let lane_a = node_by_id.get(&a).map(|n| n.lane).unwrap_or(TopoLane::Internal);
+        let lane_b = node_by_id.get(&b).map(|n| n.lane).unwrap_or(TopoLane::Internal);
+        let a_has_proxy = edge_map.get(&(a.clone(), b.clone())).is_some_and(|(_, rs)| rs.iter().any(|r| r.contains("反代")));
+        let b_has_proxy = edge_map.get(&rev_key).is_some_and(|(_, rs)| rs.iter().any(|r| r.contains("反代")));
+        let keep_ab = if lane_a != lane_b {
+            lane_a < lane_b
+        } else if a_has_proxy != b_has_proxy {
+            a_has_proxy
+        } else {
+            a < b
+        };
+        let (fwd, rev) = if keep_ab { ((a, b), rev_key) } else { (rev_key, (a, b)) };
+        removed_rev.insert(rev.clone());
+        if let Some((rev_kind, _)) = edge_map.remove(&rev) {
+            if let Some((fwd_kind, _)) = edge_map.get_mut(&fwd)
+                && rev_kind == TopoEdgeKind::Declared
+            {
+                *fwd_kind = TopoEdgeKind::Declared;
+            }
+        }
+        if let Some(rev_tr) = edge_traffic_map.remove(&rev) {
+            let fwd_tr = edge_traffic_map.entry(fwd).or_default();
+            fwd_tr.active_conns = fwd_tr.active_conns.max(rev_tr.active_conns);
+            // 反向发送 = 正向接收，反向接收 = 正向发送
+            fwd_tr.rx_bytes = fwd_tr.rx_bytes.max(rev_tr.tx_bytes);
+            fwd_tr.tx_bytes = fwd_tr.tx_bytes.max(rev_tr.rx_bytes);
+            fwd_tr.total_bytes = fwd_tr.tx_bytes.saturating_add(fwd_tr.rx_bytes).max(fwd_tr.total_bytes).max(rev_tr.total_bytes);
+            if fwd_tr.rtt_ms.is_none() {
+                fwd_tr.rtt_ms = rev_tr.rtt_ms;
+            }
+            fwd_tr.reqs_per_min = fwd_tr.reqs_per_min.max(rev_tr.reqs_per_min);
+            fwd_tr.err_5xx = fwd_tr.err_5xx.max(rev_tr.err_5xx);
         }
     }
 
@@ -1874,8 +2103,11 @@ fn build_container_group_node(
     let mut vols: BTreeMap<String, TopoVolume> = BTreeMap::new();
     let mut domains = BTreeSet::new();
     let mut host_ports = BTreeSet::new();
+    let mut bind_entries = BTreeSet::new();
+    let mut host_listen_only = BTreeSet::new();
+    let mut inner_listen_only = BTreeSet::new();
     let mut first_host_port: Option<u16> = None;
-    let mut any_public_port = false;
+    let mut any_web_entry_port = false;
     let mut any_local_publish = false;
     let mut any_exposed_port = false;
     let mut any_listen_port = false;
@@ -1897,11 +2129,12 @@ fn build_container_group_node(
         }
         for pubp in &ct.publish {
             any_local_publish = true;
-            if pubp.wildcard() {
-                any_public_port = true;
-            }
             host_ports.insert(format!(":{} → {}", pubp.host, pubp.container));
             if let Ok(hp) = pubp.host.parse::<u16>() {
+                bind_entries.insert((hp, format_bind_port(&pubp.ip, hp)));
+                if pubp.wildcard() && matches!(hp, 80 | 443) {
+                    any_web_entry_port = true;
+                }
                 if first_host_port.is_none() {
                     first_host_port = Some(hp);
                 }
@@ -1920,9 +2153,16 @@ fn build_container_group_node(
             }
             if !pr.listen_ports.is_empty() {
                 any_listen_port = true;
+                for &lp in &pr.listen_ports {
+                    inner_listen_only.insert(lp);
+                }
             }
             // host 网络容器在宿主机上直接监听的端口并入 port_to_node，供 OpenResty 反代与本机连接解析
             for &hp in &pr.host_listen_ports {
+                host_listen_only.insert(hp);
+                if matches!(hp, 80 | 443) {
+                    any_web_entry_port = true;
+                }
                 port_to_node.entry(hp).or_insert_with(|| nid.to_string());
                 if let Some(hits) = web_by_port.get(&hp) {
                     for (d, _) in hits {
@@ -1933,8 +2173,9 @@ fn build_container_group_node(
             // 从 docker inspect 的 HostConfig.PortBindings 补齐宿主机端口（容器停止时 docker ps 不会输出 Ports）
             for (hip, hp, cport) in &pr.port_bindings {
                 any_local_publish = true;
-                if hip.is_empty() || hip == "0.0.0.0" || hip == "::" {
-                    any_public_port = true;
+                bind_entries.insert((*hp, format_bind_port(hip, *hp)));
+                if (hip.is_empty() || hip == "0.0.0.0" || hip == "::") && matches!(*hp, 80 | 443) {
+                    any_web_entry_port = true;
                 }
                 host_ports.insert(format!(":{hp} → {cport}"));
                 if first_host_port.is_none() {
@@ -1946,6 +2187,9 @@ fn build_container_group_node(
                         domains.insert(d.clone());
                     }
                 }
+            }
+            for h in &pr.traefik_hosts {
+                domains.insert(h.clone());
             }
             for ip in &pr.ips {
                 ip_to_node.insert(ip.clone(), nid.to_string());
@@ -2010,13 +2254,13 @@ fn build_container_group_node(
 
     // 效仿 Zeabur 角色语义并适配 Docker：
     // 1. Data：数据库/缓存/存储镜像（已排除 exporter / 管理工具）；
-    // 2. Web：绑定域名、公网端口映射（含停止态 PortBindings）或网关反代镜像（openresty/nginx/caddy 等）；
+    // 2. Web（对外入口）：仅放 80/443 公网入口、网关反代镜像（openresty/nginx/caddy 等），或无可见网关时绑定域名的服务；
     // 3. Worker：明确后台任务/守护镜像（worker/cron/watchtower 等），不受 Dockerfile EXPOSE 干扰；
-    // 4. Internal：有真实监听端口（/proc/net/tcp LISTEN）、本机映射、EXPOSE、host 网络，或暂未探针/已停止的常规服务；
+    // 4. Internal（业务服务）：所有常规业务容器（含非 80/443 宿主机端口映射、有监听端口、host 网络或未探针/已停止服务）；
     // 5. 其余运行中且无任何监听端口的静默后台进程归入 Worker。
     let lane = if is_db {
         TopoLane::Data
-    } else if any_public_port || is_gateway_image(&image) || (!domains.is_empty() && !otter_gw_visible) {
+    } else if any_web_entry_port || is_gateway_image(&image) || (!domains.is_empty() && !otter_gw_visible) {
         TopoLane::Web
     } else if is_worker_role(name, &image) {
         TopoLane::Worker
@@ -2027,24 +2271,52 @@ fn build_container_group_node(
     };
 
     let domains_vec: Vec<String> = domains.into_iter().collect();
-    let host_ports_vec: Vec<String> = host_ports.into_iter().collect();
-    let subtitle = if let TopoKind::Database { ref engine } = kind {
-        match first_host_port {
-            Some(p) => format!("{engine} · :{p}"),
-            None => engine.clone(),
+    let mut host_ports_vec: Vec<String> = host_ports.into_iter().collect();
+    if host_ports_vec.is_empty() {
+        for &hp in host_listen_only.iter().take(4) {
+            host_ports_vec.push(format!(":{hp}"));
         }
+    }
+
+    // 生成单独一行的宿主机端口监听信息（仅显示宿主机映射或 host 网络监听，不显示仅容器内监听）：
+    // - 宿主机全网卡监听（0.0.0.0 / :: / 空）：`:3103`
+    // - 仅本机回环（127.0.0.1 / ::1）：`127.0.0.1:3103`
+    let listen_line = if !bind_entries.is_empty() {
+        // 同一端口若同时存在 IPv4/IPv6 通配，去重为 `:port`
+        let mut dedup: Vec<String> = Vec::new();
+        for (_, label) in &bind_entries {
+            if !dedup.iter().any(|x| x == label) {
+                dedup.push(label.clone());
+            }
+        }
+        let shown: Vec<String> = dedup.iter().take(2).cloned().collect();
+        let extra = dedup.len().saturating_sub(shown.len());
+        Some(if extra > 0 { format!("{} +{extra}", shown.join(", ")) } else { shown.join(", ") })
+    } else if !host_listen_only.is_empty() {
+        let shown: Vec<String> = host_listen_only.iter().take(2).map(|p| format!(":{p}")).collect();
+        let extra = host_listen_only.len().saturating_sub(shown.len());
+        Some(if extra > 0 { format!("{} +{extra}", shown.join(", ")) } else { shown.join(", ") })
     } else {
-        domains_vec
-            .first()
-            .cloned()
-            .or_else(|| host_ports_vec.first().cloned())
-            .unwrap_or_else(|| short_image(&image))
+        None
     };
+
+    let _ = inner_listen_only;
+
+    let subtitle = if let TopoKind::Database { ref engine } = kind {
+        engine.clone()
+    } else if !domains_vec.is_empty() {
+        domains_vec.join(" · ")
+    } else {
+        short_image(&image)
+    };
+
+    let _ = first_host_port;
 
     TopoNode {
         id: nid.to_string(),
         name: name.to_string(),
         subtitle,
+        listen_line,
         group_label,
         lane,
         kind,
@@ -2173,7 +2445,7 @@ fn summarize_replicas(reps: &[TopoReplica], desired: usize) -> (TopoHealth, Stri
         return (TopoHealth::Stopped, "未启动".into(), Some("无运行容器".into()));
     }
     let oom = reps.iter().any(|r| r.oom_killed);
-    let unhealthy = reps.iter().any(|r| r.health == "unhealthy");
+    let unhealthy = reps.iter().any(|r| r.running() && r.health == "unhealthy");
     let restarting = reps.iter().any(|r| r.state == "restarting");
     let max_restarts = reps.iter().map(|r| r.restarts).max().unwrap_or(0);
     let running = reps.iter().filter(|r| r.running()).count();
@@ -2185,10 +2457,15 @@ fn summarize_replicas(reps: &[TopoReplica], desired: usize) -> (TopoHealth, Stri
         return (TopoHealth::Fail, "反复重启".into(), Some(format!("重启中 ({max_restarts} 次)")));
     }
     if unhealthy {
-        return (TopoHealth::Fail, "不健康".into(), Some("健康检查失败".into()));
+        return (TopoHealth::Fail, "不健康".into(), None);
     }
     if running == 0 {
-        let non_zero = reps.iter().any(|r| r.status.contains("Exited (") && !r.status.contains("Exited (0)"));
+        let non_zero = reps.iter().any(|r| {
+            r.status.contains("Exited (")
+                && !r.status.contains("Exited (0)")
+                && !r.status.contains("Exited (143)")
+                && !r.status.contains("Exited (137)")
+        });
         if non_zero {
             return (TopoHealth::Fail, "异常退出".into(), Some("进程非 0 退出".into()));
         }
@@ -2230,6 +2507,8 @@ pub struct LaidNode {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// 主卡片自身高度（不含底部存储卷芯片）
+    pub card_h: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -2301,10 +2580,92 @@ fn is_real_id(id: &str) -> bool {
     !id.starts_with("dummy:")
 }
 
-fn spread_offset(list: &[String], id: &str) -> f32 {
-    let idx = list.iter().position(|x| x == id).unwrap_or(0) as f32;
-    let len = list.len() as f32;
-    (idx - (len - 1.0) / 2.0) * 12.0
+fn rounded_ortho_segs(wps: &[Pt], radius: f32) -> (Vec<PathSeg>, Pt) {
+    // 1. 去重并合并共线点，避免极短段或除零产生 NaN
+    let mut pts: Vec<Pt> = Vec::with_capacity(wps.len());
+    for &p in wps {
+        if let Some(&last) = pts.last() {
+            if (p.x - last.x).hypot(p.y - last.y) < 0.5 {
+                continue;
+            }
+        }
+        if pts.len() >= 2 {
+            let a = pts[pts.len() - 2];
+            let b = pts[pts.len() - 1];
+            let dx1 = b.x - a.x;
+            let dy1 = b.y - a.y;
+            let dx2 = p.x - b.x;
+            let dy2 = p.y - b.y;
+            let d1 = dx1.hypot(dy1);
+            let d2 = dx2.hypot(dy2);
+            let cross = (dx1 * dy2 - dy1 * dx2).abs();
+            let dot = dx1 * dx2 + dy1 * dy2;
+            if d1 > 0.1 && d2 > 0.1 && cross < 0.01 * d1 * d2 && dot > 0.0 {
+                *pts.last_mut().unwrap() = p;
+                continue;
+            }
+        }
+        pts.push(p);
+    }
+
+    if pts.len() < 2 {
+        return (Vec::new(), pts.first().copied().unwrap_or(Pt::new(0.0, 0.0)));
+    }
+    if pts.len() == 2 {
+        let mid = Pt::new((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
+        return (vec![PathSeg::Line(pts[0], pts[1])], mid);
+    }
+
+    // 2. 逐个内部拐角生成平滑四分之一圆弧（三次贝塞尔近似 k = 0.5522848）
+    const K: f32 = 0.5522848;
+    let mut segs: Vec<PathSeg> = Vec::with_capacity(pts.len() * 2);
+    let mut cur = pts[0];
+    for i in 1..(pts.len() - 1) {
+        let prev = pts[i - 1];
+        let p = pts[i];
+        let next = pts[i + 1];
+        let vx1 = prev.x - p.x;
+        let vy1 = prev.y - p.y;
+        let d1 = vx1.hypot(vy1);
+        let vx2 = next.x - p.x;
+        let vy2 = next.y - p.y;
+        let d2 = vx2.hypot(vy2);
+        let r = radius.min(d1 * 0.45).min(d2 * 0.45);
+        if r > 0.5 && d1 > 0.5 && d2 > 0.5 {
+            let t1 = Pt::new(p.x + vx1 / d1 * r, p.y + vy1 / d1 * r);
+            let t2 = Pt::new(p.x + vx2 / d2 * r, p.y + vy2 / d2 * r);
+            if (t1.x - cur.x).hypot(t1.y - cur.y) > 0.5 {
+                segs.push(PathSeg::Line(cur, t1));
+            }
+            let c1 = Pt::new(t1.x + (p.x - t1.x) * K, t1.y + (p.y - t1.y) * K);
+            let c2 = Pt::new(t2.x + (p.x - t2.x) * K, t2.y + (p.y - t2.y) * K);
+            segs.push(PathSeg::Cubic(t1, c1, c2, t2));
+            cur = t2;
+        } else {
+            if (p.x - cur.x).hypot(p.y - cur.y) > 0.5 {
+                segs.push(PathSeg::Line(cur, p));
+            }
+            cur = p;
+        }
+    }
+    let last = *pts.last().unwrap();
+    if (last.x - cur.x).hypot(last.y - cur.y) > 0.5 {
+        segs.push(PathSeg::Line(cur, last));
+    }
+
+    // 3. 取最长直线段的中点作为连线信息卡片锚点
+    let mut best_len = -1.0f32;
+    let mut mid = pts[pts.len() / 2];
+    for seg in &segs {
+        if let PathSeg::Line(a, b) = *seg {
+            let len = (b.x - a.x).hypot(b.y - a.y);
+            if len > best_len {
+                best_len = len;
+                mid = Pt::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            }
+        }
+    }
+    (segs, mid)
 }
 
 pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
@@ -2312,11 +2673,12 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
         return TopoLayout::default();
     }
 
-    // 1. 初始化每个节点的高度（主卡片 + 底部存储卷芯片）
+    // 1. 初始化每个节点的高度（按内容动态计算主卡片高度 + 底部存储卷芯片）
     let mut node_map: HashMap<String, LaidNode> = HashMap::new();
     for n in &graph.nodes {
-        let h = CARD_H + (n.volumes.len() as f32) * VOL_H;
-        node_map.insert(n.id.clone(), LaidNode { node: n.clone(), x: 0.0, y: 0.0, w: CARD_W, h });
+        let card_h = n.card_height();
+        let h = card_h + (n.volumes.len() as f32) * VOL_H;
+        node_map.insert(n.id.clone(), LaidNode { node: n.clone(), x: 0.0, y: 0.0, w: CARD_W, h, card_h });
     }
 
     // 2. 按 4 条泳道分组（仅保留非空泳道），组内确定性排序
@@ -2351,12 +2713,19 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
     for edge in &graph.edges {
         let Some(&from_li) = lane_idx.get(&edge.from) else { continue };
         let Some(&to_li) = lane_idx.get(&edge.to) else { continue };
-        if to_li <= from_li + 1 {
+        let (lo_li, hi_li) = if from_li <= to_li { (from_li, to_li) } else { (to_li, from_li) };
+        if hi_li <= lo_li + 1 {
             link(&edge.from, &edge.to);
             continue;
         }
+        // 正向或反向跨泳道边均插入 dummy 穿行点，保证绕行中间泳道外缘走廊，绝不穿透卡片
+        let mid_range: Vec<usize> = if from_li < to_li {
+            ((from_li + 1)..to_li).collect()
+        } else {
+            ((to_li + 1)..from_li).rev().collect()
+        };
         let mut chain = Vec::new();
-        for li in (from_li + 1)..to_li {
+        for li in mid_range {
             let did = format!("dummy:{}:{li}", edge.id);
             lanes[li].ids.push(did.clone());
             lane_idx.insert(did.clone(), li);
@@ -2407,26 +2776,98 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
         }
     }
 
-    // 5. 计算每条泳道的行列网格尺寸，所有泳道按最高泳道垂直居中对齐
-    let grid_info = |ids: &[String], nm: &HashMap<String, LaidNode>| -> (usize, Vec<f32>, f32) {
-        let cards: Vec<&String> = ids.iter().filter(|id| is_real_id(id)).collect();
-        let cols = cards.len().div_ceil(ROWS_PER_COL).clamp(1, MAX_COLS);
+    // 4b. 在每条泳道内区分「有连线的活跃服务」与「无连线的独立服务」：
+    // - 活跃服务优先单列垂直排在泳道上半区（<= ROWS_PER_COL 时左右 100% 直通无遮挡卡片，绝不穿卡）；
+    // - 无连线的独立服务沉底按多列紧凑网格排布，彻底不挡住任何连线走廊。
+    let mut has_any_edge: HashSet<&str> = HashSet::new();
+    for e in &graph.edges {
+        has_any_edge.insert(e.from.as_str());
+        has_any_edge.insert(e.to.as_str());
+    }
+
+    struct LanePlan {
+        lane: TopoLane,
+        conn_ids: Vec<String>,
+        iso_ids: Vec<String>,
+        dummy_ids: Vec<String>,
+        conn_cols: usize,
+        iso_cols: usize,
+        width: f32,
+        rows: Vec<f32>,
+        height: f32,
+    }
+
+    let mut lane_plans: Vec<LanePlan> = Vec::with_capacity(lanes.len());
+    for l in &lanes {
+        let conn_ids: Vec<String> = l.ids.iter().filter(|id| is_real_id(id) && has_any_edge.contains(id.as_str())).cloned().collect();
+        let iso_ids: Vec<String> = l.ids.iter().filter(|id| is_real_id(id) && !has_any_edge.contains(id.as_str())).cloned().collect();
+        let dummy_ids: Vec<String> = l.ids.iter().filter(|id| !is_real_id(id)).cloned().collect();
+
+        // 活跃服务 <= ROWS_PER_COL 时强制单列直通；孤立服务在超过 3 个或总卡片多时用 2 列紧凑排列
+        let conn_cols = if conn_ids.is_empty() {
+            0
+        } else {
+            conn_ids.len().div_ceil(ROWS_PER_COL).clamp(1, MAX_COLS)
+        };
+        let iso_cols = if iso_ids.is_empty() {
+            0
+        } else if conn_ids.is_empty() {
+            iso_ids.len().div_ceil(ROWS_PER_COL).clamp(1, MAX_COLS)
+        } else if iso_ids.len() >= 2 {
+            iso_ids.len().div_ceil(3).clamp(2, MAX_COLS)
+        } else {
+            1
+        };
+        let max_cols = conn_cols.max(iso_cols).max(1);
+        let width = (max_cols as f32) * CARD_W + ((max_cols.saturating_sub(1)) as f32) * GAP_COL;
+
         let mut rows: Vec<f32> = Vec::new();
-        for (i, id) in cards.iter().enumerate() {
-            let r = i / cols;
-            let h = nm.get(*id).map(|n| n.h).unwrap_or(CARD_H);
-            if r >= rows.len() {
-                rows.push(h);
-            } else if h > rows[r] {
-                rows[r] = h;
+        if !conn_ids.is_empty() {
+            let c = conn_cols.max(1);
+            let conn_row_n = conn_ids.len().div_ceil(c);
+            for r in 0..conn_row_n {
+                let mut rh = CARD_H;
+                for ci in 0..c {
+                    if let Some(id) = conn_ids.get(r * c + ci) {
+                        rh = rh.max(node_map.get(id).map(|n| n.h).unwrap_or(CARD_H));
+                    }
+                }
+                rows.push(rh);
+            }
+        }
+        if !iso_ids.is_empty() {
+            let c = iso_cols.max(1);
+            let iso_row_n = iso_ids.len().div_ceil(c);
+            for r in 0..iso_row_n {
+                let mut rh = CARD_H;
+                for ci in 0..c {
+                    if let Some(id) = iso_ids.get(r * c + ci) {
+                        rh = rh.max(node_map.get(id).map(|n| n.h).unwrap_or(CARD_H));
+                    }
+                }
+                rows.push(rh);
             }
         }
         let h_sum: f32 = rows.iter().sum();
         let gaps = if rows.len() > 1 { GAP_Y * (rows.len() - 1) as f32 } else { 0.0 };
-        (cols, rows, h_sum + gaps)
-    };
+        // 活跃区与孤立区之间额外留 10px 视觉呼吸间隔
+        let section_gap = if !conn_ids.is_empty() && !iso_ids.is_empty() { 10.0 } else { 0.0 };
+        let height = h_sum + gaps + section_gap;
 
-    let tallest = lanes.iter().map(|l| grid_info(&l.ids, &node_map).2).fold(0.0f32, f32::max);
+        lane_plans.push(LanePlan {
+            lane: l.lane,
+            conn_ids,
+            iso_ids,
+            dummy_ids,
+            conn_cols,
+            iso_cols,
+            width,
+            rows,
+            height,
+        });
+    }
+
+    let tallest = lane_plans.iter().map(|p| p.height).fold(0.0f32, f32::max);
 
     #[derive(Clone, Copy)]
     struct PassGap {
@@ -2438,66 +2879,60 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
     let mut frames: Vec<LaneFrame> = Vec::new();
     let mut cursor_x = 0.0f32;
 
-    for l in &lanes {
-        let (cols, rows, height) = grid_info(&l.ids, &node_map);
-        let width = (cols as f32) * CARD_W + ((cols.saturating_sub(1)) as f32) * GAP_COL;
-        let top0 = (tallest - height) / 2.0;
-        let mut row_top: Vec<f32> = Vec::with_capacity(rows.len());
+    for plan in &lane_plans {
+        let top0 = (tallest - plan.height) / 2.0;
+        let conn_row_n = if plan.conn_ids.is_empty() { 0 } else { plan.conn_ids.len().div_ceil(plan.conn_cols.max(1)) };
+        let mut row_top: Vec<f32> = Vec::with_capacity(plan.rows.len());
         let mut acc = top0;
-        for &rh in &rows {
+        for (ri, &rh) in plan.rows.iter().enumerate() {
+            if conn_row_n > 0 && ri == conn_row_n && !plan.iso_ids.is_empty() {
+                acc += 10.0;
+            }
             row_top.push(acc);
             acc += rh + GAP_Y;
         }
 
-        let mut after: BTreeMap<isize, Vec<String>> = BTreeMap::new();
-        let mut card_index = 0usize;
-        let mut last_row: isize = -1;
         let mut member_ids: Vec<String> = Vec::new();
 
-        for id in &l.ids {
-            if !is_real_id(id) {
-                after.entry(last_row).or_default().push(id.clone());
-                continue;
+        // 放置上半区（活跃服务：若为单列且泳道宽于单卡，居中对齐，左右连线对称舒展）
+        if !plan.conn_ids.is_empty() {
+            let c = plan.conn_cols.max(1);
+            let conn_w = (c as f32) * CARD_W + ((c.saturating_sub(1)) as f32) * GAP_COL;
+            let x_off = (plan.width - conn_w) * 0.5;
+            for (idx, id) in plan.conn_ids.iter().enumerate() {
+                let r = idx / c;
+                let col = idx % c;
+                if let Some(node) = node_map.get_mut(id) {
+                    node.x = cursor_x + x_off + (col as f32) * (CARD_W + GAP_COL);
+                    node.y = *row_top.get(r).unwrap_or(&top0);
+                    member_ids.push(id.clone());
+                }
             }
-            let r = card_index / cols;
-            let c = card_index % cols;
-            last_row = r as isize;
-            if let Some(node) = node_map.get_mut(id) {
-                node.x = cursor_x + (c as f32) * (CARD_W + GAP_COL);
-                node.y = *row_top.get(r).unwrap_or(&top0);
-                member_ids.push(id.clone());
-            }
-            card_index += 1;
         }
 
-        for (r, dids) in after {
-            let count = dids.len();
-            if r < 0 {
-                // 上方穿行：严格绕过分组虚线顶边与标题栏（frame_top = first_row_top - FRAME_PAD - FRAME_HEAD）
-                let frame_top = row_top.first().copied().unwrap_or(0.0) - FRAME_PAD - FRAME_HEAD;
-                for (i, did) in dids.into_iter().enumerate() {
-                    let rank_from_bottom = (count - 1 - i) as f32;
-                    let gy = frame_top - 16.0 - rank_from_bottom * 12.0;
-                    passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD - 6.0, right: cursor_x + width + FRAME_PAD + 6.0 });
+        // 放置下半区（独立孤立服务：多列紧凑网格）
+        if !plan.iso_ids.is_empty() {
+            let c = plan.iso_cols.max(1);
+            let iso_w = (c as f32) * CARD_W + ((c.saturating_sub(1)) as f32) * GAP_COL;
+            let x_off = (plan.width - iso_w) * 0.5;
+            for (idx, id) in plan.iso_ids.iter().enumerate() {
+                let r = conn_row_n + idx / c;
+                let col = idx % c;
+                if let Some(node) = node_map.get_mut(id) {
+                    node.x = cursor_x + x_off + (col as f32) * (CARD_W + GAP_COL);
+                    node.y = *row_top.get(r).unwrap_or(&top0);
+                    member_ids.push(id.clone());
                 }
-            } else if ((r + 1) as usize) >= rows.len() {
-                // 下方穿行：严格绕过分组虚线底边（frame_bottom = last_row_bottom + FRAME_PAD）
-                let ru = r as usize;
-                let frame_bottom = row_top.get(ru).copied().unwrap_or(0.0) + rows.get(ru).copied().unwrap_or(CARD_H) + FRAME_PAD;
-                for (i, did) in dids.into_iter().enumerate() {
-                    let gy = frame_bottom + 16.0 + (i as f32) * 12.0;
-                    passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD - 6.0, right: cursor_x + width + FRAME_PAD + 6.0 });
-                }
-            } else {
-                // 中间卡片行间隙穿行
-                let ru = r as usize;
-                let top = row_top.get(ru).copied().unwrap_or(0.0) + rows.get(ru).copied().unwrap_or(CARD_H);
-                let bottom = row_top[(r + 1) as usize];
-                let cf = count as f32;
-                for (i, did) in dids.into_iter().enumerate() {
-                    let gy = top + ((i as f32 + 1.0) * (bottom - top)) / (cf + 1.0);
-                    passes.insert(did, PassGap { y: gy, left: cursor_x - FRAME_PAD, right: cursor_x + width + FRAME_PAD });
-                }
+            }
+        }
+
+        // 跨泳道穿行点统一走泳道底边外侧安全走廊（严格绕过虚线框）
+        if !plan.dummy_ids.is_empty() {
+            let last_r = plan.rows.len().saturating_sub(1);
+            let frame_bottom = row_top.get(last_r).copied().unwrap_or(top0) + plan.rows.get(last_r).copied().unwrap_or(CARD_H) + FRAME_PAD;
+            for (i, did) in plan.dummy_ids.iter().enumerate() {
+                let gy = frame_bottom + 18.0 + (i as f32) * 14.0;
+                passes.insert(did.clone(), PassGap { y: gy, left: cursor_x - FRAME_PAD - 6.0, right: cursor_x + plan.width + FRAME_PAD + 6.0 });
             }
         }
 
@@ -2517,10 +2952,10 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
                 }
             }
             frames.push(LaneFrame {
-                lane: l.lane,
+                lane: plan.lane,
                 x: cursor_x - FRAME_PAD,
                 y: f_top - FRAME_PAD - FRAME_HEAD,
-                w: width + FRAME_PAD * 2.0,
+                w: plan.width + FRAME_PAD * 2.0,
                 h: (f_bot - f_top) + FRAME_PAD * 2.0 + FRAME_HEAD,
                 ready,
                 total: member_ids.len(),
@@ -2528,92 +2963,275 @@ pub fn layout_graph(graph: &TopoGraph) -> TopoLayout {
             });
         }
 
-        cursor_x += width + GAP_X;
+        cursor_x += plan.width + GAP_X;
     }
 
-    // 6. 生成水平三次贝塞尔连线，多条出入边在卡片侧边均匀错开
-    let mut outs: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut ins: HashMap<&str, Vec<String>> = HashMap::new();
+    // 6. 生成圆角正交连线（横平竖直 + 12px 圆角），按实际出入侧均匀错开端口与垂直通道，绝不穿过任何卡片
+    // (node_id, is_right_side) -> 挂在该侧的边列表（含出边与入边，统一按对端 Y 排序错开，杜绝端点重叠）
+    let mut side_ports: HashMap<(&str, bool), Vec<(String, f32)>> = HashMap::new();
+    let mut gap_channels: HashMap<(usize, usize), Vec<String>> = HashMap::new();
+
     for e in &graph.edges {
-        outs.entry(e.from.as_str()).or_default().push(e.id.clone());
-        ins.entry(e.to.as_str()).or_default().push(e.id.clone());
+        let (Some(a), Some(b)) = (node_map.get(&e.from), node_map.get(&e.to)) else { continue };
+        let forward = b.x >= a.x + a.w - 4.0;
+        let backward = a.x >= b.x + b.w - 4.0;
+        let (a_right, b_right) = if forward {
+            (true, false)
+        } else if backward {
+            (false, true)
+        } else {
+            (true, true)
+        };
+        side_ports.entry((e.from.as_str(), a_right)).or_default().push((e.id.clone(), b.y));
+        side_ports.entry((e.to.as_str(), b_right)).or_default().push((e.id.clone(), a.y));
+
+        if let (Some(&fl), Some(&tl)) = (lane_idx.get(&e.from), lane_idx.get(&e.to)) {
+            if fl != tl {
+                let first_gap = if fl < tl { (fl, fl + 1) } else { (fl - 1, fl) };
+                gap_channels.entry(first_gap).or_default().push(e.id.clone());
+                let last_gap = if fl < tl { (tl - 1, tl) } else { (tl, tl + 1) };
+                if last_gap != first_gap {
+                    gap_channels.entry(last_gap).or_default().push(e.id.clone());
+                }
+            }
+        }
     }
-    let edge_by_id: HashMap<&str, &TopoEdge> = graph.edges.iter().map(|e| (e.id.as_str(), e)).collect();
-    for list in outs.values_mut() {
-        list.sort_by(|a, b| {
-            let ya = edge_by_id.get(a.as_str()).and_then(|e| node_map.get(&e.to)).map(|n| n.y).unwrap_or(0.0);
-            let yb = edge_by_id.get(b.as_str()).and_then(|e| node_map.get(&e.to)).map(|n| n.y).unwrap_or(0.0);
-            ya.total_cmp(&yb)
-        });
+    for list in side_ports.values_mut() {
+        list.sort_by(|x, y| x.1.total_cmp(&y.1).then_with(|| x.0.cmp(&y.0)));
     }
-    for list in ins.values_mut() {
-        list.sort_by(|a, b| {
-            let ya = edge_by_id.get(a.as_str()).and_then(|e| node_map.get(&e.from)).map(|n| n.y).unwrap_or(0.0);
-            let yb = edge_by_id.get(b.as_str()).and_then(|e| node_map.get(&e.from)).map(|n| n.y).unwrap_or(0.0);
-            ya.total_cmp(&yb)
-        });
+    for list in gap_channels.values_mut() {
+        list.sort();
+        list.dedup();
     }
 
-    let anchor_y = |n: &LaidNode| n.y + n.h.min(CARD_H) * 0.5;
+    let side_offset = |nid: &str, right: bool, eid: &str| -> f32 {
+        let Some(list) = side_ports.get(&(nid, right)) else { return 0.0 };
+        let idx = list.iter().position(|(id, _)| id == eid).unwrap_or(0) as f32;
+        let len = list.len() as f32;
+        ((idx - (len - 1.0) / 2.0) * 12.0).clamp(-34.0, 34.0)
+    };
+    let channel_offset = |gap: (usize, usize), eid: &str| -> f32 {
+        let Some(list) = gap_channels.get(&gap) else { return 0.0 };
+        let idx = list.iter().position(|id| id == eid).unwrap_or(0) as f32;
+        let len = list.len() as f32;
+        ((idx - (len - 1.0) / 2.0) * 12.0).clamp(-26.0, 26.0)
+    };
+
+    // 记录每个泳道框的左右边界，供垂直走廊严格落在泳道间隙中央
+    let frame_bounds: Vec<(f32, f32)> = frames.iter().map(|f| (f.x, f.x + f.w)).collect();
+    let gap_center_x = |left_li: usize, right_li: usize| -> Option<f32> {
+        let (_, l_right) = *frame_bounds.get(left_li)?;
+        let (r_left, _) = *frame_bounds.get(right_li)?;
+        Some((l_right + r_left) * 0.5)
+    };
+
+    let anchor_y = |n: &LaidNode| n.y + n.card_h * 0.5;
+    let segs_hit_other_node = |segs: &[PathSeg], from_id: &str, to_id: &str| -> bool {
+        let pts = sample_segs(segs, 18);
+        const PAD: f32 = 6.0;
+        pts.iter().any(|p| {
+            node_map.values().any(|n| {
+                n.node.id != from_id
+                    && n.node.id != to_id
+                    && p.x >= n.x - PAD
+                    && p.x <= n.x + n.w + PAD
+                    && p.y >= n.y - PAD
+                    && p.y <= n.y + n.h + PAD
+            })
+        })
+    };
     let mut laid_edges: Vec<LaidEdge> = Vec::with_capacity(graph.edges.len());
 
     for edge in &graph.edges {
         let (Some(a), Some(b)) = (node_map.get(&edge.from), node_map.get(&edge.to)) else { continue };
-        let x1 = a.x + a.w;
-        let y1 = anchor_y(a) + outs.get(edge.from.as_str()).map(|l| spread_offset(l, &edge.id)).unwrap_or(0.0);
-        let forward = b.x > a.x + a.w - 4.0;
-        let x2 = if forward { b.x } else { b.x + b.w };
-        let y2 = anchor_y(b) + ins.get(edge.to.as_str()).map(|l| spread_offset(l, &edge.id)).unwrap_or(0.0);
+        let forward = b.x >= a.x + a.w - 4.0;
+        let backward = a.x >= b.x + b.w - 4.0;
 
-        if !forward {
-            let bend = 64.0;
+        if !forward && !backward {
+            // 同列上下两个节点：平滑 C 形贝塞尔弧线外绕，绝不穿卡
+            let x1 = a.x + a.w;
+            let y1 = anchor_y(a) + side_offset(&edge.from, true, &edge.id);
+            let x2 = b.x + b.w;
+            let y2 = anchor_y(b) + side_offset(&edge.to, true, &edge.id);
+            let base_x = x1.max(x2);
+            let has_right_sibling = node_map.values().any(|n| n.x > base_x + 2.0 && n.x < base_x + GAP_COL + 16.0);
             let p0 = Pt::new(x1, y1);
-            let c1 = Pt::new(x1 + bend, y1);
-            let c2 = Pt::new(x2 + bend, y2);
             let p3 = Pt::new(x2, y2);
+            let (segs, mid) = if has_right_sibling {
+                let out_x = base_x + GAP_COL * 0.5;
+                rounded_ortho_segs(&[p0, Pt::new(out_x, y1), Pt::new(out_x, y2), p3], 10.0)
+            } else {
+                let out_x = base_x + 42.0;
+                let c1 = Pt::new(out_x, y1);
+                let c2 = Pt::new(out_x, y2);
+                (vec![PathSeg::Cubic(p0, c1, c2, p3)], eval_cubic(p0, c1, c2, p3, 0.5))
+            };
             laid_edges.push(LaidEdge {
                 edge: edge.clone(),
-                segs: vec![PathSeg::Cubic(p0, c1, c2, p3)],
-                mid: Pt::new(x1.max(x2) + bend * 0.72, (y1 + y2) * 0.5),
+                segs,
+                mid,
                 end: p3,
                 end_dir: (-1.0, 0.0),
             });
             continue;
         }
 
-        let mut pts: Vec<Pt> = vec![Pt::new(x1, y1)];
-        if let Some(chain) = dummies.get(&edge.id) {
-            for did in chain {
-                if let Some(pg) = passes.get(did) {
-                    pts.push(Pt::new(pg.left, pg.y));
-                    pts.push(Pt::new(pg.right, pg.y));
-                }
-            }
-        }
-        pts.push(Pt::new(x2, y2));
+        let (x1, y1, x2, y2, end_dir) = if forward {
+            (
+                a.x + a.w,
+                anchor_y(a) + side_offset(&edge.from, true, &edge.id),
+                b.x,
+                anchor_y(b) + side_offset(&edge.to, false, &edge.id),
+                (1.0, 0.0),
+            )
+        } else {
+            (
+                a.x,
+                anchor_y(a) + side_offset(&edge.from, false, &edge.id),
+                b.x + b.w,
+                anchor_y(b) + side_offset(&edge.to, true, &edge.id),
+                (-1.0, 0.0),
+            )
+        };
+        let p0 = Pt::new(x1, y1);
+        let p_end = Pt::new(x2, y2);
 
-        let mut segs: Vec<PathSeg> = Vec::new();
-        for i in 1..pts.len() {
-            let p = pts[i - 1];
-            let q = pts[i];
-            let straight = i % 2 == 0 && i < pts.len() - 1;
-            if straight {
-                segs.push(PathSeg::Line(p, q));
-            } else {
-                let dx = ((q.x - p.x) * 0.5).max(24.0);
-                segs.push(PathSeg::Cubic(p, Pt::new(p.x + dx, p.y), Pt::new(q.x - dx, q.y), q));
+        if let Some(chain) = dummies.get(&edge.id) {
+            // 跨泳道长连线（正向或反向）：平滑贝塞尔入弯 + 外缘安全走廊直线 + 平滑贝塞尔出弯，绝不穿透中间泳道卡片
+            let mut segs: Vec<PathSeg> = Vec::new();
+            let mut cur = p0;
+            let sign = if forward { 1.0f32 } else { -1.0f32 };
+            let mut mid = Pt::new((x1 + x2) * 0.5, (y1 + y2) * 0.5);
+            let mut best_line = -1.0f32;
+
+            for did in chain {
+                let Some(pg) = passes.get(did) else { continue };
+                // 水平直线端点适度内收，为底部转角留出更宽大圆润的贝塞尔弧度
+                let inset = ((pg.right - pg.left) * 0.12).clamp(0.0, 32.0);
+                let (enter_x, exit_x) = if forward {
+                    (pg.left + inset, pg.right - inset)
+                } else {
+                    (pg.right - inset, pg.left + inset)
+                };
+                let enter = Pt::new(enter_x, pg.y);
+                let exit = Pt::new(exit_x, pg.y);
+                let dx1 = ((enter.x - cur.x).abs() * 0.45).clamp(28.0, 96.0);
+                let dx2 = ((enter.x - cur.x).abs() * 0.78).clamp(58.0, 128.0);
+                segs.push(PathSeg::Cubic(
+                    cur,
+                    Pt::new(cur.x + sign * dx1, cur.y),
+                    Pt::new(enter.x - sign * dx2, enter.y),
+                    enter,
+                ));
+                segs.push(PathSeg::Line(enter, exit));
+                let len = (exit.x - enter.x).abs();
+                if len > best_line {
+                    best_line = len;
+                    mid = Pt::new((enter.x + exit.x) * 0.5, pg.y);
+                }
+                cur = exit;
+            }
+            let dx1 = ((p_end.x - cur.x).abs() * 0.78).clamp(58.0, 128.0);
+            let dx2 = ((p_end.x - cur.x).abs() * 0.45).clamp(28.0, 96.0);
+            segs.push(PathSeg::Cubic(
+                cur,
+                Pt::new(cur.x + sign * dx1, cur.y),
+                Pt::new(p_end.x - sign * dx2, p_end.y),
+                p_end,
+            ));
+
+            laid_edges.push(LaidEdge {
+                edge: edge.clone(),
+                segs,
+                mid,
+                end: p_end,
+                end_dir,
+            });
+            continue;
+        }
+
+        // 相邻泳道连线：优先尝试多档平滑三次贝塞尔 S 曲线（标准对称 → 泳道间隙导向），
+        // 仅当存在同泳道相邻列遮挡导致任何单段曲线都会撞卡时，才降级圆角绕行
+        let fl = lane_idx.get(&edge.from).copied().unwrap_or(0);
+        let tl = lane_idx.get(&edge.to).copied().unwrap_or(0);
+        let gap = if fl < tl { (fl, tl) } else { (tl, fl) };
+        let bx = if fl != tl {
+            gap_center_x(gap.0, gap.1)
+                .map(|cx| cx + channel_offset(gap, &edge.id))
+                .unwrap_or((x1 + x2) * 0.5)
+        } else {
+            (x1 + x2) * 0.5
+        };
+
+        let sign = if forward { 1.0f32 } else { -1.0f32 };
+        let dx = ((x2 - x1).abs() * 0.48).clamp(36.0, 128.0);
+        let candidates = [
+            // 1. 标准对称 S 曲线
+            (Pt::new(x1 + sign * dx, y1), Pt::new(x2 - sign * dx, y2)),
+            // 2. 泳道间隙导向 S 曲线：先沿源高度平滑越过下方孤立卡片上空，在泳道空白间隙优雅弯入目标
+            (Pt::new(bx, y1), Pt::new(bx, y2)),
+            // 3. 加强间隙导向 S 曲线：更晚开始弯折，进一步远离相邻卡片边角
+            (Pt::new(bx + sign * 28.0, y1), Pt::new(bx - sign * 28.0, y2)),
+        ];
+
+        let mut picked: Option<(Vec<PathSeg>, Pt)> = None;
+        for (c1, c2) in candidates {
+            let cand = vec![PathSeg::Cubic(p0, c1, c2, p_end)];
+            if !segs_hit_other_node(&cand, &edge.from, &edge.to) {
+                picked = Some((cand, eval_cubic(p0, c1, c2, p_end, 0.5)));
+                break;
             }
         }
-        let mid_idx = pts.len() / 2;
-        let ma = pts[mid_idx.saturating_sub(1)];
-        let mb = pts[mid_idx.min(pts.len() - 1)];
-        let mid = Pt::new((ma.x + mb.x) * 0.5, (ma.y + mb.y) * 0.5);
+
+        let (segs, mid) = if let Some(res) = picked {
+            res
+        } else {
+            let blocked_on_y1 = node_map.values().any(|n| {
+                n.node.id != edge.from
+                    && n.node.id != edge.to
+                    && n.x + n.w > x1.min(bx) + 4.0
+                    && n.x < x1.max(bx) - 4.0
+                    && n.y <= y1 + 4.0
+                    && n.y + n.h >= y1 - 4.0
+            });
+            let blocked_on_y2 = node_map.values().any(|n| {
+                n.node.id != edge.from
+                    && n.node.id != edge.to
+                    && n.x + n.w > x2.min(bx) + 4.0
+                    && n.x < x2.max(bx) - 4.0
+                    && n.y <= y2 + 4.0
+                    && n.y + n.h >= y2 - 4.0
+            });
+            let mut wps = vec![p0];
+            let mut cur_y = y1;
+            if blocked_on_y1 {
+                let stub_x = if forward { x1 + GAP_COL * 0.5 } else { x1 - GAP_COL * 0.5 };
+                let row_gap_y = if y2 < y1 { a.y - GAP_Y * 0.5 } else { a.y + a.h + GAP_Y * 0.5 };
+                wps.push(Pt::new(stub_x, y1));
+                wps.push(Pt::new(stub_x, row_gap_y));
+                cur_y = row_gap_y;
+            }
+            if blocked_on_y2 {
+                let stub_x = if forward { x2 - GAP_COL * 0.5 } else { x2 + GAP_COL * 0.5 };
+                let row_gap_y = if cur_y < y2 { b.y - GAP_Y * 0.5 } else { b.y + b.h + GAP_Y * 0.5 };
+                wps.push(Pt::new(bx, cur_y));
+                wps.push(Pt::new(bx, row_gap_y));
+                wps.push(Pt::new(stub_x, row_gap_y));
+                wps.push(Pt::new(stub_x, y2));
+            } else if (cur_y - y2).abs() > 2.0 {
+                wps.push(Pt::new(bx, cur_y));
+                wps.push(Pt::new(bx, y2));
+            }
+            wps.push(p_end);
+            rounded_ortho_segs(&wps, 16.0)
+        };
+
         laid_edges.push(LaidEdge {
             edge: edge.clone(),
             segs,
             mid,
-            end: Pt::new(x2, y2),
-            end_dir: (1.0, 0.0),
+            end: p_end,
+            end_dir,
         });
     }
 
@@ -2779,7 +3397,8 @@ mod tests {
         let g = build_graph(&snap, &apps, None, &probe, TopoFilter::All);
         assert_eq!(g.nodes.len(), 3);
         let web_node = g.nodes.iter().find(|n| n.id == "app:shop:web").unwrap();
-        assert_eq!(web_node.lane, TopoLane::Web);
+        // 存在可见网关 otter-openresty 时，非 80/443 的业务服务归入 Internal（业务服务），不与网关挤在 Web 泳道
+        assert_eq!(web_node.lane, TopoLane::Internal);
         assert_eq!(web_node.ready, 2);
         assert_eq!(web_node.desired, 2);
         assert_eq!(g.edges.len(), 1);
@@ -2822,9 +3441,9 @@ mod tests {
     fn sugiyama_layout_places_4_lanes_and_inserts_dummies() {
         let g = TopoGraph {
             nodes: vec![
-                TopoNode { id: "w".into(), name: "web".into(), subtitle: "a.com".into(), group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "i".into(), name: "api".into(), subtitle: "api:1".into(), group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "d".into(), name: "db".into(), subtitle: "postgres:16".into(), group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![TopoVolume { name: "pgdata".into(), target: "/var/lib/postgresql/data".into(), size: Some("2.1 GB".into()) }], replicas: vec![] },
+                TopoNode { id: "w".into(), name: "web".into(), subtitle: "a.com".into(), listen_line: None, group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "i".into(), name: "api".into(), subtitle: "api:1".into(), listen_line: None, group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "d".into(), name: "db".into(), subtitle: "postgres:16".into(), listen_line: None, group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![TopoVolume { name: "pgdata".into(), target: "/var/lib/postgresql/data".into(), size: Some("2.1 GB".into()) }], replicas: vec![] },
             ],
             edges: vec![
                 TopoEdge { id: "e1".into(), from: "w".into(), to: "i".into(), kind: TopoEdgeKind::Declared, evidence: "反代".into(), traffic: EdgeTraffic::default() },
@@ -2838,7 +3457,7 @@ mod tests {
         let nd = l.nodes.iter().find(|n| n.node.id == "d").unwrap();
         assert!(nw.x < ni.x && ni.x < nd.x);
         assert!(nd.h > CARD_H);
-        // 跨泳道边 w -> d 必须包含 3 段（入弯 + 穿过 Internal 的水平直段 + 出弯）
+        // 跨泳道边 w -> d 必须包含 3 段（平滑入弯 + 穿过 Internal 外缘走廊水平直段 + 平滑出弯）
         let e2 = l.edges.iter().find(|e| e.edge.id == "e2").unwrap();
         assert_eq!(e2.segs.len(), 3);
     }
@@ -2945,19 +3564,47 @@ mod tests {
         // 验证跨泳道顶部/底部穿行边不压过中间泳道边框
         let g2 = TopoGraph {
             nodes: vec![
-                TopoNode { id: "w".into(), name: "web".into(), subtitle: "".into(), group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "i".into(), name: "api".into(), subtitle: "".into(), group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "d".into(), name: "db".into(), subtitle: "".into(), group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "w".into(), name: "web".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "i".into(), name: "api".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "d".into(), name: "db".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
             ],
             edges: vec![TopoEdge { id: "e1".into(), from: "w".into(), to: "d".into(), kind: TopoEdgeKind::Declared, evidence: "test".into(), traffic: EdgeTraffic::default() }],
         };
         let l = layout_graph(&g2);
         let mid_frame = l.frames.iter().find(|f| f.lane == TopoLane::Internal).unwrap();
-        let pass_y = match l.edges[0].segs[1] {
-            PathSeg::Line(a, _) => a.y,
-            _ => panic!("expected straight pass segment"),
-        };
+        let pass_y = l.edges[0]
+            .segs
+            .iter()
+            .filter_map(|s| match *s {
+                PathSeg::Line(a, b) if (a.y - b.y).abs() < 0.5 && (b.x - a.x).abs() > mid_frame.w * 0.5 => Some(a.y),
+                _ => None,
+            })
+            .next()
+            .expect("expected horizontal bypass segment");
         assert!(pass_y < mid_frame.y || pass_y > mid_frame.y + mid_frame.h, "pass_y={pass_y} collided with frame {}..{}", mid_frame.y, mid_frame.y + mid_frame.h);
+
+        // 验证反向跨泳道边（Data -> Web）同样绕行中间泳道外缘走廊，不穿透中间泳道框
+        let g3 = TopoGraph {
+            nodes: g2.nodes.clone(),
+            edges: vec![TopoEdge { id: "e_rev".into(), from: "d".into(), to: "w".into(), kind: TopoEdgeKind::Declared, evidence: "rev".into(), traffic: EdgeTraffic::default() }],
+        };
+        let l3 = layout_graph(&g3);
+        let mid_frame3 = l3.frames.iter().find(|f| f.lane == TopoLane::Internal).unwrap();
+        let rev_pass_y = l3.edges[0]
+            .segs
+            .iter()
+            .filter_map(|s| match *s {
+                PathSeg::Line(a, b) if (a.y - b.y).abs() < 0.5 && (b.x - a.x).abs() > mid_frame3.w * 0.5 => Some(a.y),
+                _ => None,
+            })
+            .next()
+            .expect("expected reverse horizontal bypass segment");
+        assert!(
+            rev_pass_y < mid_frame3.y || rev_pass_y > mid_frame3.y + mid_frame3.h,
+            "rev_pass_y={rev_pass_y} collided with frame {}..{}",
+            mid_frame3.y,
+            mid_frame3.y + mid_frame3.h
+        );
     }
 
     #[test]
@@ -3069,5 +3716,27 @@ mod tests {
         assert_eq!(format_rtt_ms(0.42), "0.4 ms");
         assert_eq!(format_rtt_ms(12.4), "12 ms");
         assert_eq!(format_bytes_short(1536), "1.5 KB");
+    }
+
+    #[test]
+    fn traefik_labels_link_gateway_and_populate_domains() {
+        let json = r#"{"ts_ms":4000,"containers":[{"name":"traefik","networks":["proxy"],"ips":["172.20.0.2"],"aliases":[],"mounts":[],"env":[],"port_bindings":[["0.0.0.0",80,"80"]],"listen_ports":[80],"host_listen_ports":[],"tcp_peers":[],"net_rx_bytes":0,"net_tx_bytes":0,"traefik_enabled":false,"traefik_hosts":[]},{"name":"gitlab","networks":["proxy"],"ips":["172.20.0.3"],"aliases":[],"mounts":[],"env":[],"port_bindings":[["0.0.0.0",180,"80"]],"listen_ports":[80],"host_listen_ports":[],"tcp_peers":[],"net_rx_bytes":0,"net_tx_bytes":0,"traefik_enabled":true,"traefik_hosts":["git.example.com"]},{"name":"rsshub","networks":["bridge"],"ips":["172.17.0.5"],"aliases":[],"mounts":[],"env":[],"port_bindings":[["0.0.0.0",1200,"1200"]],"listen_ports":[1200],"host_listen_ports":[],"tcp_peers":[],"net_rx_bytes":0,"net_tx_bytes":0,"traefik_enabled":false,"traefik_hosts":[]}],"web_traffic":[]}"#;
+        let probe = parse_probe(json);
+        let snap = Snapshot {
+            containers: vec![
+                Container { id: "1".into(), name: "traefik".into(), image: "traefik:v2.11".into(), state: "running".into(), status: "Up 1h".into(), ..Default::default() },
+                Container { id: "2".into(), name: "gitlab".into(), image: "gitlab/gitlab-ce:latest".into(), state: "running".into(), status: "Up 1h".into(), ..Default::default() },
+                Container { id: "3".into(), name: "rsshub".into(), image: "diygod/rsshub:latest".into(), state: "running".into(), status: "Up 1h".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let g = build_graph(&snap, &AppsSnapshot::default(), None, &probe, TopoFilter::All);
+        let gitlab = g.nodes.iter().find(|n| n.name == "gitlab").unwrap();
+        assert_eq!(gitlab.lane, TopoLane::Internal);
+        assert_eq!(gitlab.domains, vec!["git.example.com"]);
+        let edge = g.edges.iter().find(|e| e.from == "ct:traefik" && e.to == "ct:gitlab").expect("traefik -> gitlab edge");
+        assert_eq!(edge.kind, TopoEdgeKind::Declared);
+        assert!(edge.evidence.contains("git.example.com"));
+        assert!(!g.edges.iter().any(|e| e.from == "ct:traefik" && e.to == "ct:rsshub"));
     }
 }

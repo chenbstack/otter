@@ -3,9 +3,11 @@
 //! 退出码:0 成功,2 参数错,3 连不上存储/CA/DNS 或认证失败,4 操作失败,5 配置缺失或不全,6 CA 拒绝(限流、验证失败等)。
 
 mod acme;
+mod app_migrate;
 mod cert;
 mod container;
 mod der;
+mod diagnose;
 mod docker_sock;
 mod keys;
 mod md5crypt;
@@ -53,6 +55,8 @@ const USAGE: &str = "用法:
   otter-helper container update <容器> [--image 新镜像] [--cache 文件] [--socket 路径] [--timeout 秒] [--no-pull] [--force] [--prune-old] [--no-cascade] [--dry-run]
   otter-helper container auto-update --config 文件 [--cache 文件] [--socket 路径] [--timeout 秒]  按配置批量检查并更新容器
   otter-helper topo [--socket 路径] [--timeout 秒] [--traffic-only]                              一次性只读采集服务器容器与连接拓扑(JSON)
+  otter-helper diagnose [--socket 路径] [--timeout 秒]                                           一次性只读采集服务器巡检诊断事实(JSON)
+  otter-helper app migrate --plan <文件|->                                                       将现有单容器迁入 Otter 应用（纯 Rust 编排与回滚）
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
@@ -190,6 +194,7 @@ fn run(args: &[String]) -> R {
         }
         "acme" => acme_cmd(rest),
         "cert" => cert_cmd(rest),
+        "app" => app_cmd(rest),
         "container" => container_cmd(rest),
         "panel1" => panel1_cmd(rest),
         "state" => state_cmd(rest),
@@ -201,6 +206,15 @@ fn run(args: &[String]) -> R {
             let sock = opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET);
             let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(15);
             topo::run(sock, timeout, opt(&o, "traffic-only").is_some())
+        }
+        "diagnose" => {
+            let (o, p) = split_args(rest, &["socket", "timeout"])?;
+            if !p.is_empty() {
+                return Err(usage("diagnose 不需要位置参数"));
+            }
+            let sock = opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET);
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(15);
+            diagnose::run(sock, timeout)
         }
         "sample" => {
             let (o, p) = split_args(rest, &known(&["procs", "host", "temp"]))?;
@@ -246,6 +260,22 @@ fn check_ca(ca: &str) -> R {
     acme::directory_url(ca, false).map(|_| ())
 }
 
+fn app_cmd(args: &[String]) -> R {
+    let Some(sub) = args.first() else { return Err(usage("app 缺少子命令(migrate)")) };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "migrate" => {
+            let (o, p) = split_args(rest, &["plan"])?;
+            if !p.is_empty() {
+                return Err(usage("app migrate 不需要位置参数"));
+            }
+            let plan = need(&o, "plan")?;
+            app_migrate::run(plan)
+        }
+        other => Err(usage(format!("app 不认识的子命令 {other}"))),
+    }
+}
+
 fn container_cmd(args: &[String]) -> R {
     let Some(sub) = args.first() else { return Err(usage("container 缺少子命令(check、update、auto-update)")) };
     let rest = &args[1..];
@@ -263,7 +293,7 @@ fn container_cmd(args: &[String]) -> R {
             container::run_check(&api, &names, all, opt(&o, "cache").map(Path::new))
         }
         "update" => {
-            let (o, p) = split_args(rest, &["image", "cache", "socket", "timeout", "health-timeout", "no-pull", "force", "prune-old", "no-cascade", "dry-run"])?;
+            let (o, p) = split_args(rest, &["image", "cache", "socket", "timeout", "health-timeout", "no-pull", "force", "prune-old", "no-cascade", "dry-run", "start-first"])?;
             let [target] = p[..] else { return Err(usage("container update 需要 <容器名或ID>")) };
             let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
             let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(30);
@@ -282,6 +312,7 @@ fn container_cmd(args: &[String]) -> R {
                 prune_old: opt(&o, "prune-old").is_some(),
                 cascade: opt(&o, "no-cascade").is_none(),
                 dry_run: opt(&o, "dry-run").is_some(),
+                start_first: opt(&o, "start-first").is_some(),
                 cache_path: opt(&o, "cache").map(std::path::PathBuf::from),
             };
             match container::update_container(&api, &opts)? {

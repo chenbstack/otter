@@ -2905,23 +2905,36 @@ impl Home {
             let mut has2 = false;
             if f.ssl {
                 has2 = true;
-                let mut any = false;
-                for (ci, ce) in certs.iter().enumerate() {
-                    let fits = !doms.is_empty() && doms.iter().all(|d| ce.covers(d));
-                    if !fits && f.cert.as_deref() != Some(&ce.name) {
-                        continue;
-                    }
-                    any = true;
+                let mut ordered: Vec<_> = certs
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, ce)| {
+                        let fits = !doms.is_empty() && doms.iter().all(|d| ce.covers(d));
+                        (ci, ce, fits)
+                    })
+                    .collect();
+                ordered.sort_by_key(|(ci, _, fits)| (!*fits, *ci));
+                for (ci, ce, _) in &ordered {
                     let n = ce.name.clone();
-                    line2 = line2.child(opt_chip(("ws-l-cert", i * 100 + ci), crate::srvdata::display_name(&ce.name), f.cert.as_deref() == Some(&ce.name)).on_click(cx.listener(move |this, _, _, cx| {
+                    line2 = line2.child(opt_chip(("ws-l-cert", i * 100 + *ci), crate::srvdata::display_name(&ce.name), f.cert.as_deref() == Some(&ce.name)).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(m) = this.web_mut().s_ls.get_mut(i) {
                             m.cert = Some(n.clone());
                         }
                         cx.notify();
                     })));
                 }
-                if !any {
-                    line2 = line2.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child("没有覆盖这些域名的证书,先到「证书」页申请或上传"));
+                if ordered.is_empty() {
+                    line2 = line2.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child("还没有证书,先到「证书」页申请或上传"));
+                } else if let Some(sel) = f.cert.as_deref().and_then(|n| certs.iter().find(|c| c.name == n)) {
+                    let missing: Vec<&str> = doms.iter().filter(|d| !sel.covers(d)).map(String::as_str).collect();
+                    if !missing.is_empty() {
+                        line2 = line2.child(
+                            div()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::warn())
+                                .child(SharedString::from(format!("未覆盖 {}", missing.into_iter().take(3).collect::<Vec<_>>().join("、")))),
+                        );
+                    }
                 }
             } else if has_443_ssl {
                 has2 = true;

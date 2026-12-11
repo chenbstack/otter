@@ -67,6 +67,8 @@ struct CtRaw {
     tcp_peers: BTreeMap<(String, u16), PeerStat>,
     net_rx_bytes: u64,
     net_tx_bytes: u64,
+    traefik_enabled: bool,
+    traefik_hosts: Vec<String>,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -110,9 +112,10 @@ pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
     // 轻量读取 OpenResty / Nginx 站点访问日志末尾，汇总最近 60s / 5m 流量
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let web_traffic = collect_web_traffic(&cts, now_unix);
+    let gw_routes = if traffic_only { Vec::new() } else { collect_nginx_proxy_routes(&cts) };
 
     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let payload = build_output_payload(cts, web_traffic, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
+    let payload = build_output_payload(cts, web_traffic, gw_routes, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
     println!("{payload}");
     Ok(())
 }
@@ -120,6 +123,7 @@ pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
 fn build_output_payload(
     cts: Vec<CtRaw>,
     web_traffic: BTreeMap<String, SiteTraffic>,
+    gw_routes: Vec<(String, String, String)>,
     ts_ms: u64,
     elapsed_us: u64,
     traffic_only: bool,
@@ -158,6 +162,8 @@ fn build_output_payload(
                     "tcp_peers": tcp_peers,
                     "net_rx_bytes": c.net_rx_bytes,
                     "net_tx_bytes": c.net_tx_bytes,
+                    "traefik_enabled": c.traefik_enabled,
+                    "traefik_hosts": c.traefik_hosts,
                 })
             }
         })
@@ -186,13 +192,274 @@ fn build_output_payload(
             "web_traffic": out_web,
         })
     } else {
+        let out_gw_routes: Vec<Value> = gw_routes
+            .into_iter()
+            .map(|(gw, dom, target)| json!([gw, dom, target]))
+            .collect();
         json!({
             "ts_ms": ts_ms,
             "elapsed_us": elapsed_us,
             "containers": out_cts,
             "web_traffic": out_web,
+            "gw_routes": out_gw_routes,
         })
     }
+}
+
+/// 扫描 OpenResty / Nginx 网关容器挂载的站点配置（含 1Panel 的 `include /www/sites/*/proxy/*.conf` 一层展开），
+/// 提取 `(gateway_container_name, domain, proxy_pass_target)`。
+fn collect_nginx_proxy_routes(cts: &[CtRaw]) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+
+    for c in cts {
+        let img = c.image.to_ascii_lowercase();
+        let nm = c.name.to_ascii_lowercase();
+        let is_ng = img.contains("openresty")
+            || img.contains("nginx")
+            || nm.contains("openresty")
+            || nm.contains("nginx");
+        if !is_ng {
+            continue;
+        }
+        // 收集 bind 挂载映射 (host_src, container_dst)，按容器路径长度降序做最长前缀翻译
+        let mut bind_mounts: Vec<(&str, &str)> = c
+            .mounts
+            .iter()
+            .filter(|(t, src, dst)| t == "bind" && src.starts_with('/') && dst.starts_with('/'))
+            .map(|(_, src, dst)| (src.as_str(), dst.as_str()))
+            .collect();
+        bind_mounts.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+        // 查找候选配置目录：包含 conf.d / sites-enabled / vhost，或容器内挂到 nginx/conf 下的子目录
+        let mut conf_dirs: Vec<PathBuf> = Vec::new();
+        for &(src, dst) in &bind_mounts {
+            let p = Path::new(src);
+            if !p.is_dir() {
+                continue;
+            }
+            let dl = dst.to_ascii_lowercase();
+            let sl = src.to_ascii_lowercase();
+            if dl.ends_with("/conf.d")
+                || dl.ends_with("/sites-enabled")
+                || dl.ends_with("/vhost")
+                || sl.ends_with("/conf.d")
+                || sl.ends_with("/sites-enabled")
+                || sl.ends_with("/vhost")
+            {
+                if !conf_dirs.iter().any(|x| x == p) {
+                    conf_dirs.push(p.to_path_buf());
+                }
+            } else {
+                for sub in ["conf.d", "conf/conf.d", "sites-enabled", "vhost"] {
+                    let cand = p.join(sub);
+                    if cand.is_dir() && !conf_dirs.iter().any(|x| x == &cand) {
+                        conf_dirs.push(cand);
+                    }
+                }
+            }
+        }
+
+        let mut scanned = 0usize;
+        for dir in conf_dirs {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                if scanned >= 64 {
+                    break;
+                }
+                let path = entry.path();
+                if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("conf") {
+                    continue;
+                }
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname.starts_with("00-default") || fname == "default.conf" {
+                    continue;
+                }
+                scanned += 1;
+                let Ok(text) = read_small_text(&path, 128 * 1024) else { continue };
+                let fallback_dom = fname.trim_end_matches(".conf").to_string();
+                let mut combined = text.clone();
+                // 展开一层 include（如 1Panel 的 `include /www/sites/git.puzizi.cn/proxy/*.conf;`）
+                for inc in extract_nginx_includes(&text) {
+                    for host_file in resolve_include_files(&inc, &bind_mounts) {
+                        if let Ok(sub_txt) = read_small_text(&host_file, 64 * 1024) {
+                            combined.push('\n');
+                            combined.push_str(&sub_txt);
+                        }
+                    }
+                }
+                for (dom, target) in parse_nginx_site_proxies(&combined, &fallback_dom) {
+                    let key = (c.name.clone(), dom.clone(), target.clone());
+                    if seen.insert(key.clone()) {
+                        out.push(key);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_small_text(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let mut f = File::open(path)?;
+    let mut buf = Vec::new();
+    f.by_ref().take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn extract_nginx_includes(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let clean = raw.split('#').next().unwrap_or("");
+        for chunk in clean.split(['{', '}', ';']) {
+            let line = chunk.trim();
+            if let Some(rest) = line.strip_prefix("include") {
+                if rest.starts_with(char::is_whitespace) {
+                    let pat = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if !pat.is_empty() && !pat.contains("mime.types") && !pat.contains("fastcgi") {
+                        out.push(pat.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn translate_container_path(cpath: &str, bind_mounts: &[(&str, &str)]) -> Option<PathBuf> {
+    for &(src, dst) in bind_mounts {
+        let dst_trim = dst.trim_end_matches('/');
+        if cpath == dst_trim {
+            return Some(PathBuf::from(src));
+        }
+        if let Some(rest) = cpath.strip_prefix(dst_trim) {
+            if let Some(rel) = rest.strip_prefix('/') {
+                return Some(Path::new(src).join(rel));
+            }
+        }
+    }
+    if Path::new(cpath).exists() {
+        Some(PathBuf::from(cpath))
+    } else {
+        None
+    }
+}
+
+fn resolve_include_files(pattern: &str, bind_mounts: &[(&str, &str)]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Some(star) = pattern.find('*') {
+        let dir_part = pattern[..star].trim_end_matches('/');
+        let suffix = &pattern[star + 1..];
+        let Some(host_dir) = translate_container_path(dir_part, bind_mounts) else { return files };
+        let Ok(entries) = fs::read_dir(&host_dir) else { return files };
+        for entry in entries.flatten().take(16) {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if suffix.is_empty() || name.ends_with(suffix) {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+    } else if let Some(host_file) = translate_container_path(pattern, bind_mounts) {
+        if host_file.is_file() {
+            files.push(host_file);
+        }
+    }
+    files
+}
+
+fn parse_nginx_site_proxies(text: &str, fallback_dom: &str) -> Vec<(String, String)> {
+    let mut cur_dom = String::new();
+    let mut upstreams: HashMap<String, Vec<String>> = HashMap::new();
+    let mut vars: HashMap<String, String> = HashMap::new();
+    let mut in_upstream: Option<String> = None;
+    let mut raw_targets: Vec<(String, String)> = Vec::new();
+
+    for raw in text.lines() {
+        let clean = raw.split('#').next().unwrap_or("");
+        for chunk in clean.split(['{', '}', ';']) {
+            let line = chunk.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(uname) = in_upstream.clone() {
+                if let Some(rest) = line.strip_prefix("server") {
+                    if rest.starts_with(char::is_whitespace) {
+                        if let Some(addr) = rest.trim().split_whitespace().next() {
+                            if !addr.is_empty() {
+                                upstreams.entry(uname).or_default().push(addr.to_string());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if line.starts_with("server_name") || line.starts_with("location") || line.starts_with("listen") || line == "server" {
+                    in_upstream = None;
+                } else {
+                    continue;
+                }
+            }
+            if let Some(rest) = line.strip_prefix("upstream") {
+                if rest.starts_with(char::is_whitespace) {
+                    if let Some(uname) = rest.trim().split_whitespace().next() {
+                        if !uname.is_empty() {
+                            in_upstream = Some(uname.to_string());
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("server_name") {
+                if let Some(d) = rest.split_whitespace().find(|s| !s.is_empty() && *s != "_") {
+                    cur_dom = d.to_string();
+                }
+            } else if let Some(rest) = line.strip_prefix("set") {
+                if rest.starts_with(char::is_whitespace) {
+                    let mut parts = rest.trim().split_whitespace();
+                    if let (Some(var), Some(val)) = (parts.next(), parts.next()) {
+                        if var.starts_with('$') {
+                            vars.insert(var.to_string(), val.trim_matches(['"', '\'']).to_string());
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("proxy_pass") {
+                let raw_t = rest.trim();
+                let resolved = if raw_t.starts_with('$') {
+                    vars.get(raw_t).map(String::as_str).unwrap_or("")
+                } else {
+                    raw_t
+                };
+                if !resolved.is_empty() && !resolved.starts_with('$') {
+                    let dom = if cur_dom.is_empty() { fallback_dom.to_string() } else { cur_dom.clone() };
+                    raw_targets.push((dom, resolved.to_string()));
+                }
+            }
+        }
+        if clean.contains('}') {
+            in_upstream = None;
+        }
+    }
+
+    let mut out = Vec::new();
+    for (dom, t) in raw_targets {
+        let bare = t
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if let Some(addrs) = upstreams.get(bare) {
+            for a in addrs {
+                out.push((dom.clone(), a.clone()));
+            }
+        } else {
+            out.push((dom, t));
+        }
+    }
+    out
 }
 
 fn parse_inspect_json(v: &Value, traffic_only: bool) -> Option<CtRaw> {
@@ -247,6 +514,8 @@ fn parse_inspect_json(v: &Value, traffic_only: bool) -> Option<CtRaw> {
             tcp_peers: BTreeMap::new(),
             net_rx_bytes: 0,
             net_tx_bytes: 0,
+            traefik_enabled: false,
+            traefik_hosts: Vec::new(),
         });
     }
 
@@ -315,6 +584,8 @@ fn parse_inspect_json(v: &Value, traffic_only: bool) -> Option<CtRaw> {
         }
     }
 
+    let (traefik_enabled, traefik_hosts) = extract_traefik_labels(v.get("Config").and_then(|c| c.get("Labels")).and_then(Value::as_object));
+
     Some(CtRaw {
         name,
         image,
@@ -334,7 +605,76 @@ fn parse_inspect_json(v: &Value, traffic_only: bool) -> Option<CtRaw> {
         tcp_peers: BTreeMap::new(),
         net_rx_bytes: 0,
         net_tx_bytes: 0,
+        traefik_enabled,
+        traefik_hosts,
     })
+}
+
+fn extract_traefik_labels(labels: Option<&serde_json::Map<String, Value>>) -> (bool, Vec<String>) {
+    let Some(map) = labels else {
+        return (false, Vec::new());
+    };
+    if let Some(en) = map.get("traefik.enable").and_then(Value::as_str) {
+        if en.trim().eq_ignore_ascii_case("false") {
+            return (false, Vec::new());
+        }
+    }
+    let mut enabled = map
+        .get("traefik.enable")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
+    let mut hosts: Vec<String> = Vec::new();
+    let mut push_host = |raw: &str| {
+        let h = raw.trim().trim_matches(|c| c == '`' || c == '\'' || c == '"').to_ascii_lowercase();
+        if !h.is_empty() && h != "*" && h.contains('.') && !hosts.iter().any(|x| x == &h) {
+            hosts.push(h);
+        }
+    };
+
+    for (k, v) in map {
+        let Some(val) = v.as_str() else { continue };
+        let kl = k.to_ascii_lowercase();
+        if (kl.starts_with("traefik.http.routers.") || kl.starts_with("traefik.tcp.routers.")) && kl.ends_with(".rule") {
+            enabled = true;
+            // 解析 Host(`a.com`, `b.com`) / HostSNI(`a.com`) 等 Traefik v2/v3 规则
+            let bytes = val.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let rem = &val[i..];
+                let matched_len = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case("hostsni(") {
+                    Some(8)
+                } else if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("host(") {
+                    Some(5)
+                } else {
+                    None
+                };
+                if let Some(mlen) = matched_len {
+                    let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                    if prev_ok {
+                        let start = i + mlen;
+                        if let Some(end_rel) = val[start..].find(')') {
+                            for part in val[start..start + end_rel].split(',') {
+                                push_host(part);
+                            }
+                            i = start + end_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        } else if kl == "traefik.frontend.rule" {
+            enabled = true;
+            for seg in val.split(';') {
+                if let Some(rest) = seg.trim().strip_prefix("Host:").or_else(|| seg.trim().strip_prefix("host:")) {
+                    for part in rest.split(',') {
+                        push_host(part);
+                    }
+                }
+            }
+        }
+    }
+    (enabled, hosts)
 }
 
 fn is_sensitive_env_key(k: &str) -> bool {
@@ -1063,7 +1403,7 @@ mod tests {
         app.net_rx_bytes = 9999;
         app.net_tx_bytes = 8888;
 
-        let payload = build_output_payload(vec![app], BTreeMap::new(), 1700000000000, 420, true);
+        let payload = build_output_payload(vec![app], BTreeMap::new(), Vec::new(), 1700000000000, 420, true);
         assert_eq!(payload["traffic_only"], json!(true));
         assert_eq!(payload["ts_ms"], json!(1700000000000u64));
         assert_eq!(payload["elapsed_us"], json!(420u64));
@@ -1087,7 +1427,7 @@ mod tests {
         let mut full_peer = PeerStat::default();
         full_peer.record(10, 20, 500);
         full_app.tcp_peers.insert(("10.0.0.5".to_string(), 5432), full_peer);
-        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), 1700000000000, 800, false);
+        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), Vec::new(), 1700000000000, 800, false);
         assert!(full_payload.get("traffic_only").is_none());
         let full_ct = full_payload["containers"][0].as_object().unwrap();
         assert!(full_ct.contains_key("env"));

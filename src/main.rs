@@ -65,6 +65,7 @@ mod pages;
 mod terminal;
 mod titlebar;
 mod topo;
+mod diagnose;
 mod ui;
 mod update;
 mod update_ui;
@@ -84,6 +85,7 @@ use mock::{Group, Node, NodeId, Running, SPARK_N, Service, Stack};
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Overview,
+    Diagnose,
     Apps,
     Topology,
     Containers,
@@ -104,8 +106,9 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 18] = [
+    const ALL: [Page; 19] = [
         Page::Overview,
+        Page::Diagnose,
         Page::Apps,
         Page::Topology,
         Page::Containers,
@@ -130,7 +133,7 @@ impl Page {
     }
     /// 整页(页头 + 内容)一起滚动的列表页;配置页有定高的编辑器、堆栈页是虚拟列表,不在其中
     fn scrolls_whole(self) -> bool {
-        matches!(self, Page::Apps | Page::Containers | Page::Images | Page::Volumes | Page::Registry | Page::Database | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox)
+        matches!(self, Page::Diagnose | Page::Apps | Page::Containers | Page::Images | Page::Volumes | Page::Registry | Page::Database | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox)
     }
     /// 服务器运维页:读 SSH 命令的输出,不依赖 Docker
     fn is_sys(self) -> bool {
@@ -139,6 +142,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Overview => "概览",
+            Page::Diagnose => "巡检",
             Page::Apps => "应用",
             Page::Topology => "拓扑",
             Page::Containers => "容器",
@@ -161,6 +165,7 @@ impl Page {
     fn icon(self) -> IconName {
         match self {
             Page::Overview => IconName::Activity,
+            Page::Diagnose => IconName::ShieldCheck,
             Page::Apps => IconName::Layers,
             Page::Topology => IconName::Network,
             Page::Containers => IconName::Box,

@@ -23,5 +23,6 @@ pub(crate) mod logpane;
 pub mod composeedit;
 pub mod spacelens;
 pub mod appspage;
+pub mod diagnosepage;
 pub mod topopage;
 pub mod websites;

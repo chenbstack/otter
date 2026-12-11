@@ -113,7 +113,7 @@ impl GlassStyle {
     pub const CONTROL: Self = Self { fill_top: 0x1B1A1FE8, fill_bottom: 0x1B1A1FE8, hover_top: 0x25242BF2, hover_bottom: 0x25242BF2, border: 0xFFFFFF1A, hover_border: 0xFFFFFF2C, sheen: 0.0, shadow: false, flat: true };
 }
 
-fn glass_fill(top: u32, bottom: u32) -> ::gpui::Background {
+pub(crate) fn glass_fill(top: u32, bottom: u32) -> ::gpui::Background {
     use gpui_kit::rgba;
     ::gpui::linear_gradient(
         180.0,
@@ -227,7 +227,7 @@ pub fn modal(
     key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     content: impl IntoIterator<Item = AnyElement>,
 ) -> Stateful<Div> {
-    modal_panel(id, width, None, None, c::dialog(), key, content)
+    modal_panel(id, width, None, None, c::bg(), key, content)
 }
 
 /// 指定面板底色的弹窗(钥匙串弹窗里,删除确认用半透明底,其余用不透明底)。
@@ -259,7 +259,7 @@ pub fn modal_anim(
     key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     content: impl IntoIterator<Item = AnyElement>,
 ) -> Stateful<Div> {
-    modal_panel(id, to.0, Some(to.1), (from != to).then_some(from), c::dialog(), key, content)
+    modal_panel(id, to.0, Some(to.1), (from != to).then_some(from), c::bg(), key, content)
 }
 
 // ---- 提示框公用部件(接管确认、连接已断开等同一套样式)-----------------------------------------
@@ -403,6 +403,7 @@ fn modal_panel(
         .overflow_hidden()
         .relative()
         .occlude()
+        .child(backdrop())
         .children(content);
     let panel = match from {
         None => panel.into_any_element(),
@@ -480,7 +481,7 @@ pub fn drawer(
                 .w(px(width))
                 .flex()
                 .flex_col()
-                .bg(c::drawer())
+                .bg(c::bg())
                 .shadow(vec![::gpui::BoxShadow { color: ::gpui::Hsla::from(rgba(0x00000073)), offset: point(px(-14.0), px(0.0)), blur_radius: px(36.0), spread_radius: px(0.0), inset: false }])
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(backdrop())
@@ -543,29 +544,27 @@ pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, o
         .flex_shrink_0()
         .flex()
         .flex_row()
-        .items_start()
-        .gap(px(12.0))
-        .pl(px(24.0))
-        .pr(px(16.0))
-        .pt(px(14.0))
-        .pb(px(12.0))
+        .items_center()
+        .gap(px(10.0))
+        .pl(px(20.0))
+        .pr(px(14.0))
+        .py(px(11.0))
         .border_b_1()
         .border_color(c::line())
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .pt(px(2.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).text_color(c::text()).child(title.into()))
-                .when(!sub.is_empty(), |d| d.child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(sub))),
+                .gap(px(2.0))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(title.into()))
+                .when(!sub.is_empty(), |d| d.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(sub))),
         )
         .child(
             div()
                 .id("form-close")
-                .size(px(28.0))
+                .size(px(26.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -573,7 +572,7 @@ pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, o
                 .rounded(px(t::RADIUS_SM))
                 .cursor_pointer()
                 .hover(|s| s.bg(c::hover()))
-                .child(icon(IconName::X, 15.0, c::muted()))
+                .child(icon(IconName::X, 13.5, c::muted()))
                 .on_click(on_close),
         )
 }
@@ -947,9 +946,9 @@ pub fn form_foot(left: Option<(SharedString, Rgba)>, buttons: impl IntoIterator<
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
-        .px(px(24.0))
-        .py(px(16.0))
+        .gap(px(8.0))
+        .px(px(20.0))
+        .py(px(10.0))
         .border_t_1()
         .border_color(c::line())
         .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(color).child(text))
@@ -1788,10 +1787,13 @@ pub fn button_busy(id: &'static str, ic: IconName, label: &'static str, busy: bo
         .h(px(30.0))
         .px(px(11.0))
         .glass(t::RADIUS_MD, GlassStyle::CONTROL)
-        .glass_hover(GlassStyle::CONTROL)
+        .cursor_pointer()
         .text_size(px(t::TYPE_CONTROL))
         .text_color(c::secondary())
-        .hover(|s| s.text_color(c::text()))
+        .hover(|s| {
+            let g = GlassStyle::CONTROL;
+            s.bg(glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)).text_color(c::text())
+        })
         .child(if busy { dot_spinner((id, 0), c::muted()).into_any_element() } else { icon(ic, 13.0, c::muted()).into_any_element() })
         .child(label)
 }

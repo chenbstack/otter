@@ -13,6 +13,15 @@ pub const DB: &str = "/opt/otter/databases";
 pub const APPS: &str = "/opt/otter/apps";
 /// Otter 共享边缘网络名：otter-openresty 与对外暴露域名的应用服务接入此网络，通过 Docker 内置 DNS 一跳直达多副本
 pub const EDGE_NET: &str = "otter-edge";
+/// `otter-edge` 对应的固定宿主机网桥网卡名，方便防火墙稳定放行容器到宿主机的 `host.docker.internal` 入站流量
+pub const EDGE_BRIDGE: &str = "otter-edge0";
+
+/// 确保 `otter-edge` 网络已存在（新建时绑定固定网桥名 `otter-edge0`）
+pub fn ensure_edge_net_script() -> String {
+    format!(
+        "docker network inspect '{EDGE_NET}' >/dev/null 2>&1 || docker network create -o com.docker.network.bridge.name='{EDGE_BRIDGE}' '{EDGE_NET}' >/dev/null"
+    )
+}
 pub const JOBS: &str = "/opt/otter/jobs";
 pub const TMP: &str = "/opt/otter/tmp";
 pub const LOCK: &str = "/opt/otter/.lock";
@@ -106,12 +115,12 @@ pub fn fix_index_perms() -> String {
 
 /// 多步操作的开头:拿 `.lock` 上的锁(最多等 30 秒);没有 `flock` 就跳过。拿不到输出 `ERR:…` 并退出
 pub fn lock_prelude() -> String {
-    format!("mkdir -p {ROOT}; exec 9>{LOCK} 2>/dev/null; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo 'ERR:另一个操作正在进行,请稍后再试'; exit 0; }}; fi")
+    format!("mkdir -p {ROOT}; exec 9>{LOCK}; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo 'ERR:另一个操作正在进行,请稍后再试'; exit 0; }}; fi")
 }
 
 /// 同 [`lock_prelude`],但拿不到锁按失败退出(给按退出码判断成败的普通任务用)
 pub fn lock_or_fail() -> String {
-    format!("mkdir -p {ROOT}; exec 9>{LOCK} 2>/dev/null; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo '另一个操作正在进行,请稍后再试' >&2; exit 1; }}; fi")
+    format!("mkdir -p {ROOT}; exec 9>{LOCK}; if command -v flock >/dev/null 2>&1; then flock -w 30 9 || {{ echo '另一个操作正在进行,请稍后再试' >&2; exit 1; }}; fi")
 }
 
 /// 脚本片段:用 helper 的 `state read` 读多个种类到变量 `ST`(JSON 一行)。helper 不在、版本太旧(没有 `state`)、

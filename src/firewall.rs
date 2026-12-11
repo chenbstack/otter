@@ -1084,6 +1084,8 @@ fn parse_conf(conf: &str, kind: RuleKind) -> Vec<Rule> {
 }
 
 fn ipt_apply_script() -> String {
+    let edge = crate::srvdata::EDGE_NET;
+    let br = crate::srvdata::EDGE_BRIDGE;
     format!(
         r#"#!/bin/sh
 # Otter 生成:把 {IPT_CONF} 里的规则写进 OTTER-INPUT 链。开机时由 otter-iptables.service 套用;请在 Otter 里修改,手改会被覆盖
@@ -1091,6 +1093,18 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH
 CONF={IPT_CONF}
 iptables -w -F OTTER-NEW >/dev/null 2>&1; iptables -w -X OTTER-NEW >/dev/null 2>&1
 iptables -w -N OTTER-NEW || exit 1
+iptables -w -A OTTER-NEW -i {br} -j ACCEPT || {{ iptables -w -F OTTER-NEW; iptables -w -X OTTER-NEW; exit 1; }}
+if command -v docker >/dev/null 2>&1; then
+  EDGE_IF=$(docker network inspect -f '{{{{index .Options "com.docker.network.bridge.name"}}}}' '{edge}' 2>/dev/null || true)
+  if [ -z "$EDGE_IF" ] || [ "$EDGE_IF" = "<no value>" ]; then
+    EDGE_ID=$(docker network inspect -f '{{{{.Id}}}}' '{edge}' 2>/dev/null | cut -c1-12)
+    [ -n "$EDGE_ID" ] && EDGE_IF="br-$EDGE_ID"
+  fi
+  case "$EDGE_IF" in
+    ''|'{br}'|*[!A-Za-z0-9_.-]*) ;;
+    *) iptables -w -A OTTER-NEW -i "$EDGE_IF" -j ACCEPT || {{ iptables -w -F OTTER-NEW; iptables -w -X OTTER-NEW; exit 1; }} ;;
+  esac
+fi
 if [ -f "$CONF" ]; then
   while read -r act proto port src; do
     case "$act" in allow) j=ACCEPT;; drop) j=DROP;; reject) j=REJECT;; *) continue;; esac
@@ -1212,6 +1226,8 @@ const NFT_SH: &str = "/opt/otter/firewall/nftables.sh";
 const NFT_UNIT: &str = "/etc/systemd/system/otter-nftables.service";
 
 fn nft_apply_script() -> String {
+    let edge = crate::srvdata::EDGE_NET;
+    let br = crate::srvdata::EDGE_BRIDGE;
     format!(
         r#"#!/bin/sh
 # Otter 生成:把 {NFT_CONF} 里的规则写进 nftables 的 inet otter 表。开机时由 otter-nftables.service 套用;请在 Otter 里修改,手改会被覆盖
@@ -1223,6 +1239,18 @@ CONF={NFT_CONF}
   echo "table inet otter {{"
   echo "  chain input {{"
   echo "    type filter hook input priority 0; policy accept;"
+  echo "    iifname \"{br}\" accept"
+  if command -v docker >/dev/null 2>&1; then
+    EDGE_IF=$(docker network inspect -f '{{{{index .Options "com.docker.network.bridge.name"}}}}' '{edge}' 2>/dev/null || true)
+    if [ -z "$EDGE_IF" ] || [ "$EDGE_IF" = "<no value>" ]; then
+      EDGE_ID=$(docker network inspect -f '{{{{.Id}}}}' '{edge}' 2>/dev/null | cut -c1-12)
+      [ -n "$EDGE_ID" ] && EDGE_IF="br-$EDGE_ID"
+    fi
+    case "$EDGE_IF" in
+      ''|'{br}'|*[!A-Za-z0-9_.-]*) ;;
+      *) echo "    iifname \"$EDGE_IF\" accept" ;;
+    esac
+  fi
   if [ -f "$CONF" ]; then
     while read -r act proto port src; do
       case "$act" in allow) v=accept;; drop) v=drop;; reject) v=reject;; *) continue;; esac
@@ -1242,6 +1270,81 @@ CONF={NFT_CONF}
 }} | nft -f - || exit 1
 exit 0
 "#
+    )
+}
+
+/// 为 `otter-edge` 网桥接口放行宿主机入站流量，确保 bridge 模式下的 `otter-openresty`
+/// 通过 `host.docker.internal` 反代宿主机端口时不会被 ufw / firewalld / iptables（含 1Panel 等自定义子链）/ nftables 拦截。
+pub fn allow_edge_bridge_script() -> String {
+    let edge = crate::srvdata::EDGE_NET;
+    format!(
+        r#"EDGE_IF=$(docker network inspect -f '{{{{index .Options "com.docker.network.bridge.name"}}}}' '{edge}' 2>/dev/null || true)
+if [ -z "$EDGE_IF" ] || [ "$EDGE_IF" = "<no value>" ]; then
+  EDGE_ID=$(docker network inspect -f '{{{{.Id}}}}' '{edge}' 2>/dev/null | cut -c1-12)
+  if [ -n "$EDGE_ID" ]; then EDGE_IF="br-$EDGE_ID"; fi
+fi
+case "$EDGE_IF" in
+  ''|*[!A-Za-z0-9_.-]*) EDGE_IF="" ;;
+esac
+if [ -n "$EDGE_IF" ]; then
+  _FW_MANAGED=0
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    _FW_MANAGED=1
+    ufw allow in on "$EDGE_IF" comment 'otter-edge' >/dev/null 2>&1 || true
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    _FW_MANAGED=1
+    firewall-cmd --zone=trusted --add-interface="$EDGE_IF" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --zone=trusted --add-interface="$EDGE_IF" >/dev/null 2>&1 || true
+  fi
+  if command -v iptables >/dev/null 2>&1 && iptables -w -C INPUT -j OTTER-INPUT >/dev/null 2>&1; then
+    _FW_MANAGED=1
+    iptables -w -C OTTER-INPUT -i "$EDGE_IF" -j ACCEPT >/dev/null 2>&1 || iptables -w -I OTTER-INPUT 1 -i "$EDGE_IF" -j ACCEPT >/dev/null 2>&1 || true
+  fi
+  if command -v nft >/dev/null 2>&1 && nft list table inet otter >/dev/null 2>&1; then
+    _FW_MANAGED=1
+    if ! nft list chain inet otter input 2>/dev/null | grep -q "iifname \"$EDGE_IF\" accept"; then
+      nft insert rule inet otter input iifname "$EDGE_IF" accept >/dev/null 2>&1 || true
+    fi
+  fi
+  # 宿主机存在其他 iptables 规则（如 1Panel/YJ-FIREWALL 等自定义子链或默认 DROP 策略）时，在 INPUT 链首放行 otter-edge 网桥并持久化开机生效
+  if [ "$_FW_MANAGED" = "0" ] && command -v iptables >/dev/null 2>&1; then
+    if iptables -w -S INPUT 2>/dev/null | grep -Eq '^-P INPUT DROP|^-A INPUT '; then
+      iptables -w -C INPUT -i "$EDGE_IF" -j ACCEPT >/dev/null 2>&1 || iptables -w -I INPUT 1 -i "$EDGE_IF" -j ACCEPT >/dev/null 2>&1 || true
+      if command -v systemctl >/dev/null 2>&1; then
+        mkdir -p {DU_DIR}
+        cat >{DU_DIR}/edge-bridge.sh <<'OTTER_EDGE_FW'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+EDGE_IF=$(docker network inspect -f '{{{{index .Options "com.docker.network.bridge.name"}}}}' '{edge}' 2>/dev/null || true)
+if [ -z "$EDGE_IF" ] || [ "$EDGE_IF" = "<no value>" ]; then
+  EDGE_ID=$(docker network inspect -f '{{{{.Id}}}}' '{edge}' 2>/dev/null | cut -c1-12)
+  if [ -n "$EDGE_ID" ]; then EDGE_IF="br-$EDGE_ID"; fi
+fi
+case "$EDGE_IF" in ''|*[!A-Za-z0-9_.-]*) exit 0 ;; esac
+iptables -w -C INPUT -i "$EDGE_IF" -j ACCEPT >/dev/null 2>&1 || iptables -w -I INPUT 1 -i "$EDGE_IF" -j ACCEPT >/dev/null 2>&1 || true
+OTTER_EDGE_FW
+        chmod 700 {DU_DIR}/edge-bridge.sh
+        cat >/etc/systemd/system/otter-edge-fw.service <<'OTTER_EDGE_UNIT'
+[Unit]
+Description=Otter: allow otter-edge bridge inbound
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={DU_DIR}/edge-bridge.sh
+
+[Install]
+WantedBy=multi-user.target
+OTTER_EDGE_UNIT
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable otter-edge-fw.service >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+fi"#
     )
 }
 

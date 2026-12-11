@@ -596,10 +596,13 @@ pub(crate) fn ctl_btn(id: &'static str, ic: Option<IconName>, text: &'static str
         .h(px(h))
         .px(px(12.0))
         .glass(t::RADIUS_MD, GlassStyle::CONTROL)
-        .glass_hover(GlassStyle::CONTROL)
+        .cursor_pointer()
         .text_size(px(t::TYPE_CONTROL))
         .text_color(c::secondary())
-        .hover(|s| s.text_color(c::text()))
+        .hover(|s| {
+            let g = GlassStyle::CONTROL;
+            s.bg(crate::ui::glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)).text_color(c::text())
+        })
         .when_some(ic, |d, ic| d.child(icon(ic, 13.0, c::muted())))
         .child(text)
 }

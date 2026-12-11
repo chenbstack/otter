@@ -534,6 +534,40 @@ impl Home {
         let who = [h.name.as_str(), h.os.as_str(), h.arch.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let ip = self.api_host();
         let ip_copy = ip.clone();
+        let helper_chip = self.helper_status().and_then(|st| {
+            use crate::helper_sync::HelperStatus;
+            let (dot, txt, tip_msg, clickable) = match st {
+                HelperStatus::Ready(v) => (c::online(), format!("helper v{v}"), "otter-helper 已就绪，点击重新检查", true),
+                HelperStatus::Probing => (c::muted(), "helper 检测中…".to_string(), "正在探测服务器 otter-helper 版本", false),
+                HelperStatus::Deploying => (c::accent(), "helper 同步中…".to_string(), "正在向服务器推送新版 otter-helper", false),
+                HelperStatus::Failed(_) => (c::warn(), "helper 未就绪".to_string(), "otter-helper 同步失败，点击重试", true),
+                HelperStatus::Unsupported => return None,
+            };
+            let mut chip = div()
+                .id("ov-helper-ver")
+                .px(px(7.0))
+                .h(px(20.0))
+                .rounded(px(t::RADIUS_XS))
+                .border_1()
+                .border_color(c::border())
+                .bg(c::field())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(t::TYPE_MICRO))
+                .font_family(MONO)
+                .text_color(if matches!(dot, col if col == c::warn()) { c::warn() } else { c::secondary() })
+                .child(div().size(px(5.0)).rounded_full().bg(dot))
+                .child(txt);
+            if clickable {
+                chip = chip
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.helper_resync(cx)));
+            }
+            Some(super::syspages::tip(chip, tip_msg))
+        });
         Some(
             div()
                 .flex()
@@ -564,7 +598,8 @@ impl Home {
                         .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::secondary()).child(ip))
                         .child(super::syspages::tip(super::dockerpages::icon_btn(("ov-ip-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone())))), "复制 IP")),
                 )
-                .child(note(format!("运行 {}", monitor::fmt_uptime(m.now.uptime)))),
+                .child(note(format!("运行 {}", monitor::fmt_uptime(m.now.uptime))))
+                .children(helper_chip),
         )
     }
 

@@ -17,7 +17,7 @@ use ::gpui::{Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, 
 use super::super::*;
 use crate::pages::ctpanel::CtTab;
 use crate::topo::{
-    self, CARD_H, FRAME_HEAD, LaidEdge, LaidNode, LaneFrame, Pt, TopoEdgeKind, TopoFilter, TopoHealth, TopoKind, TopoLane, TopoLayout, TopoNode, TopoProbe, VOL_H,
+    self, FRAME_HEAD, LaidEdge, LaidNode, LaneFrame, Pt, TopoEdgeKind, TopoFilter, TopoHealth, TopoKind, TopoLane, TopoLayout, TopoNode, TopoProbe, VOL_H,
 };
 
 const PROBE_TTL: Duration = Duration::from_secs(6);
@@ -55,6 +55,8 @@ pub(crate) struct TopoUi {
     pub web_loading: bool,
     pub web_started_at: Option<Instant>,
     pub filter: TopoFilter,
+    /// 是否显示已停止的容器/服务节点（默认 false，隐藏已停止节点保持画布清爽）
+    pub show_stopped: bool,
     pub selected: Option<String>,
     pub hover_node: Option<String>,
     pub hover_edge: Option<String>,
@@ -106,6 +108,7 @@ impl Default for TopoUi {
             web_loading: false,
             web_started_at: None,
             filter: TopoFilter::All,
+            show_stopped: false,
             selected: None,
             hover_node: None,
             hover_edge: None,
@@ -469,6 +472,11 @@ impl Home {
             &self.dock.topo.probe,
             self.dock.topo.filter,
         );
+        if !self.dock.topo.show_stopped {
+            g.nodes.retain(|n| n.health != TopoHealth::Stopped);
+            let keep: std::collections::HashSet<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+            g.edges.retain(|e| keep.contains(e.from.as_str()) && keep.contains(e.to.as_str()));
+        }
         topo::apply_edge_rates(&mut g, &self.dock.topo.live_rates);
         if self.demo {
             self.topo_apply_demo_traffic(&mut g);
@@ -497,6 +505,11 @@ impl Home {
             &self.dock.topo.probe,
             self.dock.topo.filter,
         );
+        if !self.dock.topo.show_stopped {
+            g.nodes.retain(|n| n.health != TopoHealth::Stopped);
+            let keep: std::collections::HashSet<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+            g.edges.retain(|e| keep.contains(e.from.as_str()) && keep.contains(e.to.as_str()));
+        }
         topo::apply_edge_rates(&mut g, &self.dock.topo.live_rates);
         if self.demo {
             self.topo_apply_demo_traffic(&mut g);
@@ -609,6 +622,31 @@ impl Home {
             .child(filter_pill("topo-f-apps", TopoFilter::AppsOnly, "仅应用"))
             .child(filter_pill("topo-f-issues", TopoFilter::IssuesOnly, "仅异常"));
 
+        let show_stopped = self.dock.topo.show_stopped;
+        let stopped_btn = div()
+            .id("topo-show-stopped")
+            .h(px(split_h))
+            .px(px(10.0))
+            .glass(t::RADIUS_MD, GlassStyle::CONTROL)
+            .when(show_stopped, |d| d.border_color(c::accent().opacity(0.6)).bg(c::accent_soft()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .hover(|s| if show_stopped { s } else { s.bg(c::hover()) })
+            .text_size(px(t::TYPE_CAPTION))
+            .text_color(if show_stopped { c::text() } else { c::muted() })
+            .child(div().size(px(5.5)).rounded_full().bg(if show_stopped { c::accent() } else { c::ghost() }))
+            .child("显示已停止")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dock.topo.show_stopped = !this.dock.topo.show_stopped;
+                this.dock.topo.user_moved = false;
+                this.topo_rebuild_layout();
+                this.topo_fit();
+                cx.notify();
+            }));
+
         let refresh_btn = button_busy("topo-refresh", IconName::RefreshCw, "刷新", probing)
             .h(px(split_h))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -616,7 +654,7 @@ impl Home {
                 cx.notify();
             }));
 
-        vec![seg.into_any_element(), refresh_btn.into_any_element()]
+        vec![seg.into_any_element(), stopped_btn.into_any_element(), refresh_btn.into_any_element()]
     }
 
     pub(crate) fn topo_subtitle(&self) -> String {
@@ -737,8 +775,26 @@ impl Home {
                     let tau = if target_intensity > st.intensity { 1.6 } else { 6.0 };
                     let blend = if dt > 0.0 { 1.0 - (-dt / tau).exp() } else { 0.0 };
                     st.intensity = (st.intensity + (target_intensity - st.intensity) * blend).clamp(0.0, 1.0);
-                    let hover_boost = if is_hovered { 1.32 } else { 1.0 };
-                    let speed = (0.36 + st.intensity * 0.42) * hover_boost;
+                    // 按实际字节吞吐量分档映射流速，拉大 1 KB/s 与 MB/s 级流量的体感差距：
+                    // 空闲(<512B/s): 0.07 | 1KB/s: ~0.12 | 10KB/s: ~0.18 | 100KB/s: ~0.28 | 1MB/s: ~0.46 | 10MB/s+: ~0.78
+                    let bps = le.edge.traffic.bytes_per_sec;
+                    let rate_speed = if bps < 512.0 {
+                        0.07 + st.intensity * 0.04
+                    } else if bps < 10.0 * 1024.0 {
+                        let t = ((bps - 512.0) / (10.0 * 1024.0 - 512.0)) as f32;
+                        0.11 + t * 0.07
+                    } else if bps < 512.0 * 1024.0 {
+                        let t = ((bps.log10() - 4.0) / (5.71 - 4.0)).clamp(0.0, 1.0) as f32;
+                        0.18 + t * 0.20
+                    } else if bps < 10.0 * 1024.0 * 1024.0 {
+                        let t = ((bps.log10() - 5.71) / (7.0 - 5.71)).clamp(0.0, 1.0) as f32;
+                        0.38 + t * 0.28
+                    } else {
+                        let t = ((bps.log10() - 7.0) / 1.5).clamp(0.0, 1.0) as f32;
+                        0.66 + t * 0.24
+                    };
+                    let hover_boost = if is_hovered { 1.25 } else { 1.0 };
+                    let speed = rate_speed * hover_boost;
                     st.phase = (st.phase + dt * speed).rem_euclid(10_000.0);
                     let vis_intensity = st.intensity;
                     let base_phase = st.phase;
@@ -893,11 +949,14 @@ impl Home {
                     })
                     .collect();
 
-                // 关键指标行
+                // 关键指标行（始终显示当前活跃连接数，避免 0 连接时整行隐藏）
                 let mut metrics: Vec<AnyElement> = Vec::new();
-                if traffic.active_conns > 0 {
-                    metrics.push(div().child(format!("{} 条连接", traffic.active_conns)).into_any_element());
-                }
+                metrics.push(
+                    div()
+                        .text_color(if traffic.active_conns > 0 { c::text() } else { c::muted() })
+                        .child(format!("{} 条连接", traffic.active_conns))
+                        .into_any_element(),
+                );
                 if let Some(ms) = traffic.rtt_ms {
                     metrics.push(div().child(format!("RTT {}", topo::format_rtt_ms(ms))).into_any_element());
                 }
@@ -1035,14 +1094,69 @@ impl Home {
                                 .children(metrics),
                         )
                     })
-                    // 第 4 行：底部连接依据
-                    .child(
-                        div()
-                            .text_size(px(t::TYPE_MICRO))
-                            .text_color(c::muted())
-                            .truncate()
-                            .child(le.edge.evidence.clone()),
-                    )
+                    // 第 4 行：底部连接依据（多域名指向同一目标时，左侧按行展示域名，右侧垂直居中只显示一次 → 目标）
+                    .child({
+                        let parsed_proxy: Option<(Vec<String>, String)> = {
+                            let mut doms = Vec::new();
+                            let mut common_dst: Option<String> = None;
+                            let mut ok = true;
+                            for line in le.edge.evidence.lines() {
+                                if let Some(rest) = line.strip_prefix("反代 ")
+                                    && let Some((dom, dst_raw)) = rest.split_once(" → ")
+                                {
+                                    // 去掉末尾可能由实时 TCP 探测追加的「 · 实时连接 :port」后缀，避免破坏同目标聚合
+                                    let dst_s = dst_raw.split(" · ").next().unwrap_or(dst_raw).trim().to_string();
+                                    if let Some(prev) = &common_dst {
+                                        if prev != &dst_s {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else {
+                                        common_dst = Some(dst_s);
+                                    }
+                                    doms.push(dom.trim().to_string());
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && doms.len() >= 2 { common_dst.map(|dst| (doms, dst)) } else { None }
+                        };
+                        if let Some((doms, dst)) = parsed_proxy {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::muted())
+                                .child(div().flex_shrink_0().child("反代"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(doms.into_iter().map(|d| div().truncate().text_color(c::secondary()).child(d))),
+                                )
+                                .child(div().flex_shrink_0().truncate().max_w(px(140.0)).child(format!("→ {dst}")))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(le.edge.evidence.lines().map(|line| {
+                                    div()
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .text_color(c::muted())
+                                        .truncate()
+                                        .child(line.to_string())
+                                }))
+                                .into_any_element()
+                        }
+                    })
                     .into_any_element()
             });
 
@@ -1301,7 +1415,7 @@ impl Home {
         let sx = pan_x + ln.x * k;
         let sy = pan_y + ln.y * k;
         let sw = ln.w * k;
-        let card_h = CARD_H * k;
+        let card_h = ln.card_h * k;
         let compact = k < 0.62;
 
         let (dot_col, status_col) = health_colors(n.health);
@@ -1426,6 +1540,16 @@ impl Home {
                                         .text_size(px((10.5 * k).clamp(8.0, 12.0)))
                                         .text_color(c::muted())
                                         .child(n.subtitle.clone()),
+                                )
+                            })
+                            .when_some((!compact).then_some(n.listen_line.as_ref()).flatten(), |d, port_line| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .font_family(MONO)
+                                        .text_size(px((10.0 * k).clamp(7.5, 11.5)))
+                                        .text_color(c::secondary())
+                                        .child(port_line.clone()),
                                 )
                             }),
                     ),
@@ -1703,7 +1827,7 @@ fn build_smooth_fiber_strands(center: &[(f32, f32)], intensity: f32, k: f32, edg
     }
     // 7 个固定槽位：(slot_id, 归一化法向位置, 萌生起点, 完全展开点)
     const SLOTS: [(usize, f32, f32, f32); 7] = [
-        (0, 0.00, 0.00, 0.00),  // 中心主光纤（常驻）
+        (0, 0.00, 0.00, 0.00),  // 中心主光纤（常驻，单线承载双向对流）
         (1, -0.34, 0.06, 0.28), // 内侧左丝
         (2, 0.34, 0.06, 0.28),  // 内侧右丝
         (3, -0.68, 0.30, 0.56), // 中侧左丝
@@ -1759,7 +1883,7 @@ fn build_smooth_fiber_strands(center: &[(f32, f32)], intensity: f32, k: f32, edg
         let mut pts = Vec::with_capacity(n);
         for i in 0..n {
             let t = (cum[i] / total).clamp(0.0, 1.0);
-            let env = (pi * t).sin().powf(0.88);
+            let env = (pi * t).sin().max(0.0).powf(0.88);
             let organic = 1.0 + 0.14 * (2.0 * pi * t + wave_phase).sin();
             let off = eff_spread * env * organic;
             let (cx, cy) = center[i];
@@ -1823,7 +1947,51 @@ fn paint_edge(
                 window.paint_path(path, fiber_col.opacity(alpha * sheath_vis));
             }
 
-            // 逐股绘制细锐光纤底轨 + 连续相位流光（外缘先画、中心主股后画确保光芯置顶）
+            // 同一条光纤上双向对流：正向（src→dst）用主色并由上行 tx 速率控制，反向（dst→src）按主色配高对比互补回流色并由下行 rx 速率控制
+            // - 青绿数据线 (#4EE8B8) → 暖金琥珀 (#FBBF24)
+            // - 靛紫网关线 (#9C8CFF) → 极光亮青 (#22D3EE)
+            // - 暖橙告警线 (#FFB85C) → 珊瑚玫红 (#FB7185)
+            // - 冰蓝内部线 (#63B3FF) → 暖金琥珀 (#F59E0B)
+            let return_col = if fiber_col.g > 0.78 && fiber_col.r < 0.50 {
+                rgb(0xFBBF24)
+            } else if fiber_col.r > 0.85 && fiber_col.g > 0.60 && fiber_col.b < 0.50 {
+                rgb(0xFB7185)
+            } else if fiber_col.r > 0.50 && fiber_col.b > 0.85 {
+                rgb(0x22D3EE)
+            } else {
+                rgb(0xF59E0B)
+            };
+            let tx_bps = le.edge.traffic.tx_bytes_per_sec;
+            let rx_bps = le.edge.traffic.rx_bytes_per_sec;
+            let has_dir_split = tx_bps > 0.5 || rx_bps > 0.5;
+            let bps_to_int = |bps: f64| -> f32 {
+                if bps < 1.0 {
+                    0.0
+                } else if bps < 10.0 * 1024.0 {
+                    // 1 B/s ~ 10 KB/s：低强度微流（0.08 ~ 0.20）
+                    let t = (bps / (10.0 * 1024.0)).clamp(0.0, 1.0) as f32;
+                    0.08 + t * 0.12
+                } else if bps < 512.0 * 1024.0 {
+                    // 10 KB/s ~ 512 KB/s：中等流量（0.20 ~ 0.55）
+                    let t = ((bps.log10() - 4.0) / (5.71 - 4.0)).clamp(0.0, 1.0) as f32;
+                    0.20 + t * 0.35
+                } else if bps < 10.0 * 1024.0 * 1024.0 {
+                    // 512 KB/s ~ 10 MB/s：高流量（0.55 ~ 0.85）
+                    let t = ((bps.log10() - 5.71) / (7.0 - 5.71)).clamp(0.0, 1.0) as f32;
+                    0.55 + t * 0.30
+                } else {
+                    // 10 MB/s+：满载冲刺（0.85 ~ 1.0）
+                    let t = ((bps.log10() - 7.0) / 1.5).clamp(0.0, 1.0) as f32;
+                    0.85 + t * 0.15
+                }
+            };
+            let (tx_int, rx_int) = if has_dir_split {
+                (bps_to_int(tx_bps), bps_to_int(rx_bps))
+            } else {
+                // 仅有站点日志总吞吐（无单向拆分）时，双向均衡共享总强度
+                (intensity, intensity)
+            };
+
             for strand in strands.iter().rev() {
                 let dist = strand.dist;
                 let pres = strand.presence;
@@ -1850,25 +2018,45 @@ fn paint_edge(
                     window.paint_path(path, fiber_col.opacity(alpha * rail_op));
                 }
 
-                // 连续相位流光彗尾（使用稳定槽位错峰，单向丝滑加减速）
+                // 同一股轨道上绘制双向流光：上行（主色 src→dst）与下行（冰蓝 dst→src）各自按速率驱动强度与速度
                 if related {
                     let speed_scale = 1.0 - dist * 0.22;
-                    let strand_phase = base_phase * speed_scale + strand.slot as f32 * 0.237;
-                    let strand_alpha = alpha * pres * (1.0 - dist * 0.30) * (0.76 + intensity * 0.24);
                     let rich_core = dist <= 0.36;
-                    paint_fiber_beam(
-                        window,
-                        &strand.pts,
-                        w,
-                        k,
-                        strand_phase,
-                        fiber_col,
-                        strand_alpha,
-                        intensity,
-                        rich_core,
-                        is_center,
-                        false,
-                    );
+                    if tx_int > 0.01 || !has_dir_split {
+                        let tx_phase = base_phase * speed_scale * (0.75 + 0.55 * tx_int) + strand.slot as f32 * 0.237;
+                        let tx_alpha = alpha * pres * (1.0 - dist * 0.30) * (0.68 + tx_int * 0.32);
+                        paint_fiber_beam(
+                            window,
+                            &strand.pts,
+                            w,
+                            k,
+                            tx_phase,
+                            fiber_col,
+                            tx_alpha,
+                            tx_int,
+                            rich_core,
+                            is_center,
+                            false,
+                        );
+                    }
+                    if rx_int > 0.01 || (!has_dir_split && intensity > 0.01) {
+                        let rev_pts: Vec<(f32, f32)> = strand.pts.iter().rev().copied().collect();
+                        let rx_phase = base_phase * speed_scale * (0.75 + 0.55 * rx_int) + strand.slot as f32 * 0.237 + 0.5;
+                        let rx_alpha = alpha * pres * (1.0 - dist * 0.30) * (0.68 + rx_int * 0.32);
+                        paint_fiber_beam(
+                            window,
+                            &rev_pts,
+                            w,
+                            k,
+                            rx_phase,
+                            return_col,
+                            rx_alpha,
+                            rx_int,
+                            rich_core,
+                            is_center,
+                            false,
+                        );
+                    }
                 }
             }
 
@@ -1918,33 +2106,16 @@ fn paint_edge(
         }
     }
 
-    // 起点发射微光针脚
-    let src_pt = pts[0];
+    // 起点与终点对称微光针脚（流光方向已表达流向，不再绘制突兀的三角箭头）
     let pin_r = (2.2 * k).clamp(1.5, 3.0);
-    window.paint_quad(
-        ::gpui::fill(
-            Bounds::new(point(px(f32::from(src_pt.x) - pin_r), px(f32::from(src_pt.y) - pin_r)), size(px(pin_r * 2.0), px(pin_r * 2.0))),
-            fiber_col.opacity(alpha * 0.60),
-        )
-        .corner_radii(::gpui::Corners::all(px(pin_r))),
-    );
-
-    // 终点三角形填充箭头
-    let tip = point(px(ox + pan_x + le.end.x * k), px(oy + pan_y + le.end.y * k));
-    let (dx, dy) = le.end_dir;
-    let len = (6.8 * k).clamp(4.2, 8.8);
-    let half_w = (3.4 * k).clamp(2.2, 4.6);
-    let bx = f32::from(tip.x) - dx * len;
-    let by = f32::from(tip.y) - dy * len;
-    let nx = -dy;
-    let ny = dx;
-    let mut arrow = PathBuilder::fill();
-    arrow.move_to(tip);
-    arrow.line_to(point(px(bx + nx * half_w), px(by + ny * half_w)));
-    arrow.line_to(point(px(bx - nx * half_w), px(by - ny * half_w)));
-    arrow.close();
-    if let Ok(path) = arrow.build() {
-        window.paint_path(path, fiber_col.opacity(alpha * if hovered { 1.0 } else { 0.78 }));
+    for pt in [pts[0], *pts.last().unwrap_or(&pts[0])] {
+        window.paint_quad(
+            ::gpui::fill(
+                Bounds::new(point(px(f32::from(pt.x) - pin_r), px(f32::from(pt.y) - pin_r)), size(px(pin_r * 2.0), px(pin_r * 2.0))),
+                fiber_col.opacity(alpha * if hovered { 0.85 } else { 0.60 }),
+            )
+            .corner_radii(::gpui::Corners::all(px(pin_r))),
+        );
     }
 }
 

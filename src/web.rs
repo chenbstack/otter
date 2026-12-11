@@ -3417,7 +3417,8 @@ mkdir -p @DIR@
 echo "==> 拉取镜像 @IMAGE@"
 docker pull @IMAGE@
 echo "==> 启动容器"
-docker network inspect otter-edge >/dev/null 2>&1 || docker network create otter-edge >/dev/null
+@EDGE_NET@
+@EDGE_FW@
 cd @DIR@
 if docker compose version >/dev/null 2>&1; then docker compose up -d
 elif command -v docker-compose >/dev/null 2>&1; then docker-compose up -d
@@ -3442,6 +3443,8 @@ echo "==> OpenResty 已启动"
     .replace("@HTTPS@", &spec.https.to_string())
     .replace("@LIMITS@", &limits)
     .replace("@IMAGE@", &spec.image())
+    .replace("@EDGE_NET@", &srvdata::ensure_edge_net_script())
+    .replace("@EDGE_FW@", &crate::firewall::allow_edge_bridge_script())
 }
 
 /// 接管一个已有的 nginx/OpenResty 容器:建 Otter 的数据目录,把接管信息写进 `target.env`

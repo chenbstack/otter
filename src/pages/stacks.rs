@@ -4,7 +4,7 @@ use super::super::*;
 
 pub(crate) fn menu_count(node: &Node, snap: &crate::docker::Snapshot, page: Page) -> Option<usize> {
     match page {
-        Page::Overview | Page::Apps | Page::Topology | Page::Registry | Page::Config | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox => None,
+        Page::Overview | Page::Diagnose | Page::Apps | Page::Topology | Page::Registry | Page::Config | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox => None,
         Page::Containers => Some(snap.containers.len()),
         Page::Database => Some(crate::dbinst::detect(&snap.containers).len()),
         Page::Stacks => Some(node.stacks.len()),
@@ -71,7 +71,7 @@ impl Home {
     pub(crate) fn menu(&self, cx: &mut Context<Self>) -> Div {
         let node = self.node();
         const GROUPS: &[(&str, &[Page])] = &[
-            ("总览", &[Page::Overview, Page::Apps, Page::Topology]),
+            ("总览", &[Page::Overview, Page::Diagnose, Page::Apps, Page::Topology]),
             ("运行时", &[Page::Containers, Page::Websites, Page::Database]),
             ("主机", &[Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron]),
             ("工具", &[Page::Store, Page::Toolbox]),
@@ -249,7 +249,7 @@ impl Home {
                     .child(div().text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).child(if self.page.is_docker() { "Docker" } else { self.page.label() }))
                     // 副标题行定高:数据库页这里是带标签的实例信息,比纯文字高,不定高的话切页签时页头会跳
                     .child(
-                        div().h(px(24.0)).flex().items_center().child(match (self.page == Page::Database && !gated).then(|| self.dbm_header_info()).flatten().or_else(|| (self.page == Page::Websites && !gated).then(|| self.web_header_info()).flatten()).or_else(|| (self.page == Page::Overview && !gated).then(|| self.overview_header_info(cx)).flatten()) {
+                        div().h(px(24.0)).flex().items_center().child(match (self.page == Page::Database && !gated).then(|| self.dbm_header_info()).flatten().or_else(|| (self.page == Page::Websites && !gated).then(|| self.web_header_info()).flatten()).or_else(|| (self.page == Page::Apps && !gated).then(|| self.apps_header_info()).flatten()).or_else(|| (self.page == Page::Overview && !gated).then(|| self.overview_header_info(cx)).flatten()) {
                             Some(info) => info.into_any_element(),
                             None => div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(self.dock_subtitle()).into_any_element(),
                         }),
@@ -276,7 +276,7 @@ impl Home {
 
     /// 页头(图标、标题、副标题)已经滚出去、页签/按钮该吸在顶部了吗。整页滚动的容器、镜像、存储卷、仓库、进程、服务、存储、定时任务页和堆栈页有
     pub(crate) fn dock_stuck(&self) -> bool {
-        if !(self.page.is_docker() || self.page == Page::Database || self.page == Page::Store || self.page.is_sys()) || (self.page == Page::Config && !self.conf_scrolls_whole()) {
+        if !(self.page.is_docker() || self.page == Page::Apps || self.page == Page::Database || self.page == Page::Store || self.page.is_sys()) || (self.page == Page::Config && !self.conf_scrolls_whole()) {
             return false;
         }
         let h = if self.page == Page::Stacks { self.scroll.base_handle() } else { &self.page_scroll };
@@ -351,8 +351,23 @@ impl Home {
         row
     }
 
+    /// 查找堆栈中某服务对应的可迁入真实容器名（运行中、非受管、非基础设施）
+    fn importable_container_of(&self, stack: &str, svc: &str) -> Option<String> {
+        let cs = &self.dock.snap.containers;
+        let ct = cs
+            .iter()
+            .find(|c| c.project.as_deref() == Some(stack) && c.service.as_deref() == Some(svc))
+            .or_else(|| cs.iter().find(|c| c.name == svc))?;
+        super::dockerpages::can_import_container(ct).then(|| ct.name.clone())
+    }
+
     pub(crate) fn stack_card(&self, ix: usize, cx: &mut Context<Self>) -> Div {
         let s = &self.node().stacks[ix];
+        let importable: Vec<String> = s
+            .services
+            .iter()
+            .filter_map(|svc| self.importable_container_of(&s.name, &svc.name))
+            .collect();
         let up = s.running();
         let total = s.services.len();
         let (label, fg, bg) = if total == 0 { ("未启动", c::muted(), c::idle_soft()) } else { status_of(up, total) };
@@ -422,6 +437,13 @@ impl Home {
             .child(metric_col("CPU", format!("{:.1}%", agg.cpu), &agg.cpu_s, c::cpu(), hide))
             .child(metric_col("内存", mock::fmt_mem(agg.mem_mb), &agg.mem_s, c::mem(), hide))
             .child(div().w(px(92.0)).flex().justify_end().child(pill(label, fg, bg)))
+            .children((s.name != "独立容器" && importable.len() == 1).then(|| {
+                let cname = importable[0].clone();
+                super::syspages::tip(super::dockerpages::icon_btn(("stack-import", ix), IconName::Layers, c::accent()), "迁入应用").on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.apps_open_import_for(Some(cname.clone()), cx);
+                }))
+            }))
             .children((s.name != "独立容器").then(|| {
                 let name = s.name.clone();
                 super::syspages::tip(super::dockerpages::icon_btn(("stack-edit", ix), IconName::Pencil, c::muted()), "编辑 compose 文件").on_click(cx.listener(move |this, _, window, cx| {
@@ -499,8 +521,14 @@ impl Home {
                             this.ask(super::dockerpages::DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: crate::docker::Action::Remove(n), list: Vec::new() }, cx);
                         }
                     });
+                    let on_import: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>> =
+                        self.importable_container_of(&s.name, &svc.name).map(|cname| {
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.apps_open_import_for(Some(cname.clone()), cx);
+                            })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
+                        });
                     let busy = self.ct_busy(&s.name, &svc.name);
-                    r = r.child(service_card(ix * 1000 + ri * 10 + ci, svc, svc_h, self.svc_w, hide, busy, on_files, on_term, on_logs, on_toggle, on_restart, on_remove));
+                    r = r.child(service_card(ix * 1000 + ri * 10 + ci, svc, svc_h, self.svc_w, hide, busy, on_files, on_term, on_logs, on_import, on_toggle, on_restart, on_remove));
                 }
                 for _ in row.len()..self.cols {
                     r = r.child(div().flex_1());
@@ -551,6 +579,7 @@ pub(crate) fn service_card(
     on_files: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_term: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_logs: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_import: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_restart: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -641,7 +670,8 @@ pub(crate) fn service_card(
     // 端口能放几个:卡片宽 - 内边距 - 右侧操作按钮 - 插头图标,按等宽字估算每个标签宽度,
     // 放不下的折叠成 "+N"(只要有折叠,就给 +N 标签预留位置)。
     let port_w = |p: &str| 14.0 + p.chars().count() as f32 * PORT_CHAR_W + 5.0;
-    let mut room = w - 24.0 - ACTIONS_W - 17.0;
+    let actions_w = ACTIONS_W + if on_import.is_some() { 26.0 } else { 0.0 };
+    let mut room = w - 24.0 - actions_w - 17.0;
     let mut shown = 0;
     for (i, p) in svc.ports.iter().enumerate() {
         let need = port_w(p) + if i + 1 < svc.ports.len() { PORT_MORE_W } else { 0.0 };
@@ -706,6 +736,9 @@ pub(crate) fn service_card(
         .child(action(0, IconName::SquareTerminal, c::muted(), "终端", "").on_click(on_term))
         .child(action(1, IconName::ScrollText, c::muted(), "日志", "").on_click(on_logs))
         .child(action(6, IconName::FolderOpen, c::muted(), "文件", "").on_click(on_files))
+        .when_some(on_import, |d, cb| {
+            d.child(action(7, IconName::Layers, c::accent(), "迁入应用", "").on_click(move |ev, w, cx| cb(ev, w, cx)))
+        })
         .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(c::border()))
         .child(action(3, if up { IconName::Square } else { IconName::Play }, c::muted(), if up { "停止" } else { "启动" }, if up { "停止" } else { "启动" }).on_click(on_toggle))
         .child(action(4, IconName::RefreshCw, c::muted(), "重启", "重启").on_click(on_restart))

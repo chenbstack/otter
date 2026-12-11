@@ -71,6 +71,7 @@ pub(crate) struct DockUi {
     pub ct: super::ctpanel::CtUi,
     pub(super) edit: super::ctedit::CtEditUi,
     pub(super) apps: super::appspage::AppsUi,
+    pub(super) diag: super::diagnosepage::DiagUi,
     pub(super) topo: super::topopage::TopoUi,
     sort: (SortKey, bool),
     /// 容器行「⋯」菜单开着的容器名
@@ -104,7 +105,7 @@ const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), topo: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), diag: Default::default(), topo: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -213,6 +214,14 @@ pub(super) fn state_color(c0: &Container) -> (Rgba, Rgba) {
     }
 }
 
+/// 判断容器是否符合「迁入应用」快捷入口条件：
+/// 必须运行中、非外部面板只读、非 Otter 受管（app/websites/db）且非基础设施/数据库容器。
+pub(super) fn can_import_container(ct: &Container) -> bool {
+    ct.running()
+        && ct.panel.is_none()
+        && crate::apps::is_importable_container(&ct.name, &ct.image, "")
+}
+
 impl Home {
     pub(crate) fn dock_visible(&self) -> bool {
         self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).is_some_and(|t| matches!(t.kind, workspace::TabKind::Node(_)) && t.mode == workspace::NodeMode::Containers)
@@ -267,6 +276,7 @@ impl Home {
             self.sys_clear();
             self.ct_reset_node();
             self.apps_reset();
+            self.diag_reset();
             self.topo_reset();
         }
         if self.demo {
@@ -277,6 +287,7 @@ impl Home {
             self.sys_sync(window, cx);
             self.ct_sync(window, cx);
             self.apps_sync(window, cx);
+            self.diag_sync(window, cx);
             self.topo_sync(window, cx);
             self.comp_sync(window, cx);
             if self.dock.dbm_dbg.is_some() && self.dbm_current().is_some() {
@@ -344,6 +355,7 @@ impl Home {
         }
         self.ct_sync(window, cx);
             self.apps_sync(window, cx);
+            self.diag_sync(window, cx);
             self.topo_sync(window, cx);
         self.comp_sync(window, cx);
     }
@@ -694,22 +706,10 @@ impl Home {
             }
         }
         if self.page == Page::Apps {
-            let split_h = crate::ui::SEARCH_H;
-            v.push(
-                button("apps-refresh", IconName::RefreshCw, "刷新")
-                    .h(px(split_h))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.apps_load();
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-            v.push(
-                button("apps-create", IconName::Plus, "新建应用")
-                    .h(px(split_h))
-                    .on_click(cx.listener(|this, _, window, cx| this.apps_open_create(window, cx)))
-                    .into_any_element(),
-            );
+            v.extend(self.apps_header_actions(cx));
+        }
+        if self.page == Page::Diagnose {
+            v.extend(self.diag_header_actions(cx));
         }
         if self.page == Page::Topology {
             v.extend(self.topo_header_actions(cx));
@@ -946,7 +946,8 @@ impl Home {
         let n = &self.node().name;
         match self.page {
             Page::Overview => format!("{n} 的系统资源"),
-            Page::Apps => format!("{n} 的单机应用（镜像、多副本、域名与证书）"),
+            Page::Diagnose => self.diag_subtitle(),
+            Page::Apps => format!("{n} 上的多副本容器应用与域名路由"),
             Page::Topology => self.topo_subtitle(),
             Page::Containers => self.docker_info_line(),
             Page::Database => format!("{n} 上的数据库容器"),
@@ -963,6 +964,7 @@ impl Home {
     pub(crate) fn docker_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.page {
             Page::Overview => self.overview_page(cx),
+            Page::Diagnose => self.diagnose_page(cx),
             Page::Apps => self.apps_page(cx),
             Page::Topology => self.topo_page(cx),
             Page::Containers => self.containers_page(cx),
@@ -1358,16 +1360,31 @@ impl Home {
                 };
                 let mut wrap = div().relative().child(more);
                 if open {
+                    #[derive(Clone, Copy)]
+                    enum CtMenuAct {
+                        Restart,
+                        Edit,
+                        Clone,
+                        Import,
+                        Remove,
+                    }
                     let mut items = Vec::new();
+                    let mut acts_map = Vec::new();
                     if up {
                         items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
+                        acts_map.push(CtMenuAct::Restart);
                     }
                     items.push(crate::ui::MenuItem::new("编辑容器").icon(IconName::Pencil));
+                    acts_map.push(CtMenuAct::Edit);
                     items.push(crate::ui::MenuItem::new("复制容器").icon(IconName::Copy));
+                    acts_map.push(CtMenuAct::Clone);
+                    if can_import_container(ct) {
+                        items.push(crate::ui::MenuItem::new("迁入应用").icon(IconName::Layers));
+                        acts_map.push(CtMenuAct::Import);
+                    }
                     items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).danger());
+                    acts_map.push(CtMenuAct::Remove);
                     let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
-                    let upd_idx = if up { 1 } else { 0 };
-                    let clone_idx = upd_idx + 1;
                     wrap = wrap.child(div().absolute().top(px(28.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
                         "ct-more-menu",
                         items,
@@ -1376,16 +1393,18 @@ impl Home {
                         0.0,
                         move |k, window, cx| {
                             let n = n.clone();
+                            let act = acts_map.get(k).copied();
                             t1.update(cx, |this, cx| {
                                 this.dock.ct_menu = None;
-                                if up && k == 0 {
-                                    this.dock_act(Action::Restart(n), cx);
-                                } else if k == upd_idx {
-                                    this.ct_edit_open(n, super::ctedit::CtEditTab::Image, window, cx);
-                                } else if k == clone_idx {
-                                    this.ct_clone_open(n, window, cx);
-                                } else {
-                                    this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
+                                match act {
+                                    Some(CtMenuAct::Restart) => this.dock_act(Action::Restart(n), cx),
+                                    Some(CtMenuAct::Edit) => this.ct_edit_open(n, super::ctedit::CtEditTab::Image, window, cx),
+                                    Some(CtMenuAct::Clone) => this.ct_clone_open(n, window, cx),
+                                    Some(CtMenuAct::Import) => this.apps_open_import_for(Some(n), cx),
+                                    Some(CtMenuAct::Remove) => {
+                                        this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
+                                    }
+                                    None => {}
                                 }
                                 cx.notify();
                             })

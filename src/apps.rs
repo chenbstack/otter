@@ -118,8 +118,11 @@ impl AppDomain {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum HealthKind {
+    /// 不传健康检查参数，沿用镜像 Dockerfile 内置 HEALTHCHECK（未内置则按进程存活）
     #[default]
     None,
+    /// 显式禁用健康检查（启动时传入 --no-healthcheck）
+    Disabled,
     Http,
     Tcp,
     Cmd,
@@ -129,6 +132,7 @@ impl HealthKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Disabled => "disabled",
             Self::Http => "http",
             Self::Tcp => "tcp",
             Self::Cmd => "cmd",
@@ -137,6 +141,7 @@ impl HealthKind {
 
     pub fn from_str(s: &str) -> Self {
         match s {
+            "disabled" => Self::Disabled,
             "http" => Self::Http,
             "tcp" => Self::Tcp,
             "cmd" => Self::Cmd,
@@ -146,7 +151,8 @@ impl HealthKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "不启用",
+            Self::None => "跟随镜像内置",
+            Self::Disabled => "不启用",
             Self::Http => "HTTP GET",
             Self::Tcp => "TCP 端口",
             Self::Cmd => "自定义命令",
@@ -184,6 +190,8 @@ pub struct AppAutoUpdate {
     pub enabled: bool,
     pub schedule: crate::crontasks::UpdateSchedule,
     pub prune_old: bool,
+    /// 单副本（replicas == 1 且未绑定宿主机端口）时先启动新副本，待健康/就绪后再切流量并停旧副本
+    pub zero_downtime: bool,
 }
 
 impl Default for AppAutoUpdate {
@@ -192,6 +200,7 @@ impl Default for AppAutoUpdate {
             enabled: false,
             schedule: crate::crontasks::UpdateSchedule::default(),
             prune_old: true,
+            zero_downtime: false,
         }
     }
 }
@@ -330,6 +339,21 @@ impl AppService {
     pub fn has_public_domains(&self) -> bool {
         self.domains.iter().any(|d| !d.host.trim().is_empty())
     }
+
+    /// 是否挂载了可写存储卷/目录（只读配置挂载不影响多实例并发）
+    pub fn has_writable_mounts(&self) -> bool {
+        self.mounts.iter().any(|m| !m.read_only && !m.source.trim().is_empty() && !m.target.trim().is_empty())
+    }
+
+    /// 当前服务是否满足单副本零中断升级条件（无宿主机端口映射且无读写存储挂载，对齐 K8s RWO 卷语义）
+    pub fn can_zero_downtime(&self) -> bool {
+        self.replicas == 1 && self.host_port == 0 && !self.has_writable_mounts()
+    }
+
+    /// 实际部署与自动更新时是否启用单副本蓝绿零中断切换
+    pub fn effective_zero_downtime(&self) -> bool {
+        self.auto_update.zero_downtime && self.can_zero_downtime()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -403,6 +427,9 @@ impl AppSpec {
             }
             if svc.replicas > MAX_REPLICAS {
                 return Err(format!("服务「{}」副本数不能超过 {MAX_REPLICAS}", svc.name));
+            }
+            if svc.replicas > 1 && svc.has_writable_mounts() {
+                return Err(format!("服务「{}」挂载了可写存储卷，仅支持单副本（最多 1）；如需多副本请移除可写挂载或改为只读", svc.name));
             }
             if svc.host_port > 0 {
                 if svc.container_port == 0 {
@@ -613,6 +640,7 @@ impl AppSpec {
                         "enabled": s.auto_update.enabled,
                         "schedule": s.auto_update.schedule.to_json_value(),
                         "prune_old": s.auto_update.prune_old,
+                        "zero_downtime": s.auto_update.zero_downtime,
                     },
                     "command": s.command.trim(),
                     "restart_policy": if s.restart_policy.trim().is_empty() { "unless-stopped" } else { s.restart_policy.trim() },
@@ -735,6 +763,7 @@ impl AppSpec {
                     enabled: au.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
                     schedule: crate::crontasks::UpdateSchedule::parse_from_item(au),
                     prune_old: au.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(true),
+                    zero_downtime: au.get("zero_downtime").and_then(|x| x.as_bool()).unwrap_or(false),
                 }).unwrap_or_default();
                 let extra_networks: Vec<String> = sv
                     .get("extra_networks")
@@ -852,12 +881,21 @@ impl AppPlan {
                         touched = true;
                     }
                     if os.auto_update != ns.auto_update {
-                        let desc = if ns.auto_update.enabled {
-                            format!("开启（{}）", ns.auto_update.schedule.describe())
-                        } else {
-                            "关闭".into()
-                        };
-                        plan.changes.push(format!("{}：镜像自动更新 → {desc}", ns.name));
+                        if os.auto_update.enabled != ns.auto_update.enabled || os.auto_update.schedule != ns.auto_update.schedule || os.auto_update.prune_old != ns.auto_update.prune_old {
+                            let desc = if ns.auto_update.enabled {
+                                format!("开启（{}）", ns.auto_update.schedule.describe())
+                            } else {
+                                "关闭".into()
+                            };
+                            plan.changes.push(format!("{}：镜像自动更新 → {desc}", ns.name));
+                        }
+                        if os.auto_update.zero_downtime != ns.auto_update.zero_downtime {
+                            plan.changes.push(format!(
+                                "{}：单副本零中断无缝升级 → {}",
+                                ns.name,
+                                if ns.auto_update.zero_downtime { "开启（先启新副本）" } else { "关闭" }
+                            ));
+                        }
                         touched = true;
                     }
                     if os.command != ns.command {
@@ -906,14 +944,18 @@ impl AppPlan {
 /// 为单个应用的单个副本生成 `docker run` 启动命令片段（不使用 docker compose，不产生 com.docker.compose.* 标签，不污染「堆栈」页）
 pub fn render_run_replica(spec: &AppSpec, svc: &AppService, replica_idx: u32) -> String {
     let cname = format!("otter-app-{}-{}-{replica_idx}", spec.id, svc.name);
+    render_run_replica_opts(spec, svc, replica_idx, &cname, true)
+}
+
+fn render_run_replica_opts(spec: &AppSpec, svc: &AppService, replica_idx: u32, cname: &str, connect_edge: bool) -> String {
     let internal_net = format!("otter-app-{}", spec.id);
     let restart = match svc.restart_policy.as_str() {
         "always" | "on-failure" | "no" => svc.restart_policy.as_str(),
         _ => "unless-stopped",
     };
     let mut cmd = format!(
-        "docker run -d --name {cname} --restart {restart} --network {internal_net} --network-alias {svc_alias} --label otter.managed=app --label otter.app={app_id} --label otter.service={svc_name} --label otter.app.rev={rev} --label otter.app.replica={replica_idx}",
-        cname = quote(&cname),
+        "docker run -d --name {cname} --restart {restart} --add-host=host.docker.internal:host-gateway --log-opt max-size=20m --log-opt max-file=5 --network {internal_net} --network-alias {svc_alias} --label otter.managed=app --label otter.app={app_id} --label otter.service={svc_name} --label otter.app.rev={rev} --label otter.app.replica={replica_idx}",
+        cname = quote(cname),
         internal_net = quote(&internal_net),
         svc_alias = quote(&svc.name),
         app_id = quote(&spec.id),
@@ -932,7 +974,9 @@ pub fn render_run_replica(spec: &AppSpec, svc: &AppService, replica_idx: u32) ->
     if svc.auto_update.enabled {
         cmd += " --label otter.auto-update=1";
     }
-    if let Some(hcmd) = render_health_cmd(svc) {
+    if svc.health.kind == HealthKind::Disabled {
+        cmd += " --no-healthcheck";
+    } else if let Some(hcmd) = render_health_cmd(svc) {
         let interval = svc.health.interval_secs.max(5);
         let timeout = svc.health.timeout_secs.max(1);
         let retries = svc.health.retries.max(1);
@@ -966,19 +1010,19 @@ pub fn render_run_replica(spec: &AppSpec, svc: &AppService, replica_idx: u32) ->
             cmd += &format!(" {}", quote(&a));
         }
     }
-    if spec.service_needs_edge(&svc.name) {
+    if connect_edge && spec.service_needs_edge(&svc.name) {
         cmd += &format!(
             "\ndocker network connect --alias {} {} {}",
             quote(&svc.edge_alias(&spec.id)),
             quote(srvdata::EDGE_NET),
-            quote(&cname),
+            quote(cname),
         );
     }
     for net in svc.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != internal_net && *n != srvdata::EDGE_NET) {
         cmd += &format!(
             "\ndocker network connect {} {} >/dev/null 2>&1 || true",
             quote(net),
-            quote(&cname),
+            quote(cname),
         );
     }
     cmd
@@ -1000,6 +1044,8 @@ pub fn render_nginx_conf(spec: &AppSpec, svc: &AppService, http_port: u16, https
         out += "server {\n";
         out += &format!("    listen {http_port};\n");
         out += &format!("    server_name {host};\n");
+        out += &format!("    access_log /var/log/nginx/{host}.access.log main;\n");
+        out += &format!("    error_log /var/log/nginx/{host}.error.log warn;\n");
         out += "    location ^~ /.well-known/acme-challenge/ {\n";
         out += "        root /www/acme;\n";
         out += "    }\n";
@@ -1020,6 +1066,8 @@ pub fn render_nginx_conf(spec: &AppSpec, svc: &AppService, http_port: u16, https
             out += &format!("    listen {https_port} ssl;\n");
             out += "    http2 on;\n";
             out += &format!("    server_name {host};\n");
+            out += &format!("    access_log /var/log/nginx/{host}.access.log main;\n");
+            out += &format!("    error_log /var/log/nginx/{host}.error.log warn;\n");
             out += &format!("    ssl_certificate /etc/otter/certs/{cert_name}/fullchain.pem;\n");
             out += &format!("    ssl_certificate_key /etc/otter/certs/{cert_name}/privkey.pem;\n");
             out += "    ssl_protocols TLSv1.2 TLSv1.3;\n";
@@ -1033,7 +1081,7 @@ pub fn render_nginx_conf(spec: &AppSpec, svc: &AppService, http_port: u16, https
 fn render_health_cmd(svc: &AppService) -> Option<String> {
     let port = if svc.health.port > 0 { svc.health.port } else { svc.container_port };
     match svc.health.kind {
-        HealthKind::None => None,
+        HealthKind::None | HealthKind::Disabled => None,
         HealthKind::Http => {
             if port == 0 {
                 return None;
@@ -1184,6 +1232,7 @@ fn render_auto_update_sync(spec: &AppSpec) -> String {
         if !svc.auto_update.enabled {
             continue;
         }
+        let start_first = svc.effective_zero_downtime();
         for idx in 1..=svc.replicas {
             let cname = format!("otter-app-{}-{}-{idx}", spec.id, svc.name);
             entries.insert(
@@ -1193,6 +1242,7 @@ fn render_auto_update_sync(spec: &AppSpec) -> String {
                     "schedule": svc.auto_update.schedule.to_json_value(),
                     "prune_old": svc.auto_update.prune_old,
                     "cascade": false,
+                    "start_first": start_first,
                 }),
             );
         }
@@ -1471,7 +1521,6 @@ pub fn apply_script(
 
     let dir = spec.dir();
     let internal_net = format!("otter-app-{}", spec.id);
-    let edge_net = srvdata::EDGE_NET;
     let w = srvdata::WEB;
 
     // 为机密环境变量生成 0600 env 文件写入逻辑（空值且 has_saved=true 时保留服务器上原有条目）
@@ -1495,21 +1544,87 @@ pub fn apply_script(
         secret_script += &format!("mv -f '{env_path}.new' '{env_path}'\n");
     }
 
-    // 清理旧容器并按期望副本数直接 docker run 启动（不打 com.docker.compose.* 标签）
+    // 按服务编排副本：开启单副本零中断且无宿主机端口映射时走「先启新副本 → 健康就绪 → 接入 otter-edge 切流 → 停删旧副本 → 原地重命名」
     let mut run_script = String::new();
     for svc in &spec.services {
         if svc.pull_policy == "always" && svc.replicas > 0 {
             run_script += &format!("docker pull {}\n", quote(svc.image.trim()));
         }
     }
+    // 清理已从应用 spec 中移除的服务容器
+    let keep_svcs: Vec<String> = spec.services.iter().map(|s| s.name.clone()).collect();
     run_script += &format!(
-        "for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}'); do docker rm -f \"$cid\" >/dev/null 2>&1 || true; done\n",
-        id = spec.id
+        "for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}'); do\n  _sv=$(docker inspect -f '{{{{index .Config.Labels \"otter.service\"}}}}' \"$cid\" 2>/dev/null || true)\n  case \" $_sv \" in\n    {cases}) ;;\n    *) docker rm -f \"$cid\" >/dev/null 2>&1 || true ;;\n  esac\ndone\n",
+        id = spec.id,
+        cases = if keep_svcs.is_empty() {
+            "__NONE__".to_string()
+        } else {
+            keep_svcs.iter().map(|s| format!("\" {s} \"")).collect::<Vec<_>>().join("|")
+        },
     );
     for svc in &spec.services {
-        for idx in 1..=svc.replicas {
-            run_script += &render_run_replica(spec, svc, idx);
-            run_script.push('\n');
+        if svc.effective_zero_downtime() {
+            let cname = format!("otter-app-{}-{}-1", spec.id, svc.name);
+            let tmp_name = format!("{cname}-new");
+            let start_new = render_run_replica_opts(spec, svc, 1, &tmp_name, false);
+            let start_fresh = render_run_replica(spec, svc, 1);
+            let edge_connect = if spec.service_needs_edge(&svc.name) {
+                format!(
+                    "  docker network connect --alias {} {} {}\n",
+                    quote(&svc.edge_alias(&spec.id)),
+                    quote(srvdata::EDGE_NET),
+                    quote(&tmp_name),
+                )
+            } else {
+                String::new()
+            };
+            run_script += &format!(
+                r#"if docker inspect {cname_q} >/dev/null 2>&1; then
+  docker rm -f {tmp_q} >/dev/null 2>&1 || true
+{start_new}
+  _zd_ok=0
+  for _i in $(seq 1 60); do
+    _st=$(docker inspect -f '{{{{.State.Status}}}}' {tmp_q} 2>/dev/null || echo dead)
+    if [ "$_st" = "exited" ] || [ "$_st" = "dead" ]; then break; fi
+    _hl=$(docker inspect -f '{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}' {tmp_q} 2>/dev/null || echo none)
+    if [ "$_st" = "running" ] && {{ [ "$_hl" = "healthy" ] || {{ [ "$_hl" = "none" ] && [ "$_i" -ge 3 ]; }}; }}; then
+      _zd_ok=1
+      break
+    fi
+    if [ "$_hl" = "unhealthy" ]; then break; fi
+    sleep 1
+  done
+  if [ "$_zd_ok" != "1" ]; then
+    docker rm -f {tmp_q} >/dev/null 2>&1 || true
+    echo "服务 {svc_name} 新副本未通过就绪检查，已中止切流并保留旧副本运行" >&2
+    exit 1
+  fi
+{edge_connect}  docker stop -t 30 {cname_q} >/dev/null 2>&1 || true
+  docker rm -f {cname_q} >/dev/null 2>&1 || true
+  docker rename {tmp_q} {cname_q}
+  for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}' --filter 'label=otter.service={svc_name}'); do
+    _cn=$(docker inspect -f '{{{{.Name}}}}' "$cid" 2>/dev/null | sed 's|^/||')
+    [ "$_cn" = {cname_q} ] || docker rm -f "$cid" >/dev/null 2>&1 || true
+  done
+else
+{start_fresh}
+fi
+"#,
+                cname_q = quote(&cname),
+                tmp_q = quote(&tmp_name),
+                id = spec.id,
+                svc_name = svc.name,
+            );
+        } else {
+            run_script += &format!(
+                "for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}' --filter 'label=otter.service={svc_name}'); do docker rm -f \"$cid\" >/dev/null 2>&1 || true; done\n",
+                id = spec.id,
+                svc_name = svc.name,
+            );
+            for idx in 1..=svc.replicas {
+                run_script += &render_run_replica(spec, svc, idx);
+                run_script.push('\n');
+            }
         }
     }
 
@@ -1621,7 +1736,7 @@ mkdir -p '{dir}/revisions' '{dir}/secrets'
 chmod 750 '{dir}' '{dir}/revisions'
 chmod 700 '{dir}/secrets'
 docker network inspect '{internal_net}' >/dev/null 2>&1 || docker network create '{internal_net}' >/dev/null
-docker network inspect '{edge_net}' >/dev/null 2>&1 || docker network create '{edge_net}' >/dev/null
+{ensure_edge_net}
 {secret_script}
 cat >'{dir}/app.json.tmp' <<'OTTER_APP_EOF'
 {json_txt}OTTER_APP_EOF
@@ -1630,6 +1745,7 @@ cp -f '{dir}/app.json' '{dir}/revisions/{rev:04}-app.json'
 {run_script}{cert_issue_script}{nginx_sync}{update_sync}"#,
         lock = srvdata::lock_or_fail(),
         rev = spec.revision,
+        ensure_edge_net = srvdata::ensure_edge_net_script(),
     ))
 }
 
@@ -1662,7 +1778,7 @@ rm -rf '{dir}'
     ))
 }
 
-/// 一键平滑迁移旧版 `host` 网络的 `otter-openresty` 到 `otter-edge` bridge 网络（带自动回滚）
+/// 一键平滑迁移旧版 `host` 网络的 `otter-openresty` 到 `otter-edge` bridge 网络（含预检、防火墙放行、探活与自动回滚）
 pub fn migrate_openresty_to_edge_script(container: &str, project: &str, http_port: u16, https_port: u16) -> Result<String, String> {
     if !srvdata::valid_name(project) {
         return Err("无效的 OpenResty 堆栈名称".into());
@@ -1670,32 +1786,85 @@ pub fn migrate_openresty_to_edge_script(container: &str, project: &str, http_por
     let comp_dir = srvdata::compose_dir(project);
     let edge = srvdata::EDGE_NET;
     let w = srvdata::WEB;
+    let ensure_edge_net = srvdata::ensure_edge_net_script();
+    let allow_edge_fw = crate::firewall::allow_edge_bridge_script();
     Ok(format!(
         r#"{lock}
 set -e
 COMP='{comp_dir}/compose.yml'
 [ -f "$COMP" ] || {{ echo "未找到 OpenResty compose 文件: $COMP" >&2; exit 1; }}
-docker network inspect '{edge}' >/dev/null 2>&1 || docker network create '{edge}' >/dev/null
 
+# 1. 迁移前预检：扫描旧站点指向 127.0.0.1 / localhost 的反代端口，拦截仅绑定 loopback 的上游
+LOCAL_PORTS=$(awk '
+  /^[[:space:]]*#/ {{ next }}
+  {{
+    line = $0
+    sub(/#.*$/, "", line)
+    while (match(line, /proxy_pass[[:space:]]+https?:\/\/(127\.0\.0\.1|localhost):[0-9]+/)) {{
+      s = substr(line, RSTART, RLENGTH)
+      sub(/.*:/, "", s)
+      print s
+      line = substr(line, RSTART + RLENGTH)
+    }}
+  }}
+' '{w}'/conf/conf.d/*.conf 2>/dev/null | sort -u)
+
+ACTIVE_PORTS=""
+LOOPBACK_ONLY=""
+if [ -n "$LOCAL_PORTS" ] && command -v ss >/dev/null 2>&1; then
+  for p in $LOCAL_PORTS; do
+    st=$(ss -ltnH "sport = :$p" 2>/dev/null | awk '
+      {{
+        addr = $4
+        sub(/:[0-9]+$/, "", addr)
+        if (addr == "127.0.0.1" || addr == "127.0.0.1%lo" || addr == "[::1]" || addr == "::1") has_lo = 1
+        else if (addr != "") has_non_lo = 1
+      }}
+      END {{
+        if (has_lo && !has_non_lo) print "LOOPBACK_ONLY"
+        else if (has_lo || has_non_lo) print "OK"
+        else print "NONE"
+      }}
+    ')
+    if [ "$st" = "LOOPBACK_ONLY" ]; then
+      sites=$(grep -El "proxy_pass[[:space:]]+https?://(127\.0\.0\.1|localhost):$p([^0-9]|$)" '{w}'/conf/conf.d/*.conf 2>/dev/null | xargs -r -n1 basename 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+      LOOPBACK_ONLY="${{LOOPBACK_ONLY}}  - 端口 ${{p}}（站点: ${{sites:-未知}}）
+"
+    elif [ "$st" = "OK" ]; then
+      ACTIVE_PORTS="$ACTIVE_PORTS $p"
+    fi
+  done
+fi
+if [ -n "$LOOPBACK_ONLY" ]; then
+  printf '迁移已中止：以下上游仅监听在 127.0.0.1，切换至 %s 后容器将无法访问：\n%s请先将对应服务监听地址改为 0.0.0.0（或接入 %s 网络）后再重试。\n' '{edge}' "$LOOPBACK_ONLY" '{edge}' >&2
+  exit 1
+fi
+
+# 2. 创建共享边缘网络（固定网桥名）并放行宿主机防火墙来自该网桥的入站流量
+{ensure_edge_net}
+{allow_edge_fw}
+
+# 3. 持久化备份 compose.yml 与 conf.d（迁移成功后保留，便于人工回溯）
 BAK_COMP="$COMP.bak-host"
-BAK_CONF=$(mktemp -d)
+BAK_CONF='{w}/conf/conf.d.bak-host'
 cp -f "$COMP" "$BAK_COMP"
+rm -rf "$BAK_CONF"
+mkdir -p "$BAK_CONF"
 cp -a '{w}'/conf/conf.d/*.conf "$BAK_CONF/" 2>/dev/null || true
 
 rollback() {{
   cp -f "$BAK_COMP" "$COMP"
   cp -a "$BAK_CONF"/*.conf '{w}/conf/conf.d/' 2>/dev/null || true
   docker compose -p '{project}' -f "$COMP" up -d --force-recreate >/dev/null 2>&1 || true
-  rm -rf "$BAK_CONF"
 }}
 
-# 把旧站点里反代本机 127.0.0.1 / localhost 的目标平滑改写为 host.docker.internal
+# 4. 把旧站点里反代本机 127.0.0.1 / localhost 的目标平滑改写为 host.docker.internal
 for f in '{w}'/conf/conf.d/*.conf; do
   [ -f "$f" ] || continue
   sed -i.tmp -E 's#(proxy_pass[[:space:]]+https?://)(127\.0\.0\.1|localhost)(:[0-9]+)#\1host.docker.internal\3#g' "$f" && rm -f "$f.tmp"
 done
 
-# 重写 compose.yml：移除 network_mode: host，加入显式端口映射、host-gateway 与 otter-edge 网络
+# 5. 重写 compose.yml：移除 network_mode: host，加入显式端口映射、host-gateway 与 otter-edge 网络
 awk -v hp="{http_port}" -v hsp="{https_port}" -v net="{edge}" '
 /^[[:space:]]*network_mode:[[:space:]]*host/ {{
   print "    ports:"
@@ -1724,13 +1893,1394 @@ fi
 sleep 1
 if ! docker exec {ct} openresty -t >/dev/null 2>&1 && ! docker exec {ct} nginx -t >/dev/null 2>&1; then
   rollback
-  echo "迁移后 OpenResty 配置测试失败，已自动回滚" >&2
+  echo "迁移后 OpenResty 配置测试失败，已自动回滚至原 host 网络" >&2
   exit 1
 fi
-rm -rf "$BAK_CONF"
+
+# 6. 迁移后真实上游连通性探活：确保原先可访问的本机端口在容器内经 host.docker.internal 同样可达
+FAILED_PORTS=""
+for p in $ACTIVE_PORTS; do
+  if ! docker exec {ct} sh -c '
+    if command -v nc >/dev/null 2>&1; then
+      nc -z -w 2 host.docker.internal "$1" >/dev/null 2>&1
+    elif command -v resty >/dev/null 2>&1; then
+      resty -e "local s=ngx.socket.tcp(); s:settimeout(2000); local ok=s:connect(\"host.docker.internal\", tonumber(arg[1])); if ok then s:close() else os.exit(1) end" "$1" >/dev/null 2>&1
+    else
+      exit 0
+    fi
+  ' _ "$p"; then
+    FAILED_PORTS="$FAILED_PORTS $p"
+  fi
+done
+if [ -n "$FAILED_PORTS" ]; then
+  rollback
+  echo "迁移后容器无法连通上游端口 ($FAILED_PORTS )，可能仍被宿主机防火墙（如 nftables/iptables）拦截，已自动回滚至原 host 网络" >&2
+  exit 1
+fi
 "#,
         lock = srvdata::lock_or_fail(),
         ct = quote(container),
+    ))
+}
+
+// ============================================================================
+// 从现有容器 / 堆栈一键迁入「应用（App）」
+// ============================================================================
+
+/// 从现有 OpenResty 站点配置中识别出的待接管域名预览
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportDomainPreview {
+    /// 域名（如 `tally.puzizi.cn`）
+    pub host: String,
+    /// 引用的证书目录名（位于 `/opt/otter/websites/certs/<cert>`，空表示仅 HTTP）
+    pub cert: String,
+    /// 是否强制 HTTPS（检测到 `return 301 https://` 等跳转）
+    pub force_https: bool,
+    /// 命中的反代目标端口（如 `3103`）
+    pub proxy_port: u16,
+    /// 对应的旧站点文件名（不含路径，如 `tally.puzizi.cn.conf`）
+    pub conf_file: String,
+    /// 是否检测到自定义高级 Nginx 指令（如 `access_by_lua` / `upstream` / `sub_filter` 等）
+    pub has_custom_directives: bool,
+}
+
+/// 单个可迁入的现有容器候选项
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportCandidate {
+    /// 源容器名（不含前导 `/`）
+    pub container_name: String,
+    /// 所属 Docker Compose project（非 Compose 容器为空）
+    pub compose_project: String,
+    /// 所属 Docker Compose service（非 Compose 容器为空）
+    pub compose_service: String,
+    /// 容器镜像
+    pub image: String,
+    /// 容器状态（如 `running`）
+    pub status: String,
+    /// 启动命令（已转为可安全拆分的 shell 参数串）
+    pub command: String,
+    /// 容器内监听端口（从 PortBindings / ExposedPorts 推断，0 表示无端口）
+    pub container_port: u16,
+    /// 宿主机映射端口列表（升序去重，如 `[3103]`）
+    pub host_ports: Vec<u16>,
+    /// 环境变量 key 列表（绝不含明文值，迁入时在服务器本地抽取）
+    pub env_keys: Vec<String>,
+    pub env_vars: Vec<(String, String)>,
+    /// 挂载列表（volume / bind + read_only）
+    pub mounts: Vec<AppMount>,
+    /// 重启策略（`unless-stopped` | `always` | `on-failure` | `no`）
+    pub restart_policy: String,
+    /// CPU 核数限制
+    pub cpu_limit: Option<f64>,
+    /// 内存限制（MB）
+    pub memory_mb: Option<u64>,
+    /// 保留的外部 Docker 网络（已排除 `bridge` / `host` / `none` / `otter-edge`）
+    pub extra_networks: Vec<String>,
+    /// 推断的健康检查配置
+    pub health: AppHealth,
+    /// 健康检查是否完全来自镜像 Dockerfile 内置（未在容器/Compose 中额外覆盖）
+    pub health_from_image: bool,
+    /// 镜像内置健康检查的简明摘要（用于「跟随镜像内置」时展示）
+    pub builtin_health_summary: String,
+    /// 归并后的关联域名列表（按宿主机端口或容器名匹配）
+    pub domains: Vec<ImportDomainPreview>,
+    /// 将被归档接管的旧站点 `.conf` 文件名列表（去重排序）
+    pub legacy_conf_files: Vec<String>,
+    /// 风险与注意事项提示
+    pub warnings: Vec<String>,
+}
+
+/// 用户确认后的单服务迁入计划
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportPlan {
+    /// 目标应用配置（包含单个待迁入服务）
+    pub spec: AppSpec,
+    /// 源容器名（用于服务器本地抽取机密 Env 及切流后停止旧容器）
+    pub source_container: String,
+    /// 将被归档移走的旧站点 `.conf` 文件名列表（仅文件名，不含路径）
+    pub legacy_conf_files: Vec<String>,
+    /// true = 先停旧容器再启新容器（适合有可写挂载/SQLite/独占锁服务）；false = 热切换（先启新容器就绪后再切流并停旧容器）
+    pub stop_old_first: bool,
+}
+
+/// 判断容器是否属于可迁入的业务容器（默认排除 `otter.managed=app/websites/db` 及常见数据库/基础设施容器）
+pub fn is_importable_container(name: &str, image: &str, otter_managed: &str) -> bool {
+    let managed = otter_managed.trim().to_ascii_lowercase();
+    if matches!(managed.as_str(), "app" | "websites" | "db") {
+        return false;
+    }
+    let cname = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    if cname.is_empty()
+        || cname.starts_with("otter-app-")
+        || cname == "otter-openresty"
+        || cname.starts_with("otter-db-")
+    {
+        return false;
+    }
+    let img_no_digest = image.trim().split('@').next().unwrap_or("");
+    let img_no_tag = match img_no_digest.rsplit_once(':') {
+        Some((before, after)) if !after.contains('/') => before,
+        _ => img_no_digest,
+    };
+    let repo = img_no_tag.rsplit('/').next().unwrap_or(img_no_tag).to_ascii_lowercase();
+    const BLOCKED: &[&str] = &[
+        "openresty",
+        "nginx",
+        "watchtower",
+        "postgres",
+        "postgresql",
+        "postgis",
+        "timescaledb",
+        "mysql",
+        "mariadb",
+        "redis",
+        "valkey",
+        "keydb",
+        "mongo",
+        "mongodb",
+    ];
+    for tok in BLOCKED {
+        let match_tok = |s: &str| {
+            s == *tok
+                || s.starts_with(&format!("{tok}-"))
+                || s.starts_with(&format!("{tok}_"))
+                || s.ends_with(&format!("-{tok}"))
+                || s.ends_with(&format!("_{tok}"))
+        };
+        if match_tok(&repo) || match_tok(&cname) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_otter_name(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_start_matches(['.', '-']).trim_end_matches('-');
+    if trimmed.is_empty() || !srvdata::valid_name(trimmed) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn join_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.is_empty() || a.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+                format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl ImportCandidate {
+    /// 是否存在可写存储挂载（排除只读 `/etc/localtime` 时区挂载）
+    pub fn has_writable_mounts(&self) -> bool {
+        self.mounts.iter().any(|m| {
+            !m.read_only
+                && !m.source.trim().is_empty()
+                && !m.target.trim().is_empty()
+                && m.target.trim() != "/etc/localtime"
+        })
+    }
+
+    /// 默认切流策略：存在可写挂载时默认先停旧后启新，无状态/仅只读挂载时默认热切换
+    pub fn default_stop_old_first(&self) -> bool {
+        self.has_writable_mounts()
+    }
+
+    pub fn suggested_app_id(&self) -> String {
+        let base = if !self.compose_project.trim().is_empty() {
+            self.compose_project.as_str()
+        } else {
+            self.container_name.as_str()
+        };
+        sanitize_otter_name(base, "imported-app")
+    }
+
+    pub fn suggested_service_name(&self) -> String {
+        let base = if !self.compose_service.trim().is_empty() {
+            self.compose_service.as_str()
+        } else {
+            self.container_name.as_str()
+        };
+        sanitize_otter_name(base, "web")
+    }
+
+    /// 生成默认迁入草稿 `AppSpec`：
+    /// - `host_port = 0`（去掉宿主机端口映射，改走 `otter-edge`）
+    /// - 保留 `extra_networks`（维持与现有 DB/Redis 等外部网络直连）
+    /// - 所有环境变量默认标记 `secret = true, has_saved = true`（明文值不回传客户端，迁入时服务器本地抽取）
+    /// - 有可写挂载时 `zero_downtime = false`；无状态或仅只读挂载时默认 `zero_downtime = true`
+    pub fn to_default_app_spec(&self) -> AppSpec {
+        let app_id = self.suggested_app_id();
+        let app_name = if !self.compose_project.trim().is_empty() {
+            self.compose_project.trim().to_string()
+        } else {
+            self.container_name.trim().to_string()
+        };
+        let svc_name = self.suggested_service_name();
+
+        let mut sync_timezone = false;
+        let mut mounts = Vec::new();
+        for m in &self.mounts {
+            if m.target.trim() == "/etc/localtime" {
+                sync_timezone = true;
+                continue;
+            }
+            mounts.push(m.clone());
+        }
+
+        let mut seen_hosts = std::collections::HashSet::new();
+        let mut domains = Vec::new();
+        for d in &self.domains {
+            let host = d.host.trim();
+            if host.is_empty() || !seen_hosts.insert(host.to_ascii_lowercase()) {
+                continue;
+            }
+            domains.push(AppDomain {
+                host: host.to_string(),
+                routes: vec![AppProxyRoute::for_service("/", &svc_name)],
+                cert: d.cert.clone(),
+                force_https: !d.cert.trim().is_empty() && d.force_https,
+                ..Default::default()
+            });
+        }
+
+        let env = if !self.env_vars.is_empty() {
+            self.env_vars
+                .iter()
+                .map(|(k, v)| AppEnv {
+                    key: k.clone(),
+                    value: v.clone(),
+                    secret: true,
+                    has_saved: false,
+                })
+                .collect()
+        } else {
+            self.env_keys
+                .iter()
+                .map(|k| AppEnv {
+                    key: k.clone(),
+                    value: String::new(),
+                    secret: true,
+                    has_saved: true,
+                })
+                .collect()
+        };
+
+        let restart_policy = match self.restart_policy.as_str() {
+            "always" | "on-failure" | "no" | "unless-stopped" => self.restart_policy.clone(),
+            _ => "unless-stopped".into(),
+        };
+
+        let mut svc = AppService {
+            name: svc_name,
+            image: self.image.clone(),
+            replicas: 1,
+            container_port: self.container_port,
+            host_port: 0,
+            domains,
+            env,
+            mounts,
+            cpu_limit: self.cpu_limit,
+            memory_mb: self.memory_mb,
+            health: if self.health_from_image && !self.builtin_health_summary.is_empty() {
+                AppHealth::default()
+            } else if self.builtin_health_summary.is_empty() && self.health.kind == HealthKind::None {
+                AppHealth { kind: HealthKind::Disabled, ..AppHealth::default() }
+            } else {
+                self.health.clone()
+            },
+            auto_update: AppAutoUpdate {
+                enabled: false,
+                schedule: crate::crontasks::UpdateSchedule::default(),
+                prune_old: true,
+                zero_downtime: false,
+            },
+            command: self.command.clone(),
+            restart_policy,
+            pull_policy: "missing".into(),
+            extra_networks: self.extra_networks.clone(),
+            sync_timezone,
+        };
+        // 遵循 K8s RWO 卷语义：无状态/仅只读挂载默认开启 zero_downtime，有可写挂载时禁止开启
+        svc.auto_update.zero_downtime = svc.can_zero_downtime();
+
+        AppSpec {
+            id: app_id,
+            name: app_name,
+            revision: 1,
+            updated_at: String::new(),
+            services: vec![svc],
+        }
+    }
+
+    /// 生成默认单服务迁入计划（含 `stop_old_first` 默认策略与待归档旧站点 `.conf` 列表）
+    pub fn to_default_import_plan(&self) -> ImportPlan {
+        ImportPlan {
+            spec: self.to_default_app_spec(),
+            source_container: self.container_name.clone(),
+            legacy_conf_files: self.legacy_conf_files.clone(),
+            stop_old_first: self.default_stop_old_first(),
+        }
+    }
+}
+
+/// 只读扫描脚本：采集服务器上运行中的业务容器元数据（Env 仅返回脱敏 key 列表，绝不回传明文值）以及 `/opt/otter/websites/conf/conf.d/*.conf`
+pub fn scan_import_candidates_script() -> String {
+    let w = srvdata::WEB;
+    format!(
+        r#"
+printf '@@CONTAINERS\n'
+for cid in $(docker ps -q --filter 'status=running' 2>/dev/null); do
+  printf '@@CONTAINER\n'
+  docker inspect -f 'NAME={{{{.Name}}}}
+IMAGE={{{{.Config.Image}}}}
+STATUS={{{{.State.Status}}}}
+MANAGED={{{{index .Config.Labels "otter.managed"}}}}
+PROJECT={{{{index .Config.Labels "com.docker.compose.project"}}}}
+SERVICE={{{{index .Config.Labels "com.docker.compose.service"}}}}
+RESTART={{{{.HostConfig.RestartPolicy.Name}}}}
+NANOCPUS={{{{.HostConfig.NanoCpus}}}}
+MEMORY={{{{.HostConfig.Memory}}}}
+CMD_JSON={{{{json .Config.Cmd}}}}
+MOUNTS_JSON={{{{json .Mounts}}}}
+PORTS_JSON={{{{json .HostConfig.PortBindings}}}}
+EXPOSED_JSON={{{{json .Config.ExposedPorts}}}}
+NET_MODE={{{{.HostConfig.NetworkMode}}}}
+NETS_JSON={{{{json .NetworkSettings.Networks}}}}
+HEALTH_JSON={{{{json .Config.Healthcheck}}}}
+ENV_JSON={{{{json .Config.Env}}}}' "$cid" 2>/dev/null || continue
+  _img_id=$(docker inspect -f '{{{{.Image}}}}' "$cid" 2>/dev/null || true)
+  printf 'IMG_HEALTH_JSON='
+  [ -n "$_img_id" ] && docker image inspect -f '{{{{json .Config.Healthcheck}}}}' "$_img_id" 2>/dev/null || printf 'null\n'
+  printf 'ENV_KEYS='
+  docker inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' "$cid" 2>/dev/null | sed 's/=.*//' | awk 'NF{{printf "%s%s", sep, $0; sep=","}} END{{print ""}}'
+done
+printf '@@CONFS\n'
+for f in '{w}'/conf/conf.d/*.conf; do
+  [ -f "$f" ] || continue
+  bn=$(basename "$f")
+  case "$bn" in
+    00-default.conf|app-*.conf) continue ;;
+  esac
+  printf '@@CONF %s\n' "$bn"
+  cat "$f" 2>/dev/null || true
+  printf '\n'
+done
+"#
+    )
+}
+
+#[derive(Clone, Debug)]
+struct ParsedLegacySite {
+    conf_file: String,
+    hosts: Vec<String>,
+    cert: String,
+    force_https: bool,
+    proxy_targets: Vec<(String, u16)>,
+    has_custom_directives: bool,
+}
+
+fn parse_legacy_nginx_conf(conf_file: &str, body: &str) -> ParsedLegacySite {
+    let mut hosts = Vec::new();
+    let mut cert = String::new();
+    let mut force_https = false;
+    let mut proxy_targets: Vec<(String, u16)> = Vec::new();
+    let mut has_custom_directives = false;
+
+    for raw_line in body.lines() {
+        let no_comment = raw_line.split('#').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        let lower = no_comment.to_ascii_lowercase();
+
+        // 检测自定义高级指令
+        if lower.contains("access_by_lua")
+            || lower.contains("content_by_lua")
+            || lower.contains("rewrite_by_lua")
+            || lower.contains("lua_by_block")
+            || lower.starts_with("upstream ")
+            || lower.contains("sub_filter")
+            || lower.contains("auth_request")
+            || lower.contains("limit_req")
+            || lower.contains("mirror ")
+        {
+            has_custom_directives = true;
+        }
+
+        // 检测强制 HTTPS 跳转
+        if (lower.contains("return 301") || lower.contains("return 302") || lower.starts_with("rewrite "))
+            && lower.contains("https://")
+        {
+            force_https = true;
+        }
+
+        // 解析 server_name
+        if let Some(rest) = strip_directive(no_comment, "server_name") {
+            let before_semi = rest.split(';').next().unwrap_or(rest);
+            for tok in before_semi.split_whitespace() {
+                let h = tok.trim().trim_end_matches(';');
+                if h.is_empty()
+                    || h == "_"
+                    || h.eq_ignore_ascii_case("localhost")
+                    || h == "127.0.0.1"
+                    || h.contains('$')
+                {
+                    continue;
+                }
+                if !hosts.iter().any(|x: &String| x.eq_ignore_ascii_case(h)) {
+                    hosts.push(h.to_string());
+                }
+            }
+        }
+
+        // 解析 ssl_certificate（排除 ssl_certificate_key）
+        if cert.is_empty()
+            && let Some(rest) = strip_directive(no_comment, "ssl_certificate")
+        {
+            let path = rest.split(';').next().unwrap_or(rest).trim().trim_matches(['"', '\'']);
+            if let Some(c) = extract_cert_name(path) {
+                cert = c;
+            }
+        }
+
+        // 解析 proxy_pass 或 set $xxx http(s)://host:port
+        if lower.contains("proxy_pass") || (lower.starts_with("set ") && (lower.contains("http://") || lower.contains("https://"))) {
+            for (h, p) in extract_url_host_ports(no_comment) {
+                if !proxy_targets.iter().any(|(eh, ep)| eh.eq_ignore_ascii_case(&h) && *ep == p) {
+                    proxy_targets.push((h, p));
+                }
+            }
+        }
+    }
+
+    ParsedLegacySite {
+        conf_file: conf_file.to_string(),
+        hosts,
+        cert,
+        force_https,
+        proxy_targets,
+        has_custom_directives,
+    }
+}
+
+fn strip_directive<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
+    let trimmed = line.trim_start();
+    if trimmed.len() <= directive.len() {
+        return None;
+    }
+    let (head, tail) = trimmed.split_at(directive.len());
+    if head.eq_ignore_ascii_case(directive) && tail.chars().next().is_some_and(char::is_whitespace) {
+        Some(tail.trim_start())
+    } else {
+        None
+    }
+}
+
+fn extract_cert_name(path: &str) -> Option<String> {
+    if let Some((_, after)) = path.split_once("/certs/") {
+        let name = after.split('/').next().unwrap_or("").trim();
+        if !name.is_empty() && srvdata::valid_name(name) {
+            return Some(name.to_string());
+        }
+    }
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        let parent = parts[parts.len() - 2];
+        if srvdata::valid_name(parent) {
+            return Some(parent.to_string());
+        }
+    }
+    None
+}
+
+fn extract_url_host_ports(line: &str) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    loop {
+        let pos_http = rest.find("http://");
+        let pos_https = rest.find("https://");
+        let (idx, prefix_len) = match (pos_http, pos_https) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, 7)
+                } else {
+                    (b, 8)
+                }
+            }
+            (Some(a), None) => (a, 7),
+            (None, Some(b)) => (b, 8),
+            (None, None) => break,
+        };
+        let after = &rest[idx + prefix_len..];
+        let token = after
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '/' | '"' | '\'' | '}'))
+            .next()
+            .unwrap_or("");
+        if let Some((host, port_s)) = token.rsplit_once(':')
+            && !host.is_empty()
+            && let Ok(port) = port_s.parse::<u16>()
+            && port > 0
+        {
+            out.push((host.trim_matches(['[', ']']).to_string(), port));
+        }
+        rest = after;
+    }
+    out
+}
+
+fn parse_healthcheck_json(val: &Value, default_port: u16) -> AppHealth {
+    let Some(obj) = val.as_object() else {
+        return AppHealth::default();
+    };
+    let Some(test) = obj.get("Test").and_then(|v| v.as_array()) else {
+        return AppHealth::default();
+    };
+    let parts: Vec<String> = test.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+    if parts.is_empty() {
+        return AppHealth::default();
+    }
+    if parts[0].eq_ignore_ascii_case("NONE") {
+        return AppHealth { kind: HealthKind::Disabled, ..AppHealth::default() };
+    }
+
+    let ns_to_secs = |key: &str, fallback: u32, min_v: u32| -> u32 {
+        obj.get(key)
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0)
+            .map(|n| ((n / 1_000_000_000) as u32).max(min_v))
+            .unwrap_or(fallback)
+    };
+    let interval_secs = ns_to_secs("Interval", 15, 5);
+    let timeout_secs = ns_to_secs("Timeout", 5, 1);
+    let retries = obj
+        .get("Retries")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)
+        .map(|n| n as u32)
+        .unwrap_or(3);
+
+    let cmd_str = if parts[0] == "CMD-SHELL" && parts.len() >= 2 {
+        parts[1..].join(" ")
+    } else if parts[0] == "CMD" && parts.len() >= 2 {
+        join_shell_args(&parts[1..])
+    } else {
+        join_shell_args(&parts)
+    };
+
+    // 尝试从简单本地 HTTP 探测命令提取 HealthKind::Http（便于在核对页直接编辑路径）
+    if let Some((port, path)) = extract_local_http_probe(&cmd_str) {
+        let eff_port = if port == default_port { 0 } else { port };
+        return AppHealth {
+            kind: HealthKind::Http,
+            target: path,
+            port: eff_port,
+            interval_secs,
+            timeout_secs,
+            retries,
+        };
+    }
+
+    AppHealth {
+        kind: HealthKind::Cmd,
+        target: cmd_str,
+        port: 0,
+        interval_secs,
+        timeout_secs,
+        retries,
+    }
+}
+
+fn extract_local_http_probe(cmd: &str) -> Option<(u16, String)> {
+    if !(cmd.contains("curl") || cmd.contains("wget")) {
+        return None;
+    }
+    for prefix in ["http://127.0.0.1:", "http://localhost:"] {
+        if let Some((_, after)) = cmd.split_once(prefix) {
+            let token = after
+                .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '|' | '&' | ')'))
+                .next()
+                .unwrap_or("");
+            let (port_s, path) = match token.find('/') {
+                Some(i) => (&token[..i], &token[i..]),
+                None => (token, "/"),
+            };
+            if let Ok(port) = port_s.parse::<u16>()
+                && port > 0
+            {
+                return Some((port, if path.is_empty() { "/".into() } else { path.to_string() }));
+            }
+        }
+    }
+    None
+}
+
+fn parse_container_block(block: &str) -> Option<ImportCandidate> {
+    let mut name = String::new();
+    let mut image = String::new();
+    let mut status = String::new();
+    let mut managed = String::new();
+    let mut compose_project = String::new();
+    let mut compose_service = String::new();
+    let mut restart_policy = String::new();
+    let mut nano_cpus: u64 = 0;
+    let mut memory_bytes: u64 = 0;
+    let mut cmd_json = String::new();
+    let mut mounts_json = String::new();
+    let mut ports_json = String::new();
+    let mut exposed_json = String::new();
+    let mut net_mode = String::new();
+    let mut nets_json = String::new();
+    let mut health_json = String::new();
+    let mut img_health_json = String::new();
+    let mut env_json = String::new();
+    let mut env_keys_raw = String::new();
+
+    for line in block.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "NAME" => name = v.trim().trim_start_matches('/').to_string(),
+            "IMAGE" => image = v.trim().to_string(),
+            "STATUS" => status = v.trim().to_string(),
+            "MANAGED" => managed = v.trim().to_string(),
+            "PROJECT" => compose_project = v.trim().to_string(),
+            "SERVICE" => compose_service = v.trim().to_string(),
+            "RESTART" => restart_policy = v.trim().to_string(),
+            "NANOCPUS" => nano_cpus = v.trim().parse().unwrap_or(0),
+            "MEMORY" => memory_bytes = v.trim().parse().unwrap_or(0),
+            "CMD_JSON" => cmd_json = v.trim().to_string(),
+            "MOUNTS_JSON" => mounts_json = v.trim().to_string(),
+            "PORTS_JSON" => ports_json = v.trim().to_string(),
+            "EXPOSED_JSON" => exposed_json = v.trim().to_string(),
+            "NET_MODE" => net_mode = v.trim().to_string(),
+            "NETS_JSON" => nets_json = v.trim().to_string(),
+            "HEALTH_JSON" => health_json = v.trim().to_string(),
+            "IMG_HEALTH_JSON" => img_health_json = v.trim().to_string(),
+            "ENV_JSON" => env_json = v.trim().to_string(),
+            "ENV_KEYS" => env_keys_raw = v.trim().to_string(),
+            _ => {}
+        }
+    }
+
+    if name.is_empty() || image.is_empty() {
+        return None;
+    }
+    if !is_importable_container(&name, &image, &managed) {
+        return None;
+    }
+
+    // 解析 Cmd
+    let command = serde_json::from_str::<Value>(&cmd_json)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            let parts: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+            join_shell_args(&parts)
+        })
+        .unwrap_or_default();
+
+    // 解析 Env 键值列表（排除运行时内置变量 PATH/HOSTNAME/HOME）
+    let mut env_vars: Vec<(String, String)> = Vec::new();
+    let mut env_keys = Vec::new();
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&env_json) {
+        for item in arr {
+            let Some(s) = item.as_str() else { continue };
+            let (raw_k, raw_v) = s.split_once('=').unwrap_or((s, ""));
+            let k = raw_k.trim();
+            if k.is_empty()
+                || matches!(k, "PATH" | "HOSTNAME" | "HOME")
+                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            if !env_keys.iter().any(|x| x == k) {
+                env_keys.push(k.to_string());
+                env_vars.push((k.to_string(), raw_v.to_string()));
+            }
+        }
+    }
+    if env_keys.is_empty() {
+        for raw_k in env_keys_raw.split(',') {
+            let k = raw_k.trim();
+            if k.is_empty()
+                || matches!(k, "PATH" | "HOSTNAME" | "HOME")
+                || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            if !env_keys.iter().any(|x| x == k) {
+                env_keys.push(k.to_string());
+            }
+        }
+    }
+
+    // 解析 Mounts（volume 优先用命名卷 Name，bind 用 Source）
+    let mut mounts = Vec::new();
+    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&mounts_json) {
+        for m in arr {
+            let mtype = m.get("Type").and_then(|x| x.as_str()).unwrap_or("");
+            let target = m.get("Destination").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if target.is_empty() {
+                continue;
+            }
+            let source = if mtype == "volume" {
+                let vname = m.get("Name").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if !vname.is_empty() {
+                    vname.to_string()
+                } else {
+                    m.get("Source").and_then(|x| x.as_str()).unwrap_or("").trim().to_string()
+                }
+            } else {
+                m.get("Source").and_then(|x| x.as_str()).unwrap_or("").trim().to_string()
+            };
+            if source.is_empty() {
+                continue;
+            }
+            let read_only = !m.get("RW").and_then(|x| x.as_bool()).unwrap_or(true);
+            mounts.push(AppMount { source, target, read_only });
+        }
+    }
+
+    // 解析 PortBindings 与 ExposedPorts
+    let mut container_port: u16 = 0;
+    let mut host_ports: Vec<u16> = Vec::new();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&ports_json) {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for k in keys {
+            let cport = k.split('/').next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+            if cport > 0 && container_port == 0 {
+                container_port = cport;
+            }
+            if let Some(arr) = map.get(k).and_then(|v| v.as_array()) {
+                for b in arr {
+                    if let Some(hp) = b.get("HostPort").and_then(|x| x.as_str()).and_then(|s| s.parse::<u16>().ok())
+                        && hp > 0
+                    {
+                        host_ports.push(hp);
+                        if cport > 0 {
+                            container_port = cport;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    host_ports.sort_unstable();
+    host_ports.dedup();
+    if container_port == 0
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&exposed_json)
+    {
+        let mut ports: Vec<u16> = map
+            .keys()
+            .filter_map(|k| k.split('/').next().and_then(|s| s.parse::<u16>().ok()))
+            .filter(|p| *p > 0)
+            .collect();
+        ports.sort_unstable();
+        if let Some(p) = ports.first() {
+            container_port = *p;
+        }
+    }
+
+    // 解析外部网络（排除 bridge / host / none / otter-edge），同时识别原容器是否为 host 网络
+    let mut extra_networks = Vec::new();
+    let mut is_host_net = net_mode.eq_ignore_ascii_case("host");
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&nets_json) {
+        for net in map.keys() {
+            let n = net.trim();
+            if n == "host" {
+                is_host_net = true;
+            }
+            if !n.is_empty() && !matches!(n, "bridge" | "host" | "none") && n != srvdata::EDGE_NET {
+                extra_networks.push(n.to_string());
+            }
+        }
+    }
+    extra_networks.sort();
+    extra_networks.dedup();
+
+    // 环境变量包含 127.0.0.1 / localhost 时，迁入独立桥接网络后会指向容器自身，提前给出告警
+    let mut warnings = Vec::new();
+    let loopback_keys: Vec<String> = env_vars
+        .iter()
+        .filter(|(_, v)| {
+            let low = v.to_ascii_lowercase();
+            low.contains("127.0.0.1") || low.contains("localhost")
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !loopback_keys.is_empty() {
+        let prefix = if is_host_net { "原容器使用 host 网络，" } else { "" };
+        warnings.push(format!(
+            "{prefix}环境变量 {} 包含 127.0.0.1 / localhost；迁入后容器将处于独立桥接网络，访问宿主机请改为 host.docker.internal，访问其他容器请改为容器名并添加对应附加网络",
+            loopback_keys.join("、"),
+        ));
+    }
+
+    // 解析 CPU / 内存限制
+    let cpu_limit = if nano_cpus > 0 {
+        Some(((nano_cpus as f64 / 1_000_000_000.0) * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+    let memory_mb = if memory_bytes > 0 {
+        Some((memory_bytes / (1024 * 1024)).max(16))
+    } else {
+        None
+    };
+
+    // 解析健康检查，并对比镜像内置 Healthcheck 以区分「镜像内置」与「容器/Compose 额外覆盖」
+    let ct_health_val = serde_json::from_str::<Value>(&health_json).ok();
+    let img_health_val = serde_json::from_str::<Value>(&img_health_json).ok();
+    let health = ct_health_val
+        .as_ref()
+        .map(|v| parse_healthcheck_json(v, container_port))
+        .unwrap_or_default();
+    let health_from_image = matches!((&ct_health_val, &img_health_val), (Some(cv), Some(iv)) if !cv.is_null() && cv == iv);
+    let builtin_health_summary = img_health_val
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .map(|iv| {
+            let ih = parse_healthcheck_json(iv, container_port);
+            match ih.kind {
+                HealthKind::Http => format!("HTTP GET {}", ih.target),
+                HealthKind::Tcp => format!("TCP :{}", if ih.port > 0 { ih.port } else { container_port }),
+                HealthKind::Cmd if !ih.target.trim().is_empty() => ih.target,
+                _ => String::new(),
+            }
+        })
+        .unwrap_or_default();
+
+    let restart_policy = match restart_policy.as_str() {
+        "always" | "on-failure" | "no" | "unless-stopped" => restart_policy,
+        _ => "unless-stopped".into(),
+    };
+
+    Some(ImportCandidate {
+        container_name: name,
+        compose_project,
+        compose_service,
+        image,
+        status,
+        command,
+        container_port,
+        host_ports,
+        env_keys,
+        env_vars,
+        mounts,
+        restart_policy,
+        cpu_limit,
+        memory_mb,
+        extra_networks,
+        health,
+        health_from_image,
+        builtin_health_summary,
+        domains: Vec::new(),
+        legacy_conf_files: Vec::new(),
+        warnings,
+    })
+}
+
+/// 解析 `scan_import_candidates_script()` 输出，返回过滤后的业务容器候选项并自动按端口/容器名归并多域名与旧站点 `.conf`
+pub fn parse_import_candidates(raw: &str) -> Vec<ImportCandidate> {
+    let (_, after_ct) = raw.split_once("@@CONTAINERS\n").unwrap_or(("", raw));
+    let (ct_sec, confs_sec) = after_ct.split_once("@@CONFS\n").unwrap_or((after_ct, ""));
+
+    let mut candidates = Vec::new();
+    for block in ct_sec.split("@@CONTAINER\n") {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(c) = parse_container_block(trimmed) {
+            candidates.push(c);
+        }
+    }
+
+    // 解析旧站点 .conf
+    let mut sites = Vec::new();
+    let mut cur_file: Option<String> = None;
+    let mut cur_body = String::new();
+    for line in confs_sec.lines() {
+        if let Some(fname) = line.strip_prefix("@@CONF ") {
+            if let Some(prev) = cur_file.take() {
+                sites.push(parse_legacy_nginx_conf(&prev, &cur_body));
+                cur_body.clear();
+            }
+            cur_file = Some(fname.trim().to_string());
+        } else if cur_file.is_some() {
+            cur_body.push_str(line);
+            cur_body.push('\n');
+        }
+    }
+    if let Some(prev) = cur_file.take() {
+        sites.push(parse_legacy_nginx_conf(&prev, &cur_body));
+    }
+
+    // 按宿主机映射端口或容器名/服务名归并站点域名与旧 .conf 文件
+    for cand in &mut candidates {
+        for site in &sites {
+            if site.hosts.is_empty() {
+                continue;
+            }
+            let matched_port = site.proxy_targets.iter().find_map(|(h, p)| {
+                let is_local = matches!(
+                    h.to_ascii_lowercase().as_str(),
+                    "127.0.0.1" | "localhost" | "host.docker.internal" | "0.0.0.0"
+                );
+                if is_local
+                    && (cand.host_ports.contains(p)
+                        || (cand.host_ports.is_empty() && cand.container_port > 0 && cand.container_port == *p))
+                {
+                    Some(*p)
+                } else if h.eq_ignore_ascii_case(&cand.container_name)
+                    || (!cand.compose_service.is_empty() && h.eq_ignore_ascii_case(&cand.compose_service))
+                {
+                    Some(*p)
+                } else {
+                    None
+                }
+            });
+            let Some(proxy_port) = matched_port else { continue };
+
+            if !cand.legacy_conf_files.iter().any(|f| f == &site.conf_file) {
+                cand.legacy_conf_files.push(site.conf_file.clone());
+            }
+            for host in &site.hosts {
+                if let Some(existing) = cand.domains.iter_mut().find(|d| d.host.eq_ignore_ascii_case(host)) {
+                    if existing.cert.is_empty() && !site.cert.is_empty() {
+                        existing.cert = site.cert.clone();
+                    }
+                    existing.force_https |= site.force_https;
+                    existing.has_custom_directives |= site.has_custom_directives;
+                } else {
+                    cand.domains.push(ImportDomainPreview {
+                        host: host.clone(),
+                        cert: site.cert.clone(),
+                        force_https: site.force_https,
+                        proxy_port,
+                        conf_file: site.conf_file.clone(),
+                        has_custom_directives: site.has_custom_directives,
+                    });
+                }
+            }
+        }
+        cand.legacy_conf_files.sort();
+        cand.legacy_conf_files.dedup();
+        cand.domains.sort_by(|a, b| a.host.cmp(&b.host));
+
+        if cand.has_writable_mounts() {
+            cand.warnings.push("挂载可写存储卷（仅支持先停旧后启新，已禁用零中断升级）".into());
+        }
+        if cand.domains.iter().any(|d| d.has_custom_directives) {
+            cand.warnings.push("原站点配置包含自定义 Nginx 指令，迁入后请核对路由行为".into());
+        }
+    }
+
+    candidates.sort_by(|a, b| a.container_name.cmp(&b.container_name));
+    candidates
+}
+
+fn valid_legacy_conf_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n.ends_with(".conf")
+        && n != "00-default.conf"
+        && !n.starts_with("app-")
+        && !n.contains('/')
+        && !n.contains("..")
+        && !n.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '"' | ';' | '$' | '`'))
+}
+
+/// 生成调用 `otter-helper app migrate --plan -` 所需的 `(执行命令, stdin JSON 计划)`。
+/// 相比纯 shell 脚本编排，纯 Rust helper 消除各 Linux 发行版 POSIX sh 差异，
+/// 并将含机密环境变量的计划通过 stdin 传递，不进命令行，每步失败均返回明确报错并原子回滚。
+pub fn import_migrate_helper_request(plan: &ImportPlan, edge: &EdgeStatus) -> Result<(String, String), String> {
+    let EdgeStatus::Ready { container: edge_container, http_port, https_port } = edge else {
+        return Err("请先完成 OpenResty 边缘网络迁移（或安装 OpenResty）后再迁入应用".into());
+    };
+
+    let src = plan.source_container.trim();
+    if src.is_empty() || src.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\'' | '"' | ';')) {
+        return Err("无效的源容器名称".into());
+    }
+    for cf in &plan.legacy_conf_files {
+        if !valid_legacy_conf_name(cf) {
+            return Err(format!("无效的旧站点配置文件名：{cf}"));
+        }
+    }
+
+    let mut spec = plan.spec.clone();
+    if spec.services.len() != 1 {
+        return Err("每次仅支持迁入单个服务".into());
+    }
+    for svc in &mut spec.services {
+        if svc.has_writable_mounts() {
+            svc.auto_update.zero_downtime = false;
+        }
+    }
+    spec.validate()?;
+
+    let svc = &spec.services[0];
+    let cmd_args = if svc.command.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_shell_args(svc.command.trim())?
+    };
+    let nginx_conf = render_nginx_conf(&spec, svc, *http_port, *https_port);
+
+    let payload = json!({
+        "app_id": spec.id,
+        "app_dir": spec.dir(),
+        "revision": spec.revision,
+        "app_json": spec.to_json(),
+        "source_container": src,
+        "stop_old_first": plan.stop_old_first,
+        "edge_container": edge_container,
+        "edge_net": srvdata::EDGE_NET,
+        "edge_bridge": srvdata::EDGE_BRIDGE,
+        "websites_dir": srvdata::WEB,
+        "docker_update_json": srvdata::DOCKER_UPDATE_JSON,
+        "legacy_conf_files": plan.legacy_conf_files,
+        "service": {
+            "name": svc.name,
+            "image": svc.image.trim(),
+            "replicas": svc.replicas,
+            "container_port": svc.container_port,
+            "host_port": svc.host_port,
+            "restart_policy": svc.restart_policy,
+            "pull_policy": svc.pull_policy,
+            "command": cmd_args,
+            "cpu_limit": svc.cpu_limit,
+            "memory_mb": svc.memory_mb,
+            "sync_timezone": svc.sync_timezone,
+            "auto_update": {
+                "enabled": svc.auto_update.enabled,
+                "schedule": svc.auto_update.schedule.to_json_value(),
+                "prune_old": svc.auto_update.prune_old,
+                "zero_downtime": svc.effective_zero_downtime(),
+            },
+            "health": {
+                "kind": svc.health.kind.as_str(),
+                "target": svc.health.target,
+                "port": svc.health.port,
+                "interval_secs": svc.health.interval_secs,
+                "timeout_secs": svc.health.timeout_secs,
+                "retries": svc.health.retries,
+            },
+            "env": svc.env.iter().filter(|e| !e.key.trim().is_empty()).map(|e| json!({
+                "key": e.key.trim(),
+                "value": e.value,
+                "secret": e.secret,
+                "has_saved": e.has_saved,
+            })).collect::<Vec<_>>(),
+            "mounts": svc.mounts.iter().filter(|m| !m.source.trim().is_empty() && !m.target.trim().is_empty()).map(|m| json!({
+                "source": m.source.trim(),
+                "target": m.target.trim(),
+                "read_only": m.read_only,
+            })).collect::<Vec<_>>(),
+            "extra_networks": svc.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect::<Vec<_>>(),
+            "needs_edge": spec.service_needs_edge(&svc.name),
+            "edge_alias": svc.edge_alias(&spec.id),
+            "nginx_conf": nginx_conf,
+        }
+    });
+
+    let plan_json = serde_json::to_string(&payload).map_err(|e| format!("序列化迁入计划失败：{e}"))?;
+    let cmd = format!(
+        "{lock}\nif [ ! -x '{h}' ]; then\n  echo '服务器上未安装 otter-helper，请重新进入应用页等待自动同步后再试' >&2\n  exit 1\nfi\n'{h}' app migrate --plan -\n",
+        lock = srvdata::lock_or_fail(),
+        h = srvdata::HELPER,
+    );
+    Ok((cmd, plan_json))
+}
+
+/// 生成单服务迁入执行脚本（要求 `EdgeStatus::Ready`）：
+/// - 校验应用 ID 合法且 `/opt/otter/apps/<id>` 不存在；
+/// - 机密 Env 直接在服务器本地从源容器 `docker inspect` 抽取写入 `secrets/<svc>.env`（0600），再合并用户覆盖项；
+/// - 支持热切换（`stop_old_first=false`）与先停旧后启新（`stop_old_first=true`）双模式；
+/// - 归档旧 `.conf` 至 `/opt/otter/websites/conf/conf.d.migrated-app-<id>/`，写入 `app-<id>-<svc>.conf` 并执行 `openresty -t` + `reload`；
+/// - 任何步骤失败触发完整 `rollback()`，清理新建容器与目录、恢复旧 `.conf` 并 `reload`，若已停旧容器则自动 `docker start` 拉起。
+pub fn import_migrate_script(plan: &ImportPlan, edge: &EdgeStatus) -> Result<String, String> {
+    let EdgeStatus::Ready { container: edge_container, http_port, https_port } = edge else {
+        return Err("请先完成 OpenResty 边缘网络迁移（或安装 OpenResty）后再迁入应用".into());
+    };
+
+    let src = plan.source_container.trim();
+    if src.is_empty() || src.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\'' | '"' | ';')) {
+        return Err("无效的源容器名称".into());
+    }
+    for cf in &plan.legacy_conf_files {
+        if !valid_legacy_conf_name(cf) {
+            return Err(format!("无效的旧站点配置文件名：{cf}"));
+        }
+    }
+
+    // 拷贝一份生效 spec，确保单次仅迁入 1 个服务且挂载可写卷的服务落盘时关闭 zero_downtime（对齐 K8s RWO 语义）
+    let mut spec = plan.spec.clone();
+    if spec.services.len() != 1 {
+        return Err("每次仅支持迁入单个服务".into());
+    }
+    for svc in &mut spec.services {
+        if svc.has_writable_mounts() {
+            svc.auto_update.zero_downtime = false;
+        }
+    }
+    spec.validate()?;
+
+    let json_txt = spec.to_json();
+    if json_txt.contains("OTTER_APP_EOF") {
+        return Err("配置内容包含非法标记".into());
+    }
+
+    let dir = spec.dir();
+    let internal_net = format!("otter-app-{}", spec.id);
+    let w = srvdata::WEB;
+    let src_q = quote(src);
+    let edge_ct_q = quote(edge_container);
+
+    // 1. 服务器本地机密 Env 抽取 + 用户覆盖合并脚本（明文不经过前端）
+    let has_any_secret = spec
+        .services
+        .iter()
+        .any(|s| s.env.iter().any(|e| !e.key.trim().is_empty() && e.secret));
+    let mut secret_script = String::new();
+    if has_any_secret {
+        secret_script += &format!(
+            "SRC_ENV=$(mktemp)\nchmod 600 \"$SRC_ENV\"\ndocker inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' {src_q} > \"$SRC_ENV\" 2>/dev/null || true\n"
+        );
+        for svc in &spec.services {
+            let secs: Vec<&AppEnv> = svc.env.iter().filter(|e| !e.key.trim().is_empty() && e.secret).collect();
+            if secs.is_empty() {
+                continue;
+            }
+            let env_path = format!("{dir}/secrets/{}.env", svc.name);
+            secret_script += &format!(": > '{env_path}' && chmod 600 '{env_path}'\n");
+            for e in secs {
+                let k = e.key.trim();
+                if e.value.is_empty() && e.has_saved {
+                    secret_script += &format!("grep -E '^{k}=' \"$SRC_ENV\" | head -n 1 >> '{env_path}' || true\n");
+                } else {
+                    let line = format!("{k}={}", e.value);
+                    secret_script += &format!("printf '%s\\n' {} >> '{env_path}'\n", quote(&line));
+                }
+            }
+        }
+        secret_script += "rm -f \"$SRC_ENV\"\n";
+    }
+
+    // 2. 启动新容器 + 等待健康/运行就绪检查
+    let mut start_and_wait = String::new();
+    for svc in &spec.services {
+        if svc.pull_policy == "always" && svc.replicas > 0 {
+            start_and_wait += &format!(
+                "if ! docker pull {}; then\n  rollback\n  echo \"拉取镜像失败\" >&2\n  exit 1\nfi\n",
+                quote(svc.image.trim()),
+            );
+        }
+        for idx in 1..=svc.replicas {
+            let cname = format!("otter-app-{}-{}-{idx}", spec.id, svc.name);
+            let cname_q = quote(&cname);
+            let run_cmd = render_run_replica(&spec, svc, idx);
+            start_and_wait += &format!(
+                r#"_STAGE="启动新容器 {cname}"
+_run_err_f=$(mktemp)
+if ! (
+{run_cmd}
+) >/dev/null 2>"$_run_err_f"; then
+  _run_err=$(tr '\r\n' ' ' <"$_run_err_f" | sed 's/  */ /g' | cut -c1-220)
+  rm -f "$_run_err_f"
+  fail_mig "启动新容器 {cname} 失败${{_run_err:+（$_run_err）}}"
+fi
+rm -f "$_run_err_f"
+_STAGE="等待新容器 {cname} 就绪"
+_mig_ok=0
+for _i in $(seq 1 60); do
+  _st=$(docker inspect -f '{{{{.State.Status}}}}' {cname_q} 2>/dev/null || echo dead)
+  if [ "$_st" = "exited" ] || [ "$_st" = "dead" ]; then break; fi
+  _hl=$(docker inspect -f '{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}' {cname_q} 2>/dev/null || echo none)
+  if [ "$_st" = "running" ] && {{ [ "$_hl" = "healthy" ] || {{ [ "$_hl" = "none" ] && [ "$_i" -ge 3 ]; }}; }}; then
+    _mig_ok=1
+    break
+  fi
+  if [ "$_hl" = "unhealthy" ]; then break; fi
+  sleep 1
+done
+if [ "$_mig_ok" != "1" ]; then
+  _tail=$(docker logs --tail 3 {cname_q} 2>&1 | tr '\r\n' ' ' | sed 's/  */ /g' | cut -c1-220)
+  fail_mig "新容器 {cname} 未通过就绪检查（status=$_st, health=$_hl）${{_tail:+，日志：$_tail}}"
+fi
+"#
+            );
+        }
+        // 切流前实测 OpenResty 到新容器在 otter-edge 上的 TCP 连通性，不通则在动旧站点前直接回滚
+        if svc.container_port > 0 && spec.service_needs_edge(&svc.name) {
+            let alias = svc.edge_alias(&spec.id);
+            let alias_q = quote(&alias);
+            let cport = svc.container_port;
+            start_and_wait += &format!(
+                r#"_STAGE="探活 OpenResty -> {alias}:{cport}"
+_edge_ok=0
+for _j in 1 2 3; do
+  if docker exec {edge_ct_q} sh -c '
+    if command -v nc >/dev/null 2>&1; then
+      nc -z -w 2 "$1" "$2" >/dev/null 2>&1
+    elif command -v resty >/dev/null 2>&1; then
+      resty -e "local s=ngx.socket.tcp(); s:settimeout(2000); local ok=s:connect(arg[1], tonumber(arg[2])); if ok then s:close() else os.exit(1) end" "$1" "$2" >/dev/null 2>&1
+    else
+      exit 0
+    fi
+  ' _ {alias_q} '{cport}'; then
+    _edge_ok=1
+    break
+  fi
+  sleep 1
+done
+if [ "$_edge_ok" != "1" ]; then
+  fail_mig "OpenResty 无法连通新容器 {alias}:{cport}，请检查容器端口或进程监听地址"
+fi
+"#
+            );
+        }
+    }
+
+    // 3. 归档旧站点 .conf 与写入新 app-<id>-<svc>.conf + OpenResty 校验重载
+    let mut archive_confs = String::new();
+    if !plan.legacy_conf_files.is_empty() {
+        archive_confs += "mkdir -p \"$MIG_BAK\"\nCONFS_MOVED=1\n";
+        for cf in &plan.legacy_conf_files {
+            let cf_q = quote(cf.trim());
+            archive_confs += &format!(
+                "if [ -f '{w}/conf/conf.d/'{cf_q} ]; then\n  mv -f '{w}/conf/conf.d/'{cf_q} \"$MIG_BAK/\"{cf_q}\nfi\n"
+            );
+        }
+    }
+
+    let mut writes = String::new();
+    for svc in &spec.services {
+        if let Some(conf) = render_nginx_conf(&spec, svc, *http_port, *https_port) {
+            let cf = format!("{w}/conf/conf.d/app-{}-{}.conf", spec.id, svc.name);
+            writes += &format!("cat >'{cf}' <<'OTTER_APP_EOF'\n{conf}OTTER_APP_EOF\nchmod 640 '{cf}'\n");
+        }
+    }
+
+    let nginx_takeover = format!(
+        r#"_STAGE="切换 OpenResty 站点配置"
+{archive_confs}{writes}_ngx_err_f=$(mktemp)
+if ! docker exec {edge_ct_q} openresty -t >/dev/null 2>"$_ngx_err_f" && ! docker exec {edge_ct_q} nginx -t >/dev/null 2>"$_ngx_err_f"; then
+  _ngx_err=$(tr '\r\n' ' ' <"$_ngx_err_f" | sed 's/  */ /g' | cut -c1-220)
+  rm -f "$_ngx_err_f"
+  fail_mig "OpenResty 配置校验失败${{_ngx_err:+（$_ngx_err）}}"
+fi
+rm -f "$_ngx_err_f"
+if ! docker exec {edge_ct_q} openresty -s reload >/dev/null 2>&1 && ! docker exec {edge_ct_q} nginx -s reload >/dev/null 2>&1; then
+  fail_mig "OpenResty 重载失败"
+fi
+"#
+    );
+
+    // 4. 双模式编排：stop_old_first=true 先停旧再启新并接管；false 先启新就绪、接管域名后再停旧（不删除）
+    let cutover_body = if plan.stop_old_first {
+        format!(
+            r#"# 模式 B（先停旧后启新）：停止源容器释放存储锁/端口
+_STAGE="停止源容器 {src}"
+if ! docker stop -t 30 {src_q} >/dev/null 2>&1; then
+  fail_mig "停止源容器 {src} 失败"
+fi
+OLD_STOPPED=1
+{start_and_wait}{nginx_takeover}"#
+        )
+    } else {
+        format!(
+            r#"# 模式 A（零中断热切换）：先启新容器就绪、原子接管域名，再停止源容器（不删除）
+{start_and_wait}{nginx_takeover}_STAGE="停止源容器 {src}"
+docker stop -t 30 {src_q} >/dev/null 2>&1 || true
+"#
+        )
+    };
+
+    let update_sync = render_auto_update_sync(&spec);
+    Ok(format!(
+        r#"{lock}
+set -e
+if [ -e '{dir}' ]; then
+  echo "应用目录已存在（应用标识「{id}」已被占用），请更换应用标识" >&2
+  exit 1
+fi
+if ! docker inspect {src_q} >/dev/null 2>&1; then
+  echo "源容器不存在：{src}" >&2
+  exit 1
+fi
+
+MIG_BAK='{w}/conf/conf.d.migrated-app-{id}'
+APP_CREATED=0
+CONFS_MOVED=0
+OLD_STOPPED=0
+SRC_ENV=""
+_ROLLED_BACK=0
+_ERR_REPORTED=0
+_STAGE="初始化应用目录与网络"
+
+rollback() {{
+  set +e
+  if [ "$_ROLLED_BACK" = "1" ]; then return 0; fi
+  _ROLLED_BACK=1
+  if [ -n "$SRC_ENV" ]; then rm -f "$SRC_ENV" >/dev/null 2>&1 || true; fi
+  for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}'); do
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  done
+  docker network rm '{internal_net}' >/dev/null 2>&1 || true
+  rm -f '{w}'/conf/conf.d/app-{id}-*.conf >/dev/null 2>&1 || true
+  if [ "$CONFS_MOVED" = "1" ] && [ -d "$MIG_BAK" ]; then
+    cp -a "$MIG_BAK"/*.conf '{w}/conf/conf.d/' 2>/dev/null || true
+    rm -rf "$MIG_BAK" >/dev/null 2>&1 || true
+  fi
+  docker exec {edge_ct_q} openresty -s reload >/dev/null 2>&1 || docker exec {edge_ct_q} nginx -s reload >/dev/null 2>&1 || true
+  if [ "$APP_CREATED" = "1" ]; then
+    rm -rf '{dir}' >/dev/null 2>&1 || true
+  fi
+  if [ "$OLD_STOPPED" = "1" ]; then
+    docker start {src_q} >/dev/null 2>&1 || true
+  fi
+}}
+fail_mig() {{
+  _ERR_REPORTED=1
+  rollback
+  echo "$1" >&2
+  exit 1
+}}
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then rollback; if [ "$_ERR_REPORTED" != "1" ]; then echo "阶段「$_STAGE」异常退出（exit $rc）" >&2; fi; fi' EXIT
+
+mkdir -p '{dir}/revisions' '{dir}/secrets'
+APP_CREATED=1
+chmod 750 '{dir}' '{dir}/revisions'
+chmod 700 '{dir}/secrets'
+docker network inspect '{internal_net}' >/dev/null 2>&1 || docker network create '{internal_net}' >/dev/null
+{ensure_edge_net}
+{secret_script}cat >'{dir}/app.json.tmp' <<'OTTER_APP_EOF'
+{json_txt}OTTER_APP_EOF
+chmod 640 '{dir}/app.json.tmp' && mv -f '{dir}/app.json.tmp' '{dir}/app.json'
+cp -f '{dir}/app.json' '{dir}/revisions/{rev:04}-app.json'
+{cutover_body}{update_sync}trap - EXIT
+"#,
+        lock = srvdata::lock_or_fail(),
+        id = spec.id,
+        rev = spec.revision,
+        ensure_edge_net = srvdata::ensure_edge_net_script(),
     ))
 }
 
@@ -1739,13 +3289,14 @@ mod tests {
     use super::*;
 
     fn sh_ok(script: &str) {
-        let dir = std::env::temp_dir().join(format!("otter-apps-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join(format!("{}.sh", script.len()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let f = std::env::temp_dir().join(format!("otter-apps-{}-{id}.sh", std::process::id()));
         std::fs::write(&f, script).unwrap();
         let out = std::process::Command::new("sh").arg("-n").arg(&f).output().unwrap();
+        std::fs::remove_file(&f).ok();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1801,6 +3352,7 @@ mod tests {
             enabled: true,
             schedule: crate::crontasks::UpdateSchedule::EveryHours(6),
             prune_old: true,
+            zero_downtime: false,
         };
         spec.services[0].env.push(AppEnv { key: "APP_ENV".into(), value: "prod".into(), secret: false, has_saved: false });
         spec.services[0].env.push(AppEnv { key: "DB_PASS".into(), value: "s3cret".into(), secret: true, has_saved: false });
@@ -1831,6 +3383,7 @@ mod tests {
         let run1 = render_run_replica(&spec, &spec.services[0], 1);
         assert!(run1.contains("otter-app-shop-api-1"));
         assert!(run1.contains("--restart always"));
+        assert!(run1.contains("--log-opt max-size=20m --log-opt max-file=5"));
         assert!(run1.contains("/etc/localtime"));
         assert!(run1.contains("'hello world'"));
         assert!(run1.contains("docker network connect 'otter-db-net'"));
@@ -1899,6 +3452,49 @@ mod tests {
     }
 
     #[test]
+    fn single_replica_zero_downtime_script_and_sync() {
+        let old = AppSpec::new_default("solo", "单副本服务");
+        let mut next = old.clone();
+        next.services[0].replicas = 1;
+        next.services[0].auto_update.enabled = true;
+        next.services[0].auto_update.zero_downtime = true;
+        next.services[0].domains.push(AppDomain { host: "solo.test".into(), ..Default::default() });
+
+        let json_txt = next.to_json();
+        let parsed = AppSpec::from_json(&json_txt).unwrap();
+        assert!(parsed.services[0].auto_update.zero_downtime);
+
+        let plan = AppPlan::diff(Some(&old), &next);
+        assert!(plan.changes.iter().any(|c| c.contains("零中断无缝升级")));
+
+        let ready = EdgeStatus::Ready { container: "otter-openresty".into(), http_port: 80, https_port: 443 };
+        let apply_sh = apply_script(&next, &ready, &[], &[]).unwrap();
+        assert!(apply_sh.contains("otter-app-solo-web-1-new"));
+        assert!(apply_sh.contains("docker rename"));
+        assert!(apply_sh.contains("\"start_first\":true"));
+        sh_ok(&apply_sh);
+
+        // 挂载可写存储卷后自动禁止零中断升级与多副本（对齐 K8s RWO 卷语义）；只读挂载仍允许
+        let mut with_ro = next.clone();
+        with_ro.services[0].mounts.push(AppMount { source: "/etc/app.conf".into(), target: "/app/app.conf".into(), read_only: true });
+        assert!(with_ro.services[0].effective_zero_downtime());
+        with_ro.services[0].replicas = 2;
+        assert!(with_ro.validate().is_ok());
+
+        let mut with_rw = next.clone();
+        with_rw.services[0].mounts.push(AppMount { source: "tmdb_data".into(), target: "/data".into(), read_only: false });
+        assert!(with_rw.services[0].has_writable_mounts());
+        assert!(!with_rw.services[0].effective_zero_downtime());
+        let rw_sh = apply_script(&with_rw, &ready, &[], &[]).unwrap();
+        assert!(!rw_sh.contains("otter-app-solo-web-1-new"));
+        assert!(rw_sh.contains("\"start_first\":false"));
+        sh_ok(&rw_sh);
+
+        with_rw.services[0].replicas = 2;
+        assert!(with_rw.validate().is_err());
+    }
+
+    #[test]
     fn parse_load_output_works() {
         let spec = AppSpec::new_default("blog", "个人博客");
         let raw = format!(
@@ -1910,5 +3506,343 @@ mod tests {
         assert_eq!(snap.certs, vec!["example.com"]);
         assert_eq!(snap.apps.len(), 1);
         assert_eq!(snap.apps[0].spec.as_ref().unwrap().name, "个人博客");
+    }
+
+    #[test]
+    fn migrate_openresty_script_preflight_firewall_and_probe() {
+        let sh = migrate_openresty_to_edge_script("otter-openresty", "otter-openresty", 80, 443).unwrap();
+        sh_ok(&sh);
+        assert!(sh.contains("LOOPBACK_ONLY"), "应包含 127.0.0.1 仅回环监听预检");
+        assert!(sh.contains("com.docker.network.bridge.name='otter-edge0'"), "应固定 otter-edge 网桥名");
+        assert!(sh.contains("ufw allow in on"), "应放行 ufw 网桥入站");
+        assert!(sh.contains("firewall-cmd --zone=trusted --add-interface"), "应放行 firewalld 网桥入站");
+        assert!(sh.contains("OTTER-INPUT"), "应放行 Otter iptables 链网桥入站");
+        assert!(sh.contains("conf.d.bak-host"), "应持久化备份 conf.d");
+        assert!(sh.contains("nc -z -w 2 host.docker.internal"), "应在容器内做真实上游 TCP 探活");
+        assert!(sh.contains("FAILED_PORTS"), "探活失败应自动回滚");
+    }
+
+    #[test]
+    fn import_scan_script_valid_sh_and_redacts_env() {
+        let sh = scan_import_candidates_script();
+        sh_ok(&sh);
+        assert!(sh.contains("sed 's/=.*//'"), "采集脚本必须在服务器侧剥离环境变量值，禁止回传明文");
+        assert!(sh.contains("00-default.conf|app-*.conf"), "应排除默认站点和已有应用站点配置");
+    }
+
+    #[test]
+    fn import_parse_candidates_multi_domain_merge_and_rwo_constraints() {
+        let raw = r#"@@CONTAINERS
+@@CONTAINER
+NAME=/tally-web
+IMAGE=ghcr.io/org/tally:latest
+STATUS=running
+MANAGED=
+PROJECT=tally
+SERVICE=web
+RESTART=always
+NANOCPUS=1500000000
+MEMORY=536870912
+CMD_JSON=["node","dist/server.js","--title","hello world"]
+MOUNTS_JSON=[{"Type":"bind","Source":"/etc/localtime","Destination":"/etc/localtime","RW":false},{"Type":"bind","Source":"/opt/tally/config.yml","Destination":"/app/config.yml","RW":false}]
+PORTS_JSON={"3000/tcp":[{"HostIp":"0.0.0.0","HostPort":"3103"}]}
+EXPOSED_JSON={"3000/tcp":{}}
+NETS_JSON={"bridge":{},"otter-edge":{},"tally_default":{},"otter-db-net":{}}
+HEALTH_JSON={"Test":["CMD-SHELL","curl -fsS http://127.0.0.1:3000/healthz || exit 1"],"Interval":20000000000,"Timeout":4000000000,"Retries":4}
+ENV_KEYS=PATH,HOSTNAME,DATABASE_URL,JWT_SECRET,NODE_ENV
+@@CONTAINER
+NAME=/tmdb
+IMAGE=ghcr.io/org/tmdb:1.0
+STATUS=running
+MANAGED=
+PROJECT=
+SERVICE=
+RESTART=unless-stopped
+NANOCPUS=0
+MEMORY=0
+CMD_JSON=null
+MOUNTS_JSON=[{"Type":"volume","Name":"tmdb_data","Source":"/var/lib/docker/volumes/tmdb_data/_data","Destination":"/data","RW":true}]
+PORTS_JSON={"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"8090"}]}
+EXPOSED_JSON=null
+NETS_JSON={"bridge":{},"tmdb_net":{}}
+HEALTH_JSON=null
+ENV_KEYS=API_KEY
+@@CONTAINER
+NAME=/otter-openresty
+IMAGE=openresty/openresty:alpine
+STATUS=running
+MANAGED=websites
+PROJECT=otter-openresty
+SERVICE=openresty
+RESTART=always
+NANOCPUS=0
+MEMORY=0
+CMD_JSON=null
+MOUNTS_JSON=[]
+PORTS_JSON={}
+EXPOSED_JSON=null
+NETS_JSON={"otter-edge":{}}
+HEALTH_JSON=null
+ENV_KEYS=PATH
+@@CONTAINER
+NAME=/tally-postgres
+IMAGE=postgres:16-alpine
+STATUS=running
+MANAGED=
+PROJECT=tally
+SERVICE=db
+RESTART=always
+NANOCPUS=0
+MEMORY=0
+CMD_JSON=null
+MOUNTS_JSON=[]
+PORTS_JSON={}
+EXPOSED_JSON=null
+NETS_JSON={"tally_default":{}}
+HEALTH_JSON=null
+ENV_KEYS=POSTGRES_PASSWORD
+@@CONTAINER
+NAME=/watchtower
+IMAGE=containrrr/watchtower:latest
+STATUS=running
+MANAGED=
+PROJECT=
+SERVICE=
+RESTART=always
+NANOCPUS=0
+MEMORY=0
+CMD_JSON=null
+MOUNTS_JSON=[]
+PORTS_JSON={}
+EXPOSED_JSON=null
+NETS_JSON={"bridge":{}}
+HEALTH_JSON=null
+ENV_KEYS=PATH
+@@CONTAINER
+NAME=/otter-app-demo-web-1
+IMAGE=ghcr.io/org/demo:1
+STATUS=running
+MANAGED=app
+PROJECT=
+SERVICE=
+RESTART=unless-stopped
+NANOCPUS=0
+MEMORY=0
+CMD_JSON=null
+MOUNTS_JSON=[]
+PORTS_JSON={}
+EXPOSED_JSON=null
+NETS_JSON={"otter-edge":{}}
+HEALTH_JSON=null
+ENV_KEYS=PATH
+@@CONFS
+@@CONF tally.puzizi.cn.conf
+server {
+    listen 80;
+    server_name tally.puzizi.cn;
+    return 301 https://$host$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name tally.puzizi.cn;
+    ssl_certificate /etc/otter/certs/tally.puzizi.cn/fullchain.pem;
+    location / {
+        proxy_pass http://127.0.0.1:3103;
+    }
+}
+@@CONF tally.velumapp.cn.conf
+server {
+    listen 443 ssl;
+    server_name tally.velumapp.cn;
+    ssl_certificate /etc/otter/certs/velumapp.cn/fullchain.pem;
+    location / {
+        access_by_lua_block { ngx.log(ngx.INFO, "custom") }
+        proxy_pass http://host.docker.internal:3103/;
+    }
+}
+@@CONF tmdb.example.com.conf
+server {
+    listen 80;
+    server_name tmdb.example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+    }
+}
+"#;
+
+        let list = parse_import_candidates(raw);
+        assert_eq!(list.len(), 2, "应排除 openresty/postgres/watchtower/otter.managed=app");
+
+        let tally = list.iter().find(|c| c.container_name == "tally-web").unwrap();
+        assert_eq!(tally.compose_project, "tally");
+        assert_eq!(tally.container_port, 3000);
+        assert_eq!(tally.host_ports, vec![3103]);
+        assert_eq!(tally.extra_networks, vec!["otter-db-net", "tally_default"]);
+        assert_eq!(tally.env_keys, vec!["DATABASE_URL", "JWT_SECRET", "NODE_ENV"]);
+        assert_eq!(tally.cpu_limit, Some(1.5));
+        assert_eq!(tally.memory_mb, Some(512));
+        assert_eq!(tally.health.kind, HealthKind::Http);
+        assert_eq!(tally.health.target, "/healthz");
+        assert_eq!(tally.health.port, 0);
+        assert_eq!(tally.domains.len(), 2, "同端口 3103 的两个站点应归并到同一候选");
+        assert_eq!(tally.legacy_conf_files, vec!["tally.puzizi.cn.conf", "tally.velumapp.cn.conf"]);
+        assert!(tally.domains.iter().any(|d| d.host == "tally.puzizi.cn" && d.cert == "tally.puzizi.cn" && d.force_https));
+        assert!(tally.domains.iter().any(|d| d.host == "tally.velumapp.cn" && d.cert == "velumapp.cn" && d.has_custom_directives));
+        assert!(!tally.has_writable_mounts());
+        assert!(!tally.default_stop_old_first());
+
+        let tally_spec = tally.to_default_app_spec();
+        tally_spec.validate().unwrap();
+        assert_eq!(tally_spec.id, "tally");
+        let svc = &tally_spec.services[0];
+        assert_eq!(svc.host_port, 0);
+        assert!(svc.sync_timezone, "/etc/localtime 应转为 sync_timezone");
+        assert_eq!(svc.mounts.len(), 1);
+        assert!(svc.mounts[0].read_only);
+        assert!(svc.auto_update.zero_downtime, "仅只读挂载应默认开启 zero_downtime");
+        assert_eq!(svc.domains.len(), 2);
+        assert!(svc.env.iter().all(|e| e.secret && e.has_saved && e.value.is_empty()));
+
+        let tmdb = list.iter().find(|c| c.container_name == "tmdb").unwrap();
+        assert!(tmdb.has_writable_mounts());
+        assert!(tmdb.default_stop_old_first());
+        assert!(tmdb.warnings.iter().any(|w| w.contains("可写存储卷")));
+        assert_eq!(tmdb.mounts[0].source, "tmdb_data", "命名卷应优先使用卷名而非 _data 物理路径");
+        let tmdb_plan = tmdb.to_default_import_plan();
+        assert!(tmdb_plan.stop_old_first);
+        assert!(!tmdb_plan.spec.services[0].auto_update.zero_downtime, "可写挂载必须关闭 zero_downtime");
+        tmdb_plan.spec.validate().unwrap();
+    }
+
+    #[test]
+    fn import_migrate_script_dual_mode_rollback_and_sh_valid() {
+        let ready = EdgeStatus::Ready { container: "otter-openresty".into(), http_port: 80, https_port: 443 };
+        let not_ready = EdgeStatus::NeedsMigration {
+            container: "otter-openresty".into(),
+            project: "otter-openresty".into(),
+            http_port: 80,
+            https_port: 443,
+        };
+
+        let mut spec = AppSpec::new_default("tally", "Tally");
+        spec.services[0].name = "web".into();
+        spec.services[0].image = "ghcr.io/org/tally:latest".into();
+        spec.services[0].container_port = 3000;
+        spec.services[0].host_port = 0;
+        spec.services[0].extra_networks = vec!["tally_default".into()];
+        spec.services[0].auto_update.zero_downtime = true;
+        spec.services[0].env = vec![
+            AppEnv { key: "DATABASE_URL".into(), value: String::new(), secret: true, has_saved: true },
+            AppEnv { key: "NEW_TOKEN".into(), value: "override-val".into(), secret: true, has_saved: false },
+        ];
+        spec.services[0].domains.push(AppDomain {
+            host: "tally.puzizi.cn".into(),
+            routes: vec![AppProxyRoute::for_service("/", "web")],
+            cert: "tally.puzizi.cn".into(),
+            force_https: true,
+            ..Default::default()
+        });
+
+        let plan_hot = ImportPlan {
+            spec: spec.clone(),
+            source_container: "tally-web".into(),
+            legacy_conf_files: vec!["tally.puzizi.cn.conf".into(), "tally.velumapp.cn.conf".into()],
+            stop_old_first: false,
+        };
+
+        // 未就绪边缘网络必须拒绝迁入
+        assert!(import_migrate_script(&plan_hot, &not_ready).is_err());
+
+        // 单次仅允许迁入 1 个服务，多服务必须拒绝
+        let mut multi_plan = plan_hot.clone();
+        let mut extra_svc = AppService::default();
+        extra_svc.name = "worker".into();
+        multi_plan.spec.services.push(extra_svc);
+        assert!(import_migrate_script(&multi_plan, &ready).is_err());
+
+        // 模式 A：零中断热切换
+        let sh_hot = import_migrate_script(&plan_hot, &ready).unwrap();
+        sh_ok(&sh_hot);
+        assert!(sh_hot.contains("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rollback;"));
+        assert!(sh_hot.contains("trap - EXIT"));
+        assert!(sh_hot.contains("conf.d.migrated-app-tally"));
+        assert!(sh_hot.contains("grep -E '^DATABASE_URL=' \"$SRC_ENV\""));
+        assert!(sh_hot.contains("NEW_TOKEN=override-val"));
+        assert!(sh_hot.contains("--log-opt max-size=20m --log-opt max-file=5"));
+        assert!(sh_hot.contains("rollback()"));
+        assert!(sh_hot.contains("nc -z -w 2 \"$1\" \"$2\""), "切流前应实测 OpenResty 到新容器端口连通性");
+        assert!(sh_hot.contains("OpenResty 无法连通新容器"), "网关探活失败应自动回滚");
+        assert!(!sh_hot.contains("docker rm -f 'tally-web'"), "切流成功后仅停止源容器，不得删除源容器");
+        let pos_run = sh_hot.find("docker run -d").unwrap();
+        let pos_reload = sh_hot.rfind("openresty -s reload").unwrap();
+        let pos_stop = sh_hot.rfind("docker stop -t 30 'tally-web'").unwrap();
+        assert!(pos_run < pos_reload && pos_reload < pos_stop, "热切换应先启新容器→重载域名→再停旧容器");
+
+        // 模式 B：先停旧后启新（带可写挂载，即使误传 zero_downtime=true 也自动落盘为 false）
+        let mut rw_spec = spec;
+        rw_spec.id = "tmdb".into();
+        rw_spec.services[0].mounts.push(AppMount { source: "tmdb_data".into(), target: "/data".into(), read_only: false });
+        rw_spec.services[0].auto_update.zero_downtime = true;
+        let plan_stop_first = ImportPlan {
+            spec: rw_spec,
+            source_container: "tmdb".into(),
+            legacy_conf_files: vec!["tmdb.example.com.conf".into()],
+            stop_old_first: true,
+        };
+        let sh_stop = import_migrate_script(&plan_stop_first, &ready).unwrap();
+        sh_ok(&sh_stop);
+        assert!(sh_stop.contains("OLD_STOPPED=1"));
+        assert!(sh_stop.contains("docker start 'tmdb'"), "先停旧模式回滚时必须重新拉起旧容器");
+        assert!(sh_stop.contains("\"zero_downtime\": false"), "带可写挂载的服务落盘时必须关闭 zero_downtime");
+        let pos_stop_b = sh_stop.find("docker stop -t 30 'tmdb'").unwrap();
+        let pos_run_b = sh_stop.find("docker run -d").unwrap();
+        assert!(pos_stop_b < pos_run_b, "先停旧模式应先停止旧容器再启动新容器");
+    }
+
+    #[test]
+    fn health_disabled_passes_no_healthcheck() {
+        let mut spec = AppSpec::new_default("hc-test", "HC Test");
+        spec.services[0].image = "nginx:alpine".into();
+        spec.services[0].container_port = 80;
+        spec.services[0].health.kind = HealthKind::Disabled;
+        let run = render_run_replica(&spec, &spec.services[0], 1);
+        assert!(run.contains("--add-host=host.docker.internal:host-gateway"), "应用容器应默认注入 host.docker.internal");
+        assert!(run.contains("--no-healthcheck"), "HealthKind::Disabled 应生成 --no-healthcheck");
+        assert!(!run.contains("--health-cmd"));
+
+        let parsed = parse_healthcheck_json(&serde_json::json!({"Test": ["NONE"]}), 80);
+        assert_eq!(parsed.kind, HealthKind::Disabled);
+        assert_eq!(HealthKind::from_str(HealthKind::Disabled.as_str()), HealthKind::Disabled);
+
+        // host 网络容器引用 127.0.0.1 / localhost 应产生迁移告警
+        let raw = "\
+@@CONTAINERS
+@@ITEM
+NAME=tally
+IMAGE=ghcr.io/foo/tally:latest
+STATUS=Up 3 days
+PROJECT=tally
+SERVICE=tally
+RESTART=always
+NANO_CPUS=0
+MEMORY=0
+ENV_JSON=[\"TALLY_DATABASE_URL=postgresql://u:p@127.0.0.1:5432/tally\",\"TALLY_TRUSTED_PROXIES=127.0.0.1\"]
+ENV_KEYS=TALLY_DATABASE_URL,TALLY_TRUSTED_PROXIES
+MOUNTS_JSON=[]
+PORTS_JSON={}
+EXPOSED_JSON={\"3103/tcp\":{}}
+NETS_JSON={\"host\":{}}
+CMD_JSON=[]
+HEALTH_JSON=null
+IMG_HEALTH_JSON=null
+@@CONFS
+";
+        let cands = parse_import_candidates(raw);
+        assert_eq!(cands.len(), 1);
+        assert!(
+            cands[0].warnings.iter().any(|w| w.contains("TALLY_DATABASE_URL") && w.contains("host.docker.internal")),
+            "host 网络引用 127.0.0.1 应触发告警: {:?}",
+            cands[0].warnings
+        );
     }
 }

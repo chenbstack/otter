@@ -970,6 +970,18 @@ impl Docker {
         let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true, quiet: false });
     }
 
+    /// 同 `root_run`，额外通过 stdin 传入内容（如含机密环境变量的迁入计划 JSON，不进命令行）
+    pub fn root_run_in(&self, tag: &str, script: String, input: String, secs: u64) {
+        let _ = self.cmd.send(Cmd::HostSh {
+            tag: tag.to_string(),
+            script,
+            secs,
+            input: Some(zeroize::Zeroizing::new(input)),
+            root: true,
+            quiet: false,
+        });
+    }
+
     /// 同 `root_run`，但成功时不写入 Info 日志（供 1s 高频只读探针使用，避免刷屏）
     pub fn root_run_quiet(&self, tag: &str, script: String, secs: u64) {
         let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true, quiet: true });
@@ -1145,14 +1157,19 @@ async fn exec_raw_inner(session: &SshHandle<Client>, cmd: &str, stdin: Option<&[
             let _ = ch.eof().await;
         }
         let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
+        let mut sig: Option<String> = None;
         while let Some(msg) = ch.wait().await {
             match msg {
                 ChannelMsg::Data { data } => out.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                ChannelMsg::ExitSignal { signal_name, .. } => sig = Some(format!("{signal_name:?}")),
                 ChannelMsg::Close => break,
                 _ => {}
             }
+        }
+        if err.is_empty() && let Some(s) = sig {
+            err = format!("进程被信号终止 ({s})").into_bytes();
         }
         Ok::<_, String>(RawOutput { code: code.unwrap_or(255), out, err })
     };
@@ -1653,7 +1670,12 @@ async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, c
 
 fn last_line(o: &Output) -> String {
     let t = if o.stderr.trim().is_empty() { &o.stdout } else { &o.stderr };
-    t.trim().lines().last().unwrap_or("未知错误").trim().to_string()
+    t.trim()
+        .lines()
+        .last()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("无输出退出 (code={})", o.code))
 }
 
 /// 容器抽屉读数据:输出原样存起来(带上请求的标签),解析在界面一侧

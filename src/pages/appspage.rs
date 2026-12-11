@@ -11,9 +11,11 @@ use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use super::super::*;
 use crate::apps::{
     self, AppAutoUpdate, AppDomain, AppEnv, AppHealth, AppPlan, AppProxyRoute, AppRecord,
-    AppService, AppSpec, AppsSnapshot, EdgeStatus, HealthKind, MAX_REPLICAS,
+    AppService, AppSpec, AppsSnapshot, EdgeStatus, HealthKind, ImportCandidate, ImportPlan,
+    MAX_REPLICAS,
 };
 use crate::crontasks::UpdateSchedule;
+use crate::ui::{Glass as _, GlassHover as _, GlassStyle};
 
 const TAG_LOAD: &str = "apps:load";
 const TAG_APPLY: &str = "apps:apply";
@@ -22,6 +24,8 @@ const TAG_MIGRATE: &str = "apps:migrate";
 const TAG_LOGS: &str = "apps:logs";
 const TAG_ACME_ADD: &str = "apps:acme_add";
 const TAG_DNS_ADD: &str = "apps:dns_add";
+const TAG_IMPORT_SCAN: &str = "apps:import_scan";
+const TAG_IMPORT_RUN: &str = "apps:import_run";
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AppTab {
@@ -35,12 +39,9 @@ pub(crate) enum AppTab {
 }
 
 impl AppTab {
-    const ALL: [(Self, &'static str, IconName); 6] = [
+    const ALL: [(Self, &'static str, IconName); 3] = [
         (Self::Overview, "概览", IconName::Activity),
         (Self::Logs, "日志与终端", IconName::ScrollText),
-        (Self::Networking, "域名与访问", IconName::Globe),
-        (Self::Env, "环境变量", IconName::FileCog),
-        (Self::Settings, "设置", IconName::Settings),
         (Self::Deployments, "部署历史", IconName::RotateCw),
     ];
 }
@@ -84,6 +85,16 @@ enum RouteModalTarget {
     Detail { svc_idx: usize, dom_idx: usize },
     CreateCurrent,
     CreateDomain(usize),
+}
+
+#[derive(Clone, Debug)]
+struct CreateImportCtx {
+    source_container: String,
+    legacy_conf_files: Vec<String>,
+    warnings: Vec<String>,
+    env_keys: Vec<String>,
+    builtin_health: Option<String>,
+    stop_old_first: bool,
 }
 
 #[derive(Default)]
@@ -198,6 +209,7 @@ pub(crate) struct AppsUi {
 
     // 新建应用右侧抽屉（极简必填 + 折叠高级区）
     create_open: bool,
+    create_import: Option<CreateImportCtx>,
     create_more_open: bool,
     create_env_raw_in: Option<Entity<TextareaState>>,
     create_err: Option<String>,
@@ -219,6 +231,9 @@ pub(crate) struct AppsUi {
     create_access_mode: AccessMode,
     create_host_port_in: Option<Entity<InputState>>,
     create_domains: Vec<AppDomain>,
+    create_dom_add_open: bool,
+    create_dom_cert_open: Option<usize>,
+    create_dom_acme_open: Option<(usize, u8)>,
     /// 新建抽屉当前域名下挂载的反向代理规则（默认含 `/` → 当前服务）
     create_routes: Vec<AppProxyRoute>,
     create_mounts: Vec<crate::apps::AppMount>,
@@ -227,6 +242,7 @@ pub(crate) struct AppsUi {
     create_au_mode_open: bool,
     create_au_val_in: Option<Entity<InputState>>,
     create_au_prune: bool,
+    create_au_zero_downtime: bool,
     create_hc_kind: HealthKind,
     create_hc_kind_open: bool,
     create_hc_target_in: Option<Entity<InputState>>,
@@ -234,6 +250,10 @@ pub(crate) struct AppsUi {
     create_hc_interval_in: Option<Entity<InputState>>,
     create_hc_timeout_in: Option<Entity<InputState>>,
     create_hc_retries_in: Option<Entity<InputState>>,
+    /// 非空时表示抽屉正处于「编辑已有应用服务」模式：(app_id, svc_idx)
+    create_edit_target: Option<(String, usize)>,
+    /// 编辑模式下的原环境变量列表（用于保留未修改的 `***` 机密值）
+    create_edit_orig_env: Vec<AppEnv>,
 
     // 添加服务弹窗
     add_svc_open: bool,
@@ -241,6 +261,28 @@ pub(crate) struct AppsUi {
     add_svc_name_in: Option<Entity<InputState>>,
     add_svc_img_in: Option<Entity<InputState>>,
     add_svc_port_in: Option<Entity<InputState>>,
+
+    // 从现有容器/堆栈一键迁入向导（两步式，单次仅迁入 1 个服务）
+    import_open: bool,
+    import_step: u8,
+    import_scanning: bool,
+    import_running: bool,
+    import_candidates: Vec<ImportCandidate>,
+    import_preselect: Option<String>,
+    import_selected: Option<ImportCandidate>,
+    import_plan: Option<ImportPlan>,
+    import_err: Option<String>,
+    import_scan_err: Option<String>,
+    import_inputs_dirty: bool,
+    import_id_in: Option<Entity<InputState>>,
+    import_name_in: Option<Entity<InputState>>,
+    import_svc_in: Option<Entity<InputState>>,
+    import_port_in: Option<Entity<InputState>>,
+    import_hc_path_in: Option<Entity<InputState>>,
+    import_au_mode_idx: usize,
+    import_au_mode_open: bool,
+    import_au_val_in: Option<Entity<InputState>>,
+    import_target_app_id: Option<String>,
 }
 
 impl Home {
@@ -279,6 +321,7 @@ impl Home {
 
     pub(crate) fn apps_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.demo {
+            self.apps_apply_demo_env();
             return;
         }
         if self.page == Page::Apps
@@ -288,7 +331,7 @@ impl Home {
         {
             self.apps_load();
         }
-        let (r_load, r_apply, r_del, r_mig, r_logs, r_acme, r_dns) = {
+        let (r_load, r_apply, r_del, r_mig, r_logs, r_acme, r_dns, r_imp_scan, r_imp_run) = {
             let Some(d) = self.apps_docker() else { return };
             (
                 d.db_take(TAG_LOAD),
@@ -298,6 +341,8 @@ impl Home {
                 d.db_take(TAG_LOGS),
                 d.db_take(TAG_ACME_ADD),
                 d.db_take(TAG_DNS_ADD),
+                d.db_take(TAG_IMPORT_SCAN),
+                d.db_take(TAG_IMPORT_RUN),
             )
         };
         if let Some(res) = r_acme {
@@ -448,6 +493,101 @@ impl Home {
                 }
             }
             cx.notify();
+        }
+        if let Some(res) = r_imp_scan {
+            self.dock.apps.import_scanning = false;
+            match res {
+                Ok(out) => {
+                    let cands = apps::parse_import_candidates(&out);
+                    self.dock.apps.import_candidates = cands;
+                    self.dock.apps.import_scan_err = None;
+                    if let Some(target) = self.dock.apps.import_preselect.take() {
+                        let norm = target.trim().trim_start_matches('/');
+                        let found = self
+                            .dock
+                            .apps
+                            .import_candidates
+                            .iter()
+                            .find(|c| c.container_name == norm)
+                            .cloned()
+                            .or_else(|| {
+                                let matches: Vec<_> = self
+                                    .dock
+                                    .apps
+                                    .import_candidates
+                                    .iter()
+                                    .filter(|c| !c.compose_project.is_empty() && c.compose_project == norm)
+                                    .collect();
+                                if matches.len() == 1 {
+                                    Some(matches[0].clone())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(cand) = found {
+                            self.apps_open_create_from_import(cand, window, cx);
+                        } else {
+                            self.dock.apps.import_scan_err = Some(format!(
+                                "未在可迁入服务中找到「{norm}」（可能为受管应用或基础设施容器），请从下方列表选择"
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.dock.apps.import_scan_err = Some(format!("扫描失败：{e}"));
+                }
+            }
+            cx.notify();
+        }
+        if let Some(res) = r_imp_run {
+            self.dock.apps.import_running = false;
+            match res {
+                Ok(_) => {
+                    self.dock.apps.import_open = false;
+                    self.dock.apps.create_open = false;
+                    self.dock.apps.create_import = None;
+                    self.dock.apps.create_err = None;
+                    self.dock.apps.import_err = None;
+                    self.dock.apps.import_plan = None;
+                    self.dock.apps.import_selected = None;
+                    if let Some(aid) = self.dock.apps.import_target_app_id.take() {
+                        self.dock.apps.open_app = Some(aid);
+                        self.dock.apps.draft = None;
+                        self.dock.apps.active_svc = 0;
+                        self.dock.apps.tab = AppTab::Overview;
+                        self.dock.apps.form_synced_for = None;
+                    }
+                    self.apps_load();
+                    if let Some(d) = self.apps_docker() {
+                        d.refresh();
+                    }
+                    self.dock.sys.asked.remove(&crate::sysops::Kind::Web);
+                    self.dock.notice = Some((
+                        "服务已迁入应用并生效；如服务器运行了 Watchtower，请将该旧服务移出监控".into(),
+                        Instant::now(),
+                    ));
+                }
+                Err(e) => {
+                    let clean = e
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| {
+                            !l.is_empty()
+                                && !(l.len() == 64 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+                        })
+                        .last()
+                        .unwrap_or(e.trim());
+                    let clean = clean.strip_prefix("ERR ").unwrap_or(clean);
+                    let msg = format!("迁入失败（已触发自动回滚）：{clean}");
+                    self.dock.apps.import_err = Some(msg.clone());
+                    self.dock.apps.create_err = Some(msg);
+                }
+            }
+            cx.notify();
+        }
+
+        if self.dock.apps.import_open && self.dock.apps.import_inputs_dirty {
+            self.apps_sync_import_inputs(window, cx);
         }
 
         // 若当前打开了应用详情，把选中的服务配置同步到表单输入框
@@ -671,6 +811,9 @@ impl Home {
         a.create_access_mode = AccessMode::Domain;
         a.create_host_port_in = Some(hport);
         a.create_domains.clear();
+        a.create_dom_add_open = false;
+        a.create_dom_cert_open = None;
+        a.create_dom_acme_open = None;
         a.create_routes = vec![AppProxyRoute::for_service("/", "")];
         a.create_mounts.clear();
         a.create_more_open = false;
@@ -680,6 +823,7 @@ impl Home {
         a.create_au_mode_open = false;
         a.create_au_val_in = Some(au_val);
         a.create_au_prune = true;
+        a.create_au_zero_downtime = false;
         a.create_hc_kind = HealthKind::None;
         a.create_hc_kind_open = false;
         a.create_hc_target_in = Some(hc_tgt);
@@ -703,7 +847,562 @@ impl Home {
         a.mnt_tgt_in = Some(mt);
         a.mnt_ro = false;
         a.create_err = None;
+        a.create_import = None;
+        a.create_edit_target = None;
+        a.create_edit_orig_env.clear();
         a.create_open = true;
+        cx.notify();
+    }
+
+    /// 打开统一配置抽屉编辑已有应用的指定服务（新建 / 迁入 / 编辑三合一）。
+    fn apps_open_edit_svc(&mut self, app_id: String, svc_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spec) = self
+            .dock
+            .apps
+            .snap
+            .apps
+            .iter()
+            .find_map(|r| r.spec.as_ref().filter(|s| s.id == app_id).cloned())
+        else {
+            return;
+        };
+        let idx = svc_idx.min(spec.services.len().saturating_sub(1));
+        let Some(svc) = spec.services.get(idx).cloned() else { return };
+
+        self.apps_open_create(window, cx);
+
+        let a = &mut self.dock.apps;
+        if let Some(i) = a.create_id_in.clone() {
+            let v = spec.id.clone();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_name_in.clone() {
+            let v = spec.name.clone();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_svc_in.clone() {
+            let v = svc.name.clone();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_img_in.clone() {
+            let v = svc.image.clone();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_port_in.clone() {
+            let v = if svc.container_port > 0 { svc.container_port.to_string() } else { "80".into() };
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_host_port_in.clone() {
+            let v = if svc.host_port > 0 { svc.host_port.to_string() } else { String::new() };
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_cmd_in.clone() {
+            let v = svc.command.clone();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_cpu_in.clone() {
+            let v = svc.cpu_limit.map(|x| format!("{x}")).unwrap_or_default();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_mem_in.clone() {
+            let v = svc.memory_mb.map(|x| x.to_string()).unwrap_or_default();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(ta) = a.create_env_raw_in.clone() {
+            let v = apps::format_dotenv(&svc.env);
+            ta.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_hc_target_in.clone() {
+            let v = svc.health.target.clone();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_hc_port_in.clone() {
+            let v = svc.health.port.to_string();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_hc_interval_in.clone() {
+            let v = svc.health.interval_secs.to_string();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_hc_timeout_in.clone() {
+            let v = svc.health.timeout_secs.to_string();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        if let Some(i) = a.create_hc_retries_in.clone() {
+            let v = svc.health.retries.to_string();
+            i.update(cx, |s, cx| s.set_value(&v, window, cx));
+        }
+        let (au_mode_idx, au_val_s) = match svc.auto_update.schedule {
+            UpdateSchedule::Daily { hour, minute } => (0, format!("{hour:02}:{minute:02}")),
+            UpdateSchedule::EveryHours(n) => (1, n.to_string()),
+            UpdateSchedule::EveryMinutes(n) => (2, n.to_string()),
+        };
+        if let Some(i) = a.create_au_val_in.clone() {
+            i.update(cx, |s, cx| s.set_value(&au_val_s, window, cx));
+        }
+        let restart_idx = match svc.restart_policy.as_str() {
+            "always" => 1,
+            "on-failure" => 2,
+            "no" => 3,
+            _ => 0,
+        };
+        let pull_idx = if svc.pull_policy == "always" { 1 } else { 0 };
+        a.create_replicas = svc.replicas;
+        a.create_access_mode = if svc.host_port > 0 && svc.domains.is_empty() {
+            AccessMode::HostPort
+        } else {
+            AccessMode::Domain
+        };
+        a.create_domains = svc.domains.clone();
+        a.create_mounts = svc.mounts.clone();
+        a.create_extra_nets = svc.extra_networks.clone();
+        a.create_restart_idx = restart_idx;
+        a.create_pull_idx = pull_idx;
+        a.create_sync_tz = svc.sync_timezone;
+        a.create_auto_update = svc.auto_update.enabled;
+        a.create_au_mode_idx = au_mode_idx;
+        a.create_au_prune = svc.auto_update.prune_old;
+        a.create_au_zero_downtime = svc.auto_update.zero_downtime;
+        a.create_hc_kind = svc.health.kind;
+        a.create_more_open = true;
+        a.create_edit_target = Some((spec.id, idx));
+        a.create_edit_orig_env = svc.env;
+        a.create_err = None;
+        cx.notify();
+    }
+
+    /// 选中一个待迁入服务后，直接复用到「新建应用」完整抽屉并自动回填全部配置字段。
+    fn apps_open_create_from_import(&mut self, cand: ImportCandidate, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = cand.to_default_import_plan();
+        self.apps_open_create(window, cx);
+        let svc = plan.spec.services.first().cloned().unwrap_or_default();
+        let env_keys: Vec<String> = cand.env_keys.clone();
+        let env_dotenv = apps::format_dotenv(&svc.env);
+        let restart_idx = match svc.restart_policy.as_str() {
+            "always" => 1,
+            "on-failure" => 2,
+            "no" => 3,
+            _ => 0,
+        };
+        let (au_mode_idx, au_val_str) = match &svc.auto_update.schedule {
+            UpdateSchedule::EveryHours(n) => (1, n.to_string()),
+            UpdateSchedule::EveryMinutes(n) => (2, n.to_string()),
+            UpdateSchedule::Daily { hour, minute } => (0, format!("{hour:02}:{minute:02}")),
+        };
+        let a = &mut self.dock.apps;
+        if let Some(inp) = a.create_id_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&plan.spec.id, window, cx));
+        }
+        if let Some(inp) = a.create_name_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&plan.spec.name, window, cx));
+        }
+        if let Some(inp) = a.create_svc_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.name, window, cx));
+        }
+        if let Some(inp) = a.create_img_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.image, window, cx));
+        }
+        if let Some(inp) = a.create_port_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.container_port.to_string(), window, cx));
+        }
+        if let Some(inp) = a.create_cmd_in.clone()
+            && !svc.command.is_empty()
+        {
+            inp.update(cx, |s, cx| s.set_value(&svc.command, window, cx));
+        }
+        if let Some(inp) = a.create_cpu_in.clone()
+            && let Some(c) = svc.cpu_limit
+        {
+            inp.update(cx, |s, cx| s.set_value(&format!("{c}"), window, cx));
+        }
+        if let Some(inp) = a.create_mem_in.clone()
+            && let Some(m) = svc.memory_mb
+        {
+            inp.update(cx, |s, cx| s.set_value(&m.to_string(), window, cx));
+        }
+        if let Some(inp) = a.create_env_raw_in.clone()
+            && !env_dotenv.is_empty()
+        {
+            inp.update(cx, |s, cx| s.set_value(&env_dotenv, window, cx));
+        }
+        if let Some(inp) = a.create_au_val_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&au_val_str, window, cx));
+        }
+        if let Some(inp) = a.create_hc_target_in.clone()
+            && !svc.health.target.is_empty()
+        {
+            inp.update(cx, |s, cx| s.set_value(&svc.health.target, window, cx));
+        }
+        if let Some(inp) = a.create_hc_port_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.health.port.to_string(), window, cx));
+        }
+        if let Some(inp) = a.create_hc_interval_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.health.interval_secs.to_string(), window, cx));
+        }
+        if let Some(inp) = a.create_hc_timeout_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.health.timeout_secs.to_string(), window, cx));
+        }
+        if let Some(inp) = a.create_hc_retries_in.clone() {
+            inp.update(cx, |s, cx| s.set_value(&svc.health.retries.to_string(), window, cx));
+        }
+        a.create_replicas = svc.replicas.max(1);
+        a.create_access_mode = AccessMode::Domain;
+        a.create_domains = svc.domains.clone();
+        a.create_mounts = svc.mounts.clone();
+        a.create_extra_nets = svc.extra_networks.clone();
+        a.create_restart_idx = restart_idx;
+        a.create_sync_tz = svc.sync_timezone;
+        a.create_auto_update = svc.auto_update.enabled;
+        a.create_au_mode_idx = au_mode_idx;
+        a.create_au_prune = svc.auto_update.prune_old;
+        a.create_au_zero_downtime = svc.auto_update.zero_downtime;
+        a.create_hc_kind = svc.health.kind;
+        a.create_more_open = true;
+        let builtin_health = (!cand.builtin_health_summary.is_empty()).then(|| cand.builtin_health_summary.clone());
+        a.create_import = Some(CreateImportCtx {
+            source_container: plan.source_container,
+            legacy_conf_files: plan.legacy_conf_files,
+            warnings: cand.warnings,
+            env_keys,
+            builtin_health,
+            stop_old_first: plan.stop_old_first,
+        });
+        a.import_open = false;
+        a.create_err = None;
+        cx.notify();
+    }
+
+    /// 打开「从现有服务迁入」两步式向导（供应用页按钮与容器/堆栈面板快捷跳转使用）。
+    /// 若传入 `Some(container_name)`，扫描完成后将自动预选该容器并直达第 2 步核对页。
+    pub(crate) fn apps_open_import_for(&mut self, preselect_container: Option<String>, cx: &mut Context<Self>) {
+        self.page = Page::Apps;
+        {
+            let a = &mut self.dock.apps;
+            a.import_open = true;
+            a.import_step = 0;
+            a.import_preselect = preselect_container.and_then(|s| {
+                let t = s.trim().trim_start_matches('/').to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
+            a.import_selected = None;
+            a.import_plan = None;
+            a.import_err = None;
+            a.import_scan_err = None;
+            a.import_inputs_dirty = false;
+            a.import_running = false;
+            a.import_target_app_id = None;
+        }
+        if !self.dock.apps.loaded && !self.dock.apps.loading {
+            self.apps_load();
+        }
+        self.apps_start_import_scan(cx);
+        cx.notify();
+    }
+
+    fn apps_start_import_scan(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            let demo_cands = vec![
+                ImportCandidate {
+                    container_name: "tally".into(),
+                    compose_project: "tally".into(),
+                    compose_service: "tally".into(),
+                    image: "ghcr.io/demo/tally:latest".into(),
+                    status: "running".into(),
+                    command: String::new(),
+                    container_port: 3103,
+                    host_ports: vec![3103],
+                    env_keys: vec!["DATABASE_URL".into(), "SESSION_SECRET".into()],
+                    env_vars: vec![
+                        ("DATABASE_URL".into(), "postgres://tally:demo@postgresql:5432/tally".into()),
+                        ("SESSION_SECRET".into(), "demo-secret-key".into()),
+                    ],
+                    mounts: Vec::new(),
+                    restart_policy: "unless-stopped".into(),
+                    cpu_limit: None,
+                    memory_mb: Some(512),
+                    extra_networks: vec!["pg_shared".into()],
+                    health: AppHealth { kind: HealthKind::Http, target: "/health".into(), ..Default::default() },
+                    health_from_image: true,
+                    builtin_health_summary: "HTTP GET /health".into(),
+                    domains: vec![
+                        apps::ImportDomainPreview {
+                            host: "tally.example.com".into(),
+                            cert: "tally.example.com".into(),
+                            force_https: true,
+                            proxy_port: 3103,
+                            conf_file: "tally.example.com.conf".into(),
+                            has_custom_directives: false,
+                        },
+                        apps::ImportDomainPreview {
+                            host: "tally-alt.example.com".into(),
+                            cert: "tally-alt.example.com".into(),
+                            force_https: true,
+                            proxy_port: 3103,
+                            conf_file: "tally-alt.example.com.conf".into(),
+                            has_custom_directives: false,
+                        },
+                    ],
+                    legacy_conf_files: vec!["tally-alt.example.com.conf".into(), "tally.example.com.conf".into()],
+                    warnings: Vec::new(),
+                },
+                ImportCandidate {
+                    container_name: "notes-sqlite".into(),
+                    compose_project: String::new(),
+                    compose_service: String::new(),
+                    image: "ghcr.io/demo/notes:v2".into(),
+                    status: "running".into(),
+                    command: String::new(),
+                    container_port: 8080,
+                    host_ports: vec![8080],
+                    env_keys: vec!["ADMIN_TOKEN".into()],
+                    env_vars: vec![("ADMIN_TOKEN".into(), "demo-token".into())],
+                    mounts: vec![apps::AppMount { source: "/data/notes".into(), target: "/app/data".into(), read_only: false }],
+                    restart_policy: "always".into(),
+                    cpu_limit: None,
+                    memory_mb: None,
+                    extra_networks: Vec::new(),
+                    health: AppHealth::default(),
+                    health_from_image: false,
+                    builtin_health_summary: String::new(),
+                    domains: vec![apps::ImportDomainPreview {
+                        host: "notes.example.com".into(),
+                        cert: "notes.example.com".into(),
+                        force_https: true,
+                        proxy_port: 8080,
+                        conf_file: "notes.example.com.conf".into(),
+                        has_custom_directives: false,
+                    }],
+                    legacy_conf_files: vec!["notes.example.com.conf".into()],
+                    warnings: vec!["挂载了可写存储卷，迁入默认采用「先停旧后启新」且不可开启零中断蓝绿升级".into()],
+                },
+            ];
+            self.dock.apps.import_scanning = false;
+            self.dock.apps.import_candidates = demo_cands;
+            self.dock.apps.import_scan_err = None;
+            if let Some(target) = self.dock.apps.import_preselect.take() {
+                if let Some(c) = self.dock.apps.import_candidates.iter().find(|x| x.container_name == target).cloned() {
+                    self.apps_select_import_candidate(c);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let Some(d) = self.apps_docker() else {
+            self.dock.apps.import_scan_err = Some("SSH 连接未就绪，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        d.root_run(TAG_IMPORT_SCAN, apps::scan_import_candidates_script(), 30);
+        self.dock.apps.import_scanning = true;
+        self.dock.apps.import_scan_err = None;
+        cx.notify();
+    }
+
+    fn apps_select_import_candidate(&mut self, cand: ImportCandidate) {
+        let plan = cand.to_default_import_plan();
+        let a = &mut self.dock.apps;
+        a.import_selected = Some(cand);
+        a.import_plan = Some(plan);
+        a.import_step = 1;
+        a.import_err = None;
+        a.import_inputs_dirty = true;
+    }
+
+    fn apps_sync_import_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.dock.apps.import_plan.clone() else {
+            self.dock.apps.import_inputs_dirty = false;
+            return;
+        };
+        let svc = plan.spec.services.first();
+        let id_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 tally（小写字母、数字、-）"));
+        id_in.update(cx, |s, cx| s.set_value(&plan.spec.id, window, cx));
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 Tally"));
+        name_in.update(cx, |s, cx| s.set_value(&plan.spec.name, window, cx));
+        let svc_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 web 或 api"));
+        if let Some(s0) = svc {
+            svc_in.update(cx, |s, cx| s.set_value(&s0.name, window, cx));
+        }
+        let port_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 3103（无 HTTP 端口填 0）"));
+        if let Some(s0) = svc {
+            port_in.update(cx, |s, cx| s.set_value(&s0.container_port.to_string(), window, cx));
+        }
+        let hc_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 /health（留空则不新增 HTTP 探针）"));
+        if let Some(s0) = svc
+            && s0.health.kind == HealthKind::Http
+            && !s0.health.target.is_empty()
+        {
+            hc_in.update(cx, |s, cx| s.set_value(&s0.health.target, window, cx));
+        }
+        let (au_mode_idx, au_val_str) = match svc.map(|s0| &s0.auto_update.schedule) {
+            Some(UpdateSchedule::EveryHours(n)) => (1, n.to_string()),
+            Some(UpdateSchedule::EveryMinutes(n)) => (2, n.to_string()),
+            Some(UpdateSchedule::Daily { hour, minute }) => (0, format!("{hour:02}:{minute:02}")),
+            None => (0, "03:00".into()),
+        };
+        let au_val_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 03:00 / 6 / 30"));
+        au_val_in.update(cx, |s, cx| s.set_value(&au_val_str, window, cx));
+        let a = &mut self.dock.apps;
+        a.import_id_in = Some(id_in);
+        a.import_name_in = Some(name_in);
+        a.import_svc_in = Some(svc_in);
+        a.import_port_in = Some(port_in);
+        a.import_hc_path_in = Some(hc_in);
+        a.import_au_mode_idx = au_mode_idx;
+        a.import_au_mode_open = false;
+        a.import_au_val_in = Some(au_val_in);
+        a.import_inputs_dirty = false;
+    }
+
+    fn apps_flush_import_inputs(&mut self, cx: &App) {
+        let id_val = self.dock.apps.import_id_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
+        let name_val = self.dock.apps.import_name_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
+        let svc_val = self.dock.apps.import_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
+        let port_val = self.dock.apps.import_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
+        let hc_val = self.dock.apps.import_hc_path_in.as_ref().map(|i| i.read(cx).value().trim().to_string());
+
+        if let Some(plan) = self.dock.apps.import_plan.as_mut() {
+            if let Some(v) = id_val {
+                plan.spec.id = v;
+            }
+            if let Some(v) = name_val {
+                plan.spec.name = v;
+            }
+            if let Some(svc) = plan.spec.services.first_mut() {
+                let old_svc_name = svc.name.clone();
+                if let Some(v) = svc_val {
+                    svc.name = v;
+                }
+                if svc.name != old_svc_name {
+                    for dom in &mut svc.domains {
+                        for rt in &mut dom.routes {
+                            if rt.target_url.is_empty() && (rt.target_service == old_svc_name || rt.target_service.is_empty()) {
+                                rt.target_service = svc.name.clone();
+                            }
+                        }
+                    }
+                }
+                if let Some(p_raw) = port_val {
+                    if p_raw.is_empty() {
+                        svc.container_port = 0;
+                    } else if let Ok(p) = p_raw.parse::<u16>() {
+                        svc.container_port = p;
+                    }
+                }
+                if let Some(hc_path) = hc_val {
+                    if !hc_path.is_empty() {
+                        svc.health.kind = HealthKind::Http;
+                        svc.health.target = hc_path;
+                    } else if svc.health.kind == HealthKind::Http {
+                        svc.health.kind = HealthKind::None;
+                        svc.health.target.clear();
+                    }
+                }
+                if svc.has_writable_mounts() {
+                    svc.auto_update.zero_downtime = false;
+                }
+            }
+        }
+    }
+
+    fn apps_submit_import(&mut self, cx: &mut Context<Self>) {
+        if self.dock.apps.import_running {
+            return;
+        }
+        self.apps_flush_import_inputs(cx);
+        let Some(mut plan) = self.dock.apps.import_plan.clone() else {
+            return;
+        };
+        if !matches!(self.dock.apps.snap.edge, EdgeStatus::Ready { .. }) {
+            self.dock.apps.import_err = Some("请先完成 OpenResty 边缘网络（otter-edge）迁移后再迁入服务".into());
+            cx.notify();
+            return;
+        }
+        if !crate::srvdata::valid_name(&plan.spec.id) {
+            self.dock.apps.import_err = Some("应用标识不合法（仅允许小写字母、数字、点、下划线和短横线）".into());
+            cx.notify();
+            return;
+        }
+        if self.dock.apps.snap.apps.iter().any(|r| r.spec.as_ref().is_some_and(|s| s.id == plan.spec.id)) {
+            self.dock.apps.import_err = Some(format!("应用标识「{}」已存在，请更换其他标识", plan.spec.id));
+            cx.notify();
+            return;
+        }
+        if plan.spec.name.trim().is_empty() {
+            self.dock.apps.import_err = Some("应用名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        let Some(svc) = plan.spec.services.first() else {
+            self.dock.apps.import_err = Some("缺少待迁入服务定义".into());
+            cx.notify();
+            return;
+        };
+        if !crate::srvdata::valid_name(&svc.name) {
+            self.dock.apps.import_err = Some("服务名称不合法".into());
+            cx.notify();
+            return;
+        }
+        if svc.auto_update.enabled {
+            let au_val = self
+                .dock
+                .apps
+                .import_au_val_in
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_string())
+                .unwrap_or_default();
+            let au_schedule = match self.dock.apps.import_au_mode_idx {
+                1 => match au_val.parse::<u32>() {
+                    Ok(n) if n >= 1 => UpdateSchedule::EveryHours(n),
+                    _ => {
+                        self.dock.apps.import_err = Some("自动更新间隔小时数需为正整数".into());
+                        cx.notify();
+                        return;
+                    }
+                },
+                2 => match au_val.parse::<u32>() {
+                    Ok(n) if n >= 1 => UpdateSchedule::EveryMinutes(n),
+                    _ => {
+                        self.dock.apps.import_err = Some("自动更新间隔分钟数需为正整数".into());
+                        cx.notify();
+                        return;
+                    }
+                },
+                _ => match crate::crontasks::parse_daily_time(&au_val) {
+                    Ok((hour, minute)) => UpdateSchedule::Daily { hour, minute },
+                    Err(e) => {
+                        self.dock.apps.import_err = Some(e);
+                        cx.notify();
+                        return;
+                    }
+                },
+            };
+            if let Some(s0) = plan.spec.services.first_mut() {
+                s0.auto_update.schedule = au_schedule;
+            }
+        }
+        if self.demo {
+            self.dock.apps.import_open = false;
+            self.dock.notice = Some(("演示数据，不会修改服务器容器与站点配置".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        let (cmd, plan_json) = match apps::import_migrate_helper_request(&plan, &self.dock.apps.snap.edge) {
+            Ok(v) => v,
+            Err(e) => {
+                self.dock.apps.import_err = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(d) = self.apps_docker() else {
+            self.dock.apps.import_err = Some("SSH 连接未就绪，请稍后重试".into());
+            cx.notify();
+            return;
+        };
+        d.root_run_in(TAG_IMPORT_RUN, cmd, plan_json, 180);
+        self.dock.apps.import_running = true;
+        self.dock.apps.import_err = None;
+        self.dock.apps.import_target_app_id = Some(plan.spec.id.clone());
         cx.notify();
     }
 
@@ -1039,26 +1738,31 @@ impl Home {
         let tail_plus = |id: &'static str| {
             div()
                 .id(id)
-                .w(px(32.0))
-                .h_full()
+                .size(px(FIELD_H))
                 .flex_shrink_0()
-                .border_l_1()
-                .border_color(c::border())
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(c::hover()))
+                .hover(|s| s.bg(c::hover()).border_color(c::border_strong()))
                 .child(icon(IconName::Plus, 13.5, c::secondary()))
         };
 
-        // ACME 账号：一体化外框（左侧选择 / 占位，尾部嵌入式「+」图标按钮）
+        // ACME 账号：独立下拉框 + 右侧同高独立「+」按钮（避免双层边框嵌套）
         let acct_inner: AnyElement = if filtered_accts.is_empty() {
             div()
                 .flex_1()
                 .min_w_0()
-                .h_full()
+                .h(px(FIELD_H))
                 .px(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1073,64 +1777,60 @@ impl Home {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    select_sized(
-                        FIELD_H - 2.0,
-                        id_acct,
-                        IconName::Shield,
-                        acct_items,
-                        acct_idx,
-                        a.dom_acme_acct_open,
-                        move |_, cx| {
-                            e1.update(cx, |this, cx| {
-                                this.dock.apps.dom_acme_acct_open = !this.dock.apps.dom_acme_acct_open;
-                                cx.notify();
-                            });
-                        },
-                        move |i, _, cx| {
-                            e2.update(cx, |this, cx| {
-                                this.dock.apps.dom_acme_acct_idx = i;
-                                this.dock.apps.dom_acme_acct_open = false;
-                                cx.notify();
-                            });
-                        },
-                        move |_, cx| {
-                            e3.update(cx, |this, cx| {
-                                this.dock.apps.dom_acme_acct_open = false;
-                                cx.notify();
-                            });
-                        },
-                        None,
-                    )
-                    .border_0()
-                    .bg(gpui::transparent_black()),
-                )
+                .child(select_sized(
+                    FIELD_H,
+                    id_acct,
+                    IconName::Shield,
+                    acct_items,
+                    acct_idx,
+                    a.dom_acme_acct_open,
+                    move |_, cx| {
+                        e1.update(cx, |this, cx| {
+                            this.dock.apps.dom_acme_acct_open = !this.dock.apps.dom_acme_acct_open;
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        e2.update(cx, |this, cx| {
+                            this.dock.apps.dom_acme_acct_idx = i;
+                            this.dock.apps.dom_acme_acct_open = false;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        e3.update(cx, |this, cx| {
+                            this.dock.apps.dom_acme_acct_open = false;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                ))
                 .into_any_element()
         };
         let acct_field = form_field("ACME 账号（与「网站」共用）").child(
             div()
-                .h(px(FIELD_H))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .bg(c::field())
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(px(6.0))
                 .child(acct_inner)
                 .child(tail_plus(id_reg).on_click(cx.listener(|this, _, window, cx| {
                     this.apps_open_acme_modal(window, cx);
                 }))),
         );
 
-        // DNS 账号：一体化外框（左侧选择 / 占位，尾部嵌入式「+」图标按钮）
+        // DNS 账号：独立下拉框 + 右侧同高独立「+」按钮
         let id_dns_add = if is_new { "app-new-dns-plus" } else { "app-dom-dns-plus" };
         let dns_inner: AnyElement = if a.snap.dns_accts.is_empty() {
             div()
                 .flex_1()
                 .min_w_0()
-                .h_full()
+                .h(px(FIELD_H))
                 .px(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1150,50 +1850,42 @@ impl Home {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    select_sized(
-                        FIELD_H - 2.0,
-                        id_dns,
-                        IconName::KeyRound,
-                        dns_items,
-                        d_idx,
-                        a.dom_acme_dns_open,
-                        move |_, cx| {
-                            de1.update(cx, |this, cx| {
-                                this.dock.apps.dom_acme_dns_open = !this.dock.apps.dom_acme_dns_open;
-                                cx.notify();
-                            });
-                        },
-                        move |i, _, cx| {
-                            de2.update(cx, |this, cx| {
-                                this.dock.apps.dom_acme_dns_idx = i;
-                                this.dock.apps.dom_acme_dns_open = false;
-                                cx.notify();
-                            });
-                        },
-                        move |_, cx| {
-                            de3.update(cx, |this, cx| {
-                                this.dock.apps.dom_acme_dns_open = false;
-                                cx.notify();
-                            });
-                        },
-                        None,
-                    )
-                    .border_0()
-                    .bg(gpui::transparent_black()),
-                )
+                .child(select_sized(
+                    FIELD_H,
+                    id_dns,
+                    IconName::KeyRound,
+                    dns_items,
+                    d_idx,
+                    a.dom_acme_dns_open,
+                    move |_, cx| {
+                        de1.update(cx, |this, cx| {
+                            this.dock.apps.dom_acme_dns_open = !this.dock.apps.dom_acme_dns_open;
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        de2.update(cx, |this, cx| {
+                            this.dock.apps.dom_acme_dns_idx = i;
+                            this.dock.apps.dom_acme_dns_open = false;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        de3.update(cx, |this, cx| {
+                            this.dock.apps.dom_acme_dns_open = false;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                ))
                 .into_any_element()
         };
         let dns_field = form_field("DNS 账号（与「网站」共用）").child(
             div()
-                .h(px(FIELD_H))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .bg(c::field())
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(px(6.0))
                 .child(dns_inner)
                 .child(tail_plus(id_dns_add).on_click(cx.listener(|this, _, window, cx| {
                     this.apps_open_dns_modal(window, cx);
@@ -1201,6 +1893,329 @@ impl Home {
         );
 
         box_el.child(form_pair(acct_field, dns_field))
+    }
+
+    /// 单个已配置域名卡片内嵌的独立 ACME 自动申请配置区（直接读写 `create_domains[di]`）
+    fn apps_domain_item_acme_box(&self, di: usize, d: &AppDomain, cx: &mut Context<Self>) -> Div {
+        use crate::ui::{FIELD_H, MenuItem, form_field, form_pair, select_sized};
+        const CA_IDS: [&str; 16] = [
+            "imp-ca0", "imp-ca1", "imp-ca2", "imp-ca3", "imp-ca4", "imp-ca5", "imp-ca6", "imp-ca7",
+            "imp-ca8", "imp-ca9", "imp-ca10", "imp-ca11", "imp-ca12", "imp-ca13", "imp-ca14", "imp-ca15",
+        ];
+        const METHOD_IDS: [&str; 16] = [
+            "imp-mt0", "imp-mt1", "imp-mt2", "imp-mt3", "imp-mt4", "imp-mt5", "imp-mt6", "imp-mt7",
+            "imp-mt8", "imp-mt9", "imp-mt10", "imp-mt11", "imp-mt12", "imp-mt13", "imp-mt14", "imp-mt15",
+        ];
+        const ACCT_IDS: [&str; 16] = [
+            "imp-ac0", "imp-ac1", "imp-ac2", "imp-ac3", "imp-ac4", "imp-ac5", "imp-ac6", "imp-ac7",
+            "imp-ac8", "imp-ac9", "imp-ac10", "imp-ac11", "imp-ac12", "imp-ac13", "imp-ac14", "imp-ac15",
+        ];
+        const DNS_IDS: [&str; 16] = [
+            "imp-dn0", "imp-dn1", "imp-dn2", "imp-dn3", "imp-dn4", "imp-dn5", "imp-dn6", "imp-dn7",
+            "imp-dn8", "imp-dn9", "imp-dn10", "imp-dn11", "imp-dn12", "imp-dn13", "imp-dn14", "imp-dn15",
+        ];
+        const REG_IDS: [&str; 16] = [
+            "imp-rg0", "imp-rg1", "imp-rg2", "imp-rg3", "imp-rg4", "imp-rg5", "imp-rg6", "imp-rg7",
+            "imp-rg8", "imp-rg9", "imp-rg10", "imp-rg11", "imp-rg12", "imp-rg13", "imp-rg14", "imp-rg15",
+        ];
+        const DPLUS_IDS: [&str; 16] = [
+            "imp-dp0", "imp-dp1", "imp-dp2", "imp-dp3", "imp-dp4", "imp-dp5", "imp-dp6", "imp-dp7",
+            "imp-dp8", "imp-dp9", "imp-dp10", "imp-dp11", "imp-dp12", "imp-dp13", "imp-dp14", "imp-dp15",
+        ];
+        let slot = di.min(15);
+        let a = &self.dock.apps;
+        let cur_ca = if d.acme_ca == "zerossl" { "zerossl" } else { "letsencrypt" };
+        let ca_idx = usize::from(cur_ca == "zerossl");
+        let ca_lbl = if cur_ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" };
+        let is_dns = !d.acme_dns.is_empty();
+        let method_idx = usize::from(!is_dns);
+
+        let (ce1, ce2, ce3) = (cx.entity(), cx.entity(), cx.entity());
+        let ca_sel = select_sized(
+            FIELD_H,
+            CA_IDS[slot],
+            IconName::Lock,
+            vec![MenuItem::new("Let's Encrypt"), MenuItem::new("ZeroSSL")],
+            ca_idx,
+            a.create_dom_acme_open == Some((di, 0)),
+            move |_, cx| {
+                ce1.update(cx, |this, cx| {
+                    this.dock.apps.create_dom_acme_open = if this.dock.apps.create_dom_acme_open == Some((di, 0)) { None } else { Some((di, 0)) };
+                    cx.notify();
+                });
+            },
+            move |i, _, cx| {
+                ce2.update(cx, |this, cx| {
+                    this.dock.apps.create_dom_acme_open = None;
+                    let new_ca = if i == 1 { "zerossl" } else { "letsencrypt" };
+                    let next_email = this
+                        .dock
+                        .apps
+                        .snap
+                        .acme_accts
+                        .iter()
+                        .find(|x| x.ca == new_ca)
+                        .map(|x| x.email.clone())
+                        .unwrap_or_default();
+                    if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                        dom.acme_ca = new_ca.into();
+                        dom.acme_email = next_email;
+                    }
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                ce3.update(cx, |this, cx| {
+                    if this.dock.apps.create_dom_acme_open == Some((di, 0)) {
+                        this.dock.apps.create_dom_acme_open = None;
+                        cx.notify();
+                    }
+                });
+            },
+            None,
+        );
+
+        let (me1, me2, me3) = (cx.entity(), cx.entity(), cx.entity());
+        let method_sel = select_sized(
+            FIELD_H,
+            METHOD_IDS[slot],
+            IconName::Globe,
+            vec![MenuItem::new("DNS 验证（推荐）"), MenuItem::new("HTTP-01 验证")],
+            method_idx,
+            a.create_dom_acme_open == Some((di, 1)),
+            move |_, cx| {
+                me1.update(cx, |this, cx| {
+                    this.dock.apps.create_dom_acme_open = if this.dock.apps.create_dom_acme_open == Some((di, 1)) { None } else { Some((di, 1)) };
+                    cx.notify();
+                });
+            },
+            move |i, _, cx| {
+                me2.update(cx, |this, cx| {
+                    this.dock.apps.create_dom_acme_open = None;
+                    let first_dns = this.dock.apps.snap.dns_accts.first().map(|x| x.id.clone()).unwrap_or_default();
+                    if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                        if i == 0 {
+                            if dom.acme_dns.is_empty() {
+                                dom.acme_dns = first_dns;
+                            }
+                        } else {
+                            dom.acme_dns.clear();
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+            move |_, cx| {
+                me3.update(cx, |this, cx| {
+                    if this.dock.apps.create_dom_acme_open == Some((di, 1)) {
+                        this.dock.apps.create_dom_acme_open = None;
+                        cx.notify();
+                    }
+                });
+            },
+            None,
+        );
+
+        let tail_plus = |id: &'static str| {
+            div()
+                .id(id)
+                .size(px(FIELD_H))
+                .flex_shrink_0()
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c::hover()).border_color(c::border_strong()))
+                .child(icon(IconName::Plus, 13.5, c::secondary()))
+        };
+
+        let filtered_accts: Vec<&crate::web::AcmeAcct> = a.snap.acme_accts.iter().filter(|x| x.ca == cur_ca).collect();
+        let acct_inner: AnyElement = if filtered_accts.is_empty() {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(FIELD_H))
+                .px(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(IconName::Shield, 13.0, c::muted()))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("暂无 {ca_lbl} 账号")))
+                .into_any_element()
+        } else {
+            let emails: Vec<String> = filtered_accts.iter().map(|x| x.email.clone()).collect();
+            let acct_items: Vec<MenuItem> = emails.iter().map(|e| MenuItem::new(e.clone())).collect();
+            let acct_idx = emails.iter().position(|e| e == &d.acme_email).unwrap_or(0);
+            let (ae1, ae2, ae3) = (cx.entity(), cx.entity(), cx.entity());
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(select_sized(
+                    FIELD_H,
+                    ACCT_IDS[slot],
+                    IconName::Shield,
+                    acct_items,
+                    acct_idx,
+                    a.create_dom_acme_open == Some((di, 2)),
+                    move |_, cx| {
+                        ae1.update(cx, |this, cx| {
+                            this.dock.apps.create_dom_acme_open = if this.dock.apps.create_dom_acme_open == Some((di, 2)) { None } else { Some((di, 2)) };
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        let picked = emails.get(i).cloned().unwrap_or_default();
+                        ae2.update(cx, |this, cx| {
+                            this.dock.apps.create_dom_acme_open = None;
+                            if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                                dom.acme_email = picked.clone();
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        ae3.update(cx, |this, cx| {
+                            if this.dock.apps.create_dom_acme_open == Some((di, 2)) {
+                                this.dock.apps.create_dom_acme_open = None;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    None,
+                ))
+                .into_any_element()
+        };
+        let acct_field = form_field("ACME 账号").child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(acct_inner)
+                .child(tail_plus(REG_IDS[slot]).on_click(cx.listener(|this, _, window, cx| {
+                    this.apps_open_acme_modal(window, cx);
+                }))),
+        );
+
+        let dns_inner: AnyElement = if !is_dns {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(FIELD_H))
+                .px(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(IconName::Globe, 13.0, c::muted()))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("HTTP-01 无需 DNS 账号"))
+                .into_any_element()
+        } else if a.snap.dns_accts.is_empty() {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(FIELD_H))
+                .px(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(IconName::KeyRound, 13.0, c::muted()))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("暂无 DNS 账号"))
+                .into_any_element()
+        } else {
+            let dns_ids: Vec<String> = a.snap.dns_accts.iter().map(|x| x.id.clone()).collect();
+            let dns_items: Vec<MenuItem> = a
+                .snap
+                .dns_accts
+                .iter()
+                .map(|x| MenuItem::new(format!("{}（{}）", x.name, x.provider)))
+                .collect();
+            let d_idx = dns_ids.iter().position(|id| id == &d.acme_dns).unwrap_or(0);
+            let (de1, de2, de3) = (cx.entity(), cx.entity(), cx.entity());
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(select_sized(
+                    FIELD_H,
+                    DNS_IDS[slot],
+                    IconName::KeyRound,
+                    dns_items,
+                    d_idx,
+                    a.create_dom_acme_open == Some((di, 3)),
+                    move |_, cx| {
+                        de1.update(cx, |this, cx| {
+                            this.dock.apps.create_dom_acme_open = if this.dock.apps.create_dom_acme_open == Some((di, 3)) { None } else { Some((di, 3)) };
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        let picked = dns_ids.get(i).cloned().unwrap_or_default();
+                        de2.update(cx, |this, cx| {
+                            this.dock.apps.create_dom_acme_open = None;
+                            if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                                dom.acme_dns = picked.clone();
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        de3.update(cx, |this, cx| {
+                            if this.dock.apps.create_dom_acme_open == Some((di, 3)) {
+                                this.dock.apps.create_dom_acme_open = None;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    None,
+                ))
+                .into_any_element()
+        };
+        let dns_field = form_field("DNS 账号").child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(dns_inner)
+                .when(is_dns, |el| {
+                    el.child(tail_plus(DPLUS_IDS[slot]).on_click(cx.listener(|this, _, window, cx| {
+                        this.apps_open_dns_modal(window, cx);
+                    })))
+                }),
+        );
+
+        div()
+            .p(px(10.0))
+            .rounded(px(t::RADIUS_SM))
+            .border_1()
+            .border_color(c::border())
+            .bg(c::bg().opacity(0.65))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(form_pair(
+                form_field("证书提供商").child(ca_sel),
+                form_field("证书验证方式").child(method_sel),
+            ))
+            .child(form_pair(acct_field, dns_field))
     }
 
     fn apps_submit_migrate(&mut self, container: String, project: String, http_port: u16, https_port: u16, cx: &mut Context<Self>) {
@@ -1233,12 +2248,288 @@ impl Home {
     }
 
     pub(crate) fn apps_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.demo {
+            self.apps_apply_demo_env();
+        }
         if self.dock.apps.open_app.is_some() {
             self.apps_flush_svc_inputs(cx);
             self.apps_detail_view(cx)
         } else {
             self.apps_list_view(cx)
         }
+    }
+
+    /// 离屏截图调试：支持通过 `OTTER_APPS_DEMO=empty_mig|empty_ready|list|detail` 构造不同状态
+    fn apps_apply_demo_env(&mut self) {
+        let Ok(mode) = std::env::var("OTTER_APPS_DEMO") else {
+            return;
+        };
+        if matches!(mode.as_str(), "list" | "detail")
+            && !self.dock.snap.containers.iter().any(|c| c.name == "otter-app-billing-core-api-1")
+        {
+            let mut demo_snap = (*self.dock.snap).clone();
+            for (cid, cname, cpu, mem) in [
+                ("appct1", "otter-app-billing-core-api-1", 1.4, 142 * 1024 * 1024),
+                ("appct2", "otter-app-billing-core-api-2", 1.1, 138 * 1024 * 1024),
+                ("appct3", "otter-app-billing-core-api-3", 0.9, 135 * 1024 * 1024),
+                ("appct4", "otter-app-billing-core-worker-1", 0.4, 96 * 1024 * 1024),
+                ("appct5", "otter-app-billing-core-worker-2", 0.3, 94 * 1024 * 1024),
+                ("appct6", "otter-app-portal-web-web-1", 0.6, 84 * 1024 * 1024),
+                ("appct7", "otter-app-portal-web-web-2", 0.5, 82 * 1024 * 1024),
+                ("appct8", "otter-app-metrics-collector-ingest-1", 0.8, 110 * 1024 * 1024),
+            ] {
+                demo_snap.containers.push(crate::docker::Container {
+                    id: cid.into(),
+                    name: cname.into(),
+                    image: "demo:latest".into(),
+                    state: "running".into(),
+                    status: "运行 3 天".into(),
+                    ..Default::default()
+                });
+                demo_snap.stats.insert(cid.into(), crate::docker::Stats { cpu, mem, ..Default::default() });
+            }
+            self.dock.snap = std::sync::Arc::new(demo_snap);
+        }
+        if self.dock.apps.loaded {
+            return;
+        }
+        self.dock.apps.loaded = true;
+        match mode.as_str() {
+            "empty_mig" => {
+                self.dock.apps.snap.edge = EdgeStatus::NeedsMigration {
+                    container: "otter-openresty".into(),
+                    project: "otter-openresty".into(),
+                    http_port: 80,
+                    https_port: 443,
+                };
+            }
+            "empty_ready" => {
+                self.dock.apps.snap.edge = EdgeStatus::Ready {
+                    container: "otter-openresty".into(),
+                    http_port: 80,
+                    https_port: 443,
+                };
+            }
+            "list" | "detail" => {
+                self.dock.apps.snap.edge = EdgeStatus::Ready {
+                    container: "otter-openresty".into(),
+                    http_port: 80,
+                    https_port: 443,
+                };
+                let mut api_dom = AppDomain::default();
+                api_dom.host = "api.otter.dev".into();
+                api_dom.cert = "otter.dev".into();
+                api_dom.force_https = true;
+
+                let mut web_dom = AppDomain::default();
+                web_dom.host = "console.otter.dev".into();
+                web_dom.auto_cert = true;
+                web_dom.force_https = true;
+
+                let app1 = AppSpec {
+                    id: "billing-core".into(),
+                    name: "计费中心 API".into(),
+                    revision: 7,
+                    updated_at: "2026-12-11T10:20:00Z".into(),
+                    services: vec![
+                        AppService {
+                            name: "api".into(),
+                            image: "ghcr.io/acme/billing-api:v2.4.1".into(),
+                            replicas: 3,
+                            container_port: 8080,
+                            domains: vec![api_dom],
+                            env: vec![
+                                AppEnv { key: "DATABASE_URL".into(), value: String::new(), secret: true, has_saved: true },
+                                AppEnv { key: "REDIS_URL".into(), value: String::new(), secret: true, has_saved: true },
+                            ],
+                            ..Default::default()
+                        },
+                        AppService {
+                            name: "worker".into(),
+                            image: "ghcr.io/acme/billing-worker:v2.4.1".into(),
+                            replicas: 2,
+                            container_port: 0,
+                            ..Default::default()
+                        },
+                    ],
+                };
+                let app2 = AppSpec {
+                    id: "portal-web".into(),
+                    name: "用户门户前端".into(),
+                    revision: 4,
+                    updated_at: "2026-12-10T18:10:00Z".into(),
+                    services: vec![AppService {
+                        name: "web".into(),
+                        image: "ghcr.io/acme/portal-web:1.12.0".into(),
+                        replicas: 2,
+                        container_port: 3000,
+                        domains: vec![web_dom],
+                        ..Default::default()
+                    }],
+                };
+                let app3 = AppSpec {
+                    id: "metrics-collector".into(),
+                    name: "遥测采集网关".into(),
+                    revision: 2,
+                    updated_at: "2026-12-09T09:00:00Z".into(),
+                    services: vec![AppService {
+                        name: "ingest".into(),
+                        image: "otel/opentelemetry-collector:0.114.0".into(),
+                        replicas: 1,
+                        container_port: 4318,
+                        host_port: 14318,
+                        ..Default::default()
+                    }],
+                };
+                if mode == "detail" {
+                    self.dock.apps.open_app = Some(app1.id.clone());
+                    let mut edited = app1.clone();
+                    edited.services[0].replicas = 4;
+                    self.dock.apps.draft = Some(edited);
+                }
+                self.dock.apps.snap.apps = vec![
+                    AppRecord {
+                        spec: Some(app1.clone()),
+                        revisions: vec![crate::apps::AppRevision {
+                            rev: 7,
+                            updated_at: "2026-12-11".into(),
+                            spec: app1,
+                        }],
+                    },
+                    AppRecord { spec: Some(app2), revisions: Vec::new() },
+                    AppRecord { spec: Some(app3), revisions: Vec::new() },
+                ];
+            }
+            _ => {}
+        }
+    }
+
+    /// 页头实时状态行：边缘网络状态 + 应用与副本运行概况（与网站页、数据库页保持一致的 24px 信息行）
+    pub(crate) fn apps_header_info(&self) -> Option<Div> {
+        if !self.dock.apps.loaded && !self.demo {
+            return None;
+        }
+        let (edge_txt, edge_col) = match &self.dock.apps.snap.edge {
+            EdgeStatus::Ready { .. } => ("otter-edge 就绪", c::online()),
+            EdgeStatus::NeedsMigration { .. } => ("OpenResty 待接入边缘网络", c::warn()),
+            EdgeStatus::ExternalUnsupported { .. } => ("外部 Nginx 占用 80/443", c::danger()),
+            EdgeStatus::Missing => ("未安装 OpenResty", c::ghost()),
+        };
+        let dot = || div().text_color(c::ghost()).child("·");
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(t::TYPE_CONTROL))
+            .text_color(c::muted())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_color(if edge_col == c::ghost() { c::muted() } else { edge_col })
+                    .child(div().size(px(6.0)).rounded_full().bg(edge_col))
+                    .child(edge_txt),
+            )
+            .child(dot());
+
+        let specs: Vec<&AppSpec> = self.dock.apps.snap.apps.iter().filter_map(|r| r.spec.as_ref()).collect();
+        if specs.is_empty() {
+            row = row
+                .child(SharedString::from(self.node().name.clone()))
+                .child(dot())
+                .child("暂无单机应用");
+        } else {
+            let mut desired = 0u32;
+            let mut ready = 0u32;
+            let mut doms = 0usize;
+            for sp in &specs {
+                for svc in &sp.services {
+                    desired += svc.replicas;
+                    ready += self.apps_service_containers(&sp.id, &svc.name).iter().filter(|c| c.running()).count() as u32;
+                    doms += svc.domains.iter().filter(|d| !d.host.is_empty()).count();
+                }
+            }
+            let degraded = desired > 0 && ready < desired;
+            row = row
+                .child(SharedString::from(format!("{} 个应用", specs.len())))
+                .child(dot())
+                .child(
+                    div()
+                        .text_color(if degraded { c::warn() } else { c::muted() })
+                        .child(SharedString::from(format!("{ready}/{desired} 副本运行中"))),
+                );
+            if doms > 0 {
+                row = row.child(dot()).child(SharedString::from(format!("{doms} 个域名")));
+            }
+        }
+        Some(row)
+    }
+
+    /// 页头右侧操作区：空状态不重复渲染「新建应用」，详情视图由应用头部卡片承载操作，避免双栏按钮打架
+    pub(crate) fn apps_header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.dock.apps.open_app.is_some() || (self.dock.apps.loading && !self.dock.apps.loaded) {
+            return Vec::new();
+        }
+        let split_h = crate::ui::SEARCH_H;
+        let loading = self.dock.apps.loading;
+        let mut v: Vec<AnyElement> = Vec::new();
+
+        if !self.dock.apps.snap.apps.is_empty() {
+            v.push(
+                crate::ui::button("apps-head-topo", IconName::Network, "服务拓扑")
+                    .h(px(split_h))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = Page::Topology;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+            v.push(
+                crate::ui::button("apps-import", IconName::Download, "从现有服务迁入")
+                    .h(px(split_h))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apps_open_import_for(None, cx);
+                    }))
+                    .into_any_element(),
+            );
+            v.push(
+                apps_primary_btn("apps-create", IconName::Plus, "新建应用", split_h)
+                    .on_click(cx.listener(|this, _, window, cx| this.apps_open_create(window, cx)))
+                    .into_any_element(),
+            );
+        }
+
+        v.push(
+            super::syspages::tip(
+                div()
+                    .id("apps-refresh")
+                    .size(px(split_h))
+                    .glass(t::RADIUS_MD, GlassStyle::CONTROL)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| {
+                        let g = GlassStyle::CONTROL;
+                        s.bg(crate::ui::glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border))
+                    })
+                    .child(if loading {
+                        crate::ui::dot_spinner(("apps-ref-spin", 0), c::muted()).into_any_element()
+                    } else {
+                        icon(IconName::RefreshCw, 13.5, c::muted()).into_any_element()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.apps_load();
+                        cx.notify();
+                    })),
+                "重新扫描服务器应用与边缘网络状态",
+            )
+            .into_any_element(),
+        );
+        v
     }
 
     fn apps_edge_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1250,17 +2541,15 @@ impl Home {
                 Some(
                     div()
                         .mb(px(14.0))
-                        .px(px(14.0))
-                        .py(px(11.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .border_1()
-                        .border_color(c::border())
-                        .bg(c::field())
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .glass(t::RADIUS_LG, GlassStyle::CARD)
+                        .border_color(c::warn().opacity(0.28))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(14.0))
                         .child(
                             div()
                                 .flex_1()
@@ -1268,17 +2557,19 @@ impl Home {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(10.0))
+                                .gap(px(12.0))
                                 .child(
                                     div()
-                                        .size(px(28.0))
+                                        .size(px(32.0))
                                         .flex_shrink_0()
                                         .rounded(px(t::RADIUS_SM))
-                                        .bg(c::accent_soft())
+                                        .bg(c::warn_soft())
+                                        .border_1()
+                                        .border_color(c::warn().opacity(0.32))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon(IconName::Zap, 14.0, c::accent())),
+                                        .child(icon(IconName::Zap, 14.0, c::warn())),
                                 )
                                 .child(
                                     div()
@@ -1288,7 +2579,7 @@ impl Home {
                                         .flex_col()
                                         .gap(px(2.0))
                                         .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("OpenResty 尚未接入 otter-edge 边缘网络"))
-                                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前为旧版 host 网络，迁移后支持应用多副本一跳直达与自动负载均衡（自动兼容已有站点，失败自动回滚）")),
+                                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前为旧版 host 网络；平滑迁移后支持应用多副本一跳直达与零端口冲突路由，兼容已有站点且失败自动回滚")),
                                 ),
                         )
                         .child(
@@ -1301,34 +2592,59 @@ impl Home {
             EdgeStatus::ExternalUnsupported { container } => Some(
                 div()
                     .mb(px(14.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .border_1()
-                    .border_color(c::danger().opacity(0.4))
-                    .bg(c::danger().opacity(0.08))
+                    .px(px(16.0))
+                    .py(px(11.0))
+                    .glass(t::RADIUS_LG, GlassStyle::CARD)
+                    .border_color(c::danger().opacity(0.36))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(icon(IconName::TriangleAlert, 14.0, c::danger()))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(format!("检测到外部接管 Nginx（{container}）：应用域名与多副本路由仅支持 Otter 自装 OpenResty，外部接管暂不支持"))),
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::danger().opacity(0.12))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(IconName::TriangleAlert, 14.0, c::danger())),
+                    )
+                    .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(format!("检测到外部接管 Nginx（{container}）：多副本边缘域名路由仅支持 Otter 自装 OpenResty，当前仅支持内网或单副本宿主机端口访问"))),
             ),
             EdgeStatus::Missing => Some(
                 div()
                     .mb(px(14.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .border_1()
-                    .border_color(c::border())
-                    .bg(c::field())
+                    .px(px(16.0))
+                    .py(px(11.0))
+                    .glass(t::RADIUS_LG, GlassStyle::CARD)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("服务器尚未安装 OpenResty；应用可先创建并运行容器，绑定域名与 HTTPS 证书需先安装 OpenResty"))
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::idle_soft())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(IconName::Globe, 14.0, c::muted())),
+                            )
+                            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("服务器尚未安装 OpenResty；容器应用可正常部署运行，绑定域名与自动 HTTPS 需先安装网站引擎")),
+                    )
                     .child(
                         crate::ui::button("apps-go-web", IconName::Globe, "前往安装 OpenResty").on_click(cx.listener(|this, _, _, cx| {
                             this.page = Page::Websites;
@@ -1339,85 +2655,558 @@ impl Home {
         }
     }
 
-    fn apps_list_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex_1().min_w_0().flex().flex_col();
-        if let Some(banner) = self.apps_edge_banner(cx) {
-            col = col.child(banner);
+    /// 空状态下的边缘网络提示卡：仅在需要动作/注意时作为独立同宽玻璃条显示（不包裹外层大卡片）
+    fn apps_empty_edge_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let busy = self.dock.apps.busy.is_some();
+        let base = || {
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(14.0))
+        };
+
+        match &self.dock.apps.snap.edge {
+            EdgeStatus::Ready { .. } => None,
+            EdgeStatus::NeedsMigration { container, project, http_port, https_port } => {
+                let (ct, pr, hp, hsp) = (container.clone(), project.clone(), *http_port, *https_port);
+                Some(
+                    base()
+                        .border_color(c::warn().opacity(0.28))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(11.0))
+                                .child(
+                                    div()
+                                        .size(px(30.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(t::RADIUS_SM))
+                                        .bg(c::warn_soft())
+                                        .border_1()
+                                        .border_color(c::warn().opacity(0.30))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(IconName::Zap, 13.5, c::warn())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("OpenResty 尚未接入 otter-edge 边缘网络"))
+                                        .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前为旧版 host 网络，迁移后支持多副本零端口冲突直达（自动兼容已有站点，失败回滚）")),
+                                ),
+                        )
+                        .child(
+                            crate::ui::button_busy("apps-mig-edge", IconName::Zap, if busy { "迁移中…" } else { "一键平滑迁移" }, busy).on_click(cx.listener(move |this, _, _, cx| {
+                                this.apps_submit_migrate(ct.clone(), pr.clone(), hp, hsp, cx);
+                            })),
+                        ),
+                )
+            }
+            EdgeStatus::ExternalUnsupported { container } => Some(
+                base()
+                    .border_color(c::danger().opacity(0.32))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(icon(IconName::TriangleAlert, 14.0, c::danger()))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(format!("检测到外部 Nginx（{container}）占用 80/443，应用仅支持容器内网或单副本宿主机端口映射"))),
+                    ),
+            ),
+            EdgeStatus::Missing => Some(
+                base()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::idle_soft())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(IconName::Globe, 13.5, c::muted())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child("服务器尚未安装 OpenResty"))
+                                    .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("可先部署运行容器应用；绑定域名与 ACME 自动证书需安装 OpenResty")),
+                            ),
+                    )
+                    .child(
+                        crate::ui::button("apps-go-web", IconName::Globe, "安装 OpenResty").on_click(cx.listener(|this, _, _, cx| {
+                            this.page = Page::Websites;
+                            cx.notify();
+                        })),
+                    ),
+            ),
         }
+    }
+
+    fn apps_list_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.dock.apps.loading && !self.dock.apps.loaded {
+            return crate::ui::loading("正在读取服务器应用…").into_any_element();
+        }
+
+        let mut col = div().flex_1().min_w_0().pb(px(28.0)).flex().flex_col();
         if let Some(msg) = self.dock.apps.busy {
             col = col.child(
                 div()
                     .mb(px(12.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .bg(c::accent_soft())
-                    .text_size(px(t::TYPE_CONTROL))
-                    .text_color(c::accent())
-                    .child(msg),
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .glass(t::RADIUS_MD, GlassStyle::CARD)
+                    .border_color(c::accent().opacity(0.36))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(crate::ui::dot_spinner(("apps-busy-spin", 0), c::accent()))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child(msg)),
             );
         }
 
-        if self.dock.apps.loading && !self.dock.apps.loaded {
-            return col.child(div().py(px(48.0)).text_center().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("正在读取服务器应用列表…")).into_any_element();
-        }
-
         if self.dock.apps.snap.apps.is_empty() {
-            let empty = div()
-                .my(px(28.0))
-                .p(px(28.0))
-                .rounded(px(t::RADIUS_LG))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field().opacity(0.75))
+            let stage_node = |ic: IconName, ic_col: Rgba, border_hi: bool, title: &'static str, mono_sub: &'static str, pips: bool| {
+                let mut d = div()
+                    .flex_1()
+                    .min_w(px(184.0))
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .glass(t::RADIUS_LG, GlassStyle::CARD);
+                if border_hi {
+                    d = d.border_color(c::accent().opacity(0.38));
+                }
+                d.flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .size(px(22.0))
+                                            .rounded(px(6.0))
+                                            .bg(ic_col.opacity(0.14))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(ic, 12.0, ic_col)),
+                                    )
+                                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(title)),
+                            )
+                            .when(pips, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(2.5))
+                                        .child(div().size(px(5.0)).rounded(px(1.5)).bg(c::online()))
+                                        .child(div().size(px(5.0)).rounded(px(1.5)).bg(c::online()))
+                                        .child(div().size(px(5.0)).rounded(px(1.5)).bg(c::online().opacity(0.45))),
+                                )
+                            }),
+                    )
+                    .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(mono_sub))
+            };
+
+            let stage_arrow = || {
+                div()
+                    .w(px(28.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(div().flex_1().h(px(1.0)).bg(c::border_strong().opacity(0.6)))
+                    .child(div().ml(px(-4.0)).child(icon(IconName::ChevronRight, 12.0, c::muted())))
+            };
+
+            let pipeline_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(stage_node(IconName::Globe, c::online(), false, "域名与 HTTPS", "OpenResty / ACME 自动续期", false))
+                .child(stage_arrow())
+                .child(stage_node(IconName::Network, c::accent(), true, "otter-edge 网关", "127.0.0.11 DNS / 零端口冲突", false))
+                .child(stage_arrow())
+                .child(stage_node(IconName::Layers, c::secondary(), false, "多副本容器 0–16", "0600 机密变量 / 版本回滚", true));
+
+            let body = div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(10.0))
-                .child(icon(IconName::Layers, 28.0, c::muted()))
-                .child(div().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("还没有单机应用"))
-                .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("以应用为单位统一管理镜像、多副本扩缩容、环境变量以及 OpenResty 域名与 HTTPS 证书"))
                 .child(
-                    div().pt(px(6.0)).child(
-                        crate::ui::pri_btn("apps-empty-new", "新建应用", true, None).on_click(cx.listener(|this, _, window, cx| {
-                            this.apps_open_create(window, cx);
-                        })),
-                    ),
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c::text())
+                        .child("部署第一个单机应用"),
+                )
+                .child(
+                    div()
+                        .max_w(px(490.0))
+                        .text_center()
+                        .text_size(px(t::TYPE_CONTROL))
+                        .line_height(px(19.0))
+                        .text_color(c::muted())
+                        .child("把容器镜像、多副本扩缩容、机密环境变量与域名证书收敛在同一应用视图管理；跨页签修改先汇总计划再原子生效，随时一键回退历史快照。"),
+                )
+                .child(
+                    div()
+                        .pt(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            apps_primary_btn("apps-empty-new", IconName::Plus, "新建应用", 32.0).on_click(cx.listener(|this, _, window, cx| {
+                                this.apps_open_create(window, cx);
+                            })),
+                        )
+                        .child(
+                            crate::ui::button("apps-empty-import", IconName::Download, "从现有服务迁入")
+                                .h(px(32.0))
+                                .px(px(13.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apps_open_import_for(None, cx);
+                                })),
+                        )
+                        .child(
+                            crate::ui::button("apps-empty-topo", IconName::Network, "查看服务拓扑")
+                                .h(px(32.0))
+                                .px(px(13.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = Page::Topology;
+                                    cx.notify();
+                                })),
+                        ),
                 );
-            return col.child(empty).into_any_element();
+
+            let stage_col = div()
+                .w_full()
+                .max_w(px(720.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(28.0))
+                .child(pipeline_row)
+                .child(body)
+                .children(self.apps_empty_edge_bar(cx));
+
+            let empty_wrap = div()
+                .w_full()
+                .flex_1()
+                .pt(px(64.0))
+                .pb(px(40.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(stage_col);
+
+            return col.child(empty_wrap).into_any_element();
         }
 
-        let mut cards = div().flex().flex_row().flex_wrap().gap(px(12.0));
+        if let Some(banner) = self.apps_edge_banner(cx) {
+            col = col.child(banner);
+        }
+
+        // 顶部全局状态汇总条（应用数 / 运行副本 / 合计 CPU&内存 / 边缘网关）
+        let (mut sum_apps, mut sum_svcs, mut sum_desired, mut sum_ready) = (0usize, 0usize, 0u32, 0u32);
+        let (mut sum_cpu, mut sum_mem) = (0.0f32, 0u64);
+        for rec in &self.dock.apps.snap.apps {
+            let Some(spec) = &rec.spec else { continue };
+            sum_apps += 1;
+            sum_svcs += spec.services.len();
+            for svc in &spec.services {
+                sum_desired += svc.replicas;
+                for ct in self.apps_service_containers(&spec.id, &svc.name) {
+                    if ct.running() {
+                        sum_ready += 1;
+                        if let Some(st) = self.dock.snap.stats.get(&ct.id) {
+                            sum_cpu += st.cpu;
+                            sum_mem = sum_mem.saturating_add(st.mem);
+                        }
+                    }
+                }
+            }
+        }
+        let metric_chip = |ic: IconName, ic_col: Rgba, label: &'static str, val: String| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(icon(ic, 13.0, ic_col))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(label))
+                .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(val))
+        };
+        let edge_ready = matches!(self.dock.apps.snap.edge, EdgeStatus::Ready { .. });
+        let summary_bar = div()
+            .mb(px(14.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(18.0))
+                    .child(metric_chip(IconName::Layers, c::accent(), "应用", format!("{sum_apps} · {sum_svcs} 服务")))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(c::line()))
+                    .child(metric_chip(
+                        IconName::Activity,
+                        if sum_desired > 0 && sum_ready >= sum_desired { c::online() } else { c::warn() },
+                        "实例",
+                        format!("{sum_ready}/{sum_desired} 在线"),
+                    ))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(c::line()))
+                    .child(metric_chip(
+                        IconName::Cpu,
+                        c::secondary(),
+                        "占用",
+                        if sum_ready > 0 { format!("{sum_cpu:.1}% · {}", docker::fmt_bytes(sum_mem)) } else { "—".into() },
+                    )),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(t::RADIUS_XS))
+                    .bg(if edge_ready { c::online_soft() } else { c::warn_soft() })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().size(px(5.5)).rounded_full().bg(if edge_ready { c::online() } else { c::warn() }))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(if edge_ready { c::online() } else { c::warn() })
+                            .child(if edge_ready { "otter-edge 就绪" } else { "边缘网关待配置" }),
+                    ),
+            );
+        col = col.child(summary_bar);
+
+        const APP_CARD_MIN_W: f32 = 360.0;
+        const APP_CARD_GAP: f32 = 12.0;
+        let vw = self.dock.view_w.max(720.0);
+        let cols = (((vw + APP_CARD_GAP) / (APP_CARD_MIN_W + APP_CARD_GAP)).floor() as usize).max(2);
+
+        let mut card_els: Vec<Stateful<Div>> = Vec::new();
         for (i, rec) in self.dock.apps.snap.apps.iter().enumerate() {
             let Some(spec) = &rec.spec else { continue };
             let mut desired = 0u32;
             let mut ready = 0u32;
-            let mut domains: Vec<String> = Vec::new();
+            let mut total_cpu = 0.0f32;
+            let mut total_mem = 0u64;
+            let mut domains: Vec<(String, bool)> = Vec::new();
+            let mut host_ports: Vec<u16> = Vec::new();
+
             for svc in &spec.services {
                 desired += svc.replicas;
                 let cts = self.apps_service_containers(&spec.id, &svc.name);
-                ready += cts.iter().filter(|c| c.running()).count() as u32;
+                for ct in &cts {
+                    if ct.running() {
+                        ready += 1;
+                        if let Some(st) = self.dock.snap.stats.get(&ct.id) {
+                            total_cpu += st.cpu;
+                            total_mem = total_mem.saturating_add(st.mem);
+                        }
+                    }
+                }
+                if svc.host_port > 0 {
+                    host_ports.push(svc.host_port);
+                }
                 for d in &svc.domains {
                     if !d.host.is_empty() {
-                        domains.push(d.host.clone());
+                        domains.push((d.host.clone(), d.has_https()));
                     }
                 }
             }
+
+            let (st_lbl, st_fg, st_bg) = if desired == 0 {
+                ("已停止".to_string(), c::muted(), c::idle_soft())
+            } else if ready >= desired {
+                (format!("{ready}/{desired} 运行中"), c::online(), c::online_soft())
+            } else if ready == 0 {
+                (format!("0/{desired} 未就绪"), c::warn(), c::warn_soft())
+            } else {
+                (format!("{ready}/{desired} 部分就绪"), c::warn(), c::warn_soft())
+            };
             let healthy = desired > 0 && ready >= desired;
-            let st_col = if desired == 0 { c::muted() } else if healthy { c::online() } else { c::warn() };
             let app_id = spec.id.clone();
+            let edit_app_id = spec.id.clone();
             let spec_clone = spec.clone();
+
+            let svc_rows = div()
+                .flex_1()
+                .px(px(11.0))
+                .py(px(9.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::sunken().opacity(0.45))
+                .border_1()
+                .border_color(c::line())
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(7.0))
+                .children(spec.services.iter().take(3).map(|s| {
+                    let cts = self.apps_service_containers(&spec.id, &s.name);
+                    let up = cts.iter().filter(|c| c.running()).count() as u32;
+                    let pip_n = s.replicas.clamp(1, 6) as usize;
+                    let pips = div().flex().flex_row().items_center().gap(px(2.5)).children((0..pip_n).map(|pi| {
+                        let lit = (pi as u32) < up && s.replicas > 0;
+                        div()
+                            .size(px(5.5))
+                            .rounded(px(1.5))
+                            .bg(if lit { c::online() } else { c::border_strong() })
+                    }));
+                    let short_img = s.image.rsplit('/').next().unwrap_or(&s.image).to_string();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(pips)
+                                .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(s.name.clone()))
+                                .when(s.container_port > 0, |d| {
+                                    d.child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!(":{}", s.container_port)))
+                                })
+                                .when(s.effective_zero_downtime(), |d| {
+                                    d.child(div().px(px(4.5)).py(px(0.5)).rounded(px(3.0)).bg(c::online_soft()).text_size(px(10.0)).text_color(c::online()).child("零中断"))
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().text_right().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(short_img))
+                }))
+                .when(spec.services.len() > 3, |d| {
+                    d.child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("+ 另有 {} 个服务", spec.services.len() - 3)))
+                });
+
+            let endpoint_el = if !domains.is_empty() {
+                let extra = domains.len().saturating_sub(2);
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(domains.iter().take(2).map(|(host, https)| {
+                        div()
+                            .max_w(px(190.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(t::RADIUS_XS))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::line())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(icon(if *https { IconName::Lock } else { IconName::Globe }, 10.5, if *https { c::online() } else { c::accent() }))
+                            .child(div().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::secondary()).child(host.clone()))
+                    }))
+                    .when(extra > 0, |d| {
+                        d.child(div().px(px(5.0)).py(px(2.0)).rounded(px(t::RADIUS_XS)).bg(c::idle_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(format!("+{extra}")))
+                    })
+            } else if let Some(hp) = host_ports.first() {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(IconName::Network, 12.0, c::muted()))
+                    .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!(":{hp} 宿主机直通")))
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(icon(IconName::Lock, 11.5, c::ghost()))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("仅应用内网访问"))
+            };
+
+            let stats_txt = if ready > 0 && (total_cpu > 0.0 || total_mem > 0) {
+                format!("{:.1}% · {}", total_cpu, docker::fmt_bytes(total_mem))
+            } else {
+                format!("{} 个服务", spec.services.len())
+            };
 
             let card = div()
                 .id(("app-card", i))
-                .w(px(320.0))
-                .p(px(14.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
-                .cursor_pointer()
-                .hover(|s| s.border_color(c::accent().opacity(0.6)).bg(c::hover().opacity(0.6)))
+                .flex_1()
+                .min_w_0()
+                .p(px(15.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
+                .glass_hover(GlassStyle::CARD)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dock.apps.open_app = Some(app_id.clone());
                     this.dock.apps.draft = Some(spec_clone.clone());
@@ -1428,7 +3217,7 @@ impl Home {
                 }))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(11.0))
                 .child(
                     div()
                         .flex()
@@ -1441,61 +3230,106 @@ impl Home {
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(spec.name.clone()))
-                                .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("{} · v{}", spec.id, spec.revision))),
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .size(px(32.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(t::RADIUS_SM))
+                                        .bg(if healthy { c::accent_soft() } else { c::raised() })
+                                        .border_1()
+                                        .border_color(if healthy { c::accent().opacity(0.32) } else { c::border() })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(IconName::Layers, 15.0, if healthy { c::accent() } else { c::muted() })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(div().truncate().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(spec.name.clone()))
+                                        .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{} · v{}", spec.id, spec.revision))),
+                                ),
                         )
                         .child(
                             div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(t::RADIUS_XS))
-                                .bg(st_col.opacity(0.14))
-                                .font_family(MONO)
-                                .text_size(px(t::TYPE_MICRO))
-                                .text_color(st_col)
-                                .child(format!("{ready}/{desired} 副本")),
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(crate::ui::pill(st_lbl, st_fg, st_bg))
+                                .child(
+                                    div()
+                                        .id(("app-card-edit", i))
+                                        .size(px(26.0))
+                                        .rounded(px(t::RADIUS_SM))
+                                        .border_1()
+                                        .border_color(c::border())
+                                        .bg(c::field())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c::hover()).border_color(c::accent().opacity(0.5)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(IconName::Settings, 12.5, c::secondary()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.apps_open_edit_svc(edit_app_id.clone(), 0, window, cx);
+                                        })),
+                                ),
                         ),
                 )
+                .child(endpoint_el)
+                .child(svc_rows)
                 .child(
                     div()
+                        .pt(px(2.0))
                         .flex()
                         .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(spec.services.iter().map(|s| {
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(stats_txt))
+                        .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(t::RADIUS_XS))
-                                .bg(c::bg())
-                                .border_1()
-                                .border_color(c::border())
-                                .font_family(MONO)
-                                .text_size(px(t::TYPE_MICRO))
-                                .text_color(c::secondary())
-                                .child(format!("{} ×{}", s.name, s.replicas))
-                        })),
-                )
-                .when(!domains.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .font_family(MONO)
-                            .text_size(px(t::TYPE_CAPTION))
-                            .text_color(c::accent())
-                            .child(icon(IconName::Globe, 12.0, c::accent()))
-                            .child(div().flex_1().min_w_0().truncate().child(domains.join(", "))),
-                    )
-                });
-            cards = cards.child(card);
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("运维详情"))
+                                .child(icon(IconName::ChevronRight, 12.5, c::ghost())),
+                        ),
+                );
+            card_els.push(card);
         }
 
-        col.child(cards).into_any_element()
+        let mut grid = div().w_full().flex().flex_col().gap(px(APP_CARD_GAP));
+        let mut it = card_els.into_iter();
+        loop {
+            let mut row_items: Vec<AnyElement> = Vec::with_capacity(cols);
+            for _ in 0..cols {
+                if let Some(c_el) = it.next() {
+                    row_items.push(c_el.into_any_element());
+                }
+            }
+            if row_items.is_empty() {
+                break;
+            }
+            while row_items.len() < cols {
+                row_items.push(div().flex_1().min_w_0().into_any_element());
+            }
+            grid = grid.child(div().w_full().flex().flex_row().items_stretch().gap(px(APP_CARD_GAP)).children(row_items));
+        }
+
+        col.child(grid).into_any_element()
     }
 
     fn apps_detail_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1509,92 +3343,64 @@ impl Home {
         let svc = &draft.services[svc_idx];
         let busy = self.dock.apps.busy.is_some();
 
-        let mut root = div().flex_1().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut total_desired = 0u32;
+        let mut total_ready = 0u32;
+        for s in &draft.services {
+            total_desired += s.replicas;
+            total_ready += self.apps_service_containers(&draft.id, &s.name).iter().filter(|c| c.running()).count() as u32;
+        }
+        let (app_st_lbl, app_st_fg, app_st_bg) = if total_desired == 0 {
+            ("已停止".to_string(), c::muted(), c::idle_soft())
+        } else if total_ready >= total_desired {
+            (format!("{total_ready}/{total_desired} 运行中"), c::online(), c::online_soft())
+        } else {
+            (format!("{total_ready}/{total_desired} 部分就绪"), c::warn(), c::warn_soft())
+        };
+
+        let mut root = div().flex_1().min_w_0().pb(px(28.0)).flex().flex_col().gap(px(14.0));
         if let Some(banner) = self.apps_edge_banner(cx) {
             root = root.child(banner);
         }
 
-        // 1. 顶部应用头 + 返回列表 + 删除
+        // 1. 顶部一体化应用工作台头卡（面包屑返回 + 应用标识 + 服务分段切换器 + 统一「编辑配置」主按钮）
         let del_id = draft.id.clone();
         let del_name = draft.name.clone();
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        crate::ui::button("app-back", IconName::ChevronLeft, "应用列表").on_click(cx.listener(|this, _, _, cx| {
-                            this.dock.apps.open_app = None;
-                            this.dock.apps.draft = None;
-                            this.dock.apps.form_synced_for = None;
-                            this.dock.apps.review_open = false;
-                            cx.notify();
-                        })),
-                    )
-                    .child(div().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::BOLD).text_color(c::text()).child(draft.name.clone()))
-                    .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("{} · v{}", draft.id, draft.revision))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        crate::ui::button("app-add-svc", IconName::Plus, "添加服务").on_click(cx.listener(|this, _, window, cx| {
-                            this.apps_open_add_svc(window, cx);
-                        })),
-                    )
-                    .child(
-                        crate::ui::button("app-del", IconName::Trash, "删除应用").on_click(cx.listener(move |this, _, _, cx| {
-                            if this.dock.apps.busy.is_some() {
-                                return;
-                            }
-                            match apps::delete_script(&del_id, &this.dock.apps.snap.edge) {
-                                Ok(script) => {
-                                    if let Some(d) = this.apps_docker() {
-                                        d.root_run(TAG_DEL, script, 60);
-                                        this.dock.apps.busy = Some("正在删除应用…");
-                                        cx.notify();
-                                    }
-                                }
-                                Err(e) => {
-                                    this.dock.notice = Some((format!("删除「{del_name}」失败：{e}").into(), Instant::now()));
-                                    cx.notify();
-                                }
-                            }
-                        })),
-                    ),
-            );
-        root = root.child(header);
+        let edit_app_id = draft.id.clone();
 
-        // 2. 服务切换栏（单机应用内支持多个服务）
-        let svc_bar = div()
+        let svc_pills = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
+            .child(div().mr(px(2.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("服务"))
             .children(draft.services.iter().enumerate().map(|(i, s)| {
                 let active = i == svc_idx;
                 let cts = self.apps_service_containers(&draft.id, &s.name);
-                let up = cts.iter().filter(|c| c.running()).count();
+                let up = cts.iter().filter(|c| c.running()).count() as u32;
+                let dot_col = if s.replicas == 0 {
+                    c::ghost()
+                } else if up >= s.replicas {
+                    c::online()
+                } else {
+                    c::warn()
+                };
                 div()
                     .id(("app-svc-pill", i))
+                    .h(px(28.0))
                     .px(px(10.0))
-                    .py(px(5.0))
                     .rounded(px(t::RADIUS_SM))
                     .border_1()
-                    .border_color(if active { c::accent() } else { c::border() })
-                    .bg(if active { c::accent_soft() } else { c::field() })
+                    .border_color(if active { c::accent().opacity(0.65) } else { c::field_border() })
+                    .bg(if active { c::accent_soft() } else { c::sunken().opacity(0.45) })
                     .cursor_pointer()
+                    .hover(|st| {
+                        if active {
+                            st
+                        } else {
+                            st.bg(c::hover()).border_color(c::border_strong())
+                        }
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1605,82 +3411,178 @@ impl Home {
                         this.dock.apps.form_synced_for = None;
                         cx.notify();
                     }))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if active { c::text() } else { c::secondary() }).child(s.name.clone()))
-                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(format!("{up}/{}", s.replicas)))
+                    .child(div().size(px(6.0)).rounded_full().bg(dot_col))
+                    .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if active { c::text() } else { c::secondary() }).child(s.name.clone()))
+                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(if active { c::accent() } else { c::ghost() }).child(format!("{up}/{}", s.replicas)))
             }));
-        root = root.child(svc_bar);
 
-        // 3. 5 个详情 Tab（参考 Zeabur Service View）
-        let tab_bar = div()
+        let top_card = div()
+            .p(px(14.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .border_b_1()
-            .border_color(c::border())
-            .pb(px(6.0))
-            .children(AppTab::ALL.iter().enumerate().map(|(i, (tb, label, ic))| {
-                let active = self.dock.apps.tab == *tb;
+            .flex_col()
+            .gap(px(12.0))
+            .child(
                 div()
-                    .id(("app-tab", i))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .when(active, |d| d.bg(c::hover()))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c::hover().opacity(0.6)))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apps_flush_svc_inputs(cx);
-                        this.dock.apps.tab = *tb;
-                        if *tb == AppTab::Logs
-                            && let Some(d) = this.dock.apps.draft.clone()
-                            && let Some(s) = d.services.get(this.dock.apps.active_svc)
-                        {
-                            let cts = this.apps_service_containers(&d.id, &s.name);
-                            let target = this
-                                .dock
-                                .apps
-                                .log_replica
-                                .clone()
-                                .filter(|n| cts.iter().any(|c| c.name == *n))
-                                .or_else(|| cts.first().map(|c| c.name.clone()));
-                            if let Some(cname) = target {
-                                this.apps_fetch_logs(cname, cx);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child(icon(*ic, 13.0, if active { c::accent() } else { c::muted() }))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if active { c::text() } else { c::secondary() }).child(*label))
-            }));
-        root = root.child(tab_bar);
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                crate::ui::button("app-back", IconName::ChevronLeft, "应用列表").on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.open_app = None;
+                                    this.dock.apps.draft = None;
+                                    this.dock.apps.form_synced_for = None;
+                                    this.dock.apps.review_open = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(c::line()))
+                            .child(div().text_size(px(t::TYPE_TITLE)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(draft.name.clone()))
+                            .child(crate::ui::tag(format!("{} · v{}", draft.id, draft.revision)).mono().small())
+                            .child(crate::ui::pill(app_st_lbl, app_st_fg, app_st_bg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                apps_primary_btn("app-edit-cfg", IconName::Settings, "编辑配置", 30.0).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apps_open_edit_svc(edit_app_id.clone(), svc_idx, window, cx);
+                                })),
+                            )
+                            .child(
+                                crate::ui::button("app-add-svc", IconName::Plus, "添加服务").on_click(cx.listener(|this, _, window, cx| {
+                                    this.apps_open_add_svc(window, cx);
+                                })),
+                            )
+                            .child(
+                                crate::ui::button("app-copy-diag", IconName::Copy, "复制诊断").on_click(cx.listener(|this, _, _, cx| {
+                                    let Some(draft) = this.dock.apps.draft.clone() else { return };
+                                    let svc_idx = this.dock.apps.active_svc.min(draft.services.len().saturating_sub(1));
+                                    let Some(svc) = draft.services.get(svc_idx) else { return };
+                                    let cts = this.apps_service_containers(&draft.id, &svc.name);
+                                    let up = cts.iter().filter(|c| c.running()).count();
+                                    let rep_text = format!("{up}/{} 运行中", svc.replicas);
+                                    let report = this.diag_report();
+                                    let ct_names: Vec<&str> = cts.iter().map(|c| c.name.as_str()).collect();
+                                    let svc_key = format!("{}/{}", draft.id, svc.name);
+                                    let rel: Vec<&crate::diagnose::DiagItem> = report
+                                        .items
+                                        .iter()
+                                        .filter(|i| i.target == svc_key || ct_names.iter().any(|n| *n == i.target))
+                                        .collect();
+                                    let env_keys: Vec<String> = svc.env.iter().map(|e| e.key.clone()).collect();
+                                    let md = crate::diagnose::format_service_markdown(
+                                        &this.node().name,
+                                        &format!("{} / {}", draft.name, svc.name),
+                                        &svc.image,
+                                        &rep_text,
+                                        &rel,
+                                        &env_keys,
+                                        &this.dock.apps.log_text,
+                                    );
+                                    cx.write_to_clipboard(ClipboardItem::new_string(md));
+                                    this.dock.notice = Some(("已复制服务脱敏诊断包（Markdown）".into(), Instant::now()));
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                apps_danger_btn("app-del", IconName::Trash, "删除应用").on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.dock.apps.busy.is_some() {
+                                        return;
+                                    }
+                                    match apps::delete_script(&del_id, &this.dock.apps.snap.edge) {
+                                        Ok(script) => {
+                                            if let Some(d) = this.apps_docker() {
+                                                d.root_run(TAG_DEL, script, 60);
+                                                this.dock.apps.busy = Some("正在删除应用…");
+                                                cx.notify();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            this.dock.notice = Some((format!("删除「{del_name}」失败：{e}").into(), Instant::now()));
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(c::line())
+                    .child(svc_pills),
+            );
+        root = root.child(top_card);
 
-        // 4. Tab 主体内容
+        // 2. 标准下划线二级导航 Tab（与容器、数据库、网站模块完全统一）
+        let rev_count = orig_rec.map(|r| r.revisions.len()).unwrap_or(0);
+        let tabs = AppTab::ALL.iter().enumerate().map(|(i, (tb, label, _ic))| {
+            let active = self.dock.apps.tab == *tb;
+            let count = match tb {
+                AppTab::Networking => (!svc.domains.is_empty()).then_some(svc.domains.len()),
+                AppTab::Env => (!svc.env.is_empty()).then_some(svc.env.len()),
+                AppTab::Deployments => (rev_count > 0).then_some(rev_count),
+                _ => None,
+            };
+            crate::ui::page_tab(("app-tab", i), *label, count, active).on_click(cx.listener(move |this, _, _, cx| {
+                this.apps_flush_svc_inputs(cx);
+                this.dock.apps.tab = *tb;
+                if *tb == AppTab::Logs
+                    && let Some(d) = this.dock.apps.draft.clone()
+                    && let Some(s) = d.services.get(this.dock.apps.active_svc)
+                {
+                    let cts = this.apps_service_containers(&d.id, &s.name);
+                    let target = this
+                        .dock
+                        .apps
+                        .log_replica
+                        .clone()
+                        .filter(|n| cts.iter().any(|c| c.name == *n))
+                        .or_else(|| cts.first().map(|c| c.name.clone()));
+                    if let Some(cname) = target {
+                        this.apps_fetch_logs(cname, cx);
+                    }
+                }
+                cx.notify();
+            }))
+        });
+        root = root.child(crate::ui::page_tabs_row(tabs.collect::<Vec<_>>()));
+
+        // 3. Tab 主体内容（配置修改统一走右侧三合一抽屉，详情页专注只读概览、日志终端与历史回滚）
         let tab_body = match self.dock.apps.tab {
-            AppTab::Overview => self.apps_tab_overview(&draft, svc, cx),
+            AppTab::Overview => self.apps_tab_overview(&draft, svc_idx, svc, cx),
             AppTab::Logs => self.apps_tab_logs(&draft, svc, cx),
-            AppTab::Networking => self.apps_tab_networking(svc_idx, svc, cx),
-            AppTab::Env => self.apps_tab_env(svc_idx, svc, cx),
-            AppTab::Settings => self.apps_tab_settings(svc_idx, svc, cx),
             AppTab::Deployments => self.apps_tab_deployments(orig_rec, cx),
+            _ => self.apps_tab_overview(&draft, svc_idx, svc, cx),
         };
         root = root.child(tab_body);
 
-        // 5. 底部浮动 DraftBar（跨 Tab 统一审阅变更）
+        // 4. 底部不透明悬浮 DraftBar（跨 Tab 统一审阅变更）
         if !plan.is_empty() {
             let orig_opt = orig_spec.cloned();
             let draft_bar = div()
-                .mt(px(8.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(t::RADIUS_MD))
+                .mt(px(4.0))
+                .px(px(16.0))
+                .py(px(11.0))
+                .rounded(px(t::RADIUS_LG))
                 .border_1()
-                .border_color(c::accent().opacity(0.5))
-                .bg(c::field())
+                .border_color(c::accent().opacity(0.55))
+                .bg(c::dialog())
+                .shadow_lg()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1692,9 +3594,9 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().size(px(8.0)).rounded_full().bg(c::accent()))
+                        .child(div().size(px(7.0)).rounded_full().bg(c::accent()))
                         .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("有 {} 项未部署的更改", plan.changes.len())))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if plan.reload_nginx { "将同步更新 OpenResty 路由" } else { "仅更新容器配置" })),
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if plan.reload_nginx { "将同步热重载 OpenResty 路由" } else { "仅更新容器服务配置" })),
                 )
                 .child(
                     div()
@@ -1703,19 +3605,25 @@ impl Home {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            crate::ui::button("app-draft-discard", IconName::X, "放弃").on_click(cx.listener(move |this, _, _, cx| {
-                                this.dock.apps.draft = orig_opt.clone();
-                                this.dock.apps.form_synced_for = None;
-                                this.dock.apps.review_open = false;
-                                cx.notify();
-                            })),
+                            crate::ui::button("app-draft-discard", IconName::X, "放弃")
+                                .h(px(32.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dock.apps.draft = orig_opt.clone();
+                                    this.dock.apps.form_synced_for = None;
+                                    this.dock.apps.review_open = false;
+                                    cx.notify();
+                                })),
                         )
                         .child(
-                            crate::ui::pri_btn("app-draft-review", if busy { "部署中…" } else { "审阅并应用" }, !busy, None).on_click(cx.listener(|this, _, _, cx| {
-                                this.apps_flush_svc_inputs(cx);
-                                this.dock.apps.review_open = true;
-                                cx.notify();
-                            })),
+                            apps_primary_btn("app-draft-review", IconName::Check, if busy { "部署中…" } else { "审阅并应用" }, 32.0)
+                                .when(busy, |d| d.opacity(0.6))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !busy {
+                                        this.apps_flush_svc_inputs(cx);
+                                        this.dock.apps.review_open = true;
+                                        cx.notify();
+                                    }
+                                })),
                         ),
                 );
             root = root.child(draft_bar);
@@ -1724,63 +3632,393 @@ impl Home {
         root.into_any_element()
     }
 
-    fn apps_tab_overview(&self, spec: &AppSpec, svc: &AppService, cx: &mut Context<Self>) -> Div {
+    fn apps_tab_overview(&self, spec: &AppSpec, svc_idx: usize, svc: &AppService, cx: &mut Context<Self>) -> Div {
         let cts = self.apps_service_containers(&spec.id, &svc.name);
         let ready = cts.iter().filter(|c| c.running()).count();
+        let (mut svc_cpu, mut svc_mem) = (0.0f32, 0u64);
+        for ct in &cts {
+            if ct.running()
+                && let Some(st) = self.dock.snap.stats.get(&ct.id)
+            {
+                svc_cpu += st.cpu;
+                svc_mem = svc_mem.saturating_add(st.mem);
+            }
+        }
         let mut box_el = div().flex().flex_col().gap(px(12.0));
 
-        // 摘要双栏卡
-        let summary = div()
-            .p(px(14.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+        // 1. 顶部 4 格实时运行指标条
+        let kpi_cell = |ic: IconName, ic_col: Rgba, label: &'static str, val: String, sub: String| {
+            div()
+                .flex_1()
+                .min_w(px(160.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(label))
+                        .child(icon(ic, 13.0, ic_col)),
+                )
+                .child(div().font_family(MONO).text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(val))
+                .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(sub))
+        };
+        let kpi_row = div()
             .flex()
             .flex_row()
-            .justify_between()
-            .gap(px(16.0))
+            .flex_wrap()
+            .gap(px(10.0))
+            .child(kpi_cell(
+                IconName::Layers,
+                if svc.replicas > 0 && ready >= svc.replicas as usize { c::online() } else { c::warn() },
+                "运行副本",
+                format!("{ready} / {}", svc.replicas),
+                if svc.effective_zero_downtime() { "支持零中断无缝升级".into() } else if svc.has_writable_mounts() { "含可写挂载 · 停旧启新".into() } else { "常规部署模式".into() },
+            ))
+            .child(kpi_cell(
+                IconName::Cpu,
+                c::accent(),
+                "实时 CPU",
+                if ready > 0 { format!("{svc_cpu:.1}%") } else { "—".into() },
+                svc.cpu_limit.map(|v| format!("上限 {v:.2} 核")).unwrap_or_else(|| "不限制 CPU".into()),
+            ))
+            .child(kpi_cell(
+                IconName::HardDrive,
+                c::secondary(),
+                "实时内存",
+                if ready > 0 { docker::fmt_bytes(svc_mem) } else { "—".into() },
+                svc.memory_mb.map(|v| format!("上限 {v} MB")).unwrap_or_else(|| "不限制内存".into()),
+            ))
+            .child(kpi_cell(
+                IconName::Globe,
+                c::online(),
+                "对外入口",
+                if !svc.domains.is_empty() {
+                    format!("{} 个域名", svc.domains.len())
+                } else if svc.host_port > 0 {
+                    format!(":{}", svc.host_port)
+                } else {
+                    "仅内网".into()
+                },
+                if svc.container_port > 0 {
+                    format!("容器端口 :{}", svc.container_port)
+                } else {
+                    "无暴露端口 Worker".into()
+                },
+            ));
+        box_el = box_el.child(kpi_row);
+
+        // 2. 双列只读配置摘要卡（右上角均有「编辑」按钮直达统一抽屉）
+        let kv_row = |k: &'static str, v: String, mono: bool| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(5.0))
+                .border_b_1()
+                .border_color(c::line().opacity(0.6))
+                .child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(k))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .when(mono, |d| d.font_family(MONO))
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::text())
+                        .child(v),
+                )
+        };
+
+        let edit_id_left = spec.id.clone();
+        let edit_id_right = spec.id.clone();
+        let hc_txt = match svc.health.kind {
+            HealthKind::None => "跟随镜像内置（如有）".to_string(),
+            HealthKind::Disabled => "不启用（--no-healthcheck）".to_string(),
+            HealthKind::Http => format!("HTTP GET {}", svc.health.target),
+            HealthKind::Tcp => format!("TCP :{}", if svc.health.port > 0 { svc.health.port } else { svc.container_port }),
+            HealthKind::Cmd => svc.health.target.clone(),
+        };
+        let au_txt = if svc.auto_update.enabled {
+            match svc.auto_update.schedule {
+                UpdateSchedule::Daily { hour, minute } => format!("每日 {hour:02}:{minute:02} 自动拉取"),
+                UpdateSchedule::EveryHours(n) => format!("每 {n} 小时自动拉取"),
+                UpdateSchedule::EveryMinutes(n) => format!("每 {n} 分钟自动拉取"),
+            }
+        } else {
+            "未开启".to_string()
+        };
+
+        let mut runtime_card = div()
+            .flex_1()
+            .min_w(px(320.0))
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
             .child(
                 div()
-                    .flex_1()
+                    .pb(px(6.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("服务「{}」· {ready}/{} 副本就绪", svc.name, svc.replicas)))
-                    .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(format!("镜像：{}", svc.image)))
-                    .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("边缘别名：{}:{}", svc.edge_alias(&spec.id), svc.container_port))),
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(IconName::Settings, 13.0, c::accent()))
+                            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("运行与调度配置")),
+                    )
+                    .child(
+                        row_btn(("app-ov-edit-rt", svc_idx), IconName::Settings, "编辑").on_click(cx.listener(move |this, _, window, cx| {
+                            this.apps_open_edit_svc(edit_id_left.clone(), svc_idx, window, cx);
+                        })),
+                    ),
             )
+            .child(kv_row("容器镜像", svc.image.clone(), true))
+            .child(kv_row(
+                "边缘 DNS 别名",
+                if svc.container_port > 0 {
+                    format!("{}:{}", svc.edge_alias(&spec.id), svc.container_port)
+                } else {
+                    svc.edge_alias(&spec.id)
+                },
+                true,
+            ))
+            .child(kv_row("重启策略", svc.restart_policy.clone(), true))
+            .child(kv_row("健康检查", hc_txt, false))
+            .child(kv_row("自动更新", au_txt, false));
+
+        if !svc.extra_networks.is_empty() {
+            runtime_card = runtime_card.child(
+                div()
+                    .pt(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("附加网络"))
+                    .children(svc.extra_networks.iter().map(|n| {
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(t::RADIUS_XS))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::line())
+                            .font_family(MONO)
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::secondary())
+                            .child(n.clone())
+                    })),
+            );
+        }
+
+        let mut access_card = div()
+            .flex_1()
+            .min_w(px(320.0))
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.0))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if !svc.domains.is_empty() {
-                        format!("绑定域名：{} 个", svc.domains.len())
-                    } else if svc.host_port > 0 {
-                        format!("IP + 端口访问：:{} → {}", svc.host_port, svc.container_port)
-                    } else {
-                        "仅应用内网访问".into()
-                    }))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("环境变量：{} 项", svc.env.len()))),
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(IconName::Globe, 13.0, c::accent()))
+                            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("访问入口、存储与机密")),
+                    )
+                    .child(
+                        row_btn(("app-ov-edit-acc", svc_idx), IconName::Settings, "编辑").on_click(cx.listener(move |this, _, window, cx| {
+                            this.apps_open_edit_svc(edit_id_right.clone(), svc_idx, window, cx);
+                        })),
+                    ),
             );
-        box_el = box_el.child(summary);
+
+        // 域名列表（支持一键复制完整 URL）
+        if !svc.domains.is_empty() {
+            let mut dom_box = div().flex().flex_col().gap(px(5.0));
+            for (di, d) in svc.domains.iter().enumerate() {
+                let https = d.has_https();
+                let url = format!("{}://{}", if https { "https" } else { "http" }, d.host);
+                let url_copy = url.clone();
+                let cert_lbl = if d.auto_cert {
+                    "ACME 自动".to_string()
+                } else if !d.cert.is_empty() {
+                    d.cert.clone()
+                } else {
+                    "仅 HTTP".to_string()
+                };
+                dom_box = dom_box.child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::sunken().opacity(0.45))
+                        .border_1()
+                        .border_color(c::line())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(if https { IconName::Lock } else { IconName::Globe }, 12.0, if https { c::online() } else { c::accent() }))
+                                .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(d.host.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(cert_lbl))
+                                .child(super::syspages::tip(
+                                    super::dockerpages::icon_btn(("app-ov-dom-copy", di), IconName::Copy, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                                        this.dock.notice = Some((format!("已复制 {url_copy}").into(), Instant::now()));
+                                        cx.notify();
+                                    })),
+                                    "复制访问地址",
+                                )),
+                        ),
+                );
+            }
+            access_card = access_card.child(dom_box);
+        } else if svc.host_port > 0 {
+            access_card = access_card.child(kv_row("宿主机直通端口", format!(":{} → :{}", svc.host_port, svc.container_port), true));
+        } else {
+            access_card = access_card.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("未配置公网域名或宿主机端口（仅应用内网访问）"));
+        }
+
+        // 存储挂载摘要
+        if !svc.mounts.is_empty() {
+            let mut mbox = div().flex().flex_col().gap(px(4.0));
+            for m in &svc.mounts {
+                let (rw_txt, rw_col, rw_bg) = if m.read_only {
+                    ("只读 ro", c::online(), c::online_soft())
+                } else {
+                    ("可写 rw", c::warn(), c::warn_soft())
+                };
+                mbox = mbox.child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::sunken().opacity(0.38))
+                        .border_1()
+                        .border_color(c::line())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::secondary())
+                                .child(format!("{} → {}", m.source, m.target)),
+                        )
+                        .child(div().px(px(6.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(rw_bg).font_family(MONO).text_size(px(10.0)).text_color(rw_col).child(rw_txt)),
+                );
+            }
+            access_card = access_card.child(mbox);
+        }
+
+        // 环境变量摘要（仅展示 key，保护机密）
+        access_card = access_card.child(
+            div()
+                .pt(px(2.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("环境变量 ({})", svc.env.len())))
+                .children(svc.env.iter().take(6).map(|e| {
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(t::RADIUS_XS))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(c::line())
+                        .font_family(MONO)
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::secondary())
+                        .child(e.key.clone())
+                }))
+                .when(svc.env.len() > 6, |d| {
+                    d.child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("+{}", svc.env.len() - 6)))
+                }),
+        );
+
+        box_el = box_el.child(div().flex().flex_row().flex_wrap().gap(px(12.0)).child(runtime_card).child(access_card));
 
         // 副本运行明细
         let mut rep_list = div()
-            .p(px(12.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("运行副本（{}）", cts.len())));
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("副本容器明细"))
+                    .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(format!("共 {} 个实例", cts.len()))),
+            );
 
         if cts.is_empty() {
-            rep_list = rep_list.child(div().py(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前没有运行中的副本容器（若刚修改配置，请点击下方「审阅并应用」部署）"));
+            rep_list = rep_list.child(
+                div()
+                    .py(px(18.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::sunken().opacity(0.32))
+                    .border_1()
+                    .border_color(c::line())
+                    .text_center()
+                    .text_size(px(t::TYPE_CONTROL))
+                    .text_color(c::muted())
+                    .child("当前没有运行中的副本容器（若刚修改配置，请点击底部「审阅并应用」下发部署）"),
+            );
         } else {
             for (i, ct) in cts.into_iter().enumerate() {
                 let st = self.dock.snap.stats.get(&ct.id).copied().unwrap_or_default();
@@ -1790,12 +4028,12 @@ impl Home {
                 rep_list = rep_list.child(
                     div()
                         .id(("app-rep", i))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(t::RADIUS_SM))
-                        .bg(c::bg())
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::sunken().opacity(0.42))
                         .border_1()
-                        .border_color(c::border())
+                        .border_color(c::line())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1810,16 +4048,16 @@ impl Home {
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(div().size(px(7.0)).rounded_full().bg(if up { c::online() } else { c::danger() }))
-                                .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child(cname))
-                                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(ct.status.clone())),
+                                .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(cname))
+                                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(ct.status.clone())),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(10.0))
-                                .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(if up { format!("{:.1}% · {}", st.cpu, docker::fmt_bytes(st.mem)) } else { "—".into() }))
+                                .gap(px(6.0))
+                                .child(div().mr(px(6.0)).font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(if up { format!("{:.1}% · {}", st.cpu, docker::fmt_bytes(st.mem)) } else { "—".into() }))
                                 .child(
                                     row_btn(("app-rep-file", i), IconName::Folder, "文件").on_click(cx.listener(move |this, _, window, cx| {
                                         this.ct_open(cn1.clone(), up, super::ctpanel::CtTab::Files, window, cx);
@@ -1948,11 +4186,11 @@ impl Home {
                 .id("app-log-box")
                 .h(px(420.0))
                 .overflow_y_scroll()
-                .p(px(12.0))
-                .rounded(px(t::RADIUS_MD))
+                .p(px(14.0))
+                .rounded(px(t::RADIUS_LG))
                 .border_1()
-                .border_color(c::border())
-                .bg(c::sunken())
+                .border_color(c::dialog_border())
+                .bg(c::bg())
                 .font_family(MONO)
                 .text_size(px(11.5))
                 .line_height(px(18.0))
@@ -1983,14 +4221,11 @@ impl Home {
         if let Some(hpi) = &self.dock.apps.host_port_in {
             let hp = svc.host_port;
             let mut port_card = div()
-                .p(px(12.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
+                .p(px(15.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(
                     div()
                         .flex()
@@ -2021,14 +4256,11 @@ impl Home {
 
         // 已绑定域名列表
         let mut list = div()
-            .p(px(12.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
@@ -2271,11 +4503,8 @@ impl Home {
         );
 
         let mut add_box = div()
-            .p(px(12.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -2413,16 +4642,21 @@ impl Home {
                 let active = part == *p;
                 div()
                     .id(("app-set-part", i))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .border_1()
-                    .border_color(if active { c::accent() } else { c::border() })
-                    .bg(if active { c::accent_soft() } else { c::field() })
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .flex()
+                    .items_center()
                     .cursor_pointer()
-                    .text_size(px(t::TYPE_CAPTION))
-                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                    .text_color(if active { c::text() } else { c::secondary() })
+                    .text_size(px(t::TYPE_CONTROL))
+                    .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                    .when(!active, |d| {
+                        d.rounded(px(t::RADIUS_MD))
+                            .border_1()
+                            .border_color(c::field_border())
+                            .bg(c::dialog().opacity(0.65))
+                            .text_color(c::muted())
+                            .hover(|s| s.bg(c::hover()).text_color(c::secondary()))
+                    })
                     .child(*lbl)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dock.apps.settings_part = *p;
@@ -2434,11 +4668,8 @@ impl Home {
         // ---- 分区 1：计算与镜像 ----
         if show(SettingsPart::Compute) {
             let mut card = div()
-                .p(px(14.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
+                .p(px(16.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
@@ -2504,25 +4735,38 @@ impl Home {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c::hover()))
                         .text_size(px(14.0))
-                        .text_color(c::secondary())
+                        .text_color(if svc.replicas >= if svc.has_writable_mounts() || svc.host_port > 0 { 1 } else { MAX_REPLICAS } {
+                            c::ghost()
+                        } else {
+                            c::secondary()
+                        })
+                        .when(svc.replicas < if svc.has_writable_mounts() || svc.host_port > 0 { 1 } else { MAX_REPLICAS }, |d| {
+                            d.cursor_pointer().hover(|s| s.bg(c::hover()))
+                        })
                         .child("+")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
-                                s.replicas = (s.replicas + 1).min(MAX_REPLICAS);
+                                let limit = if s.has_writable_mounts() || s.host_port > 0 { 1 } else { MAX_REPLICAS };
+                                s.replicas = (s.replicas + 1).min(limit);
                                 cx.notify();
                             }
                         })),
                 );
+            let rep_hint = if svc.has_writable_mounts() {
+                "已挂载可写存储，仅支持单副本（0 停止 / 1 运行）".to_string()
+            } else if svc.host_port > 0 {
+                "已启用 IP+端口直通，仅支持单副本（0 停止 / 1 运行）".to_string()
+            } else {
+                format!("0 停止，最多 {MAX_REPLICAS} 副本")
+            };
             let rep_ctrl = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
                 .child(stepper)
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("0 停止，最多 {MAX_REPLICAS} 副本")));
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(if svc.has_writable_mounts() || svc.host_port > 0 { c::warn() } else { c::muted() }).child(rep_hint));
 
             let port_f = a
                 .port_in
@@ -2699,11 +4943,8 @@ impl Home {
         if show(SettingsPart::AutoUpdate) {
             let au = &svc.auto_update;
             let mut card = div()
-                .p(px(14.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
+                .p(px(16.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -2725,7 +4966,11 @@ impl Home {
                     })),
                 );
             if au.enabled {
-                let modes = [MenuItem::new("每天定时"), MenuItem::new("每 N 小时"), MenuItem::new("每 N 分钟")];
+                let modes = [
+                    crate::ui::MenuItem::new("每天定时"),
+                    crate::ui::MenuItem::new("每 N 小时"),
+                    crate::ui::MenuItem::new("每 N 分钟"),
+                ];
                 let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
                 let mode_sel = select_sized(
                     FIELD_H,
@@ -2783,15 +5028,67 @@ impl Home {
                     })),
                 );
             }
+            if svc.replicas == 1 {
+                let has_rw_mount = svc.has_writable_mounts();
+                let zd_blocked = svc.host_port > 0 || has_rw_mount;
+                let zd_hint = if has_rw_mount {
+                    "当前挂载了可写存储卷，类似 K8s RWO 卷无法双副本并行写入；移除可写挂载或改为只读后即可开启零中断升级"
+                } else if svc.host_port > 0 {
+                    "当前启用了宿主机端口映射，无法双副本并行；清空宿主机端口改用域名访问后即可生效"
+                } else if matches!(svc.health.kind, HealthKind::None | HealthKind::Disabled) {
+                    "更新或重新部署时先启动新副本，确认稳定运行后再接入流量并平滑停止旧副本（建议同时配置健康检查）"
+                } else {
+                    "更新或重新部署时先启动新副本，待健康检查通过后再接入 otter-edge 流量并平滑停止旧副本"
+                };
+                if zd_blocked {
+                    card = card.child(disabled_form_check("零中断无缝升级（先启新副本）", "不可用", zd_hint));
+                } else {
+                    card = card.child(
+                        form_check("app-au-zd", au.zero_downtime, "零中断无缝升级（先启新副本）", zd_hint).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                                s.auto_update.zero_downtime = !s.auto_update.zero_downtime;
+                                cx.notify();
+                            }
+                        })),
+                    );
+                }
+                if au.zero_downtime && zd_blocked {
+                    let warn_msg = if has_rw_mount {
+                        "检测到可写存储挂载：实际更新时将自动降级为常规停旧启新，避免双实例并发写入锁冲突"
+                    } else {
+                        "检测到宿主机端口映射：实际更新时将自动降级为常规停旧启新；改用域名访问即可零中断切流"
+                    };
+                    card = card.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::warn_soft())
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(c::warn())
+                            .child(warn_msg),
+                    );
+                }
+            }
             col = col.child(card);
         }
 
         // ---- 分区 3：健康检查 ----
         if show(SettingsPart::Health) {
             let hc = &svc.health;
-            let kinds = [HealthKind::None, HealthKind::Http, HealthKind::Tcp, HealthKind::Cmd];
+            let kinds = [HealthKind::None, HealthKind::Disabled, HealthKind::Http, HealthKind::Tcp, HealthKind::Cmd];
             let k_idx = kinds.iter().position(|k| *k == hc.kind).unwrap_or(0);
-            let k_items: Vec<MenuItem> = kinds.iter().map(|k| MenuItem::new(k.label())).collect();
+            let k_items: Vec<MenuItem> = kinds
+                .iter()
+                .map(|k| {
+                    let lbl = match k {
+                        HealthKind::None => "跟随镜像内置（如有）",
+                        HealthKind::Disabled => "不启用（禁用健康检查）",
+                        other => other.label(),
+                    };
+                    MenuItem::new(lbl)
+                })
+                .collect();
             let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
             let kind_sel = select_sized(
                 FIELD_H,
@@ -2810,7 +5107,7 @@ impl Home {
                     e2.update(cx, |this, cx| {
                         this.dock.apps.hc_kind_open = false;
                         if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
-                            s.health.kind = kinds[i.min(3)];
+                            s.health.kind = kinds[i.min(kinds.len() - 1)];
                         }
                         cx.notify();
                     });
@@ -2825,11 +5122,8 @@ impl Home {
             );
             let preset_port = svc.container_port;
             let mut card = div()
-                .p(px(14.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
+                .p(px(16.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -2840,7 +5134,7 @@ impl Home {
                         .items_center()
                         .justify_between()
                         .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("健康检查（Docker Healthcheck）"))
-                        .when(hc.kind == HealthKind::None && preset_port > 0, |d| {
+                        .when(matches!(hc.kind, HealthKind::None | HealthKind::Disabled) && preset_port > 0, |d| {
                             d.child(
                                 crate::ui::button("app-hc-preset", IconName::Zap, "一键填入 HTTP 探针").on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
@@ -2861,7 +5155,53 @@ impl Home {
                 )
                 .child(form_field("探测方式").child(kind_sel));
 
-            if hc.kind != HealthKind::None {
+            if hc.kind == HealthKind::None {
+                card = card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(c::border())
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(icon(IconName::Activity, 13.0, c::online()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::muted())
+                                .child("沿用镜像 Dockerfile 内置的 HEALTHCHECK（如有），不额外覆盖；迁入与升级时自动等待 healthy，未内置则按进程存活判断。"),
+                        ),
+                );
+            } else if hc.kind == HealthKind::Disabled {
+                card = card.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(c::border())
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(icon(IconName::Activity, 13.0, c::muted()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::muted())
+                                .child("不启用健康检查（启动容器时传入 --no-healthcheck，禁用镜像内置探针）；部署与升级时仅按容器进程存活判断。"),
+                        ),
+                );
+            } else {
                 let mut hc_box = div()
                     .p(px(10.0))
                     .rounded(px(t::RADIUS_SM))
@@ -2910,11 +5250,8 @@ impl Home {
         // ---- 分区 4：存储挂载 ----
         if show(SettingsPart::Storage) {
             let mut card = div()
-                .p(px(14.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
+                .p(px(16.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -3064,11 +5401,8 @@ impl Home {
 
         if raw_mode {
             let mut raw_box = div()
-                .p(px(12.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::field())
+                .p(px(15.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -3120,11 +5454,8 @@ impl Home {
         }
 
         let mut list = div()
-            .p(px(12.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
             .flex_col()
             .gap(px(6.0));
@@ -3181,11 +5512,8 @@ impl Home {
         col = col.child(list);
 
         let mut add_box = div()
-            .p(px(12.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -3240,11 +5568,8 @@ impl Home {
 
     fn apps_tab_deployments(&self, rec: Option<&AppRecord>, cx: &mut Context<Self>) -> Div {
         let mut box_el = div()
-            .p(px(12.0))
-            .rounded(px(t::RADIUS_MD))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::field())
+            .p(px(15.0))
+            .glass(t::RADIUS_LG, GlassStyle::CARD)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -3350,6 +5675,143 @@ impl Home {
                 .flex_col()
                 .gap(px(20.0));
 
+            // 迁入模式专属卡片：展示源容器、本地机密继承、将被归档的旧站点 .conf 与切流模式开关
+            if let Some(imp) = &a.create_import {
+                let edge_ready = matches!(a.snap.edge, EdgeStatus::Ready { .. });
+                let has_rw = a.create_mounts.iter().any(|m| !m.read_only);
+                let mut imp_card = div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .glass(t::RADIUS_LG, GlassStyle::CARD)
+                    .border_color(c::accent().opacity(0.32))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(icon(IconName::Layers, 14.0, c::accent()))
+                                    .child(
+                                        div()
+                                            .text_size(px(t::TYPE_BODY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c::text())
+                                            .child(format!("迁入来源：{}", imp.source_container)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(c::accent_soft())
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::accent())
+                                    .child(format!("已读取 {} 个环境变量", imp.env_keys.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(c::muted())
+                            .child("下方环境变量区已自动填充原容器值，可直接核对或修改（如将数据库连接地址改为容器名或 host.docker.internal），部署时统一存为 0600 机密文件。"),
+                    );
+                if !edge_ready {
+                    imp_card = imp_card.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::warn_soft())
+                            .border_1()
+                            .border_color(c::warn().opacity(0.32))
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(c::warn())
+                            .child("OpenResty 尚未接入 otter-edge 边缘网络，请先关闭此抽屉并在应用页顶部完成一键平滑迁移后再迁入。"),
+                    );
+                }
+                if !imp.warnings.is_empty() {
+                    let mut wbox = div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::warn_soft())
+                        .border_1()
+                        .border_color(c::warn().opacity(0.28))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0));
+                    for w in &imp.warnings {
+                        wbox = wbox.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(format!("• {w}")));
+                    }
+                    imp_card = imp_card.child(wbox);
+                }
+                if !imp.legacy_conf_files.is_empty() {
+                    imp_card = imp_card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::muted())
+                                    .child(format!("切流时将自动归档以下 {} 个旧站点配置（失败自动还原）：", imp.legacy_conf_files.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .children(imp.legacy_conf_files.iter().map(|f| {
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(t::RADIUS_XS))
+                                            .bg(c::field())
+                                            .border_1()
+                                            .border_color(c::border())
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(c::secondary())
+                                            .child(f.clone())
+                                    })),
+                            ),
+                    );
+                }
+                imp_card = imp_card.child(
+                    form_check(
+                        "app-imp-drawer-stop-first",
+                        imp.stop_old_first,
+                        "切流前先停止旧容器（停旧启新）",
+                        if has_rw {
+                            "检测到可写存储卷，建议保持开启以避免新旧容器同时写入锁冲突（如 SQLite / 本地文件）"
+                        } else {
+                            "无状态服务可关闭此项，先启动新容器通过检查后再切流并停止旧容器"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ctx) = this.dock.apps.create_import.as_mut() {
+                            ctx.stop_old_first = !ctx.stop_old_first;
+                            cx.notify();
+                        }
+                    })),
+                );
+                scroll_body = scroll_body.child(imp_card);
+            }
+
             // ---- 区块 1：基础信息与副本 ----
             let mut s1 = div().flex().flex_col().gap(px(12.0)).child(sec_head(IconName::Box, "基础信息与副本", None));
             if let (Some(id_i), Some(name_i)) = (&a.create_id_in, &a.create_name_in) {
@@ -3419,16 +5881,30 @@ impl Home {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c::hover()))
                             .text_size(px(14.0))
-                            .text_color(c::secondary())
+                            .text_color(if reps >= if a.create_mounts.iter().any(|m| !m.read_only) || a.create_access_mode == AccessMode::HostPort { 1 } else { MAX_REPLICAS } {
+                                c::ghost()
+                            } else {
+                                c::secondary()
+                            })
+                            .when(reps < if a.create_mounts.iter().any(|m| !m.read_only) || a.create_access_mode == AccessMode::HostPort { 1 } else { MAX_REPLICAS }, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(c::hover()))
+                            })
                             .child("+")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.dock.apps.create_replicas = (this.dock.apps.create_replicas + 1).min(MAX_REPLICAS);
+                                let has_rw = this.dock.apps.create_mounts.iter().any(|m| !m.read_only);
+                                let limit = if has_rw || this.dock.apps.create_access_mode == AccessMode::HostPort { 1 } else { MAX_REPLICAS };
+                                this.dock.apps.create_replicas = (this.dock.apps.create_replicas + 1).min(limit);
                                 cx.notify();
                             })),
                     );
+                let rep_field = if a.create_mounts.iter().any(|m| !m.read_only) {
+                    form_field("初始副本数").hint("可写挂载仅支持单副本").child(stepper)
+                } else if a.create_access_mode == AccessMode::HostPort {
+                    form_field("初始副本数").hint("端口直通仅支持单副本").child(stepper)
+                } else {
+                    form_field("初始副本数").child(stepper)
+                };
                 s1 = s1.child(
                     div()
                         .flex()
@@ -3436,7 +5912,7 @@ impl Home {
                         .items_start()
                         .gap(px(12.0))
                         .child(div().flex_1().min_w_0().child(form_field("容器镜像").required().child(text_field(img_i).mono(true))))
-                        .child(div().flex_shrink_0().child(form_field("初始副本数").child(stepper))),
+                        .child(div().flex_shrink_0().child(rep_field)),
                 );
             }
             scroll_body = scroll_body.child(s1);
@@ -3492,40 +5968,281 @@ impl Home {
                         "自动申请 HTTPS 证书（ACME）".into(),
                     ];
                     cert_opts.extend(a.snap.certs.iter().map(|c| format!("复用证书：{c}")));
-                    let cert_items: Vec<MenuItem> = cert_opts.iter().map(|s| MenuItem::new(s.clone())).collect();
-                    let c_idx = a.dom_cert_idx.min(cert_opts.len().saturating_sub(1));
-                    let is_auto_cert = c_idx == 1;
-                    let has_https_opt = c_idx >= 1;
-                    let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
-                    let cert_sel = select_sized(
-                        FIELD_H,
-                        "app-new-dom-cert",
-                        IconName::Shield,
-                        cert_items,
-                        c_idx,
-                        a.dom_cert_open,
-                        move |_, cx| {
-                            e1.update(cx, |this, cx| {
-                                this.dock.apps.dom_cert_open = !this.dock.apps.dom_cert_open;
-                                cx.notify();
-                            });
-                        },
-                        move |i, _, cx| {
-                            e2.update(cx, |this, cx| {
-                                this.dock.apps.dom_cert_idx = i;
-                                this.dock.apps.dom_cert_open = false;
-                                cx.notify();
-                            });
-                        },
-                        move |_, cx| {
-                            e3.update(cx, |this, cx| {
-                                this.dock.apps.dom_cert_open = false;
-                                cx.notify();
-                            });
-                        },
-                        None,
-                    );
-                    if let Some(hi) = &a.dom_host_in {
+
+                    // 1. 已配置域名列表置顶：每个域名独立配置 HTTPS 证书、强制 HTTPS 与反代规则
+                    if !a.create_domains.is_empty() {
+                        s2 = s2.child(div().flex().flex_col().gap(px(8.0)).children(a.create_domains.iter().enumerate().map(|(di, d)| {
+                            let d_cert_idx = if d.auto_cert {
+                                1
+                            } else if !d.cert.is_empty() {
+                                a.snap.certs.iter().position(|c| c == &d.cert).map(|i| i + 2).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let d_has_https = d.auto_cert || !d.cert.is_empty();
+                            let d_cert_items: Vec<MenuItem> = cert_opts.iter().map(|s| MenuItem::new(s.clone())).collect();
+                            let (de1, de2, de3) = (cx.entity(), cx.entity(), cx.entity());
+                            const DOM_CERT_IDS: [&str; 16] = [
+                                "app-dom-c0", "app-dom-c1", "app-dom-c2", "app-dom-c3",
+                                "app-dom-c4", "app-dom-c5", "app-dom-c6", "app-dom-c7",
+                                "app-dom-c8", "app-dom-c9", "app-dom-c10", "app-dom-c11",
+                                "app-dom-c12", "app-dom-c13", "app-dom-c14", "app-dom-c15",
+                            ];
+                            let d_cert_sel = select_sized(
+                                FIELD_H,
+                                DOM_CERT_IDS[di.min(DOM_CERT_IDS.len() - 1)],
+                                IconName::Shield,
+                                d_cert_items,
+                                d_cert_idx.min(cert_opts.len().saturating_sub(1)),
+                                a.create_dom_cert_open == Some(di),
+                                move |_, cx| {
+                                    de1.update(cx, |this, cx| {
+                                        this.dock.apps.create_dom_cert_open = if this.dock.apps.create_dom_cert_open == Some(di) { None } else { Some(di) };
+                                        cx.notify();
+                                    });
+                                },
+                                move |sel_i, _, cx| {
+                                    de2.update(cx, |this, cx| {
+                                        this.dock.apps.create_dom_cert_open = None;
+                                        if sel_i == 1 {
+                                            let def_ca = this
+                                                .dock
+                                                .apps
+                                                .snap
+                                                .acme_accts
+                                                .first()
+                                                .map(|x| x.ca.clone())
+                                                .unwrap_or_else(|| "letsencrypt".into());
+                                            let def_email = this
+                                                .dock
+                                                .apps
+                                                .snap
+                                                .acme_accts
+                                                .iter()
+                                                .find(|x| x.ca == def_ca)
+                                                .map(|x| x.email.clone())
+                                                .unwrap_or_default();
+                                            let def_dns = this
+                                                .dock
+                                                .apps
+                                                .snap
+                                                .dns_accts
+                                                .first()
+                                                .map(|x| x.id.clone())
+                                                .unwrap_or_default();
+                                            if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                                                dom.auto_cert = true;
+                                                dom.cert.clear();
+                                                if dom.acme_ca.is_empty() {
+                                                    dom.acme_ca = def_ca;
+                                                }
+                                                if dom.acme_email.is_empty() {
+                                                    dom.acme_email = def_email;
+                                                }
+                                                if dom.acme_dns.is_empty() && !def_dns.is_empty() {
+                                                    dom.acme_dns = def_dns;
+                                                }
+                                                dom.force_https = true;
+                                            }
+                                            this.dock.apps.create_err = None;
+                                        } else if sel_i >= 2 {
+                                            let chosen = this.dock.apps.snap.certs.get(sel_i - 2).cloned().unwrap_or_default();
+                                            if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                                                dom.auto_cert = false;
+                                                dom.cert = chosen;
+                                                dom.force_https = true;
+                                            }
+                                        } else if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                                            dom.auto_cert = false;
+                                            dom.cert.clear();
+                                            dom.force_https = false;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    de3.update(cx, |this, cx| {
+                                        if this.dock.apps.create_dom_cert_open == Some(di) {
+                                            this.dock.apps.create_dom_cert_open = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                },
+                                None,
+                            );
+
+                            let mut dcard = div()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .glass(t::RADIUS_MD, GlassStyle::CARD)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(icon(IconName::Globe, 13.0, c::accent()))
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO)
+                                                        .text_size(px(t::TYPE_CONTROL))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(c::text())
+                                                        .truncate()
+                                                        .child(d.host.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(row_btn(("app-new-dom-rt", di), IconName::Plus, "反代").on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.apps_open_route_modal(RouteModalTarget::CreateDomain(di), window, cx);
+                                                })))
+                                                .child(row_btn(("app-new-dom-rm", di), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
+                                                    if di < this.dock.apps.create_domains.len() {
+                                                        this.dock.apps.create_domains.remove(di);
+                                                        if this.dock.apps.create_dom_cert_open == Some(di) {
+                                                            this.dock.apps.create_dom_cert_open = None;
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(div().flex_1().min_w_0().child(d_cert_sel))
+                                        .when(d_has_https, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(("app-new-dom-fhttps", di))
+                                                    .h(px(FIELD_H))
+                                                    .px(px(10.0))
+                                                    .rounded(px(t::RADIUS_MD))
+                                                    .border_1()
+                                                    .border_color(if d.force_https { c::accent().opacity(0.45) } else { c::border() })
+                                                    .bg(if d.force_https { c::accent_soft() } else { c::field() })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_size(px(t::TYPE_MICRO))
+                                                    .text_color(if d.force_https { c::accent() } else { c::muted() })
+                                                    .child(icon(IconName::Lock, 11.0, if d.force_https { c::accent() } else { c::muted() }))
+                                                    .child(if d.force_https { "强制 HTTPS" } else { "允许 HTTP" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
+                                                            dom.force_https = !dom.force_https;
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                        }),
+                                );
+                            if d.auto_cert {
+                                dcard = dcard.child(self.apps_domain_item_acme_box(di, d, cx));
+                            }
+                            for r in &d.routes {
+                                let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { format!("服务 {}", r.target_service) };
+                                dcard = dcard.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(t::RADIUS_XS))
+                                        .bg(c::field())
+                                        .font_family(MONO)
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .text_color(c::muted())
+                                        .child(format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" })),
+                                );
+                            }
+                            dcard
+                        })));
+                    }
+
+                    // 2. 添加新域名区域：已有域名时默认折叠为 "+ 添加更多域名"，无域名时直接展开
+                    let show_add_form = a.create_domains.is_empty() || a.create_dom_add_open;
+                    if !show_add_form {
+                        s2 = s2.child(
+                            div()
+                                .id("app-new-dom-expand")
+                                .h(px(34.0))
+                                .px(px(12.0))
+                                .rounded(px(t::RADIUS_MD))
+                                .border_1()
+                                .border_color(c::border())
+                                .bg(c::field().opacity(0.75))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c::hover()).border_color(c::accent().opacity(0.45)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .text_size(px(t::TYPE_CONTROL))
+                                .text_color(c::secondary())
+                                .child(icon(IconName::Plus, 13.0, c::accent()))
+                                .child("添加更多域名（独立配置证书与反代规则）")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.create_dom_add_open = true;
+                                    cx.notify();
+                                })),
+                        );
+                    } else if let Some(hi) = &a.dom_host_in {
+                        let cert_items: Vec<MenuItem> = cert_opts.iter().map(|s| MenuItem::new(s.clone())).collect();
+                        let c_idx = a.dom_cert_idx.min(cert_opts.len().saturating_sub(1));
+                        let is_auto_cert = c_idx == 1;
+                        let has_https_opt = c_idx >= 1;
+                        let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
+                        let cert_sel = select_sized(
+                            FIELD_H,
+                            "app-new-dom-cert",
+                            IconName::Shield,
+                            cert_items,
+                            c_idx,
+                            a.dom_cert_open,
+                            move |_, cx| {
+                                e1.update(cx, |this, cx| {
+                                    this.dock.apps.dom_cert_open = !this.dock.apps.dom_cert_open;
+                                    cx.notify();
+                                });
+                            },
+                            move |i, _, cx| {
+                                e2.update(cx, |this, cx| {
+                                    this.dock.apps.dom_cert_idx = i;
+                                    this.dock.apps.dom_cert_open = false;
+                                    cx.notify();
+                                });
+                            },
+                            move |_, cx| {
+                                e3.update(cx, |this, cx| {
+                                    this.dock.apps.dom_cert_open = false;
+                                    cx.notify();
+                                });
+                            },
+                            None,
+                        );
                         let cur_svc_name = a
                             .create_svc_in
                             .as_ref()
@@ -3537,11 +6254,36 @@ impl Home {
                             .map(|i| i.read(cx).value().trim().to_string())
                             .unwrap_or_default();
 
-                        s2 = s2
+                        let mut add_box = div()
+                            .p(px(12.0))
+                            .rounded(px(t::RADIUS_MD))
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::field().opacity(0.6))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0));
+                        if !a.create_domains.is_empty() {
+                            add_box = add_box.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("添加新域名"))
+                                    .child(
+                                        row_btn(("app-new-dom-collapse", 0), IconName::X, "收起").on_click(cx.listener(|this, _, _, cx| {
+                                            this.dock.apps.create_dom_add_open = false;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            );
+                        }
+                        add_box = add_box
                             .child(form_field("域名").child(text_field(hi).mono(true)))
                             .child(form_field("HTTPS 证书").child(cert_sel));
                         if is_auto_cert {
-                            s2 = s2.child(self.apps_auto_cert_fields("app-new-acme-acct", "app-new-acme-ca", "app-new-acme-reg", "app-new-dom-dns", cx));
+                            add_box = add_box.child(self.apps_auto_cert_fields("app-new-acme-acct", "app-new-acme-ca", "app-new-acme-reg", "app-new-dom-dns", cx));
                         }
 
                         // 当前域名下挂载的反向代理规则区（一眼可见，可挂多条）
@@ -3624,9 +6366,9 @@ impl Home {
                                     }),
                             );
                         }
-                        s2 = s2.child(rt_panel);
+                        add_box = add_box.child(rt_panel);
 
-                        s2 = s2.child(
+                        add_box = add_box.child(
                             div()
                                 .flex()
                                 .flex_row()
@@ -3696,6 +6438,7 @@ impl Home {
                                             basic_auth: String::new(),
                                         });
                                         this.dock.apps.create_routes = vec![AppProxyRoute::for_service("/", "")];
+                                        this.dock.apps.create_dom_add_open = false;
                                         this.dock.apps.create_err = None;
                                         if let Some(inp) = this.dock.apps.dom_host_in.clone() {
                                             inp.update(cx, |s, cx| s.set_value("", window, cx));
@@ -3704,62 +6447,7 @@ impl Home {
                                     })),
                                 ),
                         );
-                    }
-                    if !a.create_domains.is_empty() {
-                        s2 = s2.child(div().flex().flex_col().gap(px(6.0)).children(a.create_domains.iter().enumerate().map(|(di, d)| {
-                            let tls_txt = if d.auto_cert {
-                                "自动申请 HTTPS"
-                            } else if d.cert.is_empty() {
-                                "仅 HTTP"
-                            } else {
-                                &d.cert
-                            };
-                            let mut dcard = div()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(t::RADIUS_SM))
-                                .bg(c::field())
-                                .border_1()
-                                .border_color(c::border())
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(format!("{} · {tls_txt}（{} 条反代）", d.host, d.routes.len().max(1))))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .gap(px(5.0))
-                                                .child(row_btn(("app-new-dom-rt", di), IconName::Plus, "反代").on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.apps_open_route_modal(RouteModalTarget::CreateDomain(di), window, cx);
-                                                })))
-                                                .child(row_btn(("app-new-dom-rm", di), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
-                                                    if di < this.dock.apps.create_domains.len() {
-                                                        this.dock.apps.create_domains.remove(di);
-                                                        cx.notify();
-                                                    }
-                                                }))),
-                                        ),
-                                );
-                            for r in &d.routes {
-                                let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { format!("服务 {}", r.target_service) };
-                                dcard = dcard.child(
-                                    div()
-                                        .pl(px(8.0))
-                                        .font_family(MONO)
-                                        .text_size(px(t::TYPE_MICRO))
-                                        .text_color(c::muted())
-                                        .child(format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" })),
-                                );
-                            }
-                            dcard
-                        })));
+                        s2 = s2.child(add_box);
                     }
                 }
                 AccessMode::HostPort => {
@@ -3825,7 +6513,8 @@ impl Home {
                 + a.create_extra_nets.len()
                 + usize::from(has_cmd)
                 + usize::from(a.create_auto_update)
-                + usize::from(a.create_hc_kind != HealthKind::None);
+                + usize::from(a.create_replicas == 1 && a.create_au_zero_downtime)
+                + usize::from(!matches!(a.create_hc_kind, HealthKind::None | HealthKind::Disabled));
             let more_open = a.create_more_open;
             let more_toggle = div()
                 .id("app-new-more-toggle")
@@ -3878,6 +6567,48 @@ impl Home {
                             .font_family(MONO)
                             .child(Textarea::new(ta).appearance(false).with_size(px(12.0 / 0.875))),
                     );
+                    let loopback_keys: Vec<String> = ta
+                        .read(cx)
+                        .value()
+                        .lines()
+                        .filter_map(|line| {
+                            let s = line.trim();
+                            if s.is_empty() || s.starts_with('#') {
+                                return None;
+                            }
+                            let (k, v) = s.split_once('=')?;
+                            let low = v.to_ascii_lowercase();
+                            (low.contains("127.0.0.1") || low.contains("localhost"))
+                                .then(|| k.trim().to_string())
+                        })
+                        .collect();
+                    if !loopback_keys.is_empty() {
+                        s3 = s3.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(t::RADIUS_SM))
+                                .bg(c::warn_soft())
+                                .border_1()
+                                .border_color(c::warn().opacity(0.35))
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(7.0))
+                                .child(icon(IconName::TriangleAlert, 13.0, c::warn()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(t::TYPE_CAPTION))
+                                        .text_color(c::warn())
+                                        .child(format!(
+                                            "变量 {} 包含 127.0.0.1 / localhost：应用容器运行在独立桥接网络中，访问宿主机请改为 host.docker.internal，访问同机数据库容器请改为容器名并添加对应附加网络。",
+                                            loopback_keys.join("、"),
+                                        )),
+                                ),
+                        );
+                    }
                 }
                 scroll_body = scroll_body.child(s3);
 
@@ -3914,6 +6645,12 @@ impl Home {
                                         }
                                         let ro = this.dock.apps.mnt_ro;
                                         this.dock.apps.create_mounts.push(crate::apps::AppMount { source: src, target: tgt, read_only: ro });
+                                        if !ro {
+                                            if this.dock.apps.create_replicas > 1 {
+                                                this.dock.apps.create_replicas = 1;
+                                            }
+                                            this.dock.apps.create_au_zero_downtime = false;
+                                        }
                                         if let Some(inp) = this.dock.apps.mnt_src_in.clone() {
                                             inp.update(cx, |s, cx| s.set_value("", window, cx));
                                         }
@@ -3927,6 +6664,7 @@ impl Home {
                 }
                 if !a.create_mounts.is_empty() {
                     s4 = s4.child(div().flex().flex_col().gap(px(5.0)).children(a.create_mounts.iter().enumerate().map(|(mi, m)| {
+                        let ro = m.read_only;
                         div()
                             .px(px(10.0))
                             .py(px(6.0))
@@ -3938,13 +6676,60 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(format!("{} → {}{}", m.source, m.target, if m.read_only { " (ro)" } else { "" })))
-                            .child(row_btn(("app-new-mnt-rm", mi), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
-                                if mi < this.dock.apps.create_mounts.len() {
-                                    this.dock.apps.create_mounts.remove(mi);
-                                    cx.notify();
-                                }
-                            })))
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::text())
+                                    .child(format!("{} → {}", m.source, m.target)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id(("app-new-mnt-rw", mi))
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(if ro { c::online().opacity(0.35) } else { c::warn().opacity(0.35) })
+                                            .bg(if ro { c::online_soft() } else { c::warn_soft() })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(if ro { c::online() } else { c::warn() })
+                                            .child(if ro { "只读 (ro)" } else { "可写 (rw)" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(item) = this.dock.apps.create_mounts.get_mut(mi) {
+                                                    item.read_only = !item.read_only;
+                                                    if !item.read_only {
+                                                        if this.dock.apps.create_replicas > 1 {
+                                                            this.dock.apps.create_replicas = 1;
+                                                        }
+                                                        this.dock.apps.create_au_zero_downtime = false;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(row_btn(("app-new-mnt-rm", mi), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
+                                        if mi < this.dock.apps.create_mounts.len() {
+                                            this.dock.apps.create_mounts.remove(mi);
+                                            cx.notify();
+                                        }
+                                    }))),
+                            )
                     })));
                 }
                 scroll_body = scroll_body.child(s4);
@@ -4104,7 +6889,11 @@ impl Home {
                         })),
                     );
                 if a.create_auto_update {
-                    let modes = [MenuItem::new("每天定时"), MenuItem::new("每 N 小时"), MenuItem::new("每 N 分钟")];
+                    let modes = [
+                    crate::ui::MenuItem::new("每天定时"),
+                    crate::ui::MenuItem::new("每 N 小时"),
+                    crate::ui::MenuItem::new("每 N 分钟"),
+                ];
                     let (ae1, ae2, ae3) = (cx.entity(), cx.entity(), cx.entity());
                     let au_sel = select_sized(
                         FIELD_H,
@@ -4160,10 +6949,58 @@ impl Home {
                         })),
                     );
                 }
-                // 健康检查（支持不启用 / HTTP GET 自定义路径 / TCP 端口 / 自定义命令）
-                let hc_kinds = [HealthKind::None, HealthKind::Http, HealthKind::Tcp, HealthKind::Cmd];
+                if a.create_replicas == 1 {
+                    let create_has_rw = a.create_mounts.iter().any(|m| !m.read_only);
+                    let create_zd_blocked = a.create_access_mode == AccessMode::HostPort || create_has_rw;
+                    let zd_hint = if create_has_rw {
+                        "当前挂载了可写存储卷，类似 K8s RWO 卷无法双副本并行写入；移除可写挂载或改为只读后即可开启零中断升级"
+                    } else if a.create_access_mode == AccessMode::HostPort {
+                        "当前为 IP+端口直通模式，无法双实例并行；切换为域名访问后即可零中断切流"
+                    } else {
+                        "更新或重新部署时先启动新副本，确认正常后再切入 otter-edge 流量并平滑停旧副本"
+                    };
+                    if create_zd_blocked {
+                        s5 = s5.child(disabled_form_check("零中断无缝升级（先启新副本）", "不可用", zd_hint));
+                    } else {
+                        s5 = s5.child(
+                            form_check("app-new-au-zd", a.create_au_zero_downtime, "零中断无缝升级（先启新副本）", zd_hint).on_click(cx.listener(|this, _, _, cx| {
+                                this.dock.apps.create_au_zero_downtime = !this.dock.apps.create_au_zero_downtime;
+                                cx.notify();
+                            })),
+                        );
+                    }
+                }
+                // 健康检查：迁入时仅当镜像确有内置 HEALTHCHECK 才显示「跟随镜像内置」；新建时镜像未拉取，保留「跟随镜像内置（如有）」与「不启用」
+                let is_import = a.create_import.is_some();
+                let has_builtin = a.create_import.as_ref().is_some_and(|imp| imp.builtin_health.is_some());
+                let hc_kinds: Vec<HealthKind> = if !is_import || has_builtin {
+                    vec![HealthKind::None, HealthKind::Disabled, HealthKind::Http, HealthKind::Tcp, HealthKind::Cmd]
+                } else {
+                    vec![HealthKind::Disabled, HealthKind::Http, HealthKind::Tcp, HealthKind::Cmd]
+                };
                 let hc_idx = hc_kinds.iter().position(|k| *k == a.create_hc_kind).unwrap_or(0);
-                let hc_items: Vec<MenuItem> = hc_kinds.iter().map(|k| MenuItem::new(k.label())).collect();
+                let hc_items: Vec<MenuItem> = hc_kinds
+                    .iter()
+                    .map(|k| {
+                        let lbl = match k {
+                            HealthKind::None => {
+                                if is_import { "跟随镜像内置" } else { "跟随镜像内置（如有）" }
+                            }
+                            HealthKind::Disabled => {
+                                if !is_import {
+                                    "不启用（禁用健康检查）"
+                                } else if has_builtin {
+                                    "不启用（禁用内置）"
+                                } else {
+                                    "不启用"
+                                }
+                            }
+                            other => other.label(),
+                        };
+                        MenuItem::new(lbl)
+                    })
+                    .collect();
+                let hc_kinds_cb = hc_kinds.clone();
                 let (he1, he2, he3) = (cx.entity(), cx.entity(), cx.entity());
                 let hc_sel = select_sized(
                     FIELD_H,
@@ -4179,8 +7016,8 @@ impl Home {
                         });
                     },
                     move |i, window, cx| {
+                        let next = hc_kinds_cb[i.min(hc_kinds_cb.len() - 1)];
                         he2.update(cx, |this, cx| {
-                            let next = hc_kinds[i.min(3)];
                             this.dock.apps.create_hc_kind = next;
                             this.dock.apps.create_hc_kind_open = false;
                             if let Some(inp) = this.dock.apps.create_hc_target_in.clone() {
@@ -4203,7 +7040,75 @@ impl Home {
                     None,
                 );
                 s5 = s5.child(form_field("健康检查方式").child(hc_sel));
-                if a.create_hc_kind != HealthKind::None {
+                if a.create_hc_kind == HealthKind::None && (!is_import || has_builtin) {
+                    let mut hc_note = div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(c::border())
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(7.0))
+                                .child(icon(IconName::Activity, 13.0, c::online()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(t::TYPE_CAPTION))
+                                        .text_color(c::muted())
+                                        .child("沿用镜像 Dockerfile 内置的 HEALTHCHECK（如有），不额外覆盖；迁入与升级时自动等待 healthy，未内置则按进程存活判断。"),
+                                ),
+                        );
+                    if let Some(bh) = a.create_import.as_ref().and_then(|imp| imp.builtin_health.as_ref()) {
+                        hc_note = hc_note.child(
+                            div()
+                                .pl(px(20.0))
+                                .min_w_0()
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::online())
+                                .child(format!("镜像内置健康检查：{bh}")),
+                        );
+                    }
+                    s5 = s5.child(hc_note);
+                } else if a.create_hc_kind == HealthKind::Disabled || (a.create_hc_kind == HealthKind::None && is_import && !has_builtin) {
+                    let msg = if is_import && !has_builtin {
+                        "该镜像未内置健康检查，启动时传入 --no-healthcheck；迁入与升级时将按容器进程存活及端口探活判断。"
+                    } else {
+                        "不启用健康检查（启动时传入 --no-healthcheck，禁用镜像内置探针）；部署与升级时仅按容器进程存活判断。"
+                    };
+                    s5 = s5.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::border())
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(7.0))
+                            .child(icon(IconName::Activity, 13.0, c::muted()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::muted())
+                                    .child(msg),
+                            ),
+                    );
+                } else {
                     let mut hc_box = div()
                         .p(px(10.0))
                         .rounded(px(t::RADIUS_SM))
@@ -4255,10 +7160,86 @@ impl Home {
                 scroll_body = scroll_body.child(s5);
             }
 
-            let head = form_head("新建单机应用", "", cx.listener(|this, _, _, cx| {
-                this.dock.apps.create_open = false;
-                cx.notify();
-            }));
+            let is_import_mode = a.create_import.is_some();
+            let imp_running = a.import_running;
+            let edge_ready = matches!(a.snap.edge, EdgeStatus::Ready { .. });
+            let is_edit_mode = a.create_edit_target.is_some();
+            let head_title = if let Some(imp) = &a.create_import {
+                format!("迁入为应用 · {}", imp.source_container)
+            } else if let Some((ref eid, _)) = a.create_edit_target {
+                let sname = a.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+                if sname.is_empty() {
+                    format!("编辑应用 · {eid}")
+                } else {
+                    format!("编辑配置 · {eid} / {sname}")
+                }
+            } else {
+                "新建单机应用".into()
+            };
+            let head_sub = if is_import_mode {
+                "已自动继承原容器配置，支持全部应用能力微调；旧容器仅停止不删除，失败自动回滚"
+            } else if is_edit_mode {
+                "修改后将自动对比变更并原子部署，随时可在「部署历史」一键回滚"
+            } else {
+                ""
+            };
+            let head = div()
+                .px(px(18.0))
+                .py(px(11.0))
+                .border_b_1()
+                .border_color(c::border())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(t::TYPE_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c::text())
+                                .truncate()
+                                .child(head_title),
+                        )
+                        .when(!head_sub.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::muted())
+                                    .truncate()
+                                    .child(head_sub),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("app-create-close")
+                        .size(px(26.0))
+                        .flex_shrink_0()
+                        .rounded(px(t::RADIUS_SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::hover()))
+                        .child(icon(IconName::X, 13.0, c::muted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.dock.apps.import_running {
+                                this.dock.apps.create_open = false;
+                                this.dock.apps.create_import = None;
+                                this.dock.apps.create_edit_target = None;
+                                this.dock.apps.create_edit_orig_env.clear();
+                                cx.notify();
+                            }
+                        })),
+                );
             let access_summary = match a.create_access_mode {
                 AccessMode::Domain => format!("{} 域名", a.create_domains.len()),
                 AccessMode::HostPort => {
@@ -4268,6 +7249,8 @@ impl Home {
             };
             let status = if let Some(e) = &a.create_err {
                 Some((e.clone().into(), c::danger()))
+            } else if imp_running {
+                Some(("正在服务器执行迁入与切流，请稍候…".into(), c::accent()))
             } else {
                 Some((
                     format!("{} 副本 · {access_summary} · {} 变量 · {} 挂载", a.create_replicas, env_lines, a.create_mounts.len()).into(),
@@ -4275,10 +7258,33 @@ impl Home {
                 ))
             };
             let cancel = crate::node_form::ctl_btn("app-new-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
-                this.dock.apps.create_open = false;
-                cx.notify();
+                if !this.dock.apps.import_running {
+                    this.dock.apps.create_open = false;
+                    this.dock.apps.create_import = None;
+                    this.dock.apps.create_edit_target = None;
+                    this.dock.apps.create_edit_orig_env.clear();
+                    cx.notify();
+                }
             }));
-            let ok = pri_btn("app-new-ok", "创建并部署", self.dock.apps.busy.is_none(), None).on_click(cx.listener(|this, _, _, cx| {
+            let can_submit_create = if is_import_mode {
+                edge_ready && !imp_running && self.dock.apps.busy.is_none()
+            } else {
+                self.dock.apps.busy.is_none()
+            };
+            let ok_label = if is_import_mode {
+                if imp_running { "迁入中…" } else { "确认并迁入" }
+            } else if is_edit_mode {
+                "保存并部署"
+            } else {
+                "创建并部署"
+            };
+            let ok = pri_btn(
+                "app-new-ok",
+                ok_label,
+                can_submit_create,
+                (is_import_mode && imp_running).then(|| "迁入中…".into()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
                 let id = this.dock.apps.create_id_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                 let name = this.dock.apps.create_name_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                 let svc_name = this.dock.apps.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
@@ -4329,7 +7335,22 @@ impl Home {
                 };
 
                 let env_txt = this.dock.apps.create_env_raw_in.as_ref().map(|t| t.read(cx).value().to_string()).unwrap_or_default();
-                let (env_final, errs) = apps::parse_dotenv(&env_txt, &[]);
+                let existing_env: Vec<AppEnv> = if this.dock.apps.create_edit_target.is_some() {
+                    this.dock.apps.create_edit_orig_env.clone()
+                } else {
+                    this.dock
+                        .apps
+                        .create_import
+                        .as_ref()
+                        .map(|imp| {
+                            imp.env_keys
+                                .iter()
+                                .map(|k| AppEnv { key: k.clone(), value: String::new(), secret: true, has_saved: true })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let (env_final, errs) = apps::parse_dotenv(&env_txt, &existing_env);
                 if !errs.is_empty() {
                     this.dock.apps.create_err = Some(errs.join("；"));
                     cx.notify();
@@ -4438,9 +7459,7 @@ impl Home {
                     }
                 };
 
-                let mut spec = AppSpec::new_default(&id, if name.is_empty() { &id } else { &name });
-                spec.revision = 0;
-                spec.services[0] = AppService {
+                let new_svc = AppService {
                     name: if svc_name.is_empty() { "web".into() } else { svc_name },
                     image: img,
                     replicas: this.dock.apps.create_replicas,
@@ -4463,6 +7482,9 @@ impl Home {
                         enabled: this.dock.apps.create_auto_update,
                         schedule: au_schedule,
                         prune_old: this.dock.apps.create_au_prune,
+                        zero_downtime: this.dock.apps.create_replicas == 1
+                            && this.dock.apps.create_au_zero_downtime
+                            && !this.dock.apps.create_mounts.iter().any(|m| !m.read_only),
                     },
                     command: cmd_str,
                     restart_policy,
@@ -4470,34 +7492,189 @@ impl Home {
                     extra_networks: this.dock.apps.create_extra_nets.clone(),
                     sync_timezone: this.dock.apps.create_sync_tz,
                 };
+                let mut spec = if let Some((ref edit_app_id, edit_svc_idx)) = this.dock.apps.create_edit_target {
+                    let Some(mut existing) = this
+                        .dock
+                        .apps
+                        .snap
+                        .apps
+                        .iter()
+                        .find_map(|r| r.spec.as_ref().filter(|s| &s.id == edit_app_id).cloned())
+                    else {
+                        this.dock.apps.create_err = Some("原应用不存在或已被删除".into());
+                        cx.notify();
+                        return;
+                    };
+                    if !name.is_empty() {
+                        existing.name = name;
+                    }
+                    if let Some(slot) = existing.services.get_mut(edit_svc_idx) {
+                        *slot = new_svc;
+                    }
+                    existing
+                } else {
+                    let mut s = AppSpec::new_default(&id, if name.is_empty() { &id } else { &name });
+                    s.revision = 0;
+                    s.services[0] = new_svc;
+                    s
+                };
                 if let Err(e) = spec.validate() {
                     this.dock.apps.create_err = Some(e);
                     cx.notify();
                     return;
                 }
-                this.dock.apps.create_open = false;
-                this.apps_submit_apply(spec, cx);
+                if let Some(imp) = this.dock.apps.create_import.clone() {
+                    if this.dock.apps.import_running {
+                        return;
+                    }
+                    if !matches!(this.dock.apps.snap.edge, EdgeStatus::Ready { .. }) {
+                        this.dock.apps.create_err = Some("请先完成 OpenResty 边缘网络（otter-edge）迁移后再迁入服务".into());
+                        cx.notify();
+                        return;
+                    }
+                    if this.dock.apps.snap.apps.iter().any(|r| r.spec.as_ref().is_some_and(|s| s.id == spec.id)) {
+                        this.dock.apps.create_err = Some(format!("应用标识「{}」已存在，请更换其他标识", spec.id));
+                        cx.notify();
+                        return;
+                    }
+                    if this.demo {
+                        this.dock.apps.create_open = false;
+                        this.dock.apps.create_import = None;
+                        this.dock.notice = Some(("演示数据，不会修改服务器容器与站点配置".into(), Instant::now()));
+                        cx.notify();
+                        return;
+                    }
+                    let plan = ImportPlan {
+                        spec,
+                        source_container: imp.source_container,
+                        legacy_conf_files: imp.legacy_conf_files,
+                        stop_old_first: imp.stop_old_first,
+                    };
+                    let (cmd, plan_json) = match apps::import_migrate_helper_request(&plan, &this.dock.apps.snap.edge) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            this.dock.apps.create_err = Some(e);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let Some(d) = this.apps_docker() else {
+                        this.dock.apps.create_err = Some("SSH 连接未就绪，请稍后重试".into());
+                        cx.notify();
+                        return;
+                    };
+                    d.root_run_in(TAG_IMPORT_RUN, cmd, plan_json, 180);
+                    this.dock.apps.import_running = true;
+                    this.dock.apps.create_err = None;
+                    this.dock.apps.import_target_app_id = Some(plan.spec.id.clone());
+                    cx.notify();
+                } else {
+                    this.dock.apps.create_open = false;
+                    this.dock.apps.create_edit_target = None;
+                    this.dock.apps.create_edit_orig_env.clear();
+                    this.apps_submit_apply(spec, cx);
+                }
             }));
-            let foot = form_foot(status, [cancel.into_any_element(), ok.into_any_element()]);
+            let mut foot_btns: Vec<AnyElement> = Vec::new();
+            if is_import_mode {
+                foot_btns.push(
+                    crate::node_form::ctl_btn("app-new-reselect", None, "重新选择", 34.0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.dock.apps.import_running {
+                                this.dock.apps.create_open = false;
+                                this.dock.apps.create_import = None;
+                                this.dock.apps.import_open = true;
+                                this.dock.apps.import_step = 0;
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                );
+            }
+            foot_btns.push(cancel.into_any_element());
+            foot_btns.push(ok.into_any_element());
+            let foot = div()
+                .px(px(18.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(c::border())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when_some(status, |d, (msg, col): (SharedString, Rgba)| {
+                            let is_err = col == c::danger();
+                            let copy_txt = msg.to_string();
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(t::TYPE_CAPTION))
+                                            .line_height(px(16.0))
+                                            .text_color(col)
+                                            .line_clamp(3)
+                                            .child(msg),
+                                    )
+                                    .when(is_err, |r| {
+                                        r.child(super::syspages::tip(
+                                            super::dockerpages::icon_btn(("app-create-err-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_txt.clone()));
+                                            })),
+                                            "复制完整错误信息",
+                                        ))
+                                    }),
+                            )
+                        }),
+                )
+                .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).children(foot_btns));
+            let drawer_inner = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(c::bg())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(crate::ui::backdrop())
+                .child(head)
+                .child(scroll_body)
+                .child(foot);
             out.push(
                 crate::ui::drawer(
                     "app-create-drawer",
-                    660.0,
+                    680.0,
                     true,
                     cx.listener(|this, _, _, cx| {
-                        this.dock.apps.create_open = false;
-                        cx.notify();
+                        if !this.dock.apps.import_running {
+                            this.dock.apps.create_open = false;
+                            this.dock.apps.create_import = None;
+                            cx.notify();
+                        }
                     }),
-                    [head.into_any_element(), scroll_body.into_any_element(), foot.into_any_element()],
+                    [drawer_inner.into_any_element()],
                 )
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape"
+                        && !this.dock.apps.import_running
                         && !this.dock.apps.acme_modal_open
                         && !this.dock.apps.dns_modal_open
                         && !this.dock.apps.reg_modal_open
                         && this.dock.apps.route_modal_for.is_none()
                     {
                         this.dock.apps.create_open = false;
+                        this.dock.apps.create_import = None;
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -4962,25 +8139,1267 @@ impl Home {
             );
         }
 
+        if let Some(el) = self.apps_import_dialog(cx) {
+            out.push(el);
+        }
+
         out
     }
+
+    fn apps_import_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let a = &self.dock.apps;
+        if !a.import_open {
+            return None;
+        }
+        use crate::ui::{form_body, form_check, form_field, form_pair, pri_btn, text_field};
+
+        let running = a.import_running;
+        let scanning = a.import_scanning;
+        let edge_ready = matches!(a.snap.edge, EdgeStatus::Ready { .. });
+
+        let (title, subtitle) = if a.import_step == 0 {
+            (
+                "从现有服务迁入",
+                "单次迁入 1 个业务服务，保留外部网络并自动归并同端口域名与证书",
+            )
+        } else {
+            (
+                "核对配置并迁入",
+                "确认端口、网络、域名与切流策略；旧容器仅停止不删除，失败自动回滚",
+            )
+        };
+
+        // 步骤进度胶囊（1 选择服务 → 2 核对并迁入）
+        let step_pill = |num: &'static str, label: &'static str, active: bool, done: bool| {
+            let (badge_bg, badge_fg, text_fg) = if done {
+                (c::online_soft(), c::online(), c::secondary())
+            } else if active {
+                (c::accent(), c::on_accent(), c::text())
+            } else {
+                (c::field(), c::muted(), c::muted())
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(t::TYPE_MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(badge_fg)
+                        .child(if done { "✓" } else { num }),
+                )
+                .child(
+                    div()
+                        .text_size(px(t::TYPE_CAPTION))
+                        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .text_color(text_fg)
+                        .child(label),
+                )
+        };
+
+        let head = div()
+            .px(px(18.0))
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(c::border())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .size(px(30.0))
+                            .flex_shrink_0()
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::accent_soft())
+                            .border_1()
+                            .border_color(c::accent().opacity(0.32))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(IconName::Layers, 14.0, c::accent())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(t::TYPE_BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c::text())
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::muted())
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(c::field().opacity(0.85))
+                            .border_1()
+                            .border_color(c::border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(step_pill("1", "选择服务", a.import_step == 0, a.import_step > 0))
+                            .child(icon(IconName::ChevronRight, 10.0, c::muted()))
+                            .child(step_pill("2", "核对迁入", a.import_step == 1, false)),
+                    )
+                    .child(
+                        div()
+                            .id("app-import-close")
+                            .size(px(26.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c::hover()))
+                            .child(icon(IconName::X, 13.0, c::muted()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.dock.apps.import_running {
+                                    this.dock.apps.import_open = false;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+
+        let mut scroll = div()
+            .id("app-import-scroll")
+            .max_h(px(540.0))
+            .overflow_y_scroll();
+
+        let mut body = form_body();
+
+        if !edge_ready {
+            body = body.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::warn_soft())
+                    .border_1()
+                    .border_color(c::warn().opacity(0.35))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(IconName::TriangleAlert, 14.0, c::warn()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(t::TYPE_CONTROL))
+                            .text_color(c::warn())
+                            .child("OpenResty 尚未接入 otter-edge 边缘网络，请先关闭此弹窗并在应用页顶部完成一键平滑迁移后再执行迁入。"),
+                    ),
+            );
+        }
+
+        if a.import_step == 0 {
+            if let Some(err) = &a.import_scan_err {
+                body = body.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::warn_soft())
+                        .border_1()
+                        .border_color(c::warn().opacity(0.32))
+                        .text_size(px(t::TYPE_CONTROL))
+                        .text_color(c::warn())
+                        .child(err.clone()),
+                );
+            }
+            if scanning {
+                body = body.child(
+                    div()
+                        .py(px(48.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(crate::ui::dot_spinner(("app-imp-scan-spin", 0), c::accent()))
+                        .child(
+                            div()
+                                .text_size(px(t::TYPE_CONTROL))
+                                .text_color(c::muted())
+                                .child("正在扫描服务器上的运行中业务容器与站点配置…"),
+                        ),
+                );
+            } else if a.import_candidates.is_empty() {
+                body = body.child(
+                    div().py(px(28.0)).child(
+                        crate::ui::empty(IconName::Box, "未发现可迁入的业务容器")
+                            .desc("已自动排除 Otter 受管应用、OpenResty、Watchtower 及常见数据库/缓存组件"),
+                    ),
+                );
+            } else {
+                let mut list = div().flex().flex_col().gap(px(10.0));
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::muted())
+                                .child(format!("发现 {} 个可迁入的运行中业务服务", a.import_candidates.len())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::muted())
+                                .child("点击任意服务进入配置核对"),
+                        ),
+                );
+                for (idx, cand) in a.import_candidates.iter().enumerate() {
+                    let cand_click = cand.clone();
+                    let has_rw = cand.has_writable_mounts();
+                    let show_stack = !cand.compose_project.is_empty() && cand.compose_project != cand.container_name;
+                    let port_txt = if cand.container_port > 0 {
+                        if cand.host_ports.is_empty() {
+                            format!(":{}", cand.container_port)
+                        } else {
+                            let hps: Vec<String> = cand.host_ports.iter().map(|p| p.to_string()).collect();
+                            format!("{} → :{}", hps.join("/"), cand.container_port)
+                        }
+                    } else {
+                        "无 HTTP 端口".into()
+                    };
+                    let mut tags = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+                    tags = tags.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(t::RADIUS_XS))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(icon(IconName::Network, 10.0, c::muted()))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::secondary())
+                                    .child(port_txt),
+                            ),
+                    );
+                    if !cand.domains.is_empty() {
+                        let first_host = cand.domains[0].host.clone();
+                        let domain_label = if cand.domains.len() > 1 {
+                            format!("{first_host} +{}", cand.domains.len() - 1)
+                        } else {
+                            first_host
+                        };
+                        tags = tags.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(t::RADIUS_XS))
+                                .bg(c::accent_soft())
+                                .border_1()
+                                .border_color(c::accent().opacity(0.28))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(icon(IconName::Globe, 10.0, c::accent()))
+                                .child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .text_color(c::accent())
+                                        .child(domain_label),
+                                ),
+                        );
+                    }
+                    if !cand.extra_networks.is_empty() {
+                        tags = tags.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(t::RADIUS_XS))
+                                .bg(c::field())
+                                .border_1()
+                                .border_color(c::border())
+                                .font_family(MONO)
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::muted())
+                                .child(format!("网络 {}", cand.extra_networks.join(", "))),
+                        );
+                    }
+                    if !cand.mounts.is_empty() {
+                        tags = tags.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(t::RADIUS_XS))
+                                .bg(if has_rw { c::warn_soft() } else { c::field() })
+                                .border_1()
+                                .border_color(if has_rw { c::warn().opacity(0.28) } else { c::border() })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(icon(IconName::HardDrive, 10.0, if has_rw { c::warn() } else { c::muted() }))
+                                .child(
+                                    div()
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .text_color(if has_rw { c::warn() } else { c::muted() })
+                                        .child(if has_rw {
+                                            format!("{} 个可写挂载", cand.mounts.len())
+                                        } else {
+                                            format!("{} 个只读挂载", cand.mounts.len())
+                                        }),
+                                ),
+                        );
+                    }
+                    let mode_badge = if has_rw {
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(c::warn_soft())
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::warn())
+                            .child("停旧启新")
+                    } else {
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(c::online_soft())
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::online())
+                            .child("支持零中断")
+                    };
+                    list = list.child(
+                        div()
+                            .id(("app-imp-cand", idx))
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .glass(t::RADIUS_LG, GlassStyle::CARD)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(c::accent().opacity(0.55)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apps_open_create_from_import(cand_click.clone(), window, cx);
+                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(38.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(t::RADIUS_MD))
+                                    .bg(c::field())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(IconName::Box, 16.0, c::accent()))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right(px(-2.0))
+                                            .bottom(px(-2.0))
+                                            .size(px(9.0))
+                                            .rounded_full()
+                                            .bg(c::online())
+                                            .border_2()
+                                            .border_color(c::bg()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(t::TYPE_BODY))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(c::text())
+                                                    .truncate()
+                                                    .child(cand.container_name.clone()),
+                                            )
+                                            .when(show_stack, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(t::RADIUS_XS))
+                                                        .bg(c::hover())
+                                                        .font_family(MONO)
+                                                        .text_size(px(t::TYPE_MICRO))
+                                                        .text_color(c::muted())
+                                                        .child(cand.compose_project.clone()),
+                                                )
+                                            })
+                                            .child(mode_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_CAPTION))
+                                            .text_color(c::muted())
+                                            .truncate()
+                                            .child(cand.image.clone()),
+                                    )
+                                    .child(tags),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::field())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::secondary())
+                                    .child("迁入")
+                                    .child(icon(IconName::ChevronRight, 13.0, c::muted())),
+                            ),
+                    );
+                }
+                body = body.child(list);
+            }
+        } else if let (Some(plan), Some(cand)) = (&a.import_plan, &a.import_selected) {
+            let svc = plan.spec.services.first();
+            let has_rw = svc.is_some_and(|s| s.has_writable_mounts());
+
+            // 源容器摘要与机密 Env 保护提示
+            body = body.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::field())
+                    .border_1()
+                    .border_color(c::field_border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon(IconName::Box, 13.5, c::accent()))
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_CONTROL))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c::text())
+                                            .child(plan.source_container.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::muted())
+                                    .truncate()
+                                    .child(cand.image.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(c::muted())
+                            .child(format!(
+                                "已识别 {} 个环境变量，迁入时将在服务器本地直接提取写入 0600 机密文件，不经客户端回传明文；宿主机端口映射已默认移除（host_port=0）。",
+                                cand.env_keys.len()
+                            )),
+                    ),
+            );
+
+            if !cand.warnings.is_empty() {
+                let mut warn_box = div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::warn_soft())
+                    .border_1()
+                    .border_color(c::warn().opacity(0.32))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                for w in &cand.warnings {
+                    warn_box = warn_box.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(6.0))
+                            .child(div().pt(px(2.0)).child(icon(IconName::TriangleAlert, 12.5, c::warn())))
+                            .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(w.clone())),
+                    );
+                }
+                body = body.child(warn_box);
+            }
+
+            if let (Some(id_i), Some(name_i)) = (&a.import_id_in, &a.import_name_in) {
+                body = body.child(form_pair(
+                    form_field("应用标识").required().hint("/opt/otter/apps/<标识>").child(text_field(id_i).mono(true)),
+                    form_field("应用名称").required().hint("界面展示名称").child(text_field(name_i)),
+                ));
+            }
+            if let (Some(svc_i), Some(port_i)) = (&a.import_svc_in, &a.import_port_in) {
+                body = body.child(form_pair(
+                    form_field("服务名称").required().hint("应用内服务标识").child(text_field(svc_i).mono(true)),
+                    form_field("容器端口").required().hint("容器内监听端口").child(text_field(port_i).mono(true)),
+                ));
+            }
+            if let Some(hc_i) = &a.import_hc_path_in {
+                let hc_hint = match svc.map(|s| s.health.kind) {
+                    Some(HealthKind::Cmd) => "原容器已配置命令探针；如需改为 HTTP 探测可填写路径（如 /health）",
+                    Some(HealthKind::Tcp) => "原容器已配置 TCP 探针；如需改为 HTTP 探测可填写路径",
+                    _ => "填写 HTTP 路径（如 /health）用于就绪探针，留空则不新增 HTTP 探针",
+                };
+                body = body.child(form_field("健康检查路径").hint(hc_hint).child(text_field(hc_i).mono(true)));
+            }
+
+            // 外部网络标签
+            let extra_nets = svc.map(|s| s.extra_networks.clone()).unwrap_or_default();
+            let mut nets_row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+            if extra_nets.is_empty() {
+                nets_row = nets_row.child(
+                    div()
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::ghost())
+                        .child("无外部网络（仅接入 otter-edge 与应用内网）"),
+                );
+            } else {
+                for (ni, net) in extra_nets.iter().enumerate() {
+                    nets_row = nets_row.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::field_border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::secondary())
+                                    .child(net.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("app-imp-net-rm", ni))
+                                    .cursor_pointer()
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::muted())
+                                    .hover(|s| s.text_color(c::danger()))
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) = this
+                                            .dock
+                                            .apps
+                                            .import_plan
+                                            .as_mut()
+                                            .and_then(|p| p.spec.services.first_mut())
+                                            && ni < s.extra_networks.len()
+                                        {
+                                            s.extra_networks.remove(ni);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+            }
+            body = body.child(
+                form_field("保留的外部 Docker 网络")
+                    .hint("用于直连现有数据库/缓存（PostgreSQL / Redis 等），点击 × 可移除")
+                    .child(nets_row),
+            );
+
+            // 挂载卷列表（支持切换只读/可写与移除，实时联动 RWO 约束）
+            let mounts = svc.map(|s| s.mounts.clone()).unwrap_or_default();
+            let mut mnts_col = div().flex().flex_col().gap(px(6.0));
+            if mounts.is_empty() {
+                mnts_col = mnts_col.child(
+                    div()
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::ghost())
+                        .child("无存储挂载（纯无状态服务，支持零中断蓝绿升级）"),
+                );
+            } else {
+                for (mi, m) in mounts.iter().enumerate() {
+                    let ro = m.read_only;
+                    mnts_col = mnts_col.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(if ro { c::field_border() } else { c::warn().opacity(0.35) })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::secondary())
+                                    .truncate()
+                                    .child(format!("{} → {}", m.source, m.target)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id(("app-imp-mnt-ro", mi))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(t::RADIUS_XS))
+                                            .bg(if ro { c::hover() } else { c::warn_soft() })
+                                            .cursor_pointer()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(if ro { c::secondary() } else { c::warn() })
+                                            .child(if ro { "RO" } else { "RW" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = this.dock.apps.import_plan.as_mut()
+                                                    && let Some(s) = p.spec.services.first_mut()
+                                                    && let Some(mnt) = s.mounts.get_mut(mi)
+                                                {
+                                                    mnt.read_only = !mnt.read_only;
+                                                    if s.has_writable_mounts() {
+                                                        s.auto_update.zero_downtime = false;
+                                                        p.stop_old_first = true;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("app-imp-mnt-rm", mi))
+                                            .px(px(4.0))
+                                            .cursor_pointer()
+                                            .text_size(px(t::TYPE_CONTROL))
+                                            .text_color(c::muted())
+                                            .hover(|s| s.text_color(c::danger()))
+                                            .child("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = this.dock.apps.import_plan.as_mut()
+                                                    && let Some(s) = p.spec.services.first_mut()
+                                                    && mi < s.mounts.len()
+                                                {
+                                                    s.mounts.remove(mi);
+                                                    if !s.has_writable_mounts() {
+                                                        p.stop_old_first = false;
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            body = body.child(
+                form_field("存储挂载卷")
+                    .hint("点击 RO/RW 可切换只读状态，或点击 × 移除不再需要的挂载（如日志目录）")
+                    .child(mnts_col),
+            );
+
+            // 归并后的多域名与证书清单
+            let mut dom_col = div().flex().flex_col().gap(px(6.0));
+            if cand.domains.is_empty() {
+                dom_col = dom_col.child(
+                    div()
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::ghost())
+                        .child("未匹配到现有 OpenResty 站点域名（迁入后可在应用详情中随时绑定域名）"),
+                );
+            } else {
+                for d in &cand.domains {
+                    dom_col = dom_col.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::field_border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(icon(IconName::Globe, 12.5, c::accent()))
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_CONTROL))
+                                            .text_color(c::text())
+                                            .truncate()
+                                            .child(d.host.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(t::RADIUS_XS))
+                                            .bg(if d.cert.is_empty() { c::hover() } else { c::accent_soft() })
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(if d.cert.is_empty() { c::muted() } else { c::accent() })
+                                            .child(if d.cert.is_empty() {
+                                                "仅 HTTP".to_string()
+                                            } else {
+                                                format!("证书: {}", d.cert)
+                                            }),
+                                    )
+                                    .when(d.force_https, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(t::RADIUS_XS))
+                                                .bg(c::hover())
+                                                .text_size(px(t::TYPE_MICRO))
+                                                .text_color(c::secondary())
+                                                .child("强制 HTTPS"),
+                                        )
+                                    })
+                                    .when(d.has_custom_directives, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(t::RADIUS_XS))
+                                                .bg(c::warn_soft())
+                                                .text_size(px(t::TYPE_MICRO))
+                                                .text_color(c::warn())
+                                                .child("含自定义指令"),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+            }
+            body = body.child(form_field("归并后的域名与证书").child(dom_col));
+
+            if !plan.legacy_conf_files.is_empty() {
+                let mut conf_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
+                for f in &plan.legacy_conf_files {
+                    conf_row = conf_row.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(t::RADIUS_XS))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::field_border())
+                            .font_family(MONO)
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::muted())
+                            .child(f.clone()),
+                    );
+                }
+                body = body.child(
+                    form_field("将被归档接管的旧站点配置")
+                        .hint("切流时将移至 /opt/otter/websites/conf/conf.d.migrated-app-<id>/ 备份，失败自动还原")
+                        .child(conf_row),
+                );
+            }
+
+            // 切流模式与升级策略
+            let au_enabled = svc.is_some_and(|s| s.auto_update.enabled);
+            let zd_enabled = svc.is_some_and(|s| s.auto_update.zero_downtime) && !has_rw;
+            let mut strat_col = div().flex().flex_col().gap(px(10.0));
+            strat_col = strat_col.child(
+                form_check(
+                    "app-imp-stop-first",
+                    plan.stop_old_first,
+                    "先停旧容器再启新容器（适合有状态/可写卷）",
+                    if has_rw {
+                        "检测到可写存储卷，强烈建议保持开启以避免双容器同时写入锁冲突"
+                    } else {
+                        "取消勾选则先启动新容器并等待就绪后再切流并停止旧容器（零中断热切换）"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(p) = this.dock.apps.import_plan.as_mut() {
+                        p.stop_old_first = !p.stop_old_first;
+                        cx.notify();
+                    }
+                })),
+            );
+            strat_col = strat_col.child(
+                form_check(
+                    "app-imp-au",
+                    au_enabled,
+                    "开启镜像自动更新",
+                    "由服务器统一每分钟调度器按下方频率独立检查（替代 Watchtower）",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(s) = this
+                        .dock
+                        .apps
+                        .import_plan
+                        .as_mut()
+                        .and_then(|p| p.spec.services.first_mut())
+                    {
+                        s.auto_update.enabled = !s.auto_update.enabled;
+                        cx.notify();
+                    }
+                })),
+            );
+            if au_enabled {
+                let modes = [
+                    crate::ui::MenuItem::new("每天定时"),
+                    crate::ui::MenuItem::new("每 N 小时"),
+                    crate::ui::MenuItem::new("每 N 分钟"),
+                ];
+                let (ae1, ae2, ae3) = (cx.entity(), cx.entity(), cx.entity());
+                let au_sel = select_sized(
+                    FIELD_H,
+                    "app-imp-au-mode",
+                    IconName::Clock,
+                    modes.to_vec(),
+                    a.import_au_mode_idx.min(2),
+                    a.import_au_mode_open,
+                    move |_, cx| {
+                        ae1.update(cx, |this, cx| {
+                            this.dock.apps.import_au_mode_open = !this.dock.apps.import_au_mode_open;
+                            cx.notify();
+                        });
+                    },
+                    move |i, window, cx| {
+                        ae2.update(cx, |this, cx| {
+                            this.dock.apps.import_au_mode_idx = i;
+                            this.dock.apps.import_au_mode_open = false;
+                            let def = match i {
+                                1 => "6",
+                                2 => "30",
+                                _ => "03:00",
+                            };
+                            if let Some(inp) = this.dock.apps.import_au_val_in.clone() {
+                                inp.update(cx, |s, cx| s.set_value(def, window, cx));
+                            }
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        ae3.update(cx, |this, cx| {
+                            this.dock.apps.import_au_mode_open = false;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                );
+                let val_hint = match a.import_au_mode_idx {
+                    1 => "每隔多少小时，例如 6",
+                    2 => "每隔多少分钟，例如 30",
+                    _ => "每天检查时刻，例如 03:00",
+                };
+                let prune_old = svc.is_none_or(|s| s.auto_update.prune_old);
+                let mut au_box = div()
+                    .pl(px(12.0))
+                    .py(px(10.0))
+                    .pr(px(12.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::field())
+                    .border_1()
+                    .border_color(c::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0));
+                if let Some(vi) = &a.import_au_val_in {
+                    au_box = au_box.child(form_pair(
+                        form_field("更新频率").child(au_sel),
+                        form_field("时间 / 间隔").hint(val_hint).child(text_field(vi).mono(true)),
+                    ));
+                }
+                au_box = au_box.child(
+                    form_check(
+                        "app-imp-au-prune",
+                        prune_old,
+                        "更新后自动清理旧镜像",
+                        "释放不再被引用的旧版本镜像层",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(s) = this
+                            .dock
+                            .apps
+                            .import_plan
+                            .as_mut()
+                            .and_then(|p| p.spec.services.first_mut())
+                        {
+                            s.auto_update.prune_old = !s.auto_update.prune_old;
+                            cx.notify();
+                        }
+                    })),
+                );
+                strat_col = strat_col.child(au_box);
+            }
+            let zd_check = form_check(
+                "app-imp-zd",
+                zd_enabled,
+                "开启零中断蓝绿升级（zero_downtime）",
+                if has_rw {
+                    "当前服务存在可写存储挂载，不可开启零中断升级（移除可写挂载或改为只读后可开启）"
+                } else {
+                    "升级时先启新副本就绪后再切流下线旧副本，避免服务中断"
+                },
+            );
+            let zd_el = if has_rw {
+                zd_check.opacity(0.55)
+            } else {
+                zd_check.on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(s) = this
+                        .dock
+                        .apps
+                        .import_plan
+                        .as_mut()
+                        .and_then(|p| p.spec.services.first_mut())
+                        && !s.has_writable_mounts()
+                    {
+                        s.auto_update.zero_downtime = !s.auto_update.zero_downtime;
+                        cx.notify();
+                    }
+                }))
+            };
+            strat_col = strat_col.child(zd_el);
+            body = body.child(form_field("切流与升级策略").child(strat_col));
+        }
+
+        scroll = scroll.child(body);
+
+        let foot_msg = if let Some(e) = &a.import_err {
+            Some((e.clone().into(), c::danger()))
+        } else if running {
+            Some(("正在服务器执行迁入与切流，请稍候…".into(), c::accent()))
+        } else {
+            None
+        };
+
+        let mut foot_btns: Vec<AnyElement> = Vec::new();
+        if a.import_step == 0 {
+            foot_btns.push(
+                crate::node_form::ctl_btn("app-imp-rescan", None, "重新扫描", 34.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.dock.apps.import_scanning {
+                            this.apps_start_import_scan(cx);
+                        }
+                    }))
+                    .into_any_element(),
+            );
+            foot_btns.push(
+                crate::node_form::ctl_btn("app-imp-cancel", None, "取消", 34.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dock.apps.import_open = false;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        } else {
+            foot_btns.push(
+                crate::node_form::ctl_btn("app-imp-back", None, "上一步", 34.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.dock.apps.import_running {
+                            this.dock.apps.import_step = 0;
+                            this.dock.apps.import_err = None;
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+            );
+            foot_btns.push(
+                crate::node_form::ctl_btn("app-imp-cancel2", None, "取消", 34.0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.dock.apps.import_running {
+                            this.dock.apps.import_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+            );
+            let can_submit = edge_ready && !running;
+            foot_btns.push(
+                pri_btn(
+                    "app-imp-submit",
+                    if running { "迁入中…" } else { "确认并迁入" },
+                    can_submit,
+                    running.then(|| "迁入中…".into()),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.apps_submit_import(cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        let foot = div()
+            .px(px(18.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(c::border())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when_some(foot_msg, |d, (msg, col): (SharedString, Rgba)| {
+                        d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(col).truncate().child(msg))
+                    }),
+            )
+            .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).children(foot_btns));
+
+        let inner = div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(crate::ui::backdrop())
+            .child(head)
+            .child(scroll)
+            .child(foot);
+
+        Some(
+            crate::ui::modal_bg(
+                "app-import-dlg",
+                720.0,
+                c::bg(),
+                cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" && !this.dock.apps.import_running {
+                        this.dock.apps.import_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+                [inner.into_any_element()],
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+fn disabled_form_check(label: &'static str, badge: &'static str, hint: &'static str) -> Div {
+    div()
+        .py(px(4.0))
+        .px(px(8.0))
+        .rounded(px(t::RADIUS_SM))
+        .bg(c::field().opacity(0.6))
+        .border_1()
+        .border_color(c::border())
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(
+            div()
+                .mt(px(2.0))
+                .size(px(16.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .bg(c::idle_soft())
+                .border_1()
+                .border_color(c::border())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(IconName::Lock, 10.0, c::ghost())),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(label))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(c::warn_soft())
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::warn())
+                                .child(badge),
+                        ),
+                )
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(hint)),
+        )
+}
+
+fn apps_primary_btn(id: &'static str, ic: IconName, label: &'static str, h: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(h))
+        .px(px(13.0))
+        .rounded(px(t::RADIUS_MD))
+        .border_1()
+        .border_color(rgba(0xA8A0FF59))
+        .bg(crate::ui::glass_fill(0x8379F7FF, 0x6C62E8FF))
+        .cursor_pointer()
+        .hover(|s| s.bg(crate::ui::glass_fill(0x8E85FAFF, 0x776DF0FF)).border_color(rgba(0xC0BAFF73)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .text_size(px(t::TYPE_CONTROL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c::on_accent())
+        .child(icon(ic, 13.0, c::on_accent()))
+        .child(label)
+}
+
+fn apps_danger_btn(id: &'static str, ic: IconName, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.0))
+        .px(px(11.0))
+        .glass(t::RADIUS_MD, GlassStyle::CONTROL)
+        .cursor_pointer()
+        .hover(|s| s.bg(c::danger().opacity(0.14)).border_color(c::danger().opacity(0.45)).text_color(c::danger()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(t::TYPE_CONTROL))
+        .text_color(c::danger())
+        .child(icon(ic, 13.0, c::danger()))
+        .child(label)
 }
 
 fn row_btn(id: (&'static str, usize), ic: IconName, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(26.0))
-        .px(px(8.0))
-        .rounded(px(t::RADIUS_SM))
-        .border_1()
-        .border_color(c::border())
-        .bg(c::field())
+        .px(px(8.5))
+        .glass(t::RADIUS_SM, GlassStyle::CONTROL)
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(4.5))
         .cursor_pointer()
-        .hover(|s| s.bg(c::hover()))
+        .hover(|s| {
+            let g = GlassStyle::CONTROL;
+            s.bg(crate::ui::glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)).text_color(c::text())
+        })
         .text_size(px(t::TYPE_CAPTION))
         .text_color(c::secondary())
         .child(icon(ic, 11.5, c::muted()))

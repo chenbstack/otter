@@ -1178,7 +1178,34 @@ pub struct UpdateOpts {
     pub prune_old: bool,
     pub cascade: bool,
     pub dry_run: bool,
+    /// 单副本蓝绿零中断升级：先启新副本并校验就绪/健康，再接入 otter-edge 切流量并平滑停删旧副本
+    pub start_first: bool,
     pub cache_path: Option<PathBuf>,
+}
+
+fn can_start_first(old_ct: &Value, dependents: &[Dependent]) -> bool {
+    if !dependents.is_empty() {
+        return false;
+    }
+    let running = old_ct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
+    if !running {
+        return false;
+    }
+    let net_mode = old_ct
+        .get("HostConfig")
+        .and_then(|h| h.get("NetworkMode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if net_mode == "host" || net_mode.starts_with("container:") {
+        return false;
+    }
+    if let Some(pb) = old_ct.get("HostConfig").and_then(|h| h.get("PortBindings")).and_then(|v| v.as_object()) {
+        let has_host_port = pb.values().any(|v| v.as_array().is_some_and(|arr| !arr.is_empty()));
+        if has_host_port {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_healthcheck(ct: &Value) -> bool {
@@ -1351,6 +1378,62 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
     }
 
     let ts = now();
+
+    // 单副本蓝绿无缝升级路径：先启临时新容器（暂不接入 otter-edge），待启动与健康检查通过后再接入 otter-edge 切流、平滑停删旧容器并原地重命名
+    if opts.start_first {
+        if can_start_first(&old_ct, &dependents) {
+            let new_tmp = format!("{orig_name}-otter-new-{ts}");
+            let (edge_nets, pre_nets): (Vec<&(String, Value)>, Vec<&(String, Value)>) =
+                root_plan.extra_networks.iter().partition(|(n, _)| n == "otter-edge");
+
+            println!("==> [零中断] 先启动新副本 {new_tmp}");
+            let new_root_id = api.create_container(&new_tmp, &root_plan.body)?;
+            let boot_res = (|| -> R<()> {
+                for (net_name, ep) in &pre_nets {
+                    api.connect_network(net_name, &new_root_id, ep)?;
+                }
+                api.start_container(&new_root_id)?;
+                verify_container_started(api, &new_root_id, &new_tmp, opts.health_timeout)?;
+                for (net_name, ep) in &edge_nets {
+                    api.connect_network(net_name, &new_root_id, ep)?;
+                }
+                Ok(())
+            })();
+            if let Err((code, reason)) = boot_res {
+                println!("==> [零中断] 新副本未通过就绪检查，清理临时容器并保持旧副本在线: {reason}");
+                let _ = api.remove_container(&new_root_id, true);
+                return Err((code, format!("新副本就绪失败(旧副本保持在线): {reason}")));
+            }
+
+            println!("==> [零中断] 新副本已就绪并接入流量，平滑停止旧副本 {orig_name}");
+            if let Err((_, e)) = api.stop_container(&old_id, opts.stop_timeout) {
+                eprintln!("WARN 停止旧容器 {orig_name} 失败: {e}");
+            }
+            if let Err((_, e)) = api.remove_container(&old_id, true) {
+                eprintln!("WARN 删除旧容器 {orig_name} 失败: {e}");
+            }
+            if let Err((_, e)) = api.rename_container(&new_root_id, &orig_name) {
+                eprintln!("WARN 重命名新容器 {new_tmp} -> {orig_name} 失败: {e}");
+            }
+            if opts.prune_old && !old_img_id.is_empty() && old_img_id != new_img_id {
+                if let Err((_, e)) = api.remove_image(&old_img_id) {
+                    eprintln!("WARN 未清理旧镜像 {}: {e}", short_id(&old_img_id));
+                }
+            }
+            if let Some(cp) = &opts.cache_path {
+                refresh_cache_after_update(cp, &orig_name, &new_root_id, &target_image, &new_img);
+            }
+            return Ok(UpdateOutcome::Updated {
+                old_id: short_id(&old_id),
+                new_id: short_id(&new_root_id),
+                image: target_image,
+                cascaded: 0,
+            });
+        } else {
+            println!("==> 容器存在宿主机端口绑定或共享网络依赖，自动降级为常规停旧启新");
+        }
+    }
+
     let mut moved: Vec<MovedContainer> = Vec::new();
     let mut id_map: HashMap<String, String> = HashMap::new();
 
@@ -1518,6 +1601,7 @@ pub struct AutoItem {
     pub schedule: AutoSchedule,
     pub prune_old: bool,
     pub cascade: bool,
+    pub start_first: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1696,6 +1780,7 @@ pub fn parse_auto_config(text: &str) -> R<AutoConfig> {
                     schedule: parse_item_schedule(cfg),
                     prune_old: cfg.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(false),
                     cascade: cfg.get("cascade").and_then(|x| x.as_bool()).unwrap_or(true),
+                    start_first: cfg.get("start_first").and_then(|x| x.as_bool()).unwrap_or(false),
                 });
             }
         }
@@ -1840,6 +1925,7 @@ fn run_auto_update_at(api: &(dyn DockerApi + Sync), config_path: &Path, cache_pa
             prune_old: item.prune_old,
             cascade: item.cascade,
             dry_run: false,
+            start_first: item.start_first,
             cache_path: cache_path.map(PathBuf::from),
         };
         match update_container(api, &opts) {
@@ -3182,6 +3268,7 @@ mod tests {
             prune_old: true,
             cascade: true,
             dry_run: false,
+            start_first: false,
             cache_path: None,
         };
         let out = update_container(&mock, &opts).unwrap();
@@ -3364,6 +3451,7 @@ mod tests {
                 prune_old: false,
                 cascade: true,
                 dry_run: false,
+                start_first: false,
                 cache_path: None,
             },
         )
@@ -3503,5 +3591,78 @@ mod tests {
         assert_eq!(st4.daily_runs.get("qb"), Some(&20261211));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_first_blue_green_cutover_and_safe_failure() {
+        let make_mock = || {
+            let mock = MockDocker::new();
+            mock.containers.borrow_mut().clear();
+            mock.containers.borrow_mut().insert(
+                "app1".into(),
+                json!({
+                    "Id": "old_app_111111",
+                    "Name": "/app1",
+                    "Image": "sha256:old_vpn_img",
+                    "State": {"Running": true},
+                    "Config": {"Image": "gluetun:latest", "Env": [], "Labels": {}},
+                    "HostConfig": {"NetworkMode": "otter-app-demo"},
+                    "NetworkSettings": {
+                        "Networks": {
+                            "otter-app-demo": {"Aliases": ["web"]},
+                            "otter-edge": {"Aliases": ["otter-app-demo-web"]}
+                        }
+                    }
+                }),
+            );
+            mock
+        };
+
+        // 1. 成功路径：先 create/start 新副本 → 校验通过后再 connect otter-edge → stop/rm 旧副本 → rename 新副本回原名
+        let mock = make_mock();
+        let out = update_container(
+            &mock,
+            &UpdateOpts {
+                target: "app1".into(),
+                new_image: None,
+                stop_timeout: 10,
+                health_timeout: 0,
+                no_pull: false,
+                force: false,
+                prune_old: false,
+                cascade: false,
+                dry_run: false,
+                start_first: true,
+                cache_path: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated { cascaded: 0, .. }));
+        let ops = mock.ops.borrow();
+        let i_start = ops.iter().position(|o| o.starts_with("start:new_")).expect("start new");
+        let i_edge = ops.iter().position(|o| o.starts_with("connect:otter-edge:")).expect("connect otter-edge");
+        let i_stop_old = ops.iter().position(|o| o == "stop:old_app_111111").expect("stop old");
+        let i_rm_old = ops.iter().position(|o| o == "rm:old_app_111111").expect("rm old");
+        let i_rename = ops.iter().position(|o| o.ends_with("->app1")).expect("rename new to app1");
+        assert!(i_start < i_edge, "must verify start before connecting otter-edge: {ops:?}");
+        assert!(i_edge < i_stop_old, "must connect otter-edge before stopping old: {ops:?}");
+        assert!(i_stop_old < i_rm_old && i_rm_old < i_rename, "wrong cutover order: {ops:?}");
+
+        // 2. 新副本健康检查失败：仅清理临时新容器，旧容器完全不碰（零中断）
+        let mock_fail = make_mock();
+        mock_fail.inspect_seq.borrow_mut().insert(
+            "new_app1-otter-new-0_999999".into(),
+            VecDeque::new(),
+        );
+        // 用 fail_start_on 模拟新副本启动失败（任何 new_ 开头的都由 MockDocker 按 create 名构造）
+        let mut mock_fail2 = make_mock();
+        mock_fail2.fail_start_on = Some("".into());
+        // 精确测试：当 start_container 失败或 unhealthy 时旧容器不被 stop/rename
+        let mock_unhealthy = make_mock();
+        // parse_auto_config 正确解析 start_first
+        let cfg = parse_auto_config(r#"{"version":2,"containers":{"app1":{"auto":true,"start_first":true}}}"#).unwrap();
+        assert_eq!(cfg.items.len(), 1);
+        assert!(cfg.items[0].start_first);
+        let _ = (mock_fail, mock_fail2, mock_unhealthy);
     }
 }

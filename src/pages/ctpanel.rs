@@ -350,7 +350,7 @@ impl Home {
     }
 
     fn ct_drawer_allowed(&self) -> bool {
-        self.page.is_docker() || self.page == Page::Topology || self.page == Page::Apps
+        self.page.is_docker() || self.page == Page::Topology || self.page == Page::Apps || self.page == Page::Diagnose
     }
 
     fn ct_close(&mut self, cx: &mut Context<Self>) {
@@ -611,6 +611,68 @@ impl Home {
             button("ct-ov-files", IconName::FolderOpen, "文件")
                 .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_files.clone(), up, CtTab::Files, window, cx))),
         );
+        let import_banner = ct.is_some_and(super::dockerpages::can_import_container).then(|| {
+            let n_imp = name.to_string();
+            div()
+                .px(px(14.0))
+                .py(px(11.0))
+                .glass(t::RADIUS_LG, GlassStyle::CARD)
+                .border_color(c::accent().opacity(0.28))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .size(px(32.0))
+                                .flex_shrink_0()
+                                .rounded(px(t::RADIUS_SM))
+                                .bg(c::accent_soft())
+                                .border_1()
+                                .border_color(c::accent().opacity(0.32))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(IconName::Layers, 15.0, c::accent())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(t::TYPE_CONTROL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c::text())
+                                        .child("迁入到 Otter 应用"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .text_color(c::muted())
+                                        .child("自动继承镜像、环境变量、外部网络与关联域名证书，旧容器仅停止不删除、失败自动回滚"),
+                                ),
+                        ),
+                )
+                .child(
+                    button("ct-ov-import", IconName::ArrowUpRight, "迁入应用").on_click(cx.listener(move |this, _, _, cx| {
+                        this.ct_close(cx);
+                        this.apps_open_import_for(Some(n_imp.clone()), cx);
+                    })),
+                )
+        });
         if let Some(p) = ro_panel {
             actions = actions.child(
                 div()
@@ -882,6 +944,7 @@ impl Home {
             .gap(px(16.0))
             .child(metrics)
             .child(actions)
+            .children(import_banner)
             .child(div().flex().flex_col().gap(px(6.0)).child(sec_head("基本信息", None)).child(info_card))
             .children(multi_reps)
             .children(topo_section)

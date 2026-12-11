@@ -1401,28 +1401,35 @@ impl Home {
             return v.into_any_element();
         }
         v = v.child(labeled("HTTPS 端口", "默认 443;改成别的端口时,HTTP 跳转也会带上这个端口", div().w(px(140.0)).child(crate::ui::text_field(&sd.https_port))));
-        // 证书:能用的做成选项,不能用的说明缺哪些域名;下面显示选中证书的到期情况
+        // 证书:所有已有证书都允许手动选择(覆盖全部域名的排在前面);域名覆盖规则仅用于自动选择与提示
         let now = now_secs();
         let mut chips = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
-        let mut skipped: Vec<String> = Vec::new();
-        let mut any = false;
-        for (ci, ce) in certs.iter().enumerate() {
-            let missing: Vec<&String> = all_doms.iter().filter(|d| !ce.covers(d)).collect();
-            if !missing.is_empty() && sd.cert.as_deref() != Some(&ce.name) {
-                skipped.push(format!("{}(缺 {})", ce.name, missing.iter().take(3).map(|d| d.as_str()).collect::<Vec<_>>().join("、")));
-                continue;
-            }
-            any = true;
+        let mut ordered_certs: Vec<_> = certs
+            .iter()
+            .enumerate()
+            .map(|(ci, ce)| {
+                let missing: Vec<&String> = all_doms.iter().filter(|d| !ce.covers(d)).collect();
+                (ci, ce, missing)
+            })
+            .collect();
+        ordered_certs.sort_by_key(|(ci, _, missing)| (!missing.is_empty(), *ci));
+        let any_full_match = ordered_certs.iter().any(|(_, _, m)| m.is_empty());
+
+        for (ci, ce, _) in &ordered_certs {
             let n = ce.name.clone();
-            chips = chips.child(opt_chip(("web-sd-cert", ci), ce.name.clone(), sd.cert.as_deref() == Some(&ce.name)).on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(sd) = this.sdm() {
-                    sd.cert = Some(n.clone());
-                }
-                cx.notify();
-            })));
+            chips = chips.child(
+                opt_chip(("web-sd-cert", *ci), crate::srvdata::display_name(&ce.name), sd.cert.as_deref() == Some(&ce.name)).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(sd) = this.sdm() {
+                            sd.cert = Some(n.clone());
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
         }
-        if !any {
-            chips = chips.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child("没有覆盖这些域名的证书"));
+        if ordered_certs.is_empty() {
+            chips = chips.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child("还没有证书,点击下方申请或到「证书」页上传"));
         }
         let doms_text = all_doms.join(" ");
         let apply = div().id("web-sd-cert-apply").h(px(28.0)).flex().flex_row().items_center().gap(px(6.0)).cursor_pointer().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).hover(|s| s.text_color(c::text())).child(icon(IconName::Plus, 13.0, c::secondary())).child("申请证书").on_click(cx.listener(move |this, _, window, cx| this.web_open_issue_over(&doms_text, window, cx)));
@@ -1438,9 +1445,23 @@ impl Home {
                 _ => "上传的证书,到期要手动更换",
             };
             cert_col = cert_col.child(div().flex().flex_row().gap(px(8.0)).text_size(px(t::TYPE_CAPTION)).child(div().text_color(col).child(SharedString::from(txt))).child(div().text_color(c::ghost()).child(format!("{} · {src}", ce.issuer))));
-        }
-        if !skipped.is_empty() {
-            cert_col = cert_col.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("不能用:{}", skipped.join(";")))));
+            let missing: Vec<&String> = all_doms.iter().filter(|d| !ce.covers(d)).collect();
+            if !missing.is_empty() {
+                let miss_txt = missing.iter().take(3).map(|d| d.as_str()).collect::<Vec<_>>().join("、");
+                cert_col = cert_col.child(
+                    div()
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::warn())
+                        .child(SharedString::from(format!("提示:所选证书未覆盖 {miss_txt},客户端可能提示证书不匹配"))),
+                );
+            }
+        } else if !ordered_certs.is_empty() && !any_full_match {
+            cert_col = cert_col.child(
+                div()
+                    .text_size(px(t::TYPE_CAPTION))
+                    .text_color(c::ghost())
+                    .child("没有自动匹配全部域名的证书,可直接手动选择上方证书或新申请"),
+            );
         }
         cert_col = cert_col.child(apply);
         v = v.child(labeled("证书", "", cert_col));
