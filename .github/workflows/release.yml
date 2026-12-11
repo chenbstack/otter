@@ -29,7 +29,13 @@ jobs:
           workspaces: helper
           shared-key: helper
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: pip3 install cargo-zigbuild ziglang
+      - name: Install zigbuild
+        run: |
+          for i in 1 2 3; do
+            pip3 install cargo-zigbuild ziglang && break
+            echo "pip3 install failed (attempt $i), retrying..."
+            sleep 5
+          done
       - run: scripts/build-helper.sh
       - uses: actions/upload-artifact@v4
         with:

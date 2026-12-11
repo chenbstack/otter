@@ -74,10 +74,17 @@ pub fn random_hex(n: usize) -> String {
 /// 原子写文件:同目录临时文件 + rename;`mode` 如 0o600
 pub fn write_atomic(path: &std::path::Path, data: &[u8], mode: u32) -> R<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    let _ = mode;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
