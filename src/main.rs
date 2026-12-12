@@ -784,7 +784,7 @@ fn main() {
                 h
             })
         })
-        .expect("failed to open window");
+        .detach();
         cx.activate(true);
     });
 }
