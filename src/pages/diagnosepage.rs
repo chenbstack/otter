@@ -15,6 +15,7 @@ use crate::ui::{Glass as _, GlassStyle};
 
 const TAG_DIAG: &str = "diag:probe";
 const DIAG_TTL: Duration = Duration::from_secs(60);
+const VULN_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Default)]
 pub(crate) struct DiagUi {
@@ -22,9 +23,15 @@ pub(crate) struct DiagUi {
     pub probing: bool,
     pub started_at: Option<Instant>,
     pub probed_at: Option<Instant>,
+    /// 桌面端在线漏洞扫描结果与异步状态（OSV.dev + CISA KEV）
+    pub vuln: crate::vuln::VulnScanResult,
+    pub vuln_scanning: bool,
+    pub vuln_rx: Option<std::sync::mpsc::Receiver<crate::vuln::VulnScanResult>>,
+    pub vuln_checked_at: Option<Instant>,
+    pub vuln_force_next: bool,
     /// 当前筛选的根因层（None = 全部）
     pub filter: Option<RootLayer>,
-    /// 已展开查看证据的诊断项 id
+    /// 已展开查看详情的诊断项 id
     pub expanded: HashSet<String>,
 }
 
@@ -34,6 +41,7 @@ fn layer_icon(layer: RootLayer) -> IconName {
         RootLayer::Component => IconName::Server,
         RootLayer::App => IconName::Box,
         RootLayer::Config => IconName::Shield,
+        RootLayer::Vuln => IconName::ShieldAlert,
         RootLayer::Upstream => IconName::Clock,
         RootLayer::Notice => IconName::HardDrive,
     }
@@ -45,6 +53,7 @@ fn layer_accent(layer: RootLayer) -> Rgba {
         RootLayer::Component => rgb(0xA78BFA),
         RootLayer::App => rgb(0x60A5FA),
         RootLayer::Config => rgb(0xF59E0B),
+        RootLayer::Vuln => rgb(0xFF7A45),
         RootLayer::Upstream => rgb(0x34D399),
         RootLayer::Notice => rgb(0x94A3B8),
     }
@@ -92,14 +101,53 @@ impl Home {
         }
     }
 
-    pub(crate) fn diag_sync(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn diag_start_vuln_scan(&mut self, force: bool) {
+        if self.demo || self.dock.diag.vuln_scanning {
+            return;
+        }
+        let inv = self.dock.diag.probe.software.clone();
+        let ct_sw = self.dock.diag.probe.container_software.clone();
+        if (inv.ecosystem.is_empty() || inv.packages.is_empty()) && ct_sw.is_empty() {
+            return;
+        }
+        if !force && self.dock.diag.vuln_checked_at.is_some_and(|t| t.elapsed() < VULN_TTL) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.dock.diag.vuln_scanning = true;
+        self.dock.diag.vuln_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::vuln::scan_all(&inv, &ct_sw);
+            let _ = tx.send(res);
+        });
+    }
+
+    pub(crate) fn diag_sync(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Diagnose {
             return;
+        }
+        if let Some(rx) = &self.dock.diag.vuln_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.dock.diag.vuln = res;
+                    self.dock.diag.vuln_scanning = false;
+                    self.dock.diag.vuln_rx = None;
+                    self.dock.diag.vuln_checked_at = Some(Instant::now());
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.dock.diag.vuln_scanning = false;
+                    self.dock.diag.vuln_rx = None;
+                    cx.notify();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         if self.dock.diag.probing && self.dock.diag.started_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(25)) {
             self.dock.diag.probing = false;
             self.dock.diag.started_at = None;
         }
+        let mut start_vuln: Option<bool> = None;
         let ready = if let Some(d) = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) {
             if let Some(res) = d.db_take(TAG_DIAG) {
                 self.dock.diag.probing = false;
@@ -108,6 +156,7 @@ impl Home {
                 if let Ok(out) = res {
                     if let Some(p) = diagnose::parse_deep_probe(&out) {
                         self.dock.diag.probe = p;
+                        start_vuln = Some(std::mem::take(&mut self.dock.diag.vuln_force_next));
                     }
                 }
             }
@@ -115,6 +164,9 @@ impl Home {
         } else {
             false
         };
+        if let Some(force) = start_vuln {
+            self.diag_start_vuln_scan(force);
+        }
         let due = (self.demo || ready) && !self.dock.diag.probing && self.dock.diag.probed_at.is_none_or(|t| t.elapsed() >= DIAG_TTL);
         if due {
             self.diag_refresh();
@@ -123,13 +175,15 @@ impl Home {
 
     pub(crate) fn diag_report(&self) -> DiagReport {
         let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
-        diagnose::evaluate(
+        let mut r = diagnose::evaluate(
             self.dock.mon.as_deref(),
             &self.dock.snap,
             &self.dock.apps.snap,
             web,
             &self.dock.diag.probe,
-        )
+        );
+        diagnose::append_vuln_items(&mut r, &self.dock.diag.vuln, &self.dock.diag.probe.software.os_id);
+        r
     }
 
     pub(crate) fn diag_subtitle(&self) -> String {
@@ -147,7 +201,14 @@ impl Home {
 
     pub(crate) fn diag_header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let split_h = crate::ui::SEARCH_H;
-        let probing = self.dock.diag.probing;
+        let busy = self.dock.diag.probing || self.dock.diag.vuln_scanning;
+        let busy_lbl = if self.dock.diag.probing {
+            "巡检中…"
+        } else if self.dock.diag.vuln_scanning {
+            "查漏洞中…"
+        } else {
+            "重新巡检"
+        };
         vec![
             button("diag-copy-all", IconName::Copy, "复制诊断")
                 .h(px(split_h))
@@ -160,9 +221,10 @@ impl Home {
                     cx.notify();
                 }))
                 .into_any_element(),
-            crate::ui::button_busy("diag-refresh", IconName::RefreshCw, if probing { "巡检中…" } else { "重新巡检" }, probing)
+            crate::ui::button_busy("diag-refresh", IconName::RefreshCw, busy_lbl, busy)
                 .h(px(split_h))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.diag.vuln_force_next = true;
                     this.diag_refresh();
                     cx.notify();
                 }))
@@ -276,6 +338,45 @@ impl Home {
             fact_items.push(("完整巡检".to_string(), c::online()));
         } else {
             fact_items.push(("基础巡检".to_string(), c::ghost()));
+        }
+        if self.dock.diag.vuln_scanning {
+            fact_items.push(("漏洞比对中…".to_string(), c::accent()));
+        } else if self.dock.diag.vuln.checked
+            && (self.dock.diag.vuln.checked_packages > 0 || self.dock.diag.vuln.checked_containers > 0)
+        {
+            let hit_n = self.dock.diag.vuln.items.len() + self.dock.diag.vuln.eol_items.len();
+            if self.dock.diag.vuln.error.is_some() && hit_n == 0 {
+                fact_items.push(("漏洞库离线".to_string(), c::ghost()));
+            } else if hit_n == 0 {
+                let lbl = if self.dock.diag.vuln.checked_containers > 0 {
+                    format!(
+                        "漏洞 0 命中（{} 组件 / {} 容器）",
+                        self.dock.diag.vuln.checked_packages, self.dock.diag.vuln.checked_containers
+                    )
+                } else {
+                    format!("漏洞 0 命中（{} 组件）", self.dock.diag.vuln.checked_packages)
+                };
+                fact_items.push((lbl, c::online()));
+            } else {
+                let any_crit = self
+                    .dock
+                    .diag
+                    .vuln
+                    .items
+                    .iter()
+                    .any(|p| p.findings.iter().any(|f| f.in_kev || f.severity.eq_ignore_ascii_case("CRITICAL")))
+                    || self
+                        .dock
+                        .diag
+                        .vuln
+                        .eol_items
+                        .iter()
+                        .any(|e| e.severity.eq_ignore_ascii_case("CRITICAL"));
+                fact_items.push((
+                    format!("漏洞命中 {hit_n} 项"),
+                    if any_crit { c::danger() } else { c::warn() },
+                ));
+            }
         }
 
         let mut facts_row = div()
@@ -452,7 +553,59 @@ impl Home {
             );
         }
 
-        let mut root = div().flex().flex_col().gap(px(14.0)).pb(px(32.0)).child(hero).child(filter_bar);
+        let mut root = div().flex().flex_col().gap(px(14.0)).pb(px(32.0)).child(hero);
+
+        // 1b. 三段式渐进加载进度提示条（服务端采集 / 桌面端在线漏洞比对）
+        if self.dock.diag.probing || self.dock.diag.vuln_scanning {
+            let probing = self.dock.diag.probing;
+            let pkg_n = self.dock.diag.probe.software.packages.len();
+            let ct_n = self.dock.diag.probe.container_software.len();
+            let msg = if probing {
+                "正在深度采集服务器配置、日志、核心组件与容器运行时版本…".to_string()
+            } else if ct_n > 0 {
+                format!("正在联网比对 OSV.dev + CISA KEV 漏洞库（已采集 {pkg_n} 个宿主机组件 / {ct_n} 个容器）…")
+            } else {
+                format!("正在联网比对 OSV.dev + CISA KEV 漏洞库（已采集 {pkg_n} 个核心组件）…")
+            };
+            let step1_txt = if probing { "1/2 服务端采集" } else { "✓ 服务端采集" };
+            let step1_col = if probing { c::text() } else { c::online() };
+            let step2_col = if probing { c::ghost() } else { c::text() };
+            root = root.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .glass(t::RADIUS_MD, GlassStyle::CARD)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(crate::ui::dot_spinner(("diag-load-spin", 0), c::accent()))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(msg)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .font_family(MONO)
+                            .text_size(px(t::TYPE_MICRO))
+                            .child(div().text_color(step1_col).child(step1_txt))
+                            .child(div().text_color(c::ghost()).child("→"))
+                            .child(div().text_color(step2_col).child("2/2 在线漏洞比对")),
+                    ),
+            );
+        }
+
+        root = root.child(filter_bar);
 
         // 3. 空状态（全部健康或当前维度正常）
         let visible_items: Vec<&DiagItem> = report
@@ -549,10 +702,23 @@ impl Home {
     }
 
     fn render_diag_card(&self, item: &DiagItem, idx: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let sev_col = match item.severity {
-            Severity::Critical => c::danger(),
-            Severity::Warn => c::warn(),
-            Severity::Info => c::secondary(),
+        let (sev_lbl, sev_col) = if item.layer == RootLayer::Vuln {
+            if item.title.contains("严重漏洞") || item.title.contains("在野利用") || item.title.contains("严重风险") {
+                ("严重", c::danger())
+            } else if item.title.contains("高危漏洞") || item.title.contains("高危风险") {
+                ("高危", rgb(0xFF7A45))
+            } else if item.title.contains("中危漏洞") {
+                ("中危", c::warn())
+            } else {
+                ("低危", c::muted())
+            }
+        } else {
+            let col = match item.severity {
+                Severity::Critical => c::danger(),
+                Severity::Warn => c::warn(),
+                Severity::Info => c::secondary(),
+            };
+            (item.severity.label(), col)
         };
         let is_open = self.dock.diag.expanded.contains(&item.id);
         let item_id_toggle = item.id.clone();
@@ -701,7 +867,7 @@ impl Home {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(sev_col)
                                     .flex_shrink_0()
-                                    .child(item.severity.label()),
+                                    .child(sev_lbl),
                             )
                             .child(
                                 div()
@@ -765,12 +931,65 @@ impl Home {
                             .items_start()
                             .gap(px(7.0))
                             .child(div().flex_shrink_0().text_color(c::ghost()).child("建议"))
-                            .child(div().flex_1().min_w_0().text_color(c::muted()).child(item.fix.clone())),
+                            .child({
+                                if let Some((pfx, cmd_raw)) = item.fix.split_once("建议执行：") {
+                                    let cmd = cmd_raw.trim().to_string();
+                                    let cmd_copy = cmd.clone();
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(div().text_color(c::muted()).child(format!("{pfx}建议执行：")))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(3.5))
+                                                .bg(c::field())
+                                                .font_family(MONO)
+                                                .text_size(px(t::TYPE_MICRO))
+                                                .text_color(c::text())
+                                                .child(cmd),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("diag-copy-cmd", idx))
+                                                .h(px(20.0))
+                                                .px(px(6.0))
+                                                .rounded(px(3.5))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(c::hover()).text_color(c::text()))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .text_size(px(10.5))
+                                                .text_color(c::muted())
+                                                .child(icon(IconName::Copy, 10.5, c::muted()))
+                                                .child("复制")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(cmd_copy.clone()));
+                                                    this.dock.notice = Some(("已复制修复命令".into(), Instant::now()));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div().flex_1().min_w_0().text_color(c::muted()).child(item.fix.clone()).into_any_element()
+                                }
+                            }),
                     ),
             );
 
         if is_open && has_ev {
             let mut ev_box = div()
+                .w_full()
+                .min_w_0()
                 .mt(px(2.0))
                 .px(px(10.0))
                 .py(px(8.0))
@@ -782,14 +1001,167 @@ impl Home {
                 .flex_col()
                 .gap(px(3.5))
                 .child(div().text_size(px(10.0)).text_color(c::ghost()).child("诊断详情 · 已脱敏"));
-            for line in &ev_lines {
-                ev_box = ev_box.child(
-                    div()
+            for (ei, line) in ev_lines.iter().enumerate() {
+                let lvl_parsed = [
+                    ("[严重] ", "严重", c::danger()),
+                    ("[高危] ", "高危", rgb(0xFF7A45)),
+                    ("[中危] ", "中危", c::warn()),
+                    ("[低危] ", "低危", c::muted()),
+                ]
+                .into_iter()
+                .find_map(|(pfx, lbl, col)| line.strip_prefix(pfx).map(|rest| (lbl, col, rest)));
+
+                if let Some((lvl_lbl, lvl_col, rest)) = lvl_parsed {
+                    let (is_kev, rest) = match rest.strip_prefix("[在野利用] ") {
+                        Some(r) => (true, r),
+                        None => (false, rest),
+                    };
+                    let (head_part, desc_part) = match rest.split_once(" — ") {
+                        Some((h, d)) => (h, d.trim()),
+                        None => (rest, ""),
+                    };
+                    let (cve_tok, meta_rest) = head_part
+                        .split_once(" · ")
+                        .map(|(a, b)| (a.trim(), b.trim()))
+                        .unwrap_or((head_part.trim(), ""));
+                    let cve_url = if cve_tok.starts_with("CVE-") {
+                        Some(format!("https://nvd.nist.gov/vuln/detail/{cve_tok}"))
+                    } else if cve_tok.starts_with("DSA-") || cve_tok.starts_with("DLA-") || cve_tok.starts_with("GHSA-") {
+                        Some(format!("https://osv.dev/vulnerability/{cve_tok}"))
+                    } else {
+                        None
+                    };
+                    let cve_el: AnyElement = if let Some(url) = cve_url {
+                        div()
+                            .id(("diag-cve-lnk", idx * 100 + ei))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(lvl_col)
+                            .child(cve_tok.to_string())
+                            .child(div().text_size(px(10.0)).text_color(c::muted()).child("↗"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(&url);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(lvl_col)
+                            .child(cve_tok.to_string())
+                            .into_any_element()
+                    };
+                    let mut head_row = div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
                         .font_family(MONO)
                         .text_size(px(t::TYPE_MICRO))
-                        .text_color(c::secondary())
-                        .child((*line).to_string()),
-                );
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.5))
+                                .bg(lvl_col.opacity(0.16))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(lvl_col)
+                                .child(lvl_lbl),
+                        )
+                        .when(is_kev, |d| {
+                            d.child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.5))
+                                    .bg(c::danger().opacity(0.18))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c::danger())
+                                    .child("在野利用"),
+                            )
+                        })
+                        .child(cve_el);
+
+                    if !meta_rest.is_empty() {
+                        for seg in meta_rest.split(" · ").map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some(ease_val) = seg.strip_prefix("利用难度 ") {
+                                let ease_col = if ease_val.starts_with("极易") {
+                                    c::danger()
+                                } else if ease_val.starts_with("较易") {
+                                    rgb(0xFF7A45)
+                                } else if ease_val.starts_with("中等") {
+                                    c::warn()
+                                } else {
+                                    c::muted()
+                                };
+                                head_row = head_row.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.5))
+                                        .bg(ease_col.opacity(0.14))
+                                        .border_1()
+                                        .border_color(ease_col.opacity(0.35))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ease_col)
+                                        .child(format!("利用难度: {ease_val}")),
+                                );
+                            } else if seg.starts_with("修复版本 ") {
+                                head_row = head_row
+                                    .child(div().text_color(c::ghost()).child("·"))
+                                    .child(div().text_color(c::online().opacity(0.9)).child(seg.to_string()));
+                            } else {
+                                head_row = head_row
+                                    .child(div().text_color(c::ghost()).child("·"))
+                                    .child(div().text_color(c::muted()).child(seg.to_string()));
+                            }
+                        }
+                    }
+
+                    ev_box = ev_box.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .py(px(3.5))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.5))
+                            .child(head_row)
+                            .when(!desc_part.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .pl(px(2.0))
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .line_height(px(16.0))
+                                        .text_color(c::secondary())
+                                        .child(desc_part.to_string()),
+                                )
+                            }),
+                    );
+                } else {
+                    ev_box = ev_box.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .font_family(MONO)
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::secondary())
+                            .child((*line).to_string()),
+                    );
+                }
             }
             body = body.child(ev_box);
         }

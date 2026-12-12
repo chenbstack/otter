@@ -25,7 +25,7 @@ pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
     let t0 = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.clamp(3, 60));
 
-    let (containers, large_logs) = collect_containers(sock_path, timeout);
+    let (containers, large_logs, container_software) = collect_containers(sock_path, timeout);
     let failed_units = collect_failed_units();
     let log_errors = collect_log_errors();
     let perm_issues = collect_perm_issues();
@@ -36,6 +36,7 @@ pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
     let ntp_synced = detect_ntp_synced();
     let db_backups = collect_db_backups();
     let updatable_containers = collect_updatable_containers();
+    let software = collect_software_packages();
 
     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let payload = json!({
@@ -53,28 +54,31 @@ pub fn run(sock_path: &str, timeout_secs: u64) -> R<()> {
         "ntp_synced": ntp_synced,
         "db_backups": db_backups,
         "updatable_containers": updatable_containers,
+        "software": software,
+        "container_software": container_software,
     });
     println!("{payload}");
     Ok(())
 }
 
-fn collect_containers(sock_path: &str, timeout: Duration) -> (Vec<Value>, Vec<Value>) {
+fn collect_containers(sock_path: &str, timeout: Duration) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let sock = DockerSock::new(sock_path);
     let Ok(list_resp) = sock.get("/containers/json?all=1", &[], timeout) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     if list_resp.status >= 400 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let Ok(list_json) = list_resp.json() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let Some(items) = list_json.as_array() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
 
     let mut out = Vec::with_capacity(items.len());
     let mut large_logs = Vec::new();
+    let mut probe_targets: Vec<(String, String, Vec<(String, String)>)> = Vec::new();
     for item in items {
         let Some(id) = item.get("Id").and_then(Value::as_str) else { continue };
         let status = item.get("Status").and_then(Value::as_str).unwrap_or("").to_string();
@@ -84,24 +88,162 @@ fn collect_containers(sock_path: &str, timeout: Duration) -> (Vec<Value>, Vec<Va
         }
         let Ok(v) = resp.json() else { continue };
         if let Some(row) = parse_container_diag(&v, &status) {
-            if let (Some(name), Some(log_path)) = (
-                row.get("name").and_then(Value::as_str),
-                v.get("LogPath").and_then(Value::as_str).filter(|s| !s.is_empty()),
-            ) {
+            let cname = row.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let image = row.get("image").and_then(Value::as_str).unwrap_or("").to_string();
+            let is_running = row.get("state").and_then(Value::as_str) == Some("running");
+            if let Some(log_path) = v.get("LogPath").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 if let Ok(meta) = fs::metadata(log_path) {
                     if meta.len() >= LARGE_LOG_MIN_BYTES {
                         large_logs.push(json!({
-                            "name": name,
+                            "name": cname,
                             "path": log_path,
                             "size_bytes": meta.len(),
                         }));
                     }
                 }
             }
+            if is_running && !cname.is_empty() && probe_targets.len() < 16 {
+                let env_runtimes = extract_public_runtime_envs(&v);
+                probe_targets.push((cname, image, env_runtimes));
+            }
             out.push(row);
         }
     }
-    (out, large_logs)
+    let ct_sw = collect_container_software(&probe_targets);
+    (out, large_logs, ct_sw)
+}
+
+/// 仅提取公开的官方运行时版本环境变量（白名单，绝不触碰任何业务/机密环境变量）
+fn extract_public_runtime_envs(v: &Value) -> Vec<(String, String)> {
+    const ALLOW: &[(&str, &str)] = &[
+        ("PHP_VERSION", "php"),
+        ("NGINX_VERSION", "nginx"),
+        ("RESTY_VERSION", "openresty"),
+        ("NODE_VERSION", "node"),
+        ("PYTHON_VERSION", "python"),
+        ("GOLANG_VERSION", "go"),
+        ("PG_VERSION", "postgresql"),
+        ("PG_MAJOR", "postgresql"),
+        ("REDIS_VERSION", "redis"),
+        ("MYSQL_VERSION", "mysql"),
+        ("MARIADB_VERSION", "mariadb"),
+        ("JAVA_VERSION", "java"),
+    ];
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    if let Some(arr) = v.pointer("/Config/Env").and_then(Value::as_array) {
+        for item in arr {
+            let Some(kv) = item.as_str() else { continue };
+            let Some((k, val)) = kv.split_once('=') else { continue };
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            for &(ek, rt) in ALLOW {
+                if k == ek && seen.insert(rt) {
+                    out.push((rt.to_string(), val.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 并发探测运行中容器内的 OS 生态、核心软件包与自编译运行时版本（如 PHP）
+fn collect_container_software(targets: &[(String, String, Vec<(String, String)>)]) -> Vec<Value> {
+    if targets.is_empty() || !cmd_exists("docker") {
+        return Vec::new();
+    }
+    let script = r#"
+printf '@@OS\n'
+[ -f /etc/os-release ] && cat /etc/os-release 2>/dev/null || true
+printf '\n@@PHP\n'
+if command -v php >/dev/null 2>&1; then php -r 'echo PHP_VERSION;' 2>/dev/null || true; fi
+printf '\n@@PKGS\n'
+if command -v dpkg-query >/dev/null 2>&1; then
+  printf 'TYPE=dpkg\n'
+  dpkg-query -W -f='${Package}\t${Source}\t${Version}\n' 'php*' 'nginx*' 'openresty*' 'openssl' 'libssl*' 'curl' 'libcurl*' 'python3*' 'nodejs' 'redis*' 'postgresql*' 'mariadb*' 'mysql*' 'libc6' 2>/dev/null || true
+elif command -v apk >/dev/null 2>&1; then
+  printf 'TYPE=apk\n'
+  apk info -v 2>/dev/null | grep -E '^(php|nginx|openresty|openssl|libssl|curl|libcurl|python3|nodejs|redis|postgresql|mariadb|mysql|musl)' | head -n 40 || true
+elif command -v rpm >/dev/null 2>&1; then
+  printf 'TYPE=rpm\n'
+  rpm -qa --qf '%{NAME}\t%{SOURCERPM}\t%{VERSION}-%{RELEASE}\n' 'php*' 'nginx*' 'openresty*' 'openssl*' 'curl*' 'python3*' 'nodejs*' 'redis*' 'postgresql*' 'mariadb*' 'mysql*' 'glibc' 2>/dev/null | head -n 40 || true
+fi
+"#;
+
+    let results: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for (cname, image, env_rts) in targets {
+            let res_ref = &results;
+            s.spawn(move || {
+                let mut runtimes = env_rts.clone();
+                let mut ecosystem = String::new();
+                let mut os_id = String::new();
+                let mut packages: Vec<Value> = Vec::new();
+
+                let out_opt = if cmd_exists("timeout") {
+                    Command::new("timeout")
+                        .args(["2", "docker", "exec", cname, "sh", "-c", script])
+                        .output()
+                        .ok()
+                } else {
+                    Command::new("docker")
+                        .args(["exec", cname, "sh", "-c", script])
+                        .output()
+                        .ok()
+                };
+                if let Some(o) = out_opt
+                    && o.status.success()
+                {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    if let Some((_, after_os)) = txt.split_once("@@OS\n") {
+                        let (os_sec, rest) = after_os.split_once("@@PHP\n").unwrap_or((after_os, ""));
+                        let (php_sec, pkg_sec) = rest.split_once("@@PKGS\n").unwrap_or((rest, ""));
+                        let (oid, _over, eco) = parse_os_release(os_sec);
+                        os_id = oid;
+                        ecosystem = eco;
+                        let php_ver = php_sec.trim();
+                        if !php_ver.is_empty() && !runtimes.iter().any(|(r, _)| r == "php") {
+                            runtimes.push(("php".to_string(), php_ver.to_string()));
+                        }
+                        if let Some(body) = pkg_sec.strip_prefix("TYPE=dpkg\n") {
+                            packages = parse_dpkg_lines(body);
+                        } else if let Some(body) = pkg_sec.strip_prefix("TYPE=apk\n") {
+                            packages = parse_apk_lines(body);
+                        } else if let Some(body) = pkg_sec.strip_prefix("TYPE=rpm\n") {
+                            packages = parse_rpm_lines(body);
+                        }
+                    }
+                }
+
+                if !runtimes.is_empty() || !packages.is_empty() {
+                    let rt_json: Vec<Value> = runtimes
+                        .into_iter()
+                        .map(|(n, v)| json!({ "name": n, "version": v }))
+                        .collect();
+                    if let Ok(mut g) = res_ref.lock() {
+                        g.push(json!({
+                            "container": cname,
+                            "image": image,
+                            "os_id": os_id,
+                            "ecosystem": ecosystem,
+                            "runtimes": rt_json,
+                            "packages": packages,
+                        }));
+                    }
+                }
+            });
+        }
+    });
+    let mut out = results.into_inner().unwrap_or_default();
+    out.sort_by(|a, b| {
+        a.get("container")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(b.get("container").and_then(Value::as_str).unwrap_or(""))
+    });
+    out
 }
 
 fn parse_container_diag(v: &Value, status_summary: &str) -> Option<Value> {
@@ -986,4 +1128,212 @@ Dec 11 10:00:01 srv sshd[300]: Accepted publickey for deploy from 198.51.100.10 
         let nft_drop = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy drop;\n  }\n}\n";
         assert!(nft_ruleset_active(nft_drop));
     }
+
+    #[test]
+    fn parse_os_release_and_dpkg_packages_work() {
+        let os_rel = "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\nVERSION_ID=\"13\"\n";
+        let (id, ver, eco) = parse_os_release(os_rel);
+        assert_eq!(id, "debian");
+        assert_eq!(ver, "13");
+        assert_eq!(eco, "Debian:13");
+
+        let dpkg = "openssh-server\topenssh\t1:9.9p1-3\nlibssl3t64\topenssl (3.5.0-1)\t3.5.0-1\nsudo\t\t1.9.16p2-1\n";
+        let pkgs = parse_dpkg_lines(dpkg);
+        assert_eq!(pkgs.len(), 3);
+        assert_eq!(pkgs[0]["name"], "openssh-server");
+        assert_eq!(pkgs[0]["source"], "openssh");
+        assert_eq!(pkgs[1]["source"], "openssl");
+        assert_eq!(pkgs[2]["source"], "sudo");
+    }
+}
+
+// ---- 核心软件包与发行版版本采集（供桌面端 OSV.dev + CISA KEV 漏洞比对） -------
+
+const WATCHED_PKGS: &[&str] = &[
+    "openssh-server",
+    "openssh",
+    "openssl",
+    "libssl3",
+    "libssl3t64",
+    "sudo",
+    "curl",
+    "libcurl4",
+    "libcurl4t64",
+    "nginx",
+    "nginx-core",
+    "nginx-full",
+    "openresty",
+    "docker-ce",
+    "docker.io",
+    "containerd.io",
+    "containerd",
+    "redis-server",
+    "redis",
+    "postgresql",
+    "mysql-server",
+    "mariadb-server",
+    "libc6",
+    "glibc",
+    "xz-utils",
+    "zlib1g",
+    "gnupg",
+    "git",
+    "python3",
+    "systemd",
+];
+
+fn collect_software_packages() -> Value {
+    let os_rel = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let (os_id, os_version, ecosystem) = parse_os_release(&os_rel);
+    let kernel = Command::new("uname")
+        .arg("-r")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let packages = if cmd_exists("dpkg-query") {
+        let mut args = vec!["-W", "-f=${Package}\t${Source}\t${Version}\n"];
+        args.extend(WATCHED_PKGS.iter().copied());
+        Command::new("dpkg-query")
+            .args(&args)
+            .output()
+            .ok()
+            .map(|o| parse_dpkg_lines(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    } else if cmd_exists("rpm") {
+        let mut args = vec!["-q", "--qf", "%{NAME}\t%{SOURCERPM}\t%{VERSION}-%{RELEASE}\n"];
+        args.extend(WATCHED_PKGS.iter().copied());
+        Command::new("rpm")
+            .args(&args)
+            .output()
+            .ok()
+            .map(|o| parse_rpm_lines(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    } else if cmd_exists("apk") {
+        let mut args = vec!["info", "-v"];
+        args.extend(WATCHED_PKGS.iter().copied());
+        Command::new("apk")
+            .args(&args)
+            .output()
+            .ok()
+            .map(|o| parse_apk_lines(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    json!({
+        "os_id": os_id,
+        "os_version": os_version,
+        "ecosystem": ecosystem,
+        "kernel": kernel,
+        "packages": packages,
+    })
+}
+
+fn parse_os_release(text: &str) -> (String, String, String) {
+    let mut id = String::new();
+    let mut ver = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("ID=") {
+            id = v.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+        } else if let Some(v) = t.strip_prefix("VERSION_ID=") {
+            ver = v.trim_matches('"').trim_matches('\'').to_string();
+        }
+    }
+    let major = ver.split('.').next().unwrap_or(&ver);
+    let ecosystem = match id.as_str() {
+        "debian" if !major.is_empty() => format!("Debian:{major}"),
+        "ubuntu" if !ver.is_empty() => format!("Ubuntu:{ver}"),
+        "alpine" if !ver.is_empty() => {
+            let mm: Vec<&str> = ver.split('.').take(2).collect();
+            format!("Alpine:v{}", mm.join("."))
+        }
+        "almalinux" if !major.is_empty() => format!("AlmaLinux:{major}"),
+        "rocky" if !major.is_empty() => format!("Rocky Linux:{major}"),
+        _ => String::new(),
+    };
+    (id, ver, ecosystem)
+}
+
+fn parse_dpkg_lines(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen_src: HashSet<String> = HashSet::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim();
+        let raw_src = parts[1].trim();
+        let ver = parts[2].trim();
+        if name.is_empty() || ver.is_empty() {
+            continue;
+        }
+        // dpkg `${Source}` 可能带括号版本如 `openssl (3.5.0-1)`，只取包名部分；为空则源包名即自身
+        let src = raw_src.split_whitespace().next().filter(|s| !s.is_empty()).unwrap_or(name);
+        if !seen_src.insert(src.to_string()) {
+            continue;
+        }
+        out.push(json!({
+            "name": name,
+            "source": src,
+            "version": ver,
+        }));
+    }
+    out
+}
+
+fn parse_rpm_lines(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in text.lines() {
+        if line.contains("is not installed") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim();
+        let ver = parts[2].trim();
+        if name.is_empty() || ver.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        out.push(json!({
+            "name": name,
+            "source": name,
+            "version": ver,
+        }));
+    }
+    out
+}
+
+fn parse_apk_lines(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("WARNING:") {
+            continue;
+        }
+        // apk info -v 格式: `openssh-server-9.7_p1-r4`
+        if let Some(pos) = t.rfind('-') {
+            if let Some(pos2) = t[..pos].rfind('-') {
+                let name = &t[..pos2];
+                let ver = &t[pos2 + 1..];
+                if !name.is_empty() && !ver.is_empty() && seen.insert(name.to_string()) {
+                    out.push(json!({
+                        "name": name,
+                        "source": name,
+                        "version": ver,
+                    }));
+                }
+            }
+        }
+    }
+    out
 }

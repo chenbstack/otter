@@ -25,6 +25,8 @@ pub enum RootLayer {
     App,
     /// 配置、证书与权限隐患（证书过期/临期、权限过宽）
     Config,
+    /// 软件组件已知漏洞（OSV.dev + CISA KEV）
+    Vuln,
     /// 上游与后台任务报错（ACME 续期、自动更新、计划任务）
     Upstream,
     /// 可优化提示（可回收镜像、已停止容器）
@@ -32,11 +34,12 @@ pub enum RootLayer {
 }
 
 impl RootLayer {
-    pub const ALL: [RootLayer; 6] = [
+    pub const ALL: [RootLayer; 7] = [
         RootLayer::Host,
         RootLayer::Component,
         RootLayer::App,
         RootLayer::Config,
+        RootLayer::Vuln,
         RootLayer::Upstream,
         RootLayer::Notice,
     ];
@@ -47,6 +50,7 @@ impl RootLayer {
             RootLayer::Component => "核心组件",
             RootLayer::App => "应用与容器",
             RootLayer::Config => "安全与配置",
+            RootLayer::Vuln => "漏洞",
             RootLayer::Upstream => "上游与任务",
             RootLayer::Notice => "优化提示",
         }
@@ -58,6 +62,7 @@ impl RootLayer {
             RootLayer::Component => "OpenResty 网关与关键系统服务",
             RootLayer::App => "容器 OOM、崩溃重启、健康检查与副本数",
             RootLayer::Config => "防火墙、SSH 爆破、HTTPS 证书与权限",
+            RootLayer::Vuln => "OSV.dev 与 CISA KEV 已知漏洞比对",
             RootLayer::Upstream => "证书续期、自动更新与计划任务报错",
             RootLayer::Notice => "可清理的悬空镜像与长期停止容器",
         }
@@ -261,6 +266,8 @@ pub struct DeepDiagProbe {
     pub ntp_synced: Option<bool>,
     pub db_backups: HashMap<String, u64>,
     pub updatable_containers: Vec<String>,
+    pub software: crate::vuln::SoftwareInventory,
+    pub container_software: Vec<crate::vuln::ContainerSoftware>,
 }
 
 /// 深度只读巡检脚本：优先调用 `otter-helper diagnose`；若服务器上尚未升级 helper，静默退出 0（前端继续使用即时层）。
@@ -471,6 +478,81 @@ pub fn parse_deep_probe(raw: &str) -> Option<DeepDiagProbe> {
         })
         .unwrap_or_default();
 
+    let software = v
+        .get("software")
+        .map(|sw| crate::vuln::SoftwareInventory {
+            os_id: sw.get("os_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            os_version: sw.get("os_version").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            ecosystem: sw.get("ecosystem").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            kernel: sw.get("kernel").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            packages: sw
+                .get("packages")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let name = p.get("name").and_then(|x| x.as_str())?.to_string();
+                            let source = p.get("source").and_then(|x| x.as_str()).unwrap_or(&name).to_string();
+                            let version = p.get("version").and_then(|x| x.as_str())?.to_string();
+                            Some(crate::vuln::SoftwarePackage { name, source, version })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .unwrap_or_default();
+
+    let container_software: Vec<crate::vuln::ContainerSoftware> = v
+        .get("container_software")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|cs| {
+                    let container = cs.get("container").and_then(|x| x.as_str())?.to_string();
+                    let image = cs.get("image").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let os_id = cs.get("os_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let ecosystem = cs.get("ecosystem").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let runtimes = cs
+                        .get("runtimes")
+                        .and_then(|x| x.as_array())
+                        .map(|ra| {
+                            ra.iter()
+                                .filter_map(|r| {
+                                    Some(crate::vuln::ContainerRuntime {
+                                        name: r.get("name").and_then(|x| x.as_str())?.to_string(),
+                                        version: r.get("version").and_then(|x| x.as_str())?.to_string(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let packages = cs
+                        .get("packages")
+                        .and_then(|x| x.as_array())
+                        .map(|pa| {
+                            pa.iter()
+                                .filter_map(|p| {
+                                    let name = p.get("name").and_then(|x| x.as_str())?.to_string();
+                                    let source = p.get("source").and_then(|x| x.as_str()).unwrap_or(&name).to_string();
+                                    let version = p.get("version").and_then(|x| x.as_str())?.to_string();
+                                    Some(crate::vuln::SoftwarePackage { name, source, version })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(crate::vuln::ContainerSoftware {
+                        container,
+                        image,
+                        os_id,
+                        ecosystem,
+                        runtimes,
+                        packages,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Some(DeepDiagProbe {
         ts_ms,
         elapsed_us,
@@ -487,6 +569,8 @@ pub fn parse_deep_probe(raw: &str) -> Option<DeepDiagProbe> {
         ntp_synced,
         db_backups,
         updatable_containers,
+        software,
+        container_software,
     })
 }
 
@@ -500,6 +584,211 @@ pub fn evaluate(
 ) -> DiagReport {
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     evaluate_at(mon, snap, apps, web, deep, now_unix)
+}
+
+/// 将桌面端 OSV.dev + CISA KEV 在线漏洞扫描结果（宿主机 + 运行中容器 + EOL 老旧运行时）并入巡检报告
+pub fn append_vuln_items(report: &mut DiagReport, vuln: &crate::vuln::VulnScanResult, os_id: &str) {
+    if !vuln.checked || (vuln.items.is_empty() && vuln.eol_items.is_empty()) {
+        return;
+    }
+    for pv in &vuln.items {
+        let has_kev = pv.findings.iter().any(|f| f.in_kev);
+        let has_crit = pv.findings.iter().any(|f| f.severity.eq_ignore_ascii_case("CRITICAL"));
+        let has_high = pv.findings.iter().any(|f| f.severity.eq_ignore_ascii_case("HIGH"));
+        let has_med = pv
+            .findings
+            .iter()
+            .any(|f| matches!(f.severity.to_ascii_uppercase().as_str(), "MEDIUM" | "MODERATE"));
+        let sev = if has_kev || has_crit {
+            Severity::Critical
+        } else if has_high || has_med {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        let top_lvl = if has_kev || has_crit {
+            "严重"
+        } else if has_high {
+            "高危"
+        } else if has_med {
+            "中危"
+        } else {
+            "低危"
+        };
+        let n = pv.findings.len();
+        let eco = if !pv.ecosystem.is_empty() {
+            pv.ecosystem.as_str()
+        } else {
+            vuln.ecosystem.as_str()
+        };
+        let top_cves: Vec<String> = pv
+            .findings
+            .iter()
+            .take(3)
+            .map(|f| if !f.cve.is_empty() { f.cve.clone() } else { f.id.clone() })
+            .collect();
+        let has_fix = pv.findings.iter().any(|f| !f.fixed_version.is_empty());
+
+        let (id, title, target, why, fix, header_ev, action) = if let Some(cname) = &pv.container {
+            let title = if has_kev {
+                format!("容器 {cname} 组件 {} 存在 {n} 个{top_lvl}漏洞（含在野利用）", pv.package)
+            } else {
+                format!("容器 {cname} 组件 {} 存在 {n} 个{top_lvl}漏洞", pv.package)
+            };
+            let why = format!(
+                "容器 {cname} 内 {} {} 在 {eco} 漏洞库中命中 {}（{}）。",
+                pv.package,
+                pv.version,
+                top_cves.join("、"),
+                if has_kev { "已列入 CISA 在野利用清单" } else { "发行版已收录安全通告" }
+            );
+            let fix = if has_fix {
+                "建议升级容器基础镜像至包含最新安全补丁的版本并重建容器。".to_string()
+            } else {
+                "发行版暂未发布修复补丁，建议限制该容器公网暴露并持续关注基础镜像安全更新。".to_string()
+            };
+            (
+                format!("cfg:vuln:ct:{cname}:{}", pv.package),
+                title,
+                format!("{cname} · {} {}", pv.package, pv.version),
+                why,
+                fix,
+                format!("容器：{cname} · 软件包：{}（源包 {}） · 当前版本：{} · 生态：{eco}", pv.package, pv.source, pv.version),
+                Some(FixAction::OpenContainer(cname.clone())),
+            )
+        } else {
+            let title = if has_kev {
+                format!("组件 {} 存在 {n} 个{top_lvl}漏洞（含在野利用）", pv.package)
+            } else {
+                format!("组件 {} 存在 {n} 个{top_lvl}漏洞", pv.package)
+            };
+            let why = format!(
+                "当前版本 {} 在 {eco} 漏洞库中命中 {}（{}）。",
+                pv.version,
+                top_cves.join("、"),
+                if has_kev { "已列入 CISA 在野利用清单" } else { "发行版已收录安全通告" }
+            );
+            let upgrade_cmd = match os_id {
+                "debian" | "ubuntu" => format!("apt update && apt install --only-upgrade -y {}", pv.package),
+                "almalinux" | "rocky" | "rhel" | "centos" => format!("dnf upgrade -y {}", pv.package),
+                "alpine" => format!("apk upgrade {}", pv.package),
+                _ => format!("升级软件包 {} 至发行版最新安全版本", pv.package),
+            };
+            let fix = if has_fix {
+                format!("发行版已提供修复补丁，建议执行：{upgrade_cmd}")
+            } else {
+                "发行版暂未发布修复补丁，建议限制该组件公网暴露并持续关注安全更新。".to_string()
+            };
+            (
+                format!("cfg:vuln:host:{}", pv.package),
+                title,
+                format!("{} {}", pv.package, pv.version),
+                why,
+                fix,
+                format!("软件包：{}（源包 {}） · 当前版本：{}", pv.package, pv.source, pv.version),
+                None,
+            )
+        };
+
+        let mut evidence: Vec<String> = vec![header_ev];
+        for f in pv.findings.iter().take(10) {
+            let cid = if !f.cve.is_empty() { &f.cve } else { &f.id };
+            let lvl = if f.in_kev || f.severity.eq_ignore_ascii_case("CRITICAL") {
+                "严重"
+            } else if f.severity.eq_ignore_ascii_case("HIGH") {
+                "高危"
+            } else if matches!(f.severity.to_ascii_uppercase().as_str(), "MEDIUM" | "MODERATE") {
+                "中危"
+            } else {
+                "低危"
+            };
+            let kev_tag = if f.in_kev { "[在野利用] " } else { "" };
+            let cvss_tag = f.cvss.map(|sc| format!(" · CVSS {sc:.1}")).unwrap_or_default();
+            let ease_tag = if !f.exploit_ease.is_empty() {
+                format!(" · 利用难度 {}", f.exploit_ease)
+            } else {
+                String::new()
+            };
+            let fix_tag = if !f.fixed_version.is_empty() {
+                format!(" · 修复版本 {}", f.fixed_version)
+            } else {
+                String::new()
+            };
+            let sum = if !f.summary.is_empty() {
+                let s: String = f.summary.chars().take(160).collect();
+                format!(" — {s}")
+            } else {
+                String::new()
+            };
+            evidence.push(format!("[{lvl}] {kev_tag}{cid}{cvss_tag}{ease_tag}{fix_tag}{sum}"));
+        }
+        report.items.push(DiagItem {
+            id,
+            layer: RootLayer::Vuln,
+            severity: sev,
+            title,
+            target,
+            why,
+            fix,
+            evidence,
+            impact_count: 0,
+            action,
+        });
+    }
+
+    for eol in &vuln.eol_items {
+        let sev = if eol.severity.eq_ignore_ascii_case("CRITICAL") {
+            Severity::Critical
+        } else {
+            Severity::Warn
+        };
+        let lvl_tag = if sev == Severity::Critical { "严重风险" } else { "高危风险" };
+        report.items.push(DiagItem {
+            id: format!("cfg:eol:{}:{}", eol.container, eol.runtime),
+            layer: RootLayer::Vuln,
+            severity: sev,
+            title: format!(
+                "容器 {} 使用已停止维护的 {} {}（EOL · {lvl_tag}）",
+                eol.container, eol.runtime, eol.version
+            ),
+            target: format!("{} · {} {}", eol.container, eol.runtime, eol.version),
+            why: eol.note.clone(),
+            fix: format!(
+                "建议将容器 {} 的镜像（{}）升级至官方仍在安全维护周期内的受支持版本并重建。",
+                eol.container, eol.image
+            ),
+            evidence: vec![format!(
+                "容器：{} · 镜像：{} · 检测到运行时：{} {}",
+                eol.container, eol.image, eol.runtime, eol.version
+            )],
+            impact_count: 0,
+            action: Some(FixAction::OpenContainer(eol.container.clone())),
+        });
+    }
+
+    let danger_rank = |item: &DiagItem| -> u8 {
+        if item.title.contains("在野利用") {
+            5
+        } else if item.severity == Severity::Critical || item.title.contains("严重漏洞") || item.title.contains("严重风险") {
+            4
+        } else if item.title.contains("高危漏洞") || item.title.contains("高危风险") {
+            3
+        } else if item.severity == Severity::Warn || item.title.contains("中危漏洞") {
+            2
+        } else {
+            1
+        }
+    };
+    report.items.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| danger_rank(b).cmp(&danger_rank(a)))
+            .then_with(|| a.layer.cmp(&b.layer))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    report.critical_count = report.items.iter().filter(|i| i.severity == Severity::Critical).count();
+    report.warn_count = report.items.iter().filter(|i| i.severity == Severity::Warn).count();
+    report.info_count = report.items.iter().filter(|i| i.severity == Severity::Info).count();
 }
 
 pub fn evaluate_at(

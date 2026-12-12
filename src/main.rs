@@ -66,6 +66,7 @@ mod terminal;
 mod titlebar;
 mod topo;
 mod diagnose;
+mod vuln;
 mod ui;
 mod update;
 mod update_ui;

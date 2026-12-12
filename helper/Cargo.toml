@@ -1,6 +1,6 @@
 [package]
 name = "otter-helper"
-version = "0.9.15"
+version = "0.9.17"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Otter 放在服务器上的一次性命令行小工具(决策 0016):备份上传、下载、清理,证书申请与续期"
