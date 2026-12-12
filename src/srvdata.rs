@@ -15,11 +15,35 @@ pub const APPS: &str = "/opt/otter/apps";
 pub const EDGE_NET: &str = "otter-edge";
 /// `otter-edge` 对应的固定宿主机网桥网卡名，方便防火墙稳定放行容器到宿主机的 `host.docker.internal` 入站流量
 pub const EDGE_BRIDGE: &str = "otter-edge0";
+/// Otter 共享 IPv6 双栈出网网络名：勾选「启用 IPv6」的应用服务额外接入此网络即可在容器内发起 IPv6 出向请求
+pub const IPV6_NET: &str = "otter-ipv6";
+/// `otter-ipv6` 对应的固定宿主机网桥网卡名
+pub const IPV6_BRIDGE: &str = "otter-ipv60";
 
 /// 确保 `otter-edge` 网络已存在（新建时绑定固定网桥名 `otter-edge0`）
 pub fn ensure_edge_net_script() -> String {
     format!(
         "docker network inspect '{EDGE_NET}' >/dev/null 2>&1 || docker network create -o com.docker.network.bridge.name='{EDGE_BRIDGE}' '{EDGE_NET}' >/dev/null"
+    )
+}
+
+/// 确保 `otter-ipv6` 双栈网络已存在并保障 NAT66 转发（兼容 Docker 27+ 原生 ip6tables 与旧版 Docker）
+pub fn ensure_ipv6_net_script() -> String {
+    format!(
+        r#"if ! docker network inspect '{IPV6_NET}' >/dev/null 2>&1; then
+  docker network create --ipv6 --subnet='fd00:0:0:6::/64' -o com.docker.network.bridge.name='{IPV6_BRIDGE}' '{IPV6_NET}' >/dev/null 2>&1 \
+    || docker network create --ipv6 --subnet='fd00:10:6::/64' -o com.docker.network.bridge.name='{IPV6_BRIDGE}' '{IPV6_NET}' >/dev/null
+fi
+sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 || true
+_v6sub=$(docker network inspect -f '{{{{range .IPAM.Config}}}}{{{{if .Subnet}}}}{{{{.Subnet}}}}{{{{"\n"}}}}{{{{end}}}}{{{{end}}}}' '{IPV6_NET}' 2>/dev/null | grep ':' | head -n 1 || true)
+if [ -n "$_v6sub" ] && command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -t nat -C POSTROUTING -s "$_v6sub" ! -o '{IPV6_BRIDGE}' -j MASQUERADE 2>/dev/null \
+    || ip6tables -t nat -A POSTROUTING -s "$_v6sub" ! -o '{IPV6_BRIDGE}' -j MASQUERADE 2>/dev/null || true
+  ip6tables -C FORWARD -i '{IPV6_BRIDGE}' -j ACCEPT 2>/dev/null \
+    || ip6tables -I FORWARD 1 -i '{IPV6_BRIDGE}' -j ACCEPT 2>/dev/null || true
+  ip6tables -C FORWARD -o '{IPV6_BRIDGE}' -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+    || ip6tables -I FORWARD 1 -o '{IPV6_BRIDGE}' -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+fi"#
     )
 }
 pub const JOBS: &str = "/opt/otter/jobs";

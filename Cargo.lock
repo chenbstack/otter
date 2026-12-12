@@ -5943,7 +5943,7 @@ dependencies = [
 
 [[package]]
 name = "otter-helper"
-version = "0.9.23"
+version = "0.9.25"
 dependencies = [
  "hmac 0.12.1",
  "libc",

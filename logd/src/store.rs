@@ -381,8 +381,36 @@ impl LogStore {
         (bytes, count)
     }
 
+    /// 统计总占用以及按应用分摊的磁盘占用字节数
+    pub fn disk_usage_by_app(&self) -> (u64, usize, std::collections::HashMap<String, u64>) {
+        let mut bytes = 0u64;
+        let mut count = 0usize;
+        let mut by_app: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for (_, _, app_svc, _, sz) in self.list_all_olog_files() {
+            bytes = bytes.saturating_add(sz);
+            count += 1;
+            let app = app_svc.split('/').next().unwrap_or("").to_string();
+            if !app.is_empty() {
+                *by_app.entry(app).or_insert(0) += sz;
+            }
+        }
+        (bytes, count, by_app)
+    }
+
     /// 按保留天数 + 最大字节上限自动淘汰最旧日志块
     pub fn enforce_retention(&self, retention_days: u32, max_bytes: u64, now_ms: i64) -> io::Result<PruneStats> {
+        let empty = std::collections::HashMap::new();
+        self.enforce_retention_with_app_limits(retention_days, max_bytes, &empty, now_ms)
+    }
+
+    /// 按保留天数 + 应用级独立空间上限 + 全局总空间上限依次淘汰最旧日志块
+    pub fn enforce_retention_with_app_limits(
+        &self,
+        retention_days: u32,
+        max_bytes: u64,
+        app_limits: &std::collections::HashMap<String, u64>,
+        now_ms: i64,
+    ) -> io::Result<PruneStats> {
         let mut stats = PruneStats::default();
         let cutoff_ms = now_ms - (retention_days as i64) * 86_400_000;
         let (cutoff_date, _) = format_utc_date_hour(cutoff_ms);
@@ -391,10 +419,10 @@ impl LogStore {
         // 按 (date, hour) 从旧到新排序
         files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let mut remaining: Vec<(String, String, PathBuf, u64)> = Vec::new();
-        let mut total_bytes = 0u64;
+        let mut after_days: Vec<(String, String, String, PathBuf, u64)> = Vec::new();
+        let mut app_totals: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
 
-        for (date, hour, _, path, sz) in files {
+        for (date, hour, app_svc, path, sz) in files {
             if retention_days > 0 && date < cutoff_date {
                 if fs::remove_file(&path).is_ok() {
                     stats.deleted_files += 1;
@@ -402,11 +430,34 @@ impl LogStore {
                     cleanup_empty_parents(&path, &self.root);
                 }
             } else {
-                total_bytes = total_bytes.saturating_add(sz);
-                remaining.push((date, hour, path, sz));
+                let app = app_svc.split('/').next().unwrap_or("").to_string();
+                *app_totals.entry(app.clone()).or_insert(0) += sz;
+                after_days.push((date, hour, app, path, sz));
             }
         }
 
+        // 第 2 步：按每个应用独立的空间上限淘汰该应用最旧块
+        let mut remaining: Vec<(String, String, PathBuf, u64)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for (date, hour, app, path, sz) in after_days {
+            let limit = app_limits.get(&app).copied().unwrap_or(0);
+            let cur_app = app_totals.get(&app).copied().unwrap_or(0);
+            if limit > 0 && cur_app > limit {
+                if fs::remove_file(&path).is_ok() {
+                    if let Some(v) = app_totals.get_mut(&app) {
+                        *v = v.saturating_sub(sz);
+                    }
+                    stats.deleted_files += 1;
+                    stats.deleted_bytes = stats.deleted_bytes.saturating_add(sz);
+                    cleanup_empty_parents(&path, &self.root);
+                    continue;
+                }
+            }
+            total_bytes = total_bytes.saturating_add(sz);
+            remaining.push((date, hour, path, sz));
+        }
+
+        // 第 3 步：按全局总空间上限兜底淘汰最旧块
         if max_bytes > 0 && total_bytes > max_bytes {
             for (_, _, path, sz) in remaining {
                 if total_bytes <= max_bytes {

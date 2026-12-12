@@ -920,15 +920,21 @@ impl Home {
         let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) else {
             return;
         };
+        let need_ipv6 = self.dock.edit.networks.iter().any(|n| n == crate::srvdata::IPV6_NET);
+        let ensure_ipv6 = if need_ipv6 {
+            format!("set -e\n{}\n", crate::srvdata::ensure_ipv6_net_script())
+        } else {
+            String::new()
+        };
         let cmd = if creating {
             format!(
-                "printf %s {b64} | base64 -d | {h} container create --spec -{flags}",
+                "{ensure_ipv6}printf %s {b64} | base64 -d | {h} container create --spec -{flags}",
                 b64 = quote(&b64),
                 h = crate::srvdata::HELPER,
             )
         } else {
             format!(
-                "printf %s {b64} | base64 -d | {h} container edit {target} --spec -{flags} --cache {cache}",
+                "{ensure_ipv6}printf %s {b64} | base64 -d | {h} container edit {target} --spec -{flags} --cache {cache}",
                 b64 = quote(&b64),
                 h = crate::srvdata::HELPER,
                 target = quote(&target),
@@ -1859,10 +1865,29 @@ impl Home {
         let eff_nm = self.ct_edit_effective_net_mode(cx);
         let shared = eff_nm == "host" || eff_nm == "none" || eff_nm.starts_with("container:");
         if !shared {
+            let ipv6_on = ed.networks.iter().any(|n| n == crate::srvdata::IPV6_NET);
+            body = body.child(
+                crate::ui::form_check(
+                    "ct-ed-ipv6",
+                    ipv6_on,
+                    "启用 IPv6 出网",
+                    "自动接入 otter-ipv6 双栈网络并保障 NAT66，容器内可直接发起 IPv6 请求（支持不停机热更新）",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let net = crate::srvdata::IPV6_NET;
+                    if let Some(pos) = this.dock.edit.networks.iter().position(|n| n == net) {
+                        this.dock.edit.networks.remove(pos);
+                    } else {
+                        this.dock.edit.networks.push(net.to_string());
+                    }
+                    cx.notify();
+                })),
+            );
+
             let candidates: Vec<String> = orig
                 .available_networks
                 .iter()
-                .filter(|n| !matches!(n.as_str(), "host" | "none") && !ed.networks.contains(n))
+                .filter(|n| !matches!(n.as_str(), "host" | "none") && n.as_str() != crate::srvdata::IPV6_NET && !ed.networks.contains(n))
                 .cloned()
                 .collect();
 

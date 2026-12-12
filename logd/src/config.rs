@@ -110,3 +110,28 @@ pub fn load_app_log_rules(apps_dir: &Path) -> HashMap<(String, String), ServiceL
     }
     out
 }
+
+/// 从 `/opt/otter/apps/*/app.json` 读取每个应用独立的聚合日志空间上限（字节，0 表示跟随全局）
+pub fn load_app_log_limits(apps_dir: &Path) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let Ok(rd) = fs::read_dir(apps_dir) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let app_json = ent.path().join("app.json");
+        let Ok(raw) = fs::read_to_string(&app_json) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(app_id) = v.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let mb = v.get("log_max_mb").and_then(|x| x.as_u64()).unwrap_or(0);
+        if mb > 0 {
+            out.insert(app_id.to_string(), mb.saturating_mul(1024 * 1024));
+        }
+    }
+    out
+}

@@ -1319,6 +1319,100 @@ struct MovedContainer {
     new_id: Option<String>,
 }
 
+const UPDATING_STATE_DIR: &str = "/var/lib/otter/updating";
+
+struct UpdateStatusGuard {
+    path: Option<std::path::PathBuf>,
+    container: String,
+}
+
+impl UpdateStatusGuard {
+    fn new(container: &str, enabled: bool) -> Self {
+        if !enabled || container.is_empty() {
+            return Self { path: None, container: container.to_string() };
+        }
+        let safe: String = container
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect();
+        let dir = std::path::Path::new(UPDATING_STATE_DIR);
+        let path = if std::fs::create_dir_all(dir).is_ok() {
+            Some(dir.join(format!("{safe}.json")))
+        } else {
+            None
+        };
+        Self { path, container: container.to_string() }
+    }
+
+    fn set_stage(&self, stage: &str) {
+        let Some(ref p) = self.path else { return };
+        let pid = std::process::id();
+        let body = json!({
+            "container": self.container,
+            "stage": stage,
+            "pid": pid,
+            "ts": now(),
+        })
+        .to_string();
+        let _ = std::fs::write(p, body);
+    }
+}
+
+impl Drop for UpdateStatusGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// 容器更新成功后，若属于 Otter 应用（带 `otter.app` 标签），往 `/opt/otter/apps/<app_id>/updates.jsonl` 追加一条自动更新记录
+fn record_app_update_event(
+    old_ct: &Value,
+    container_name: &str,
+    image: &str,
+    old_img_id: &str,
+    new_img_id: &str,
+    zero_downtime: bool,
+) {
+    let labels = old_ct.get("Config").and_then(|c| c.get("Labels"));
+    let Some(app_id) = labels.and_then(|l| l.get("otter.app")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let svc_name = labels
+        .and_then(|l| l.get("otter.service"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(container_name);
+    let app_dir = std::path::Path::new("/opt/otter/apps").join(app_id);
+    if !app_dir.is_dir() {
+        return;
+    }
+    let path = app_dir.join("updates.jsonl");
+    let line = json!({
+        "ts": now(),
+        "service": svc_name,
+        "container": container_name,
+        "image": image,
+        "old_id": short_id(old_img_id),
+        "new_id": short_id(new_img_id),
+        "mode": if zero_downtime { "zero_downtime" } else { "recreate" },
+    })
+    .to_string();
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    lines.push(line);
+    if lines.len() > 100 {
+        let drop_n = lines.len() - 100;
+        lines.drain(0..drop_n);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let _ = std::fs::write(&path, out);
+}
+
 pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutcome> {
     let old_ct = api.inspect_container(&opts.target)?;
     let old_id = old_ct.get("Id").and_then(|v| v.as_str()).ok_or_else(|| op("容器缺少 Id"))?.to_string();
@@ -1334,6 +1428,8 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
         return Err(op(format!("镜像 {target_image} 是纯 ID,无法拉取更新(可指定 --image 新标签)")));
     }
 
+    let status_guard = UpdateStatusGuard::new(&orig_name, !opts.dry_run);
+
     // 扫描 network_mode: container:<id|name> 依赖子容器
     let all_cts = api.list_containers()?;
     let dependents = find_network_dependents(&all_cts, &old_id, &orig_name)?;
@@ -1344,6 +1440,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
 
     // 拉取镜像
     if !opts.no_pull {
+        status_guard.set_stage("pulling");
         println!("==> 拉取镜像 {target_image}");
         api.pull_image(&target_image)?;
     }
@@ -1382,6 +1479,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
     // 单副本蓝绿无缝升级路径：先启临时新容器（暂不接入 otter-edge），待启动与健康检查通过后再接入 otter-edge 切流、平滑停删旧容器并原地重命名
     if opts.start_first {
         if can_start_first(&old_ct, &dependents) {
+            status_guard.set_stage("starting");
             let new_tmp = format!("{orig_name}-otter-new-{ts}");
             let (edge_nets, pre_nets): (Vec<&(String, Value)>, Vec<&(String, Value)>) =
                 root_plan.extra_networks.iter().partition(|(n, _)| n == "otter-edge");
@@ -1394,6 +1492,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
                 }
                 api.start_container(&new_root_id)?;
                 verify_container_started(api, &new_root_id, &new_tmp, opts.health_timeout)?;
+                status_guard.set_stage("switching");
                 for (net_name, ep) in &edge_nets {
                     api.connect_network(net_name, &new_root_id, ep)?;
                 }
@@ -1423,6 +1522,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
             if let Some(cp) = &opts.cache_path {
                 refresh_cache_after_update(cp, &orig_name, &new_root_id, &target_image, &new_img);
             }
+            record_app_update_event(&old_ct, &orig_name, &target_image, &old_img_id, &new_img_id, true);
             return Ok(UpdateOutcome::Updated {
                 old_id: short_id(&old_id),
                 new_id: short_id(&new_root_id),
@@ -1434,6 +1534,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
         }
     }
 
+    status_guard.set_stage("switching");
     let mut moved: Vec<MovedContainer> = Vec::new();
     let mut id_map: HashMap<String, String> = HashMap::new();
 
@@ -1517,6 +1618,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
             if let Some(cp) = &opts.cache_path {
                 refresh_cache_after_update(cp, &orig_name, &new_root_id, &target_image, &new_img);
             }
+            record_app_update_event(&old_ct, &orig_name, &target_image, &old_img_id, &new_img_id, false);
             Ok(UpdateOutcome::Updated {
                 old_id: short_id(&old_id),
                 new_id: short_id(&new_root_id),

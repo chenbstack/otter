@@ -1,6 +1,6 @@
 [package]
 name = "otter-logd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Otter 独立轻量单机日志采集与压缩归档守护进程（支持 stdout/stderr 与容器内文件双模式采集）"

@@ -263,6 +263,8 @@ pub struct AppService {
     pub pull_policy: String,
     /// 额外接入的已有 Docker 网络（例如连接已建好的数据库/Redis 网络）
     pub extra_networks: Vec<String>,
+    /// 是否启用 IPv6 出网（额外接入 `otter-ipv6` 双栈网络，容器内可直接发起 IPv6 请求）
+    pub ipv6: bool,
     /// 是否自动同步宿主机时区（挂载 `/etc/localtime:ro`）
     pub sync_timezone: bool,
     /// `otter-logd` 日志归档采集规则（stdout/stderr + 容器内文件）
@@ -288,6 +290,7 @@ impl Default for AppService {
             restart_policy: "unless-stopped".into(),
             pull_policy: "missing".into(),
             extra_networks: Vec::new(),
+            ipv6: false,
             sync_timezone: false,
             log_collect: AppLogCollect::default(),
         }
@@ -376,6 +379,26 @@ impl AppService {
     }
 }
 
+/// 应用级聚合日志磁盘空间上限预设档位（MB，`0` 表示不单独限制）
+pub const LOG_MAX_MB_PRESETS: &[(u32, &str)] = &[
+    (100, "100 MB"),
+    (500, "500 MB"),
+    (1024, "1 GB"),
+    (2048, "2 GB"),
+    (5120, "5 GB"),
+    (0, "不限"),
+];
+
+pub fn fmt_log_limit_mb(mb: u32) -> String {
+    if mb == 0 {
+        "不限".into()
+    } else if mb >= 1024 && mb % 1024 == 0 {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{mb} MB")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSpec {
     pub id: String,
@@ -383,6 +406,8 @@ pub struct AppSpec {
     pub revision: u32,
     pub updated_at: String,
     pub services: Vec<AppService>,
+    /// 本应用聚合日志最大磁盘占用上限（MB，`0` 表示跟随全局默认上限）
+    pub log_max_mb: u32,
 }
 
 impl AppSpec {
@@ -412,6 +437,7 @@ impl AppSpec {
             revision: 1,
             updated_at: String::new(),
             services: vec![AppService::default()],
+            log_max_mb: 0,
         }
     }
 
@@ -666,6 +692,7 @@ impl AppSpec {
                     "restart_policy": if s.restart_policy.trim().is_empty() { "unless-stopped" } else { s.restart_policy.trim() },
                     "pull_policy": if s.pull_policy.trim() == "always" { "always" } else { "missing" },
                     "extra_networks": s.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect::<Vec<_>>(),
+                    "ipv6": s.ipv6,
                     "sync_timezone": s.sync_timezone,
                     "log_collect": {
                         "capture_stdout": s.log_collect.capture_stdout,
@@ -680,6 +707,7 @@ impl AppSpec {
             "name": self.name.trim(),
             "revision": self.revision,
             "updated_at": self.updated_at,
+            "log_max_mb": self.log_max_mb,
             "services": svcs,
         }))
         .unwrap_or_else(|_| "{}".into())
@@ -822,12 +850,14 @@ impl AppSpec {
                     restart_policy: sv.get("restart_policy").and_then(|x| x.as_str()).unwrap_or("unless-stopped").to_string(),
                     pull_policy: sv.get("pull_policy").and_then(|x| x.as_str()).unwrap_or("missing").to_string(),
                     extra_networks,
+                    ipv6: sv.get("ipv6").and_then(|x| x.as_bool()).unwrap_or(false),
                     sync_timezone: sv.get("sync_timezone").and_then(|x| x.as_bool()).unwrap_or(false),
                     log_collect,
                 });
             }
         }
-        Some(Self { id, name, revision, updated_at, services })
+        let log_max_mb = v.get("log_max_mb").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        Some(Self { id, name, revision, updated_at, services, log_max_mb })
     }
 }
 
@@ -838,10 +868,22 @@ pub struct AppRevision {
     pub spec: AppSpec,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppUpdateEvent {
+    pub ts: i64,
+    pub service: String,
+    pub container: String,
+    pub image: String,
+    pub old_id: String,
+    pub new_id: String,
+    pub zero_downtime: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AppRecord {
     pub spec: Option<AppSpec>,
     pub revisions: Vec<AppRevision>,
+    pub updates: Vec<AppUpdateEvent>,
 }
 
 /// 变更审阅计划（DraftBar 点击「审阅并应用」时展示）
@@ -948,6 +990,10 @@ impl AppPlan {
                     }
                     if os.extra_networks != ns.extra_networks {
                         plan.changes.push(format!("{}：更新额外接入网络（{} 个）", ns.name, ns.extra_networks.len()));
+                        touched = true;
+                    }
+                    if os.ipv6 != ns.ipv6 {
+                        plan.changes.push(format!("{}：IPv6 出网 → {}", ns.name, if ns.ipv6 { "开启" } else { "关闭" }));
                         touched = true;
                     }
                     if os.sync_timezone != ns.sync_timezone {
@@ -1062,7 +1108,14 @@ fn render_run_replica_opts(spec: &AppSpec, svc: &AppService, replica_idx: u32, c
             quote(cname),
         );
     }
-    for net in svc.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != internal_net && *n != srvdata::EDGE_NET) {
+    if svc.ipv6 {
+        cmd += &format!(
+            "\ndocker network connect {} {} >/dev/null 2>&1 || true",
+            quote(srvdata::IPV6_NET),
+            quote(cname),
+        );
+    }
+    for net in svc.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != internal_net && *n != srvdata::EDGE_NET && *n != srvdata::IPV6_NET) {
         cmd += &format!(
             "\ndocker network connect {} {} >/dev/null 2>&1 || true",
             quote(net),
@@ -1613,7 +1666,13 @@ printf '\n@@NETS\n'
 docker network ls --format '{{{{.Name}}}}' 2>/dev/null || true
 printf '\n@@REGS\n'
 if [ -f /root/.docker/config.json ]; then cat /root/.docker/config.json 2>/dev/null || true; elif [ -f "$HOME/.docker/config.json" ]; then cat "$HOME/.docker/config.json" 2>/dev/null || true; fi
-printf '\n@@APPS\n'
+printf '\n@@UPDATING\n'
+for uf in /var/lib/otter/updating/*.json; do
+  [ -f "$uf" ] || continue
+  cat "$uf" 2>/dev/null || true
+  printf '\n'
+done
+printf '@@APPS\n'
 for f in '{apps}'/*/app.json; do
   [ -f "$f" ] || continue
   id=$(basename "$(dirname "$f")")
@@ -1631,6 +1690,11 @@ for f in '{apps}'/*/app.json; do
     cat "$sf"
     printf '\n'
   done
+  if [ -f "$(dirname "$f")/updates.jsonl" ]; then
+    printf '@@UPD\n'
+    tail -n 30 "$(dirname "$f")/updates.jsonl" 2>/dev/null || true
+    printf '\n'
+  fi
 done
 "#
     )
@@ -1645,6 +1709,18 @@ pub struct AppsSnapshot {
     pub networks: Vec<String>,
     pub registries: Vec<String>,
     pub apps: Vec<AppRecord>,
+    /// 当前正在执行镜像更新/蓝绿切换的容器名 -> 阶段（`pulling`/`starting`/`switching`）
+    pub updating: std::collections::HashMap<String, String>,
+}
+
+/// 将服务端更新阶段代码转换为统一中文短文案
+pub fn updating_stage_label(stage: &str) -> &'static str {
+    match stage.trim() {
+        "pulling" => "更新中 · 拉取镜像",
+        "starting" => "更新中 · 启动新副本",
+        "switching" => "更新中 · 切换副本",
+        _ => "更新中",
+    }
 }
 
 pub fn parse_load_output(out: &str) -> AppsSnapshot {
@@ -1673,15 +1749,41 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
     } else {
         ("", rest)
     };
-    let (regs_sec, apps_sec) = if let Some((rg, ap)) = rest.split_once("@@APPS\n") {
-        (rg, ap)
+    let (regs_sec, rest) = if let Some((rg, r5)) = rest.split_once("@@UPDATING\n") {
+        (rg, r5)
     } else {
         ("", rest)
     };
+    let (updating_sec, apps_sec) = if let Some((up, ap)) = rest.split_once("@@APPS\n") {
+        (up, ap)
+    } else {
+        ("", rest)
+    };
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for line in updating_sec.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(s) {
+            let ts = v.get("ts").and_then(Value::as_i64).unwrap_or(0);
+            if ts > 0 && now_s > 0 && now_s.saturating_sub(ts) > 900 {
+                continue;
+            }
+            let ct = v.get("container").and_then(Value::as_str).unwrap_or("").trim();
+            let st = v.get("stage").and_then(Value::as_str).unwrap_or("updating").trim();
+            if !ct.is_empty() {
+                snap.updating.insert(ct.to_string(), st.to_string());
+            }
+        }
+    }
 
     for line in nets_sec.lines() {
         let n = line.trim();
-        if !n.is_empty() && !matches!(n, "bridge" | "host" | "none") && n != srvdata::EDGE_NET {
+        if !n.is_empty() && !matches!(n, "bridge" | "host" | "none") && n != srvdata::EDGE_NET && n != srvdata::IPV6_NET {
             snap.networks.push(n.to_string());
         }
     }
@@ -1753,7 +1855,35 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
     let mut buf = String::new();
     let flush = |cur: &mut Option<AppRecord>, mode: &mut Option<&str>, env_svc: &mut Option<String>, buf: &mut String| {
         if let (Some(rec), Some(m)) = (cur.as_mut(), *mode) {
-            if m == "env" {
+            if m == "upd" {
+                for raw in buf.lines() {
+                    let line = raw.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        let ts = v.get("ts").and_then(Value::as_i64).unwrap_or(0);
+                        let service = v.get("service").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let container = v.get("container").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let image = v.get("image").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let old_id = v.get("old_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let new_id = v.get("new_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let zero_downtime = v.get("mode").and_then(Value::as_str) == Some("zero_downtime");
+                        if !service.is_empty() || !image.is_empty() {
+                            rec.updates.push(AppUpdateEvent {
+                                ts,
+                                service,
+                                container,
+                                image,
+                                old_id,
+                                new_id,
+                                zero_downtime,
+                            });
+                        }
+                    }
+                }
+                rec.updates.sort_by(|a, b| b.ts.cmp(&a.ts));
+            } else if m == "env" {
                 if let (Some(spec), Some(sname)) = (rec.spec.as_mut(), env_svc.take())
                     && let Some(svc) = spec.services.iter_mut().find(|s| s.name == sname)
                 {
@@ -1811,6 +1941,9 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
             flush(&mut cur_app, &mut mode, &mut env_svc, &mut buf);
             mode = Some("env");
             env_svc = Some(sname.trim().to_string());
+        } else if line == "@@UPD" {
+            flush(&mut cur_app, &mut mode, &mut env_svc, &mut buf);
+            mode = Some("upd");
         } else if mode.is_some() {
             buf.push_str(line);
             buf.push('\n');
@@ -1880,9 +2013,21 @@ pub fn apply_script_with_sites(
     }
 
     // 按服务编排副本：开启单副本零中断且无宿主机端口映射时走「先启新副本 → 健康就绪 → 接入 otter-edge 切流 → 停删旧副本 → 原地重命名」
-    let mut run_script = String::new();
+    let mut run_script = String::from(
+        "_ot_upd_files=\"\"\n\
+_ot_upd_cleanup() { for _f in $_ot_upd_files; do rm -f \"$_f\" 2>/dev/null || true; done; }\n\
+trap _ot_upd_cleanup EXIT\n\
+_ot_upd_mark() {\n\
+  mkdir -p /var/lib/otter/updating 2>/dev/null || return 0\n\
+  _uf=\"/var/lib/otter/updating/$1.json\"\n\
+  printf '{\"container\":\"%s\",\"stage\":\"%s\",\"pid\":%s,\"ts\":%s}\\n' \"$1\" \"$2\" \"$$\" \"$(date +%s)\" > \"$_uf\" 2>/dev/null || true\n\
+  case \" $_ot_upd_files \" in *\" $_uf \"*) ;; *) _ot_upd_files=\"$_ot_upd_files $_uf\" ;; esac\n\
+}\n",
+    );
     for svc in &spec.services {
         if svc.pull_policy == "always" && svc.replicas > 0 {
+            let cname = format!("otter-app-{}-{}-1", spec.id, svc.name);
+            run_script += &format!("_ot_upd_mark {} pulling\n", quote(&cname));
             run_script += &format!("docker pull {}\n", quote(svc.image.trim()));
         }
     }
@@ -1915,6 +2060,7 @@ pub fn apply_script_with_sites(
             };
             run_script += &format!(
                 r#"if docker inspect {cname_q} >/dev/null 2>&1; then
+  _ot_upd_mark {cname_q} starting
   docker rm -f {tmp_q} >/dev/null 2>&1 || true
 {start_new}
   _zd_ok=0
@@ -1934,6 +2080,7 @@ pub fn apply_script_with_sites(
     echo "服务 {svc_name} 新副本未通过就绪检查，已中止切流并保留旧副本运行" >&2
     exit 1
   fi
+  _ot_upd_mark {cname_q} switching
 {edge_connect}  docker stop -t 30 {cname_q} >/dev/null 2>&1 || true
   docker rm -f {cname_q} >/dev/null 2>&1 || true
   docker rename {tmp_q} {cname_q}
@@ -2063,6 +2210,11 @@ rm -rf "$BAK_DIR"
         }
     };
 
+    let ensure_ipv6_net = if spec.services.iter().any(|s| s.ipv6) {
+        format!("{}\n", srvdata::ensure_ipv6_net_script())
+    } else {
+        String::new()
+    };
     let update_sync = render_auto_update_sync(spec);
     Ok(format!(
         r#"{lock}
@@ -2072,7 +2224,7 @@ chmod 750 '{dir}' '{dir}/revisions'
 chmod 700 '{dir}/secrets'
 docker network inspect '{internal_net}' >/dev/null 2>&1 || docker network create '{internal_net}' >/dev/null
 {ensure_edge_net}
-{secret_script}
+{ensure_ipv6_net}{secret_script}
 cat >'{dir}/app.json.tmp' <<'OTTER_APP_EOF'
 {json_txt}OTTER_APP_EOF
 chmod 640 '{dir}/app.json.tmp' && mv -f '{dir}/app.json.tmp' '{dir}/app.json'
@@ -2567,6 +2719,7 @@ impl ImportCandidate {
             restart_policy,
             pull_policy: "missing".into(),
             extra_networks: self.extra_networks.clone(),
+            ipv6: false,
             sync_timezone,
             log_collect: AppLogCollect::default(),
         };
@@ -2579,6 +2732,7 @@ impl ImportCandidate {
             revision: 1,
             updated_at: String::new(),
             services: vec![svc],
+            log_max_mb: 0,
         }
     }
 
@@ -3065,7 +3219,7 @@ fn parse_container_block(block: &str) -> Option<ImportCandidate> {
             if n == "host" {
                 is_host_net = true;
             }
-            if !n.is_empty() && !matches!(n, "bridge" | "host" | "none") && n != srvdata::EDGE_NET {
+            if !n.is_empty() && !matches!(n, "bridge" | "host" | "none") && n != srvdata::EDGE_NET && n != srvdata::IPV6_NET {
                 extra_networks.push(n.to_string());
             }
         }
@@ -3669,7 +3823,7 @@ chmod 750 '{dir}' '{dir}/revisions'
 chmod 700 '{dir}/secrets'
 docker network inspect '{internal_net}' >/dev/null 2>&1 || docker network create '{internal_net}' >/dev/null
 {ensure_edge_net}
-{secret_script}cat >'{dir}/app.json.tmp' <<'OTTER_APP_EOF'
+{ensure_ipv6_net}{secret_script}cat >'{dir}/app.json.tmp' <<'OTTER_APP_EOF'
 {json_txt}OTTER_APP_EOF
 chmod 640 '{dir}/app.json.tmp' && mv -f '{dir}/app.json.tmp' '{dir}/app.json'
 cp -f '{dir}/app.json' '{dir}/revisions/{rev:04}-app.json'
@@ -3679,6 +3833,11 @@ cp -f '{dir}/app.json' '{dir}/revisions/{rev:04}-app.json'
         id = spec.id,
         rev = spec.revision,
         ensure_edge_net = srvdata::ensure_edge_net_script(),
+        ensure_ipv6_net = if spec.services.iter().any(|s| s.ipv6) {
+            format!("{}\n", srvdata::ensure_ipv6_net_script())
+        } else {
+            String::new()
+        },
     ))
 }
 

@@ -138,6 +138,8 @@ pub struct TopoNode {
     pub networks: Vec<String>,
     pub volumes: Vec<TopoVolume>,
     pub replicas: Vec<TopoReplica>,
+    /// 当前是否正在镜像更新/零中断切换（阶段代码：`pulling`/`starting`/`switching`）
+    pub updating: Option<String>,
 }
 
 impl TopoNode {
@@ -428,6 +430,8 @@ pub struct TopoProbe {
     pub web_traffic: HashMap<String, WebSiteTraffic>,
     /// PostgreSQL / MySQL / Redis 实时连接池与慢查询统计
     pub db_metrics: Vec<DbInstanceMetric>,
+    /// 当前正在执行镜像更新/蓝绿切换的容器名 -> 阶段（`pulling`/`starting`/`switching`）
+    pub updating: HashMap<String, String>,
     /// 从 OpenResty / Nginx 网关挂载目录（含 1Panel `include .../proxy/*.conf`）解析出的 `(gw_name, domain, target_url)`
     pub gw_routes: Vec<(String, String, String)>,
     /// helper 采样时间戳（Unix 毫秒）
@@ -526,6 +530,9 @@ pub fn merge_traffic_probe(base: &mut TopoProbe, raw: &str) -> bool {
     }
     base.web_traffic = parse_web_traffic_json(&v);
     base.db_metrics = parse_db_metrics_json(&v);
+    if v.get("updating").is_some() {
+        base.updating = parse_updating_json(&v);
+    }
     for cp in base.by_name.values_mut() {
         cp.tcp_peers.clear();
     }
@@ -553,7 +560,7 @@ pub fn parse_probe(raw: &str) -> TopoProbe {
             return parsed;
         }
     }
-    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), db_metrics: Vec::new(), gw_routes: Vec::new(), ts_ms: 0, loaded: true };
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), db_metrics: Vec::new(), updating: HashMap::new(), gw_routes: Vec::new(), ts_ms: 0, loaded: true };
     let mut ns_to_name: HashMap<String, String> = HashMap::new();
     let mut sec = "CT";
     for line in raw.lines() {
@@ -856,6 +863,21 @@ fn parse_db_metrics_json(v: &serde_json::Value) -> Vec<DbInstanceMetric> {
     out
 }
 
+fn parse_updating_json(v: &serde_json::Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(obj) = v.get("updating").and_then(serde_json::Value::as_object) else {
+        return out;
+    };
+    for (k, val) in obj {
+        let name = k.trim();
+        let stage = val.as_str().unwrap_or("updating").trim();
+        if !name.is_empty() {
+            out.insert(name.to_string(), stage.to_string());
+        }
+    }
+    out
+}
+
 /// 解析 `otter-helper topo` 输出的单行 JSON
 fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
     let v: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap_or(raw)).ok()?;
@@ -866,6 +888,7 @@ fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
     }
     let web_traffic = parse_web_traffic_json(&v);
     let db_metrics = parse_db_metrics_json(&v);
+    let updating = parse_updating_json(&v);
     let gw_routes: Vec<(String, String, String)> = v
         .get("gw_routes")
         .and_then(serde_json::Value::as_array)
@@ -882,7 +905,7 @@ fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, db_metrics, gw_routes, ts_ms, loaded: true };
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, db_metrics, updating, gw_routes, ts_ms, loaded: true };
     for item in arr {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
@@ -1576,6 +1599,7 @@ pub fn build_graph(
             host_to_node.insert(svc.name.to_ascii_lowercase(), nid.clone());
             app_service_meta.insert(nid.clone(), (app.id.clone(), svc.clone()));
 
+            let updating = node_updating_stage(&reps, snap, probe);
             nodes.push(TopoNode {
                 id: nid,
                 name: display_name,
@@ -1595,6 +1619,7 @@ pub fn build_graph(
                 networks: nets.into_iter().collect(),
                 volumes: vols.into_values().take(3).collect(),
                 replicas: reps,
+                updating,
             });
         }
     }
@@ -1604,7 +1629,7 @@ pub fn build_graph(
     let mut standalone: Vec<&Container> = Vec::new();
 
     for ct in &snap.containers {
-        if claimed_containers.contains(&ct.name) {
+        if claimed_containers.contains(&ct.name) || is_temp_update_container(&ct.name) {
             continue;
         }
         if let (Some(proj), Some(svc)) = (&ct.project, &ct.service) {
@@ -2042,7 +2067,8 @@ pub fn build_graph(
         }
     }
 
-    // 7d. 数据库容器实时指标关联到「应用 → 数据库」连线（按客户端容器 IP 精准归属，实例级指标兜底）
+    // 7d. 数据库容器实时指标关联到「应用 → 数据库」连线（优先按客户端容器 IP 精准归属；
+    //     SNAT/host.docker.internal 场景下再按唯一库名二次归属，实例级指标兜底）
     for dbm in &probe.db_metrics {
         let Some(db_nid) = nodes
             .iter()
@@ -2051,13 +2077,88 @@ pub fn build_graph(
         else {
             continue;
         };
+        let incoming: Vec<(String, String)> = edge_map
+            .keys()
+            .filter(|(_, dst)| *dst == db_nid)
+            .cloned()
+            .collect();
+        // 为每条指向该 DB 的入边提取可用于库名匹配的特征词（节点名、应用组名、环境变量前缀）
+        let edge_db_hints: Vec<((String, String), HashSet<String>)> = incoming
+            .iter()
+            .map(|key| {
+                let mut hints = HashSet::new();
+                if let Some(sn) = node_by_id.get(&key.0) {
+                    let nm = sn.name.to_ascii_lowercase();
+                    if nm.len() >= 2 {
+                        hints.insert(nm.clone());
+                        for part in nm.split(['-', '_', ' ', '/']) {
+                            if part.len() >= 3 {
+                                hints.insert(part.to_string());
+                            }
+                        }
+                    }
+                    if let Some(ref grp) = sn.group_label {
+                        let g = grp.to_ascii_lowercase();
+                        if g.len() >= 2 {
+                            hints.insert(g);
+                        }
+                    }
+                }
+                if let Some((_, reasons)) = edge_map.get(key) {
+                    for r in reasons {
+                        if let Some(rest) = r.strip_prefix("环境变量 ") {
+                            let var = rest.split_whitespace().next().unwrap_or("");
+                            for part in var.to_ascii_lowercase().split('_') {
+                                if part.len() >= 3
+                                    && !matches!(
+                                        part,
+                                        "database" | "db" | "pg" | "postgres" | "postgresql" | "mysql" | "mariadb" | "redis" | "url" | "dsn" | "uri" | "host" | "port" | "addr" | "conn" | "connection" | "server" | "app" | "api" | "service"
+                                    )
+                                {
+                                    hints.insert(part.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                (key.clone(), hints)
+            })
+            .collect();
+
         let mut matched_edges: HashSet<(String, String)> = HashSet::new();
         for peer in &dbm.peers {
-            if let Some(src_nid) = ip_to_node.get(&peer.ip) {
-                if src_nid == &db_nid {
-                    continue;
+            let target_edge: Option<(String, String)> = if let Some(src_nid) = ip_to_node.get(&peer.ip) {
+                if src_nid != &db_nid {
+                    Some((src_nid.clone(), db_nid.clone()))
+                } else {
+                    None
                 }
-                let key = (src_nid.clone(), db_nid.clone());
+            } else {
+                let db_low = peer.db.trim().to_ascii_lowercase();
+                if !db_low.is_empty()
+                    && !matches!(
+                        db_low.as_str(),
+                        "postgres" | "template0" | "template1" | "mysql" | "information_schema" | "performance_schema" | "sys"
+                    )
+                {
+                    let db_parts: Vec<&str> = db_low.split(['-', '_']).filter(|s| s.len() >= 3).collect();
+                    let hits: Vec<&(String, String)> = edge_db_hints
+                        .iter()
+                        .filter(|(_, hints)| {
+                            hints.contains(&db_low) || db_parts.iter().any(|p| hints.contains(*p))
+                        })
+                        .map(|(k, _)| k)
+                        .collect();
+                    if hits.len() == 1 {
+                        Some(hits[0].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(key) = target_edge {
                 let tr = edge_traffic_map.entry(key.clone()).or_default();
                 if !peer.db.is_empty() && tr.db_name.is_none() {
                     tr.db_name = Some(peer.db.clone());
@@ -2078,11 +2179,6 @@ pub fn build_graph(
                 matched_edges.insert(key);
             }
         }
-        let incoming: Vec<(String, String)> = edge_map
-            .keys()
-            .filter(|(_, dst)| *dst == db_nid)
-            .cloned()
-            .collect();
         for key in incoming {
             if matched_edges.contains(&key) {
                 continue;
@@ -2592,6 +2688,7 @@ fn build_container_group_node(
 
     let _ = first_host_port;
 
+    let updating = node_updating_stage(&reps, snap, probe);
     TopoNode {
         id: nid.to_string(),
         name: name.to_string(),
@@ -2611,7 +2708,30 @@ fn build_container_group_node(
         networks: nets.into_iter().collect(),
         volumes: vols.into_values().take(2).collect(),
         replicas: reps,
+        updating,
     }
+}
+
+fn is_temp_update_container(name: &str) -> bool {
+    name.contains("-otter-new-")
+        || name.contains("-otter-old-")
+        || (name.starts_with("otter-app-") && name.ends_with("-new"))
+}
+
+fn node_updating_stage(reps: &[TopoReplica], snap: &Snapshot, probe: &TopoProbe) -> Option<String> {
+    for r in reps {
+        if let Some(st) = probe.updating.get(&r.name) {
+            return Some(st.clone());
+        }
+    }
+    for r in reps {
+        let pfx_new = format!("{}-otter-new-", r.name);
+        let exact_new = format!("{}-new", r.name);
+        if snap.containers.iter().any(|c| c.name.starts_with(&pfx_new) || c.name == exact_new) {
+            return Some("switching".to_string());
+        }
+    }
+    None
 }
 
 fn is_generic_service_name(svc: &str) -> bool {
@@ -3654,7 +3774,7 @@ mod tests {
         svc.domains.push(AppDomain { host: "shop.example.com".into(), ..Default::default() });
         svc.env.push(AppEnv { key: "DATABASE_URL".into(), value: "postgres://u:p@pg-main:5432/shop".into(), secret: true, has_saved: false });
         svc.extra_networks.push("db-net".into());
-        let app = AppSpec { id: "shop".into(), name: "商城系统".into(), revision: 1, updated_at: String::new(), services: vec![svc] };
+        let app = AppSpec { id: "shop".into(), name: "商城系统".into(), revision: 1, updated_at: String::new(), services: vec![svc], log_max_mb: 0 };
         let apps = AppsSnapshot {
             apps: vec![AppRecord { spec: Some(app), revisions: Vec::new() }],
             ..Default::default()
@@ -3721,9 +3841,9 @@ mod tests {
     fn sugiyama_layout_places_4_lanes_and_inserts_dummies() {
         let g = TopoGraph {
             nodes: vec![
-                TopoNode { id: "w".into(), name: "web".into(), subtitle: "a.com".into(), listen_line: None, group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "i".into(), name: "api".into(), subtitle: "api:1".into(), listen_line: None, group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "d".into(), name: "db".into(), subtitle: "postgres:16".into(), listen_line: None, group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![TopoVolume { name: "pgdata".into(), target: "/var/lib/postgresql/data".into(), size: Some("2.1 GB".into()) }], replicas: vec![] },
+                TopoNode { id: "w".into(), name: "web".into(), subtitle: "a.com".into(), listen_line: None, group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], updating: None },
+                TopoNode { id: "i".into(), name: "api".into(), subtitle: "api:1".into(), listen_line: None, group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], updating: None },
+                TopoNode { id: "d".into(), name: "db".into(), subtitle: "postgres:16".into(), listen_line: None, group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![TopoVolume { name: "pgdata".into(), target: "/var/lib/postgresql/data".into(), size: Some("2.1 GB".into()) }], replicas: vec![], updating: None },
             ],
             edges: vec![
                 TopoEdge { id: "e1".into(), from: "w".into(), to: "i".into(), kind: TopoEdgeKind::Declared, evidence: "反代".into(), traffic: EdgeTraffic::default() },
@@ -3844,9 +3964,9 @@ mod tests {
         // 验证跨泳道顶部/底部穿行边不压过中间泳道边框
         let g2 = TopoGraph {
             nodes: vec![
-                TopoNode { id: "w".into(), name: "web".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "i".into(), name: "api".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
-                TopoNode { id: "d".into(), name: "db".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![] },
+                TopoNode { id: "w".into(), name: "web".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Web, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "nginx".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], updating: None },
+                TopoNode { id: "i".into(), name: "api".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Internal, kind: TopoKind::Standalone, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "api".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], updating: None },
+                TopoNode { id: "d".into(), name: "db".into(), subtitle: "".into(), listen_line: None, group_label: None, lane: TopoLane::Data, kind: TopoKind::Database { engine: "Postgres".into() }, health: TopoHealth::Ok, status_word: "运行中".into(), issue: None, ready: 1, desired: 1, image: "postgres:16".into(), domains: vec![], host_ports: vec![], networks: vec![], volumes: vec![], replicas: vec![], updating: None },
             ],
             edges: vec![TopoEdge { id: "e1".into(), from: "w".into(), to: "d".into(), kind: TopoEdgeKind::Declared, evidence: "test".into(), traffic: EdgeTraffic::default() }],
         };

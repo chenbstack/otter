@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use otter_logd::config::{DEFAULT_BASE_DIR, LogdConfig, ServiceLogRule, load_app_log_rules};
+use otter_logd::config::{DEFAULT_BASE_DIR, LogdConfig, ServiceLogRule, load_app_log_limits, load_app_log_rules};
 use otter_logd::docker::{ContainerTarget, discover_app_containers, resolve_container_path};
 use otter_logd::store::{LogEntry, LogStore, QueryRequest, parse_level_mask};
 use otter_logd::tailer::{
@@ -59,7 +59,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
         .unwrap_or_else(default_config_path);
     let cfg = LogdConfig::load(&cfg_path);
     let store = LogStore::new(cfg.data_path());
-    let (disk_bytes, file_count) = store.disk_usage();
+    let (disk_bytes, file_count, app_bytes) = store.disk_usage_by_app();
     let containers = discover_app_containers(Path::new(&cfg.docker_sock))
         .map(|v| v.len())
         .unwrap_or(0);
@@ -68,6 +68,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
         "retention_days": cfg.retention_days,
         "max_bytes": cfg.max_bytes,
         "disk_bytes": disk_bytes,
+        "app_bytes": app_bytes,
         "file_count": file_count,
         "containers": containers,
         "data_dir": cfg.data_dir,
@@ -223,7 +224,8 @@ fn cmd_daemon(args: &[String]) -> ExitCode {
         }
 
         if last_prune.elapsed() >= Duration::from_secs(600) {
-            let _ = store.enforce_retention(cfg.retention_days, cfg.max_bytes, now_ms());
+            let app_limits = load_app_log_limits(Path::new(&cfg.apps_dir));
+            let _ = store.enforce_retention_with_app_limits(cfg.retention_days, cfg.max_bytes, &app_limits, now_ms());
             last_prune = Instant::now();
         }
 

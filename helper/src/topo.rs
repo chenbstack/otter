@@ -204,10 +204,11 @@ pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let web_traffic = collect_web_traffic(&cts, now_unix);
     let db_metrics = collect_db_metrics(&cts);
+    let updating = collect_updating(now_unix);
     let gw_routes = if traffic_only { Vec::new() } else { collect_nginx_proxy_routes(&cts) };
 
     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let payload = build_output_payload(cts, web_traffic, db_metrics, gw_routes, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
+    let payload = build_output_payload(cts, web_traffic, db_metrics, updating, gw_routes, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
     println!("{payload}");
     Ok(())
 }
@@ -216,6 +217,7 @@ fn build_output_payload(
     cts: Vec<CtRaw>,
     web_traffic: BTreeMap<String, SiteTraffic>,
     db_metrics: Vec<DbInstanceMetric>,
+    updating: BTreeMap<String, String>,
     gw_routes: Vec<(String, String, String)>,
     ts_ms: u64,
     elapsed_us: u64,
@@ -349,6 +351,7 @@ fn build_output_payload(
             "containers": out_cts,
             "web_traffic": out_web,
             "db_metrics": out_db,
+            "updating": updating,
         })
     } else {
         let out_gw_routes: Vec<Value> = gw_routes
@@ -361,9 +364,39 @@ fn build_output_payload(
             "containers": out_cts,
             "web_traffic": out_web,
             "db_metrics": out_db,
+            "updating": updating,
             "gw_routes": out_gw_routes,
         })
     }
+}
+
+/// 扫描 `/var/lib/otter/updating/*.json`，返回当前仍在进行的容器镜像更新阶段（`pulling`/`starting`/`switching`）。
+/// 校验时间不超过 15 分钟且对应 PID 仍在 `/proc/<pid>` 存活，失效文件自动清理。
+fn collect_updating(now_unix: i64) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = fs::read_dir("/var/lib/otter/updating") else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+        let ts = v.get("ts").and_then(Value::as_i64).unwrap_or(0);
+        let pid = v.get("pid").and_then(Value::as_u64).unwrap_or(0);
+        let expired = ts <= 0 || now_unix.saturating_sub(ts) > 900;
+        let dead_pid = pid > 0 && !Path::new(&format!("/proc/{pid}")).exists();
+        if expired || dead_pid {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let container = v.get("container").and_then(Value::as_str).unwrap_or("").trim();
+        let stage = v.get("stage").and_then(Value::as_str).unwrap_or("updating").trim();
+        if !container.is_empty() {
+            out.insert(container.to_string(), stage.to_string());
+        }
+    }
+    out
 }
 
 /// 扫描 OpenResty / Nginx 网关容器挂载的站点配置（含 1Panel 的 `include /www/sites/*/proxy/*.conf` 一层展开），

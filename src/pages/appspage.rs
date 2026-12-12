@@ -262,6 +262,7 @@ pub(crate) struct AppsUi {
     create_pull_idx: usize,
     create_pull_open: bool,
     create_extra_nets: Vec<String>,
+    create_ipv6: bool,
     create_sync_tz: bool,
     /// 是否开启日志归档（新建第 1 步与应用内服务表单共用）
     create_log_stdout: bool,
@@ -311,9 +312,10 @@ pub(crate) struct AppsUi {
     edit_app_name_in: Option<Entity<InputState>>,
     edit_app_err: Option<String>,
 
-    // 按服务独立控制的「应用日志归档配置」弹窗
+    // 按服务独立控制的「应用日志聚合配置」弹窗
     log_cfg_app_id: Option<String>,
     log_cfg_rows: Vec<AppLogDraftRow>,
+    log_cfg_max_mb: u32,
     log_cfg_err: Option<String>,
 
     // 添加服务弹窗
@@ -434,7 +436,7 @@ impl Home {
             self.dock.apps.logd_busy = None;
             match res {
                 Ok(_) => {
-                    self.dock.notice = Some(("otter-logd 日志归档服务已安装并启动".into(), Instant::now()));
+                    self.dock.notice = Some(("otter-logd 日志聚合服务已安装并启动".into(), Instant::now()));
                     self.apps_logd_probe();
                 }
                 Err(e) => {
@@ -446,7 +448,7 @@ impl Home {
         if let Some(res) = r_logd_dis {
             self.dock.apps.logd_busy = None;
             if res.is_ok() {
-                self.dock.notice = Some(("已停止 otter-logd 日志归档服务（已有归档保留）".into(), Instant::now()));
+                self.dock.notice = Some(("已停止 otter-logd 日志聚合服务（已有日志保留）".into(), Instant::now()));
                 self.apps_logd_probe();
             }
             cx.notify();
@@ -573,6 +575,13 @@ impl Home {
             self.dock.apps.review_open = false;
             match res {
                 Ok(_) => {
+                    self.dock.apps.create_open = false;
+                    self.dock.apps.create_edit_target = None;
+                    self.dock.apps.create_add_to_app = None;
+                    self.dock.apps.create_edit_orig_env.clear();
+                    self.dock.apps.create_wizard_services.clear();
+                    self.dock.apps.create_wizard_editing_idx = None;
+                    self.dock.apps.create_err = None;
                     self.dock.apps.draft = None;
                     self.dock.apps.form_synced_for = None;
                     self.apps_load();
@@ -582,6 +591,9 @@ impl Home {
                     self.dock.notice = Some(("应用配置已部署生效".into(), Instant::now()));
                 }
                 Err(e) => {
+                    if self.dock.apps.create_open {
+                        self.dock.apps.create_err = Some(format!("部署失败：{e}"));
+                    }
                     self.dock.notice = Some((format!("部署失败：{e}").into(), Instant::now()));
                 }
             }
@@ -1280,6 +1292,7 @@ impl Home {
         a.create_pull_idx = 0;
         a.create_pull_open = false;
         a.create_extra_nets.clear();
+        a.create_ipv6 = false;
         a.create_sync_tz = false;
         a.create_log_stdout = true;
         a.create_log_mode_file = false;
@@ -1381,7 +1394,7 @@ impl Home {
                 let mode_file = has_files && !s.log_collect.capture_stdout;
                 let ta = cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .placeholder("每行一条容器内目录或文件路径，如 /data/logs 或 /var/log/app/*.log")
+                        .placeholder("例如 /data/logs 或 /var/log/app/*.log")
                         .rows(2)
                 });
                 if has_files {
@@ -1399,6 +1412,7 @@ impl Home {
         self.dock.apps.edit_app_id = None;
         self.dock.apps.log_cfg_app_id = Some(spec.id);
         self.dock.apps.log_cfg_rows = rows;
+        self.dock.apps.log_cfg_max_mb = spec.log_max_mb;
         self.dock.apps.log_cfg_err = None;
         cx.notify();
     }
@@ -1521,6 +1535,7 @@ impl Home {
         }
         a.create_mounts = svc.mounts.clone();
         a.create_extra_nets = svc.extra_networks.clone();
+        a.create_ipv6 = svc.ipv6;
         a.create_restart_idx = restart_idx;
         a.create_pull_idx = pull_idx;
         a.create_sync_tz = svc.sync_timezone;
@@ -1728,6 +1743,7 @@ impl Home {
             restart_policy,
             pull_policy,
             extra_networks: a.create_extra_nets.clone(),
+            ipv6: a.create_ipv6,
             sync_timezone: a.create_sync_tz,
             log_collect: if !a.create_log_stdout {
                 apps::AppLogCollect {
@@ -1891,6 +1907,7 @@ impl Home {
         a.create_domains = svc.domains.clone();
         a.create_mounts = svc.mounts.clone();
         a.create_extra_nets = svc.extra_networks.clone();
+        a.create_ipv6 = svc.ipv6;
         a.create_restart_idx = restart_idx;
         a.create_sync_tz = svc.sync_timezone;
         a.create_auto_update = svc.auto_update.enabled;
@@ -3187,6 +3204,32 @@ impl Home {
             .collect()
     }
 
+    /// 检查某应用服务是否正在镜像更新/零中断切换（合并 apps 快照、拓扑实时探针与零中断临时容器）
+    fn apps_service_updating(&self, app_id: &str, svc_name: &str) -> Option<&'static str> {
+        let prefix = format!("otter-app-{app_id}-{svc_name}-");
+        for (name, stage) in &self.dock.topo.probe.updating {
+            if name.starts_with(&prefix) {
+                return Some(apps::updating_stage_label(stage));
+            }
+        }
+        for (name, stage) in &self.dock.apps.snap.updating {
+            if name.starts_with(&prefix) {
+                return Some(apps::updating_stage_label(stage));
+            }
+        }
+        if self.dock.snap.containers.iter().any(|c| {
+            c.name.starts_with(&prefix)
+                && (c.name.contains("-otter-new-") || c.name.ends_with("-new"))
+        }) {
+            return Some("更新中 · 切换副本");
+        }
+        None
+    }
+
+    fn apps_app_updating(&self, spec: &AppSpec) -> Option<&'static str> {
+        spec.services.iter().find_map(|s| self.apps_service_updating(&spec.id, &s.name))
+    }
+
     pub(crate) fn apps_in_detail(&self) -> bool {
         self.page == Page::Apps && self.dock.apps.open_app.is_some()
     }
@@ -3300,6 +3343,7 @@ impl Home {
                             ..Default::default()
                         },
                     ],
+                    log_max_mb: 0,
                 };
                 let app2 = AppSpec {
                     id: "portal-web".into(),
@@ -3314,6 +3358,7 @@ impl Home {
                         domains: vec![web_dom],
                         ..Default::default()
                     }],
+                    log_max_mb: 0,
                 };
                 let app3 = AppSpec {
                     id: "metrics-collector".into(),
@@ -3328,6 +3373,7 @@ impl Home {
                         host_port: 14318,
                         ..Default::default()
                     }],
+                    log_max_mb: 0,
                 };
                 if mode == "detail" {
                     self.dock.apps.open_app = Some(app1.id.clone());
@@ -3343,9 +3389,10 @@ impl Home {
                             updated_at: "2026-12-11".into(),
                             spec: app1,
                         }],
+                        updates: Vec::new(),
                     },
-                    AppRecord { spec: Some(app2), revisions: Vec::new() },
-                    AppRecord { spec: Some(app3), revisions: Vec::new() },
+                    AppRecord { spec: Some(app2), revisions: Vec::new(), updates: Vec::new() },
+                    AppRecord { spec: Some(app3), revisions: Vec::new(), updates: Vec::new() },
                 ];
             }
             _ => {}
@@ -3931,7 +3978,10 @@ impl Home {
                 }
             }
 
-            let (st_lbl, st_col) = if desired == 0 {
+            let app_upd = self.apps_app_updating(spec);
+            let (st_lbl, st_col) = if let Some(upd) = app_upd {
+                (upd.to_string(), c::accent())
+            } else if desired == 0 {
                 ("已停止".to_string(), c::muted())
             } else if ready >= desired {
                 (format!("{ready}/{desired} 运行中"), c::online())
@@ -3971,7 +4021,10 @@ impl Home {
             for (si, s) in sorted_svcs.iter().take(MAX_SHOWN_SVCS).enumerate() {
                 let cts = self.apps_service_containers(&spec.id, &s.name);
                 let up = cts.iter().filter(|c| c.running()).count() as u32;
-                let dot_col = if s.replicas == 0 {
+                let svc_upd = self.apps_service_updating(&spec.id, &s.name);
+                let dot_col = if svc_upd.is_some() {
+                    c::accent()
+                } else if s.replicas == 0 {
                     c::ghost()
                 } else if up >= s.replicas {
                     c::online()
@@ -4228,7 +4281,7 @@ impl Home {
                                     d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child("自动更新"))
                                 })
                                 .when(has_log, |d| {
-                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child("日志归档"))
+                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child("日志聚合"))
                                 }),
                         )
                         .child(
@@ -4306,6 +4359,21 @@ impl Home {
         if let Some(banner) = self.apps_edge_banner(cx) {
             root = root.child(banner);
         }
+        if let Some(msg) = self.dock.apps.busy {
+            root = root.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .glass(t::RADIUS_MD, GlassStyle::CARD)
+                    .border_color(c::accent().opacity(0.36))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(crate::ui::dot_spinner(("apps-detail-busy-spin", 0), c::accent()))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child(msg)),
+            );
+        }
 
         // 1. 极简无框面包屑工作台顶栏（彻底去除盒套盒，单服务不占多余切换行）
         let del_id = draft.id.clone();
@@ -4369,6 +4437,21 @@ impl Home {
                             .child(div().size(px(5.5)).rounded_full().bg(app_st_fg))
                             .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(app_st_fg).child(app_st_lbl)),
                     )
+                    .when_some(self.apps_app_updating(&draft), |d, upd_lbl| {
+                        d.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(99.0))
+                                .bg(c::accent_soft())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(div().size(px(5.5)).rounded_full().bg(c::accent()))
+                                .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(c::accent()).child(upd_lbl)),
+                        )
+                    })
                     .child({
                         let logd_st = &self.dock.apps.logd_status;
                         let total_svcs = draft.services.len();
@@ -4381,23 +4464,33 @@ impl Home {
                         let aid_log = draft.id.clone();
                         let aid_cfg = draft.id.clone();
                         let svc_log = svc.name.clone();
+                        let app_disk = logd_st
+                            .app_bytes
+                            .get(&draft.id)
+                            .copied()
+                            .unwrap_or(logd_st.disk_bytes);
                         let (dot_col, txt_col, bg_col, lbl, tip_txt): (Rgba, Rgba, Rgba, String, &'static str) = if logd_busy {
-                            (c::accent(), c::accent(), c::accent_soft(), "正在开启日志归档…".to_string(), "正在服务器部署并启动 otter-logd")
+                            (c::accent(), c::accent(), c::accent_soft(), "正在开启日志聚合…".to_string(), "正在服务器部署并启动 otter-logd")
                         } else if !logd_st.checked {
-                            (c::ghost(), c::ghost(), c::field(), "检测日志归档…".to_string(), "正在检测服务器 otter-logd 状态")
+                            (c::ghost(), c::ghost(), c::field(), "检测日志聚合…".to_string(), "正在检测服务器 otter-logd 状态")
                         } else if !logd_st.active {
-                            (c::ghost(), c::secondary(), c::field(), "日志归档未开启 · 开启配置".to_string(), "点击为各服务选择采集方式并一键开启 otter-logd")
+                            (c::ghost(), c::secondary(), c::field(), "日志聚合未开启 · 开启配置".to_string(), "点击为各服务选择采集方式并一键开启 otter-logd")
                         } else if enabled_svcs == 0 {
-                            (c::ghost(), c::secondary(), c::field(), "日志归档已关闭 · 去开启".to_string(), "otter-logd 已运行，点击为本应用服务开启采集")
+                            (c::ghost(), c::secondary(), c::field(), "日志聚合已关闭 · 去开启".to_string(), "otter-logd 已运行，点击为本应用服务开启采集")
                         } else if enabled_svcs < total_svcs {
-                            (c::warn(), c::warn(), c::warn_soft(), format!("日志归档 {enabled_svcs}/{total_svcs} · 管理"), "点击独立配置各服务的日志归档开关与采集方式")
+                            (c::warn(), c::warn(), c::warn_soft(), format!("日志聚合 {enabled_svcs}/{total_svcs} · 管理"), "点击独立配置各服务的日志聚合开关与空间上限")
                         } else {
+                            let usage_txt = if draft.log_max_mb > 0 {
+                                format!("{} / {}", docker::fmt_bytes(app_disk), apps::fmt_log_limit_mb(draft.log_max_mb))
+                            } else {
+                                docker::fmt_bytes(app_disk)
+                            };
                             (
                                 c::online(),
                                 c::online(),
                                 c::online_soft(),
-                                format!("日志归档已开启 · {}", docker::fmt_bytes(logd_st.disk_bytes)),
-                                "点击查看历史归档日志，右侧齿轮可独立调整各服务采集方式",
+                                format!("日志聚合已开启 · {usage_txt}"),
+                                "点击查看聚合日志，右侧齿轮可调整空间上限与各服务采集方式",
                             )
                         };
                         let all_on = logd_st.active && enabled_svcs == total_svcs;
@@ -4455,7 +4548,7 @@ impl Home {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.apps_open_log_cfg(aid_cfg.clone(), window, cx);
                                         })),
-                                    "独立配置各服务的日志归档开关与获取方式",
+                                    "独立配置各服务的日志聚合开关、获取方式与空间上限",
                                 ))
                             })
                     })
@@ -4592,7 +4685,10 @@ impl Home {
             let active = i == svc_idx;
             let cts = self.apps_service_containers(&draft.id, &s.name);
             let up = cts.iter().filter(|c| c.running()).count() as u32;
-            let dot_col = if s.replicas == 0 {
+            let svc_upd = self.apps_service_updating(&draft.id, &s.name);
+            let dot_col = if svc_upd.is_some() {
+                c::accent()
+            } else if s.replicas == 0 {
                 c::ghost()
             } else if up >= s.replicas {
                 c::online()
@@ -4642,7 +4738,20 @@ impl Home {
                             .child(div().size(px(6.5)).rounded_full().bg(dot_col))
                             .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(if active { c::text() } else { c::secondary() }).child(s.name.clone()))
                             .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(short_img))
-                            .child(div().font_family(MONO).text_size(px(10.5)).text_color(if active { c::secondary() } else { c::ghost() }).child(format!("{up}/{}", s.replicas))),
+                            .child(div().font_family(MONO).text_size(px(10.5)).text_color(if active { c::secondary() } else { c::ghost() }).child(format!("{up}/{}", s.replicas)))
+                            .when(svc_upd.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(c::accent_soft())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c::accent())
+                                        .child("更新中"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -4734,7 +4843,7 @@ impl Home {
         );
 
         // 3. 标准下划线二级导航 Tab + 全宽内容区
-        let rev_count = orig_rec.map(|r| r.revisions.len()).unwrap_or(0);
+        let rev_count = orig_rec.map(|r| r.revisions.len() + r.updates.len()).unwrap_or(0);
         let tabs = AppTab::ALL.iter().enumerate().map(|(i, (tb, label, _ic))| {
             let active = self.dock.apps.tab == *tb;
             let count = match tb {
@@ -5022,6 +5131,21 @@ impl Home {
                                             .child(div().size(px(5.0)).rounded_full().bg(rep_col))
                                             .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(rep_col).child(rep_txt)),
                                     )
+                                    .when_some(self.apps_service_updating(spec.id.as_str(), svc.name.as_str()), |d, upd_lbl| {
+                                        d.child(
+                                            div()
+                                                .px(px(7.5))
+                                                .py(px(2.0))
+                                                .rounded(px(99.0))
+                                                .bg(c::accent_soft())
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(div().size(px(5.0)).rounded_full().bg(c::accent()))
+                                                .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(c::accent()).child(upd_lbl)),
+                                        )
+                                    })
                                     .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(deploy_mode)),
                             )
                             .child(
@@ -5129,18 +5253,19 @@ impl Home {
                             .child(policy_chip(au_txt, false))
                             .child(policy_chip(
                                 if !self.dock.apps.logd_status.active {
-                                    "日志归档 未开启".to_string()
+                                    "日志聚合 未开启".to_string()
                                 } else if svc.log_collect.capture_stdout && !svc.log_collect.file_paths.is_empty() {
-                                    format!("日志归档 stdout + {} 文件", svc.log_collect.file_paths.len())
+                                    format!("日志聚合 stdout + {} 文件", svc.log_collect.file_paths.len())
                                 } else if svc.log_collect.capture_stdout {
-                                    "日志归档 stdout".to_string()
+                                    "日志聚合 stdout".to_string()
                                 } else if !svc.log_collect.file_paths.is_empty() {
-                                    format!("日志归档 {} 文件", svc.log_collect.file_paths.len())
+                                    format!("日志聚合 {} 文件", svc.log_collect.file_paths.len())
                                 } else {
-                                    "日志归档 已关闭".to_string()
+                                    "日志聚合 已关闭".to_string()
                                 },
                                 false,
                             ))
+                            .when(svc.ipv6, |d| d.child(policy_chip("IPv6 出网".to_string(), true)))
                             .children(svc.extra_networks.iter().map(|n| policy_chip(format!("网络 {n}"), true))),
                     ),
             );
@@ -5564,6 +5689,7 @@ impl Home {
         let svc_name_for_mode = svc.name.clone();
 
         let mode_switch = div()
+            .h(px(30.0))
             .p(px(2.0))
             .rounded(px(t::RADIUS_SM))
             .bg(c::field())
@@ -5576,7 +5702,7 @@ impl Home {
             .child(
                 div()
                     .id("app-log-mode-live")
-                    .h(px(24.0))
+                    .h_full()
                     .px(px(10.0))
                     .rounded(px(t::RADIUS_XS))
                     .bg(if !archive_mode { c::seg_active() } else { c::bg().opacity(0.0) })
@@ -5595,7 +5721,7 @@ impl Home {
             .child(
                 div()
                     .id("app-log-mode-archive")
-                    .h(px(24.0))
+                    .h_full()
                     .px(px(10.0))
                     .rounded(px(t::RADIUS_XS))
                     .bg(if archive_mode { c::seg_active() } else { c::bg().opacity(0.0) })
@@ -5608,7 +5734,7 @@ impl Home {
                     .font_weight(if archive_mode { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .text_color(if archive_mode { c::text() } else { c::muted() })
                     .child(div().size(px(5.0)).rounded_full().bg(if logd_st.active { c::online() } else { c::ghost() }))
-                    .child("历史归档")
+                    .child("聚合日志")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dock.apps.log_archive_mode = true;
                         if this.dock.apps.log_all_services {
@@ -5686,14 +5812,13 @@ impl Home {
             format!("全部服务 ({})", spec.services.len())
         };
         let mut head = div()
+            .h(px(46.0))
             .px(px(12.0))
-            .py(px(8.0))
             .border_b_1()
             .border_color(c::line())
             .bg(c::drawer())
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -6283,8 +6408,8 @@ impl Home {
             let busy = a.logd_busy.is_some();
             let btn_lbl = a.logd_busy.unwrap_or(if st.installed { "启动 otter-logd" } else { "一键安装并开启 otter-logd" });
             let head = div()
+                .h(px(46.0))
                 .px(px(12.0))
-                .py(px(8.0))
                 .border_b_1()
                 .border_color(c::line())
                 .bg(c::drawer())
@@ -6298,7 +6423,7 @@ impl Home {
                         .font_family(MONO)
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(c::ghost())
-                        .child(if !st.checked { "正在检测服务器 otter-logd 状态…" } else { "未启用日志归档服务" }),
+                        .child(if !st.checked { "正在检测服务器 otter-logd 状态…" } else { "未启用日志聚合服务" }),
                 );
             let guide = div()
                 .flex_1()
@@ -6321,7 +6446,7 @@ impl Home {
                         .justify_center()
                         .child(icon(IconName::ScrollText, 19.0, c::secondary())),
                 )
-                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("启用独立轻量日志归档（otter-logd）"))
+                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("启用独立轻量日志聚合（otter-logd）"))
                 .child(
                     div()
                         .max_w(px(520.0))
@@ -6386,56 +6511,55 @@ impl Home {
                 .child(label)
         };
 
-        let mut filter_left = div()
+        let mut head_left = div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .child(mode_switch);
 
         if spec.services.len() > 1 {
-            let (aid1, s1) = (app_id.clone(), svc_name.clone());
-            let aid2 = app_id.clone();
-            filter_left = filter_left
-                .child(div().w(px(1.0)).h(px(14.0)).bg(c::line()))
-                .child(pill(("app-logd-scope", 0), "当前服务", !a.logd_all_services).on_click(cx.listener(move |this, _, _, cx| {
-                    this.dock.apps.logd_all_services = false;
-                    this.apps_logd_query(aid1.clone(), Some(s1.clone()), cx);
-                })))
-                .child(pill(("app-logd-scope", 1), "全部服务", a.logd_all_services).on_click(cx.listener(move |this, _, _, cx| {
-                    this.dock.apps.logd_all_services = true;
-                    this.apps_logd_query(aid2.clone(), None, cx);
-                })));
-        }
-
-        filter_left = filter_left.child(div().w(px(1.0)).h(px(14.0)).bg(c::line()));
-        for (ri, rlbl) in ["1h", "6h", "24h", "7d", "全部"].iter().enumerate() {
-            let (aid, sn) = (app_id.clone(), svc_name.clone());
-            filter_left = filter_left.child(pill(("app-logd-range", ri), rlbl, a.logd_range_idx == ri).on_click(cx.listener(move |this, _, _, cx| {
-                this.dock.apps.logd_range_idx = ri;
-                let sv = (!this.dock.apps.logd_all_services).then(|| sn.clone());
-                this.apps_logd_query(aid.clone(), sv, cx);
-            })));
-        }
-
-        filter_left = filter_left.child(div().w(px(1.0)).h(px(14.0)).bg(c::line()));
-        for (li, llbl) in ["全部", "ERROR", "WARN+"].iter().enumerate() {
-            let (aid, sn) = (app_id.clone(), svc_name.clone());
-            filter_left = filter_left.child(pill(("app-logd-lvl", li), llbl, a.logd_level_idx == li).on_click(cx.listener(move |this, _, _, cx| {
-                this.dock.apps.logd_level_idx = li;
-                let sv = (!this.dock.apps.logd_all_services).then(|| sn.clone());
-                this.apps_logd_query(aid.clone(), sv, cx);
-            })));
+            let (aid_tog, sn_tog) = (app_id.clone(), svc_name.clone());
+            let all_on = a.logd_all_services;
+            head_left = head_left.child(
+                div()
+                    .id("app-logd-all-svcs")
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .bg(if all_on { c::accent_soft() } else { c::field() })
+                    .border_1()
+                    .border_color(if all_on { c::accent().opacity(0.45) } else { c::border() })
+                    .cursor_pointer()
+                    .hover(|s| if all_on { s } else { s.bg(c::hover()) })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dock.apps.logd_all_services = !this.dock.apps.logd_all_services;
+                        this.dock.apps.logd_source_filter = None;
+                        let sv = (!this.dock.apps.logd_all_services).then(|| sn_tog.clone());
+                        this.apps_logd_query(aid_tog.clone(), sv, cx);
+                    }))
+                    .child(icon(IconName::Layers, 11.5, if all_on { c::accent() } else { c::muted() }))
+                    .child(
+                        div()
+                            .text_size(px(t::TYPE_CAPTION))
+                            .font_weight(if all_on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if all_on { c::text() } else { c::muted() })
+                            .child("全部服务"),
+                    ),
+            );
         }
 
         let (q_aid, q_sn) = (app_id.clone(), svc_name.clone());
         let select_mode = a.log_select_mode;
-        let mut filter_right = div().flex().flex_row().items_center().gap(px(6.0));
-        if let Some(qi) = &a.logd_q_in {
-            filter_right = filter_right.child(div().w(px(190.0)).child(crate::ui::text_field(qi).h(px(26.0))));
-        }
-        filter_right = filter_right
+        let head_right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
             .child(
                 div()
                     .id("app-logd-select-mode")
@@ -6461,8 +6585,22 @@ impl Home {
                     })),
             )
             .child(
-                crate::ui::button_busy("app-logd-search", IconName::Search, if a.logd_query_loading { "检索中…" } else { "检索" }, a.logd_query_loading)
+                div()
+                    .id("app-logd-search")
                     .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(t::RADIUS_XS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::hover()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(t::TYPE_CAPTION))
+                    .text_color(c::secondary())
+                    .child(icon(IconName::Search, 12.5, c::muted()))
+                    .child("检索")
+                    .child(div().size(px(5.0)).rounded_full().bg(if a.logd_query_loading { c::online() } else { c::bg().opacity(0.0) }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let sv = (!this.dock.apps.logd_all_services).then(|| q_sn.clone());
                         this.apps_logd_query(q_aid.clone(), sv, cx);
@@ -6482,26 +6620,137 @@ impl Home {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.apps_logd_disable(cx);
                     })),
-                "停止 otter-logd 归档服务（保留已有数据）",
+                "停止 otter-logd 日志聚合服务（保留已有数据）",
             ));
 
         let head = div()
+            .h(px(46.0))
             .px(px(12.0))
-            .py(px(8.0))
             .border_b_1()
             .border_color(c::line())
             .bg(c::drawer())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(head_left)
+            .child(head_right);
+
+        // 2.2 归档筛选条（时间范围 + 级别 + 关键词搜索）
+        let mut filter_left = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0));
+        for (ri, rlbl) in ["1h", "6h", "24h", "7d", "全部"].iter().enumerate() {
+            let (aid, sn) = (app_id.clone(), svc_name.clone());
+            filter_left = filter_left.child(pill(("app-logd-range", ri), rlbl, a.logd_range_idx == ri).on_click(cx.listener(move |this, _, _, cx| {
+                this.dock.apps.logd_range_idx = ri;
+                let sv = (!this.dock.apps.logd_all_services).then(|| sn.clone());
+                this.apps_logd_query(aid.clone(), sv, cx);
+            })));
+        }
+        filter_left = filter_left.child(div().mx(px(4.0)).w(px(1.0)).h(px(14.0)).bg(c::line()));
+        for (li, llbl) in ["全部", "ERROR", "WARN+"].iter().enumerate() {
+            let (aid, sn) = (app_id.clone(), svc_name.clone());
+            filter_left = filter_left.child(pill(("app-logd-lvl", li), llbl, a.logd_level_idx == li).on_click(cx.listener(move |this, _, _, cx| {
+                this.dock.apps.logd_level_idx = li;
+                let sv = (!this.dock.apps.logd_all_services).then(|| sn.clone());
+                this.apps_logd_query(aid.clone(), sv, cx);
+            })));
+        }
+        let mut filter_bar = div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(c::line())
+            .bg(c::drawer().opacity(0.65))
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(filter_left)
-            .child(filter_right);
+            .child(filter_left);
+        if let Some(qi) = &a.logd_q_in {
+            filter_bar = filter_bar.child(div().w(px(220.0)).child(crate::ui::text_field(qi).h(px(26.0))));
+        }
+
+        // 2.5 全部服务模式下的「筛选来源」条（与实时日志保持完全一致的交互）
+        let active_src_filter = a.logd_source_filter.clone();
+        let src_filter_bar: Option<Div> = (a.logd_all_services && spec.services.len() > 1).then(|| {
+            div()
+                .px(px(12.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(c::line())
+                .bg(c::drawer().opacity(0.65))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("筛选来源"))
+                .child(
+                    div()
+                        .id("app-logd-flt-all")
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(99.0))
+                        .bg(if active_src_filter.is_none() { c::seg_active() } else { c::field().opacity(0.5) })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::hover()))
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.0))
+                        .text_color(if active_src_filter.is_none() { c::text() } else { c::muted() })
+                        .child("全部")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dock.apps.logd_source_filter = None;
+                            cx.notify();
+                        })),
+                )
+                .children(spec.services.iter().enumerate().map(|(si, s)| {
+                    let sname = s.name.clone();
+                    let on = active_src_filter.as_deref() == Some(sname.as_str());
+                    let col = svc_badge_color(spec, &sname);
+                    let click_name = sname.clone();
+                    div()
+                        .id(("app-logd-flt-svc", si))
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(99.0))
+                        .bg(if on { col.opacity(0.16) } else { c::field().opacity(0.45) })
+                        .border_1()
+                        .border_color(if on { col.opacity(0.45) } else { c::bg().opacity(0.0) })
+                        .cursor_pointer()
+                        .hover(|st| if on { st } else { st.bg(c::hover()) })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.dock.apps.logd_source_filter.as_deref() == Some(click_name.as_str()) {
+                                this.dock.apps.logd_source_filter = None;
+                            } else {
+                                this.dock.apps.logd_source_filter = Some(click_name.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(div().size(px(5.5)).rounded_full().bg(col))
+                        .child(div().font_family(MONO).text_size(px(11.0)).text_color(if on { c::text() } else { c::secondary() }).child(sname))
+                }))
+        });
 
         // 3. 日志结果展示区
         let res = &a.logd_result;
+        let filtered_entries: Vec<&crate::logd::ArchiveLogEntry> = res
+            .entries
+            .iter()
+            .filter(|e| active_src_filter.as_deref().is_none_or(|f| e.service == f))
+            .collect();
         let body = if a.logd_query_loading && res.entries.is_empty() {
             div()
                 .flex_1()
@@ -6513,7 +6762,7 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::muted())
                 .child(crate::ui::dot_spinner(("app-logd-spin", 0), c::accent()))
-                .child("正在检索压缩归档日志…")
+                .child("正在检索聚合日志…")
                 .into_any_element()
         } else if let Some(ref err) = res.error {
             div()
@@ -6526,7 +6775,7 @@ impl Home {
                 .text_color(c::danger())
                 .child(err.clone())
                 .into_any_element()
-        } else if res.entries.is_empty() {
+        } else if filtered_entries.is_empty() {
             div()
                 .flex_1()
                 .min_h(px(220.0))
@@ -6535,8 +6784,8 @@ impl Home {
                 .items_center()
                 .justify_center()
                 .gap(px(6.0))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前筛选条件下暂无归档日志"))
-                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("若刚启用 otter-logd，新产生的日志会在 3 秒内自动刷盘入库；可在「编辑服务 → 高级配置」添加容器内日志文件路径"))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前筛选条件下暂无聚合日志"))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("若刚启用 otter-logd，新产生的日志会在 3 秒内自动刷盘入库；可在顶部「日志聚合」齿轮中添加容器内日志文件路径"))
                 .into_any_element()
         } else if select_mode && let Some(v) = &a.log_select_view {
             div()
@@ -6556,7 +6805,7 @@ impl Home {
                 .bg(c::sunken().opacity(0.85))
                 .flex()
                 .flex_col()
-                .children(res.entries.iter().enumerate().map(|(i, e)| {
+                .children(filtered_entries.iter().enumerate().map(|(i, e)| {
                     let (row_bg, msg_col) = match e.level.as_str() {
                         "error" => (c::danger().opacity(0.08), c::danger()),
                         "warn" => (c::warn_soft().opacity(0.28), c::warn()),
@@ -6576,7 +6825,7 @@ impl Home {
                         .hover(|s| s.bg(c::hover().opacity(0.35)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(line_copy.clone()));
-                            this.dock.notice = Some(("已复制该条归档日志".into(), Instant::now()));
+                            this.dock.notice = Some(("已复制该条聚合日志".into(), Instant::now()));
                             cx.notify();
                         }))
                         .flex()
@@ -6629,14 +6878,18 @@ impl Home {
             .text_size(px(t::TYPE_MICRO))
             .text_color(c::ghost())
             .child(format!(
-                "otter-logd v{} · 命中 {} 条{} · 扫描 {} 块 · 归档占用 {}（保留 {} 天 / 上限 {}）",
+                "otter-logd v{} · 命中 {} 条{} · 扫描 {} 块 · 本应用占用 {}（保留 {} 天 / 上限 {}）",
                 st.version,
-                res.entries.len(),
+                filtered_entries.len(),
                 if res.has_more { "+" } else { "" },
                 res.scanned_blocks,
-                docker::fmt_bytes(st.disk_bytes),
+                docker::fmt_bytes(st.app_bytes.get(&spec.id).copied().unwrap_or(st.disk_bytes)),
                 st.retention_days,
-                docker::fmt_bytes(st.max_bytes),
+                if spec.log_max_mb > 0 {
+                    apps::fmt_log_limit_mb(spec.log_max_mb)
+                } else {
+                    docker::fmt_bytes(st.max_bytes)
+                },
             ))
             .child(
                 div()
@@ -6670,7 +6923,7 @@ impl Home {
                                 .child("复制全部")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy_archive_txt.clone()));
-                                    this.dock.notice = Some(("已复制全部归档日志".into(), Instant::now()));
+                                    this.dock.notice = Some(("已复制全部聚合日志".into(), Instant::now()));
                                     cx.notify();
                                 })),
                         )
@@ -6688,6 +6941,8 @@ impl Home {
             .flex()
             .flex_col()
             .child(head)
+            .child(filter_bar)
+            .when_some(src_filter_bar, |d, bar| d.child(bar))
             .child(body)
             .child(foot)
     }
@@ -7418,14 +7673,23 @@ impl Home {
                 card = card.child(form_field("额外接入的 Docker 网络（直连已有数据库或微服务）").child(net_chips));
             }
 
-            card = card.child(
-                form_check("app-set-tz", svc.sync_timezone, "同步宿主机时区", "自动以只读挂载 /etc/localtime，避免容器日志时间差 8 小时").on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
-                        s.sync_timezone = !s.sync_timezone;
-                        cx.notify();
-                    }
-                })),
-            );
+            card = card
+                .child(
+                    form_check("app-set-ipv6", svc.ipv6, "启用 IPv6 出网", "额外接入 otter-ipv6 双栈网络，容器内可直接发起 IPv6 请求").on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                            s.ipv6 = !s.ipv6;
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    form_check("app-set-tz", svc.sync_timezone, "同步宿主机时区", "自动以只读挂载 /etc/localtime，避免容器日志时间差 8 小时").on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                            s.sync_timezone = !s.sync_timezone;
+                            cx.notify();
+                        }
+                    })),
+                );
             col = col.child(card);
         }
 
@@ -8058,69 +8322,195 @@ impl Home {
 
     fn apps_tab_deployments(&self, rec: Option<&AppRecord>, cx: &mut Context<Self>) -> Div {
         let revs = rec.map(|r| r.revisions.as_slice()).unwrap_or(&[]);
-        if revs.is_empty() {
+        let upds = rec.map(|r| r.updates.as_slice()).unwrap_or(&[]);
+        if revs.is_empty() && upds.is_empty() {
             return div()
                 .p(px(24.0))
                 .glass(t::RADIUS_LG, GlassStyle::CARD)
                 .text_center()
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::muted())
-                .child("暂无历史版本快照");
+                .child("暂无部署或镜像更新记录");
         }
-        let cur_rev = rec.and_then(|r| r.spec.as_ref()).map(|s| s.revision).unwrap_or(0);
-        let mut list = div()
-            .rounded(px(t::RADIUS_LG))
-            .border_1()
-            .border_color(c::border())
-            .bg(c::sunken().opacity(0.45))
-            .overflow_hidden()
-            .flex()
-            .flex_col();
+        let mut wrap = div().flex().flex_col().gap(px(14.0));
 
-        for (i, r) in revs.iter().enumerate() {
-            let is_cur = r.rev == cur_rev;
-            let target_spec = r.spec.clone();
-            let summary: String = r.spec.services.iter().map(|s| format!("{} · {} (×{})", s.name, s.image.rsplit('/').next().unwrap_or(&s.image), s.replicas)).collect::<Vec<_>>().join("  /  ");
-            list = list.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(11.0))
-                    .when(i > 0, |d| d.border_t_1().border_color(c::line()))
-                    .bg(if is_cur { c::accent_soft().opacity(0.35) } else { c::bg().opacity(0.0) })
-                    .hover(|s| if is_cur { s } else { s.bg(c::hover().opacity(0.4)) })
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if is_cur { c::online() } else { c::border_strong() }))
-                            .child(div().w(px(34.0)).flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("v{}", r.rev)))
-                            .when(is_cur, |d| {
-                                d.child(div().px(px(6.0)).py(px(1.5)).rounded(px(99.0)).bg(c::online_soft()).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child("当前生效"))
-                            })
-                            .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(summary)),
-                    )
-                    .when(!is_cur, |d| {
-                        d.child(
-                            row_btn(("app-rb", i), IconName::RotateCw, "回滚").on_click(cx.listener(move |this, _, _, cx| {
-                                this.dock.apps.draft = Some(target_spec.clone());
-                                this.dock.apps.form_synced_for = None;
-                                this.dock.apps.review_open = true;
-                                cx.notify();
-                            })),
+        // 1. 镜像自动更新记录（由 otter-helper container update / auto-update 写入 updates.jsonl）
+        if !upds.is_empty() {
+            let mut ulist = div()
+                .rounded(px(t::RADIUS_LG))
+                .border_1()
+                .border_color(c::border())
+                .bg(c::sunken().opacity(0.45))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .h(px(34.0))
+                        .border_b_1()
+                        .border_color(c::line())
+                        .bg(c::drawer().opacity(0.65))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("镜像自动更新记录"))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("最近 {} 次", upds.len()))),
+                );
+            for (i, u) in upds.iter().enumerate() {
+                let short_img = u.image.rsplit('/').next().unwrap_or(&u.image);
+                let time_txt = if u.ts > 0 {
+                    crate::logd::fmt_ts_short(u.ts.saturating_mul(1000))
+                } else {
+                    "—".to_string()
+                };
+                let digest_txt = if !u.old_id.is_empty() && !u.new_id.is_empty() {
+                    format!("{} → {}", u.old_id, u.new_id)
+                } else if !u.new_id.is_empty() {
+                    u.new_id.clone()
+                } else {
+                    String::new()
+                };
+                ulist = ulist.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .when(i > 0, |d| d.border_t_1().border_color(c::line()))
+                        .hover(|s| s.bg(c::hover().opacity(0.4)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().size(px(6.5)).flex_shrink_0().rounded_full().bg(c::accent()))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(99.0))
+                                        .bg(c::accent_soft())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c::accent())
+                                        .child("自动更新"),
+                                )
+                                .when(u.zero_downtime, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(99.0))
+                                            .bg(c::online_soft())
+                                            .text_size(px(10.5))
+                                            .text_color(c::online())
+                                            .child("零中断"),
+                                    )
+                                })
+                                .child(div().flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(u.service.clone()))
+                                .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(short_img.to_string())),
                         )
-                    }),
-            );
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .when(!digest_txt.is_empty(), |d| {
+                                    d.child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::secondary()).child(digest_txt))
+                                })
+                                .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(time_txt)),
+                        ),
+                );
+            }
+            wrap = wrap.child(ulist);
         }
-        list
+
+        // 2. 配置版本快照（支持一键回滚）
+        if !revs.is_empty() {
+            let cur_rev = rec.and_then(|r| r.spec.as_ref()).map(|s| s.revision).unwrap_or(0);
+            let mut list = div()
+                .rounded(px(t::RADIUS_LG))
+                .border_1()
+                .border_color(c::border())
+                .bg(c::sunken().opacity(0.45))
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+            if !upds.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(14.0))
+                        .h(px(34.0))
+                        .border_b_1()
+                        .border_color(c::line())
+                        .bg(c::drawer().opacity(0.65))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("配置版本快照"))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{} 个版本", revs.len()))),
+                );
+            }
+
+            for (i, r) in revs.iter().enumerate() {
+                let is_cur = r.rev == cur_rev;
+                let target_spec = r.spec.clone();
+                let summary: String = r.spec.services.iter().map(|s| format!("{} · {} (×{})", s.name, s.image.rsplit('/').next().unwrap_or(&s.image), s.replicas)).collect::<Vec<_>>().join("  /  ");
+                list = list.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .when(i > 0, |d| d.border_t_1().border_color(c::line()))
+                        .bg(if is_cur { c::accent_soft().opacity(0.35) } else { c::bg().opacity(0.0) })
+                        .hover(|s| if is_cur { s } else { s.bg(c::hover().opacity(0.4)) })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if is_cur { c::online() } else { c::border_strong() }))
+                                .child(div().w(px(34.0)).flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("v{}", r.rev)))
+                                .when(is_cur, |d| {
+                                    d.child(div().px(px(6.0)).py(px(1.5)).rounded(px(99.0)).bg(c::online_soft()).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child("当前生效"))
+                                })
+                                .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(summary)),
+                        )
+                        .when(!is_cur, |d| {
+                            d.child(
+                                row_btn(("app-rb", i), IconName::RotateCw, "回滚").on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dock.apps.draft = Some(target_spec.clone());
+                                    this.dock.apps.form_synced_for = None;
+                                    this.dock.apps.review_open = true;
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                );
+            }
+            wrap = wrap.child(list);
+        }
+        wrap
     }
 
     /// 抽屉与模态弹窗（支持叠加渲染：抽屉在下，ACME/DNS/反代等弹窗叠在抽屉上方，不隐藏抽屉）
@@ -8333,7 +8723,7 @@ impl Home {
                                 form_check(
                                     "app-wiz-log-en",
                                     a.create_log_stdout,
-                                    "默认开启应用日志归档（otter-logd）",
+                                    "默认开启应用日志聚合（otter-logd）",
                                     "下一步配置各服务时，可为每个服务独立开关并选择「容器日志」或「容器内指定目录」",
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -9526,6 +9916,7 @@ impl Home {
             let adv_count = env_lines
                 + a.create_mounts.len()
                 + a.create_extra_nets.len()
+                + usize::from(a.create_ipv6)
                 + usize::from(has_cmd)
                 + usize::from(a.create_auto_update)
                 + usize::from(a.create_replicas == 1 && a.create_au_zero_downtime)
@@ -9938,6 +10329,12 @@ impl Home {
 
                 s5 = s5
                     .child(
+                        form_check("app-new-ipv6", a.create_ipv6, "启用 IPv6 出网", "额外接入 otter-ipv6 双栈网络并自动保障 NAT66，容器内可直接发起 IPv6 请求").on_click(cx.listener(|this, _, _, cx| {
+                            this.dock.apps.create_ipv6 = !this.dock.apps.create_ipv6;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
                         form_check("app-new-tz", a.create_sync_tz, "同步宿主机时区", "自动挂载 /etc/localtime:ro，容器日志时间与宿主机一致").on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_sync_tz = !this.dock.apps.create_sync_tz;
                             cx.notify();
@@ -10222,7 +10619,7 @@ impl Home {
                     form_check(
                         "app-new-log-stdout",
                         a.create_log_stdout,
-                        "开启日志归档（otter-logd）",
+                        "开启日志聚合（otter-logd）",
                         "保留容器重启与升级前的历史日志，不破坏 docker logs",
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -10469,11 +10866,18 @@ impl Home {
             } else {
                 "创建并部署".into()
             };
+            let apply_busy = self.dock.apps.busy.is_some();
             let ok = pri_btn(
                 "app-new-ok",
                 ok_label,
                 can_submit_create,
-                (is_import_mode && imp_running).then(|| "迁入中…".into()),
+                if is_import_mode && imp_running {
+                    Some("迁入中…".into())
+                } else if apply_busy {
+                    Some("部署中…".into())
+                } else {
+                    None
+                },
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 let is_import_mode = this.dock.apps.create_import.is_some();
@@ -10688,12 +11092,7 @@ impl Home {
                         .services
                         .iter()
                         .any(|s| s.log_collect.capture_stdout || !s.log_collect.file_paths.is_empty());
-                    this.dock.apps.create_open = false;
-                    this.dock.apps.create_edit_target = None;
-                    this.dock.apps.create_add_to_app = None;
-                    this.dock.apps.create_edit_orig_env.clear();
-                    this.dock.apps.create_wizard_services.clear();
-                    this.dock.apps.create_wizard_editing_idx = None;
+                    this.dock.apps.create_err = None;
                     this.apps_submit_apply(spec, cx);
                     if want_logd && this.dock.apps.logd_status.checked && !this.dock.apps.logd_status.active {
                         this.apps_logd_install(cx);
@@ -11226,7 +11625,7 @@ impl Home {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("各服务日志归档配置"))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("应用日志聚合配置"))
                             .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("按服务独立开关并选择容器日志或指定目录")),
                     )
                     .child(
@@ -11301,9 +11700,37 @@ impl Home {
         }
 
         if let Some(cfg_app_id) = self.dock.apps.log_cfg_app_id.clone() {
-            let logd_active = self.dock.apps.logd_status.active;
-            let all_enabled = !self.dock.apps.log_cfg_rows.is_empty()
-                && self.dock.apps.log_cfg_rows.iter().all(|r| r.enabled);
+            let logd_st = &self.dock.apps.logd_status;
+            let logd_active = logd_st.active;
+            let cfg_spec = self
+                .dock
+                .apps
+                .snap
+                .apps
+                .iter()
+                .find_map(|r| r.spec.as_ref().filter(|s| s.id == cfg_app_id));
+            let app_display_name = cfg_spec.map(|s| s.name.clone()).unwrap_or_else(|| cfg_app_id.clone());
+            let total_rows = self.dock.apps.log_cfg_rows.len();
+            let enabled_rows = self.dock.apps.log_cfg_rows.iter().filter(|r| r.enabled).count();
+            let all_enabled = total_rows > 0 && enabled_rows == total_rows;
+            let cur_max_mb = self.dock.apps.log_cfg_max_mb;
+            let app_used = logd_st
+                .app_bytes
+                .get(&cfg_app_id)
+                .copied()
+                .unwrap_or(logd_st.disk_bytes);
+            let global_mb = (logd_st.max_bytes / (1024 * 1024)) as u32;
+            let global_limit_txt = if global_mb > 0 {
+                apps::fmt_log_limit_mb(global_mb)
+            } else {
+                docker::fmt_bytes(logd_st.max_bytes)
+            };
+            let eff_limit_txt = if cur_max_mb > 0 {
+                format!("已用 {} / {} · 保留 {} 天", docker::fmt_bytes(app_used), apps::fmt_log_limit_mb(cur_max_mb), logd_st.retention_days)
+            } else {
+                format!("已用 {} · 不单独限制 · 保留 {} 天", docker::fmt_bytes(app_used), logd_st.retention_days)
+            };
+
             let mut body = form_body();
             if !logd_active {
                 body = body.child(
@@ -11311,165 +11738,295 @@ impl Home {
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(t::RADIUS_SM))
-                        .bg(c::field())
+                        .bg(c::accent_soft().opacity(0.65))
                         .border_1()
-                        .border_color(c::border())
+                        .border_color(c::accent().opacity(0.28))
                         .text_size(px(t::TYPE_MICRO))
-                        .text_color(c::muted())
-                        .child("保存后将自动在服务器安装并启动轻量日志守护进程 otter-logd（内存 < 15 MB，硬限 64 MB，零监听端口）。"),
+                        .text_color(c::secondary())
+                        .child("保存后将自动在服务器安装并启动 otter-logd（内存 < 15 MB，硬限 64 MB，零监听端口）。"),
                 );
             }
-            if self.dock.apps.log_cfg_rows.len() > 1 {
-                body = body.child(
+
+            // 分区 1：存储配额（等宽 6 格分段条 + 当前已用/保留天数一览）
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("存储空间上限"))
+                            .child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::muted())
+                                    .child(eff_limit_txt),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(32.0))
+                            .p(px(2.5))
+                            .rounded(px(t::RADIUS_MD))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .children(apps::LOG_MAX_MB_PRESETS.iter().enumerate().map(|(pi, &(mb, label))| {
+                                let on = cur_max_mb == mb;
+                                div()
+                                    .id(("app-logcfg-limit", pi))
+                                    .flex_1()
+                                    .h_full()
+                                    .rounded(px(t::RADIUS_XS))
+                                    .bg(if on { c::seg_active() } else { c::bg().opacity(0.0) })
+                                    .border_1()
+                                    .border_color(if on { c::accent().opacity(0.55) } else { c::bg().opacity(0.0) })
+                                    .cursor_pointer()
+                                    .hover(|s| if on { s } else { s.bg(c::hover()) })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(MONO)
+                                    .text_size(px(11.0))
+                                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                    .text_color(if on { c::text() } else { c::muted() })
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dock.apps.log_cfg_max_mb = mb;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::ghost())
+                            .child(format!("选「不限」时仅受服务器总上限（{global_limit_txt}）与保留天数兜底；超出后自动淘汰最旧日志块。")),
+                    ),
+            );
+
+            // 分区 2：服务采集规则（紧凑一体化列表，每个服务单行控制开关 + 采集模式）
+            let mut svc_section = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(format!("共 {} 个服务，可分别设置开关与采集方式", self.dock.apps.log_cfg_rows.len())))
                         .child(
                             div()
-                                .id("app-logcfg-toggle-all")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(t::RADIUS_XS))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c::hover()))
-                                .text_size(px(t::TYPE_MICRO))
-                                .text_color(c::accent())
-                                .child(if all_enabled { "全部关闭" } else { "全部开启" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let target = !all_enabled;
-                                    for r in &mut this.dock.apps.log_cfg_rows {
-                                        r.enabled = target;
-                                    }
-                                    this.dock.apps.log_cfg_err = None;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-            }
-            let mut rows_box = div()
-                .id("app-logcfg-scroll")
-                .max_h(px(380.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(10.0));
-            for (ri, row) in self.dock.apps.log_cfg_rows.iter().enumerate() {
-                let sname = row.service_name.clone();
-                let en = row.enabled;
-                let mf = row.mode_file;
-                let mut card = div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(t::RADIUS_MD))
-                    .bg(c::field())
-                    .border_1()
-                    .border_color(if en { c::border_strong().opacity(0.6) } else { c::border() })
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.0))
-                    .child(
-                        form_check(
-                            ("app-logcfg-en", ri),
-                            en,
-                            format!("服务 {sname}"),
-                            if en {
-                                if mf { "从容器内指定目录/文件采集" } else { "采集容器 stdout / stderr（默认）" }
-                            } else {
-                                "不采集该服务的历史归档日志"
-                            },
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("服务采集"))
+                                .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{enabled_rows}/{total_rows}"))),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
-                                r.enabled = !r.enabled;
-                            }
-                            this.dock.apps.log_cfg_err = None;
-                            cx.notify();
-                        })),
-                    );
-                if en {
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(
+                        .when(total_rows > 1, |d| {
+                            d.child(
                                 div()
-                                    .id(("app-logcfg-m-std", ri))
-                                    .flex_1()
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .rounded(px(t::RADIUS_SM))
-                                    .border_1()
-                                    .border_color(if !mf { c::accent() } else { c::border() })
-                                    .bg(if !mf { c::accent_soft() } else { c::dialog() })
+                                    .id("app-logcfg-toggle-all")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(t::RADIUS_XS))
                                     .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                    .hover(|s| s.bg(c::hover()).text_color(c::text()))
                                     .text_size(px(t::TYPE_MICRO))
-                                    .font_weight(if !mf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                    .text_color(if !mf { c::text() } else { c::muted() })
-                                    .child("容器日志（stdout / stderr）")
+                                    .text_color(c::muted())
+                                    .child(if all_enabled { "全部关闭" } else { "全部开启" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
-                                            r.mode_file = false;
+                                        let target = !all_enabled;
+                                        for r in &mut this.dock.apps.log_cfg_rows {
+                                            r.enabled = target;
                                         }
                                         this.dock.apps.log_cfg_err = None;
                                         cx.notify();
                                     })),
                             )
+                        }),
+                );
+
+            let mut rows_box = div()
+                .id("app-logcfg-scroll")
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::border())
+                .bg(c::field().opacity(0.65))
+                .flex()
+                .flex_col();
+            for (ri, row) in self.dock.apps.log_cfg_rows.iter().enumerate() {
+                let sname = row.service_name.clone();
+                let en = row.enabled;
+                let mf = row.mode_file;
+                let badge_col = cfg_spec.map(|s| svc_badge_color(s, &sname)).unwrap_or_else(c::accent);
+                let mut item = div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .when(ri > 0, |d| d.border_t_1().border_color(c::line()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .id(("app-logcfg-m-file", ri))
+                                    .id(("app-logcfg-en", ri))
                                     .flex_1()
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .rounded(px(t::RADIUS_SM))
-                                    .border_1()
-                                    .border_color(if mf { c::accent() } else { c::border() })
-                                    .bg(if mf { c::accent_soft() } else { c::dialog() })
+                                    .min_w_0()
                                     .cursor_pointer()
                                     .flex()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .text_size(px(t::TYPE_MICRO))
-                                    .font_weight(if mf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                    .text_color(if mf { c::text() } else { c::muted() })
-                                    .child("容器内指定目录")
+                                    .gap(px(8.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
-                                            r.mode_file = true;
+                                            r.enabled = !r.enabled;
                                         }
                                         this.dock.apps.log_cfg_err = None;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(15.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(if en { c::accent() } else { c::border_strong() })
+                                            .bg(if en { c::accent() } else { c::dialog() })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(en, |d| d.child(icon(IconName::Check, 10.5, rgb(0xFFFFFF)))),
+                                    )
+                                    .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(if en { badge_col } else { c::ghost().opacity(0.45) }))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_CONTROL))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if en { c::text() } else { c::muted() })
+                                            .child(sname),
+                                    ),
+                            )
+                            .child(if en {
+                                div()
+                                    .h(px(26.0))
+                                    .p(px(2.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::dialog())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id(("app-logcfg-m-std", ri))
+                                            .h_full()
+                                            .px(px(9.0))
+                                            .rounded(px(t::RADIUS_XS))
+                                            .bg(if !mf { c::seg_active() } else { c::bg().opacity(0.0) })
+                                            .cursor_pointer()
+                                            .hover(|s| if !mf { s } else { s.bg(c::hover()) })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(if !mf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .text_color(if !mf { c::text() } else { c::muted() })
+                                            .child("容器日志")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
+                                                    r.mode_file = false;
+                                                }
+                                                this.dock.apps.log_cfg_err = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("app-logcfg-m-file", ri))
+                                            .h_full()
+                                            .px(px(9.0))
+                                            .rounded(px(t::RADIUS_XS))
+                                            .bg(if mf { c::seg_active() } else { c::bg().opacity(0.0) })
+                                            .cursor_pointer()
+                                            .hover(|s| if mf { s } else { s.bg(c::hover()) })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(if mf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .text_color(if mf { c::text() } else { c::muted() })
+                                            .child("指定目录")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
+                                                    r.mode_file = true;
+                                                }
+                                                this.dock.apps.log_cfg_err = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(t::RADIUS_XS))
+                                    .text_size(px(11.0))
+                                    .text_color(c::ghost())
+                                    .child("已关闭")
+                                    .into_any_element()
+                            }),
+                    );
+                if en && mf {
+                    item = item.child(
+                        div()
+                            .pl(px(23.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_size(px(10.5)).text_color(c::ghost()).child("容器内日志目录或文件路径（每行一条）"))
+                            .child(
+                                div()
+                                    .rounded(px(t::RADIUS_SM))
+                                    .border_1()
+                                    .border_color(c::field_border())
+                                    .bg(c::dialog())
+                                    .overflow_hidden()
+                                    .child(Textarea::new(&row.paths_in).font_family(MONO).text_size(px(11.5))),
                             ),
                     );
-                    if mf {
-                        card = card.child(
-                            form_field("容器内目录或文件路径（每行一条）")
-                                .required()
-                                .child(
-                                    div()
-                                        .rounded(px(t::RADIUS_MD))
-                                        .border_1()
-                                        .border_color(c::field_border())
-                                        .bg(c::dialog())
-                                        .overflow_hidden()
-                                        .child(Textarea::new(&row.paths_in).font_family(MONO).text_size(px(12.0))),
-                                ),
-                        );
-                    }
                 }
-                rows_box = rows_box.child(card);
+                rows_box = rows_box.child(item);
             }
-            body = body.child(rows_box);
+            svc_section = svc_section.child(rows_box);
+            body = body.child(svc_section);
+
             let head = form_head(
-                "配置应用日志归档",
-                "每个服务可独立开关并选择采集方式，保存后即时生效（不重启运行中的容器）",
+                format!("日志聚合设置 · {app_display_name}"),
+                "保存后即时生效，不重启运行中的容器",
                 cx.listener(|this, _, _, cx| {
                     this.dock.apps.log_cfg_app_id = None;
                     cx.notify();
@@ -11532,6 +12089,11 @@ impl Home {
                     return;
                 };
                 let mut changed = false;
+                let want_max_mb = this.dock.apps.log_cfg_max_mb;
+                if spec.log_max_mb != want_max_mb {
+                    spec.log_max_mb = want_max_mb;
+                    changed = true;
+                }
                 for s in &mut spec.services {
                     if let Some((_, lc)) = per_svc.iter().find(|(n, _)| n == &s.name)
                         && s.log_collect != *lc
@@ -11545,7 +12107,7 @@ impl Home {
                     this.apps_logd_install(cx);
                 }
                 if changed {
-                    this.apps_save_metadata_only(spec, "已保存日志归档配置", cx);
+                    this.apps_save_metadata_only(spec, "已保存日志聚合配置", cx);
                 } else {
                     cx.notify();
                 }

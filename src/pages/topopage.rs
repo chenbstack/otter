@@ -1236,8 +1236,15 @@ impl Home {
                                 http_rows.push(io_row.into_any_element());
                             }
                         }
-                        let has_conn_detail = traffic.db_active.is_some()
-                            || traffic.db_pool_max > 0
+                        let db_peer_total = traffic
+                            .db_active
+                            .unwrap_or(0)
+                            .saturating_add(traffic.db_idle.unwrap_or(0))
+                            .saturating_add(traffic.db_idle_tx);
+                        let svc_db_conns = if db_peer_total > 0 { db_peer_total } else { traffic.active_conns };
+                        let show_svc_pool = traffic.db_pool_max > 0 && svc_db_conns > 0;
+                        let has_conn_detail = show_svc_pool
+                            || traffic.db_active.is_some()
                             || traffic.db_idle_tx > 0
                             || traffic.db_lock_wait > 0
                             || traffic.time_wait >= 5
@@ -1252,6 +1259,11 @@ impl Home {
                                 .gap_y(px(2.0))
                                 .text_size(px(t::TYPE_MICRO))
                                 .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("连接"));
+                            if show_svc_pool {
+                                let ratio = svc_db_conns as f32 / traffic.db_pool_max as f32;
+                                let pcol = if ratio >= 0.85 { c::danger() } else if ratio >= 0.70 { c::warn() } else { c::secondary() };
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(pcol).child(format!("占用 {svc_db_conns}/{}", traffic.db_pool_max)));
+                            }
                             if let (Some(act), Some(idle)) = (traffic.db_active, traffic.db_idle) {
                                 conn_row = conn_row
                                     .child(div().font_family(MONO).text_color(if act > 0 { c::online() } else { c::secondary() }).child(format!("活跃 {act}")))
@@ -1262,11 +1274,6 @@ impl Home {
                             }
                             if traffic.db_lock_wait > 0 {
                                 conn_row = conn_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::danger()).child(format!("锁等待 {}", traffic.db_lock_wait)));
-                            }
-                            if traffic.db_pool_max > 0 {
-                                let ratio = traffic.db_pool_used as f32 / traffic.db_pool_max as f32;
-                                let pcol = if ratio >= 0.85 { c::danger() } else if ratio >= 0.70 { c::warn() } else { c::ghost() };
-                                conn_row = conn_row.child(div().font_family(MONO).text_color(pcol).child(format!("池 {}/{}", traffic.db_pool_used, traffic.db_pool_max)));
                             }
                             if traffic.time_wait >= 5 {
                                 conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("TIME_WAIT {}", traffic.time_wait)));
@@ -1616,11 +1623,18 @@ impl Home {
         let card_h = ln.card_h * k;
         let compact = k < 0.62;
 
-        let (dot_col, status_col) = health_colors(n.health);
+        let updating_lbl = n.updating.as_deref().map(crate::apps::updating_stage_label);
+        let (dot_col, status_col) = if updating_lbl.is_some() {
+            (c::accent(), c::accent())
+        } else {
+            health_colors(n.health)
+        };
         let (tile_ic, tile_fg, tile_bg) = node_icon_style(n);
 
         let border_col = if selected {
             c::accent()
+        } else if updating_lbl.is_some() {
+            c::accent().opacity(0.60)
         } else if n.health == TopoHealth::Fail {
             c::danger().opacity(0.55)
         } else if n.health == TopoHealth::Warn {
@@ -1923,7 +1937,7 @@ impl Home {
                             .text_size(px((11.0 * k).clamp(8.5, 13.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(status_col)
-                            .child(n.status_word.clone()),
+                            .child(updating_lbl.map(str::to_string).unwrap_or_else(|| n.status_word.clone())),
                     )
                     .when_some((!compact).then_some(db_alert).flatten(), |d, (txt, col)| {
                         d.child(

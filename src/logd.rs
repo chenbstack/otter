@@ -50,6 +50,7 @@ pub struct LogdStatus {
     pub retention_days: u32,
     pub max_bytes: u64,
     pub disk_bytes: u64,
+    pub app_bytes: std::collections::HashMap<String, u64>,
     pub file_count: usize,
     pub containers: usize,
 }
@@ -119,6 +120,13 @@ pub fn parse_status(raw: &str) -> LogdStatus {
             st.retention_days = v.get("retention_days").and_then(|x| x.as_u64()).unwrap_or(14) as u32;
             st.max_bytes = v.get("max_bytes").and_then(|x| x.as_u64()).unwrap_or(2 * 1024 * 1024 * 1024);
             st.disk_bytes = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+            if let Some(ab) = v.get("app_bytes").and_then(|x| x.as_object()) {
+                for (k, val) in ab {
+                    if let Some(n) = val.as_u64() {
+                        st.app_bytes.insert(k.clone(), n);
+                    }
+                }
+            }
             st.file_count = v.get("file_count").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
             st.containers = v.get("containers").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
         }
