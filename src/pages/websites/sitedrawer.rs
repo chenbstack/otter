@@ -515,6 +515,108 @@ impl Home {
         self.web_ui().sd.as_deref()
     }
 
+    /// 供网站页打开站点抽屉：若该站点是应用生成的老版裸 conf（`spec.is_none()`），自动按应用模型升级为结构化 `SiteSpec` 打开可视化抽屉
+    pub(super) fn web_open_drawer_or_upgrade(
+        &mut self,
+        e: &SiteEntry,
+        owner: Option<&(String, String, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if e.spec.is_none()
+            && let Some((aid, sname, host_opt)) = owner
+            && let Some((app_spec, svc)) = self
+                .dock
+                .apps
+                .snap
+                .apps
+                .iter()
+                .filter_map(|r| r.spec.as_ref())
+                .find(|sp| sp.id == *aid)
+                .and_then(|sp| sp.services.iter().find(|sv| sv.name == *sname).map(|sv| (sp.clone(), sv.clone())))
+        {
+            let (hp, hsp) = self.web_target().ports;
+            let upgraded = if let Some(h) = host_opt
+                && let Some(dom) = svc.domains.iter().find(|d| d.host.trim().eq_ignore_ascii_case(h))
+            {
+                crate::apps::build_domain_site_spec(&app_spec, &svc, dom, hp, hsp, None)
+            } else {
+                crate::apps::build_site_spec(&app_spec, &svc, hp, hsp, None)
+            };
+            let mut target = self.web_target();
+            target.ports = (hp, hsp);
+            let text = if e.text.trim().is_empty() {
+                web::render_site(&upgraded, &target)
+            } else {
+                e.text.clone()
+            };
+            let synthetic = SiteEntry {
+                file: e.file.clone(),
+                enabled: e.enabled,
+                spec: Some(upgraded),
+                modified: false,
+                from_conf: false,
+                lost: Vec::new(),
+                text,
+                sha256: e.sha256.clone(),
+            };
+            self.web_open_drawer(&synthetic, window, cx);
+            return;
+        }
+        self.web_open_drawer(e, window, cx);
+    }
+
+    /// 供应用页按单个域名原地弹出独立网站配置抽屉（不跳转到网站页）：
+    /// - 每个域名独立对应 `app-<id>-<svc>-<host>.conf`，证书/限流/路径/日志互不干扰；
+    /// - 若服务器已有该域名的结构化 `SiteSpec` 则直接打开；否则基于应用域名模型构造（若存在旧版服务级合并配置则继承其高级规则）。
+    pub(crate) fn web_open_app_domain_site_drawer(
+        &mut self,
+        spec: &crate::apps::AppSpec,
+        svc: &crate::apps::AppService,
+        domain: &crate::apps::AppDomain,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.web_ensure_loaded();
+        let sname = crate::apps::domain_site_name(&spec.id, &svc.name, &domain.host);
+        let file_on = format!("{sname}.conf");
+        let file_off = format!("{sname}.conf.off");
+        let existing = self
+            .web_state()
+            .and_then(|st| st.sites.iter().find(|e| e.file == file_on || e.file == file_off))
+            .cloned();
+        if let Some(entry) = existing
+            && entry.spec.is_some()
+        {
+            self.web_open_drawer(&entry, window, cx);
+            return;
+        }
+        let legacy_file = format!("{}.conf", crate::apps::site_name(&spec.id, &svc.name));
+        let legacy_spec = self
+            .web_state()
+            .and_then(|st| st.sites.iter().find(|e| e.file == legacy_file))
+            .and_then(|e| e.spec.clone());
+        let (hp, hsp) = match &self.dock.apps.snap.edge {
+            crate::apps::EdgeStatus::Ready { http_port, https_port, .. } => (*http_port, *https_port),
+            _ => self.web_target().ports,
+        };
+        let site_spec = crate::apps::build_domain_site_spec(spec, svc, domain, hp, hsp, legacy_spec.as_ref());
+        let mut target = self.web_target();
+        target.ports = (hp, hsp);
+        let text = web::render_site(&site_spec, &target);
+        let synthetic = SiteEntry {
+            file: file_on,
+            enabled: true,
+            spec: Some(site_spec),
+            modified: false,
+            from_conf: false,
+            lost: Vec::new(),
+            text,
+            sha256: None,
+        };
+        self.web_open_drawer(&synthetic, window, cx);
+    }
+
     pub(super) fn web_open_drawer(&mut self, e: &SiteEntry, window: &mut Window, cx: &mut Context<Self>) {
         // 没有 Otter 头部的外部配置:抽屉里只放原文编辑
         let dummy;
@@ -576,15 +678,46 @@ impl Home {
             cx.notify();
             return;
         }
-        let spec_name = std::cell::RefCell::new(String::new());
+        let saved_spec = std::cell::RefCell::new(None::<SiteSpec>);
         match sd.to_spec(cx).and_then(|s| {
-            *spec_name.borrow_mut() = s.name.clone();
+            *saved_spec.borrow_mut() = Some(s.clone());
             web::site_save_script_from(&s, enabled, &tg, sd.old_text.as_deref())
         }) {
-            Ok(script) => {
-                let n = spec_name.into_inner();
+            Ok(mut script) => {
+                let sp = saved_spec.into_inner();
+                let n = sp.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+                // 若首次从旧版服务合并配置升级为按域名独立站点：一并把同服务其余域名拆出并清理旧合并文件，避免 duplicate server_name
+                if let Some((aid, sname, Some(cur_host))) = crate::apps::parse_app_site_name(&n, &self.dock.apps.snap.apps) {
+                    let legacy_file = format!("{}.conf", crate::apps::site_name(&aid, &sname));
+                    let has_legacy = self.web_state().is_some_and(|st| st.sites.iter().any(|e| e.file == legacy_file));
+                    if has_legacy
+                        && let Some((app_spec, svc)) = self
+                            .dock
+                            .apps
+                            .snap
+                            .apps
+                            .iter()
+                            .filter_map(|r| r.spec.as_ref())
+                            .find(|a| a.id == aid)
+                            .and_then(|a| a.services.iter().find(|sv| sv.name == sname).map(|sv| (a.clone(), sv.clone())))
+                    {
+                        let (hp, hsp) = tg.ports;
+                        let mut prep = format!("rm -f '{w}/conf/conf.d/{legacy_file}'\n", w = crate::srvdata::WEB);
+                        for d in svc.domains.iter().filter(|d| !d.host.trim().is_empty() && !d.host.trim().eq_ignore_ascii_case(&cur_host)) {
+                            let other_name = crate::apps::domain_site_name(&aid, &sname, &d.host);
+                            let other_spec = crate::apps::build_domain_site_spec(&app_spec, &svc, d, hp, hsp, None);
+                            let other_conf = web::render_site(&other_spec, &tg);
+                            prep += &format!(
+                                "if [ ! -f '{w}/conf/conf.d/{other_name}.conf' ]; then\ncat >'{w}/conf/conf.d/{other_name}.conf' <<'OTTER_MIG_EOF'\n{other_conf}OTTER_MIG_EOF\nchmod 640 '{w}/conf/conf.d/{other_name}.conf'\nfi\n",
+                                w = crate::srvdata::WEB
+                            );
+                        }
+                        script = format!("{prep}{script}");
+                    }
+                }
                 let paths = [web::site_path(&format!("{n}.conf")), web::site_path(&format!("{n}.conf.off"))];
                 let script = self.web_state().map(|st| st.guard(script.clone(), &paths)).unwrap_or(script);
+                self.web_mut().pending_saved_site = sp;
                 self.web_mut().err = None;
                 self.web_run("保存站点", script, OpTag::Save, cx);
             }
@@ -602,6 +735,7 @@ impl Home {
         let Some(sd) = self.sd() else { return Vec::new() };
         let menu = sd.menu;
         let kind_label = if sd.raw.is_some() { "外部配置" } else { ["反向代理", "静态站点", "跳转"][sd.kind.min(2) as usize] };
+        let app_owner = crate::apps::parse_app_site_name(&sd.name, &self.dock.apps.snap.apps);
         let head = div()
             .h(px(52.0))
             .flex_shrink_0()
@@ -615,6 +749,7 @@ impl Home {
             .child(icon(IconName::Globe, 16.0, c::secondary()))
             .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(format!("站点设置 · {}", sd.name))))
             .child(pill(kind_label, c::secondary(), c::idle_soft()))
+            .when_some(app_owner, |d, (aid, sname, _)| d.child(pill(format!("应用 · {aid}/{sname}"), c::accent(), c::accent_soft())))
             .child(div().flex_1())
             .child(tip(icon_btn(("web-sd-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))), "关闭"));
         let mut nav = div().w(px(176.0)).flex_shrink_0().h_full().flex().flex_col().gap(px(2.0)).p(px(8.0)).border_r_1().border_color(c::border());
@@ -1596,6 +1731,56 @@ impl Home {
         let more = self.sd_advanced_more(cx);
         let Some(sd) = self.sd() else { return div().into_any_element() };
         let ipv6 = sd.ipv6;
+        let is_proxy = sd.kind == 0;
+        let pb = sd.x.a.proxy_buffering;
+        let pb_box = is_proxy.then(|| {
+            let opt = |val: u8, label: &'static str| {
+                let on = pb == val;
+                div()
+                    .id(("web-sd-pb", val as usize))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .bg(if on { c::accent_soft() } else { c::field() })
+                    .border_1()
+                    .border_color(if on { c::accent().opacity(0.55) } else { c::border() })
+                    .cursor_pointer()
+                    .hover(|s| if on { s } else { s.bg(c::hover()) })
+                    .flex()
+                    .items_center()
+                    .text_size(px(t::TYPE_CAPTION))
+                    .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .text_color(if on { c::text() } else { c::secondary() })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(sd) = this.sdm() {
+                            sd.x.a.proxy_buffering = val;
+                        }
+                        cx.notify();
+                    }))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("上游响应缓冲"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(opt(0, "沿用默认"))
+                        .child(opt(1, "大内存缓冲 (2MB · 不落盘)"))
+                        .child(opt(2, "关闭缓冲 (流式直通)")),
+                )
+                .child(
+                    div()
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::ghost())
+                        .child("反代图片/较大响应频繁报 buffered to a temporary file 时，选「大内存缓冲」或「关闭缓冲」即可消除磁盘临时文件。"),
+                )
+        });
         div()
             .flex()
             .flex_col()
@@ -1605,6 +1790,7 @@ impl Home {
             .child(field("读取超时(秒)", "等后端响应的最长时间;每条路径可以单独设置。留空沿用全局默认(网站页「性能调整」)", &sd.timeout))
             .child(field("连接后端超时(秒)", "与后端建立连接的超时;留空沿用全局默认", &sd.connect_timeout))
             .child(field("发送超时(秒)", "向后端发送请求的超时;留空沿用全局默认", &sd.send_timeout))
+            .children(pb_box)
             .child(toggle("web-sd-ipv6", "监听 IPv6", "每个端口同时写 listen [::]:端口", ipv6).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(sd) = this.sdm() {
                     sd.ipv6 = !sd.ipv6;

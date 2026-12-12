@@ -490,7 +490,7 @@ impl Home {
         for le in &mut next.edges {
             let key = (le.edge.from.clone(), le.edge.to.clone());
             if let Some(tr) = traffic_by_key.get(&key) {
-                le.edge.traffic = *tr;
+                le.edge.traffic = tr.clone();
             }
         }
         self.dock.topo.layout = Arc::new(next);
@@ -866,8 +866,8 @@ impl Home {
             .as_deref()
             .and_then(|eid| layout.edges.iter().find(|e| e.edge.id == eid))
             .map(|le| {
-                const TIP_W: f32 = 288.0;
-                const TIP_EST_H: f32 = 136.0;
+                const TIP_W: f32 = 372.0;
+                const TIP_EST_H: f32 = 196.0;
                 let sx = pan_x + le.mid.x * zoom;
                 let sy = pan_y + le.mid.y * zoom;
                 let tip_x = if vp_w > TIP_W + 24.0 {
@@ -900,7 +900,7 @@ impl Home {
                     TopoEdgeKind::Declared => "已配置",
                     TopoEdgeKind::Inferred => "推断",
                 };
-                let traffic = le.edge.traffic;
+                let traffic = &le.edge.traffic;
                 let has_err = traffic.err_5xx > 0;
                 let status_col = if has_err { c::warn() } else { c::online() };
 
@@ -1094,6 +1094,205 @@ impl Home {
                                 .children(metrics),
                         )
                     })
+                    // 第 3.5 行：Nginx → 应用 HTTP 延迟分布（Avg / P50 / P95）、状态码分布（2xx/3xx/4xx/5xx + 均包）与慢请求
+                    .children({
+                        let mut http_rows: Vec<AnyElement> = Vec::new();
+                        if traffic.avg_ms.is_some() || traffic.p50_ms.is_some() || traffic.p95_ms.is_some() {
+                            let p95_col = match traffic.p95_ms {
+                                Some(v) if v >= 1500 => c::danger(),
+                                Some(v) if v >= 500 => c::warn(),
+                                _ => c::text(),
+                            };
+                            let mut row = div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("延迟"));
+                            if let Some(v) = traffic.avg_ms {
+                                row = row.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::secondary())
+                                        .child(format!("Avg {}", topo::format_latency_ms(v))),
+                                );
+                            }
+                            if let Some(v) = traffic.p50_ms {
+                                row = row.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::secondary())
+                                        .child(format!("P50 {}", topo::format_latency_ms(v))),
+                                );
+                            }
+                            if let Some(v) = traffic.p95_ms {
+                                row = row.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p95_col)
+                                        .child(format!("P95 {}", topo::format_latency_ms(v))),
+                                );
+                            }
+                            http_rows.push(row.into_any_element());
+                        }
+                        let total_http = traffic.s2xx + traffic.s3xx + traffic.s4xx + traffic.err_5xx;
+                        if total_http > 0 {
+                            let mut row = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(8.0))
+                                .gap_y(px(2.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("状态"));
+                            if traffic.s2xx > 0 {
+                                row = row.child(div().font_family(MONO).text_color(c::online()).child(format!("2xx {}", traffic.s2xx)));
+                            }
+                            if traffic.s3xx > 0 {
+                                row = row.child(div().font_family(MONO).text_color(c::muted()).child(format!("3xx {}", traffic.s3xx)));
+                            }
+                            if traffic.s4xx > 0 {
+                                row = row.child(div().font_family(MONO).text_color(c::warn()).child(format!("4xx {}", traffic.s4xx)));
+                            }
+                            if traffic.err_5xx > 0 {
+                                row = row.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c::danger())
+                                        .child(format!("5xx {}", traffic.err_5xx)),
+                                );
+                            }
+                            if traffic.total_bytes > 0 {
+                                let avg_bytes = traffic.total_bytes / (total_http as u64).max(1);
+                                row = row.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::ghost())
+                                        .child(format!("均包 {}", topo::format_bytes_short(avg_bytes))),
+                                );
+                            }
+                            if traffic.long_reqs > 0 {
+                                row = row.child(
+                                    div()
+                                        .font_family(MONO)
+                                        .text_color(c::ghost())
+                                        .child(format!("含 {} 长轮询", traffic.long_reqs)),
+                                );
+                            }
+                            http_rows.push(row.into_any_element());
+                        }
+                        if let (Some(max_ms), Some(slow)) = (traffic.max_ms.filter(|&m| m >= 300), traffic.slow_req.as_ref()) {
+                            let slow_col = if max_ms >= 1500 { c::danger() } else { c::warn() };
+                            http_rows.push(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("最慢"))
+                                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(c::secondary()).child(slow.clone()))
+                                    .child(div().flex_shrink_0().font_family(MONO).text_color(slow_col).child(topo::format_latency_ms(max_ms)))
+                                    .into_any_element(),
+                            );
+                        }
+                        // 数据库 / TCP 链路细项（仅在非 HTTP 反代链路或存在 DB 指标时展示）
+                        let is_db_edge = traffic.db_name.is_some()
+                            || traffic.db_active.is_some()
+                            || traffic.db_pool_max > 0
+                            || traffic.db_hit_permille.is_some();
+                        if is_db_edge || (total_http == 0 && (traffic.tx_bytes > 0 || traffic.rx_bytes > 0)) {
+                            let mut io_row = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(8.0))
+                                .gap_y(px(2.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child(if is_db_edge { "数据" } else { "流量" }));
+                            let mut has_io_item = false;
+                            if let Some(ref dbn) = traffic.db_name {
+                                io_row = io_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(format!("库 {dbn}")));
+                                has_io_item = true;
+                            }
+                            if traffic.tx_bytes > 0 || traffic.rx_bytes > 0 {
+                                io_row = io_row
+                                    .child(div().font_family(MONO).text_color(c::secondary()).child(format!("发 {}", topo::format_bytes_short(traffic.tx_bytes))))
+                                    .child(div().font_family(MONO).text_color(c::secondary()).child(format!("收 {}", topo::format_bytes_short(traffic.rx_bytes))));
+                                has_io_item = true;
+                            }
+                            if let Some(hp) = traffic.db_hit_permille {
+                                let pct = hp as f32 / 10.0;
+                                let hcol = if hp >= 950 { c::online() } else { c::warn() };
+                                io_row = io_row.child(div().font_family(MONO).text_color(hcol).child(format!("命中 {pct:.1}%")));
+                                has_io_item = true;
+                            }
+                            if has_io_item {
+                                http_rows.push(io_row.into_any_element());
+                            }
+                        }
+                        let has_conn_detail = traffic.db_active.is_some()
+                            || traffic.db_pool_max > 0
+                            || traffic.db_idle_tx > 0
+                            || traffic.db_lock_wait > 0
+                            || traffic.time_wait >= 5
+                            || traffic.retrans > 0;
+                        if has_conn_detail {
+                            let mut conn_row = div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(8.0))
+                                .gap_y(px(2.0))
+                                .text_size(px(t::TYPE_MICRO))
+                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("连接"));
+                            if let (Some(act), Some(idle)) = (traffic.db_active, traffic.db_idle) {
+                                conn_row = conn_row
+                                    .child(div().font_family(MONO).text_color(if act > 0 { c::online() } else { c::secondary() }).child(format!("活跃 {act}")))
+                                    .child(div().font_family(MONO).text_color(c::muted()).child(format!("空闲 {idle}")));
+                            }
+                            if traffic.db_idle_tx > 0 {
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("事务空闲 {}", traffic.db_idle_tx)));
+                            }
+                            if traffic.db_lock_wait > 0 {
+                                conn_row = conn_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::danger()).child(format!("锁等待 {}", traffic.db_lock_wait)));
+                            }
+                            if traffic.db_pool_max > 0 {
+                                let ratio = traffic.db_pool_used as f32 / traffic.db_pool_max as f32;
+                                let pcol = if ratio >= 0.85 { c::danger() } else if ratio >= 0.70 { c::warn() } else { c::ghost() };
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(pcol).child(format!("池 {}/{}", traffic.db_pool_used, traffic.db_pool_max)));
+                            }
+                            if traffic.time_wait >= 5 {
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("TIME_WAIT {}", traffic.time_wait)));
+                            }
+                            if traffic.retrans > 0 {
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("重传 {}", traffic.retrans)));
+                            }
+                            http_rows.push(conn_row.into_any_element());
+                        }
+                        if let (Some(slow_ms), Some(slow_sql)) = (traffic.db_slow_ms.filter(|&m| m >= 1000), traffic.db_slow_sql.as_ref()) {
+                            let scol = if slow_ms >= 5000 { c::danger() } else { c::warn() };
+                            http_rows.push(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("慢查"))
+                                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(c::secondary()).child(slow_sql.clone()))
+                                    .child(div().flex_shrink_0().font_family(MONO).text_color(scol).child(topo::format_latency_ms(slow_ms)))
+                                    .into_any_element(),
+                            );
+                        }
+                        http_rows
+                    })
                     // 第 4 行：底部连接依据（多域名指向同一目标时，左侧按行展示域名，右侧垂直居中只显示一次 → 目标）
                     .child({
                         let parsed_proxy: Option<(Vec<String>, String)> = {
@@ -1140,7 +1339,7 @@ impl Home {
                                         .gap(px(2.0))
                                         .children(doms.into_iter().map(|d| div().truncate().text_color(c::secondary()).child(d))),
                                 )
-                                .child(div().flex_shrink_0().truncate().max_w(px(140.0)).child(format!("→ {dst}")))
+                                .child(div().flex_shrink_0().truncate().max_w(px(176.0)).child(format!("→ {dst}")))
                                 .into_any_element()
                         } else {
                             div()
@@ -1151,7 +1350,6 @@ impl Home {
                                     div()
                                         .text_size(px(t::TYPE_MICRO))
                                         .text_color(c::muted())
-                                        .truncate()
                                         .child(line.to_string())
                                 }))
                                 .into_any_element()
@@ -1439,6 +1637,125 @@ impl Home {
             _ => None,
         };
 
+        // 所有容器节点汇总实时 CPU 与内存占用（直接复用 dock.snap.stats，零额外开销）
+        let mut node_cpu = 0.0f32;
+        let mut node_mem = 0u64;
+        let mut node_has_stats = false;
+        for r in &n.replicas {
+            if let Some(st) = self.dock.snap.stats.get(&r.id) {
+                node_cpu += st.cpu;
+                node_mem = node_mem.saturating_add(st.mem);
+                node_has_stats = true;
+            }
+        }
+        let node_res_txt = (node_has_stats && (node_mem > 0 || node_cpu > 0.0)).then(|| {
+            let cpu_col = if node_cpu >= 150.0 {
+                c::danger()
+            } else if node_cpu >= 80.0 {
+                c::warn()
+            } else {
+                c::ghost()
+            };
+            (format!("{:.1}% · {}", node_cpu, topo::format_bytes_short(node_mem)), cpu_col)
+        });
+
+        // 数据库节点实时运行指标（来自 helper db_metrics，零额外开销）
+        let db_card_info = (n.lane == TopoLane::Data).then(|| {
+            let dbm = self
+                .dock
+                .topo
+                .probe
+                .db_metrics
+                .iter()
+                .find(|m| n.replicas.iter().any(|r| r.name == m.container));
+            if let Some(m) = dbm {
+                let lw: u32 = m.peers.iter().map(|p| p.lock_wait).sum();
+                let itx: u32 = m.peers.iter().map(|p| p.idle_tx).sum();
+                (m.total_conns, m.max_conns, m.hit_permille, lw, itx)
+            } else {
+                (0, 0, None, 0, 0)
+            }
+        });
+
+        let db_meta_line: Option<AnyElement> = (!compact)
+            .then(|| {
+                let mut items: Vec<AnyElement> = Vec::new();
+                let fs = (10.0 * k).clamp(7.5, 11.5);
+                if let Some(ref port_line) = n.listen_line {
+                    items.push(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(MONO)
+                            .text_size(px(fs))
+                            .text_color(c::secondary())
+                            .child(port_line.clone())
+                            .into_any_element(),
+                    );
+                }
+                if let Some((used, max, hit, _, _)) = db_card_info {
+                    if max > 0 {
+                        let ratio = used as f32 / max as f32;
+                        let col = if ratio >= 0.85 {
+                            c::danger()
+                        } else if ratio >= 0.70 {
+                            c::warn()
+                        } else {
+                            c::secondary()
+                        };
+                        items.push(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(MONO)
+                                .text_size(px(fs))
+                                .text_color(col)
+                                .child(format!("连接 {used}/{max}"))
+                                .into_any_element(),
+                        );
+                    }
+                    if let Some(hp) = hit {
+                        let pct = hp as f32 / 10.0;
+                        let hcol = if hp >= 950 { c::online().opacity(0.9) } else { c::warn() };
+                        items.push(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(MONO)
+                                .text_size(px(fs))
+                                .text_color(hcol)
+                                .child(format!("命中 {pct:.1}%"))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                if items.is_empty() {
+                    None
+                } else {
+                    Some(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0 * k))
+                            .overflow_hidden()
+                            .children(items)
+                            .into_any_element(),
+                    )
+                }
+            })
+            .flatten();
+
+        let db_alert = match db_card_info {
+            Some((_, _, _, lw, itx)) => {
+                if lw > 0 {
+                    Some((format!("锁等待 {lw}"), c::danger()))
+                } else if itx > 0 {
+                    Some((format!("事务空闲 {itx}"), c::warn()))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+
         let main_card = div()
             .id(("topo-card", idx))
             .relative()
@@ -1566,16 +1883,7 @@ impl Home {
                                     )
                                 }
                             })
-                            .when_some((!compact).then_some(n.listen_line.as_ref()).flatten(), |d, port_line| {
-                                d.child(
-                                    div()
-                                        .truncate()
-                                        .font_family(MONO)
-                                        .text_size(px((10.0 * k).clamp(7.5, 11.5)))
-                                        .text_color(c::secondary())
-                                        .child(port_line.clone()),
-                                )
-                            }),
+                            .when_some(db_meta_line, |d, line| d.child(line)),
                     ),
             )
             // 中部（按需）：简洁异常原因徽标
@@ -1617,6 +1925,30 @@ impl Home {
                             .text_color(status_col)
                             .child(n.status_word.clone()),
                     )
+                    .when_some((!compact).then_some(db_alert).flatten(), |d, (txt, col)| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(4.5 * k))
+                                .py(px(0.5 * k))
+                                .rounded(px(4.0 * k))
+                                .bg(col.opacity(0.14))
+                                .font_family(MONO)
+                                .text_size(px((9.5 * k).clamp(7.5, 11.0)))
+                                .text_color(col)
+                                .child(txt),
+                        )
+                    })
+                    .when_some((!compact).then_some(node_res_txt).flatten(), |d, (res_txt, res_col)| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(MONO)
+                                .text_size(px((10.0 * k).clamp(8.0, 11.5)))
+                                .text_color(res_col)
+                                .child(res_txt),
+                        )
+                    })
                     .when(n.desired > 0, |d| {
                         d.child(
                             div()

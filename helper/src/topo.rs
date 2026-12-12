@@ -22,21 +22,28 @@ const MAX_LOG_TAIL_BYTES: u64 = 256 * 1024;
 #[derive(Default)]
 struct PeerStat {
     conns: u32,
+    time_wait: u32,
     tx_bytes: u64,
     rx_bytes: u64,
+    retrans: u32,
     rtt_us_sum: u64,
     rtt_samples: u32,
 }
 
 impl PeerStat {
-    fn record(&mut self, tx: u64, rx: u64, rtt_us: u32) {
+    fn record(&mut self, tx: u64, rx: u64, rtt_us: u32, retrans: u32) {
         self.conns = self.conns.saturating_add(1);
         self.tx_bytes = self.tx_bytes.saturating_add(tx);
         self.rx_bytes = self.rx_bytes.saturating_add(rx);
+        self.retrans = self.retrans.saturating_add(retrans);
         if rtt_us > 0 {
             self.rtt_us_sum = self.rtt_us_sum.saturating_add(rtt_us as u64);
             self.rtt_samples = self.rtt_samples.saturating_add(1);
         }
+    }
+
+    fn record_time_wait(&mut self) {
+        self.time_wait = self.time_wait.saturating_add(1);
     }
 
     fn avg_rtt_us(&self) -> u32 {
@@ -46,6 +53,28 @@ impl PeerStat {
             0
         }
     }
+}
+
+#[derive(Default, Debug)]
+struct DbPeerMetric {
+    ip: String,
+    db: String,
+    active: u32,
+    idle: u32,
+    idle_tx: u32,
+    lock_wait: u32,
+    slow_ms: u32,
+    slow_sql: String,
+}
+
+#[derive(Default, Debug)]
+struct DbInstanceMetric {
+    container: String,
+    engine: String,
+    max_conns: u32,
+    total_conns: u32,
+    hit_permille: Option<u32>,
+    peers: Vec<DbPeerMetric>,
 }
 
 struct CtRaw {
@@ -75,9 +104,71 @@ struct CtRaw {
 struct SiteTraffic {
     reqs_60s: u32,
     bytes_60s: u64,
+    s2xx_60s: u32,
+    s3xx_60s: u32,
+    s4xx_60s: u32,
     err5xx_60s: u32,
     reqs_5m: u32,
     bytes_5m: u64,
+    s2xx_5m: u32,
+    s3xx_5m: u32,
+    s4xx_5m: u32,
+    err5xx_5m: u32,
+    long_60s: u32,
+    long_5m: u32,
+    lat_60s: Vec<u32>,
+    lat_5m: Vec<u32>,
+    max_60s: (u32, Option<String>),
+    max_5m: (u32, Option<String>),
+}
+
+impl SiteTraffic {
+    fn summarize_latency(&self) -> (Option<u32>, Option<u32>, Option<u32>, Option<u32>, Option<&str>) {
+        let (samples, max_info) = if !self.lat_60s.is_empty() {
+            (&self.lat_60s, &self.max_60s)
+        } else if !self.lat_5m.is_empty() {
+            (&self.lat_5m, &self.max_5m)
+        } else {
+            return (None, None, None, None, None);
+        };
+        let mut sorted = samples.clone();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let sum: u64 = sorted.iter().map(|&v| v as u64).sum();
+        let avg = (sum / n as u64) as u32;
+        let p50 = sorted[((n * 50).div_ceil(100)).saturating_sub(1).min(n - 1)];
+        let p95 = sorted[((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1)];
+        let max_ms = *sorted.last().unwrap_or(&0);
+        let slow = if max_ms >= 300 { max_info.1.as_deref() } else { None };
+        (Some(avg), Some(p50), Some(p95), Some(max_ms), slow)
+    }
+
+    fn status_counts(&self) -> (u32, u32, u32, u32) {
+        if self.reqs_60s > 0 {
+            (self.s2xx_60s, self.s3xx_60s, self.s4xx_60s, self.err5xx_60s)
+        } else {
+            (self.s2xx_5m, self.s3xx_5m, self.s4xx_5m, self.err5xx_5m)
+        }
+    }
+
+    fn long_reqs(&self) -> u32 {
+        if self.reqs_60s > 0 { self.long_60s } else { self.long_5m }
+    }
+}
+
+fn is_long_lived_request(status: u16, rt_ms: u32, req_path: Option<&str>) -> bool {
+    if status == 101 {
+        return true;
+    }
+    if status / 100 == 2 && rt_ms >= 5_000 {
+        if let Some(p) = req_path {
+            let low = p.to_ascii_lowercase();
+            return ["/poll", "longpoll", "/sse", "/stream", "/events", "/ws", "/watch", "/subscribe"]
+                .iter()
+                .any(|kw| low.contains(kw));
+        }
+    }
+    false
 }
 
 pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
@@ -112,10 +203,11 @@ pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
     // 轻量读取 OpenResty / Nginx 站点访问日志末尾，汇总最近 60s / 5m 流量
     let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let web_traffic = collect_web_traffic(&cts, now_unix);
+    let db_metrics = collect_db_metrics(&cts);
     let gw_routes = if traffic_only { Vec::new() } else { collect_nginx_proxy_routes(&cts) };
 
     let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    let payload = build_output_payload(cts, web_traffic, gw_routes, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
+    let payload = build_output_payload(cts, web_traffic, db_metrics, gw_routes, ts_ms, t0.elapsed().as_micros() as u64, traffic_only);
     println!("{payload}");
     Ok(())
 }
@@ -123,6 +215,7 @@ pub fn run(sock_path: &str, timeout_secs: u64, traffic_only: bool) -> R<()> {
 fn build_output_payload(
     cts: Vec<CtRaw>,
     web_traffic: BTreeMap<String, SiteTraffic>,
+    db_metrics: Vec<DbInstanceMetric>,
     gw_routes: Vec<(String, String, String)>,
     ts_ms: u64,
     elapsed_us: u64,
@@ -134,7 +227,7 @@ fn build_output_payload(
             let tcp_peers: Vec<Value> = c
                 .tcp_peers
                 .into_iter()
-                .map(|((ip, p), st)| json!([ip, p, st.conns, st.tx_bytes, st.rx_bytes, st.avg_rtt_us()]))
+                .map(|((ip, p), st)| json!([ip, p, st.conns, st.tx_bytes, st.rx_bytes, st.avg_rtt_us(), st.time_wait, st.retrans]))
                 .collect();
             if traffic_only {
                 json!({
@@ -172,14 +265,79 @@ fn build_output_payload(
     let out_web: Vec<Value> = web_traffic
         .into_iter()
         .map(|(site, st)| {
-            json!({
-                "site": site,
-                "reqs_60s": st.reqs_60s,
-                "bytes_60s": st.bytes_60s,
-                "err5xx_60s": st.err5xx_60s,
-                "reqs_5m": st.reqs_5m,
-                "bytes_5m": st.bytes_5m,
-            })
+            let (s2xx, s3xx, s4xx, s5xx) = st.status_counts();
+            let (avg_ms, p50_ms, p95_ms, max_ms, slow_req) = st.summarize_latency();
+            let mut obj = serde_json::Map::new();
+            obj.insert("site".into(), json!(site));
+            obj.insert("reqs_60s".into(), json!(st.reqs_60s));
+            obj.insert("bytes_60s".into(), json!(st.bytes_60s));
+            obj.insert("err5xx_60s".into(), json!(st.err5xx_60s));
+            obj.insert("reqs_5m".into(), json!(st.reqs_5m));
+            obj.insert("bytes_5m".into(), json!(st.bytes_5m));
+            obj.insert("s2xx".into(), json!(s2xx));
+            obj.insert("s3xx".into(), json!(s3xx));
+            obj.insert("s4xx".into(), json!(s4xx));
+            obj.insert("s5xx".into(), json!(s5xx));
+            let lr = st.long_reqs();
+            if lr > 0 {
+                obj.insert("long_reqs".into(), json!(lr));
+            }
+            if let Some(v) = avg_ms {
+                obj.insert("avg_ms".into(), json!(v));
+            }
+            if let Some(v) = p50_ms {
+                obj.insert("p50_ms".into(), json!(v));
+            }
+            if let Some(v) = p95_ms {
+                obj.insert("p95_ms".into(), json!(v));
+            }
+            if let Some(v) = max_ms {
+                obj.insert("max_ms".into(), json!(v));
+            }
+            if let Some(s) = slow_req {
+                obj.insert("slow_req".into(), json!(s));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    let out_db: Vec<Value> = db_metrics
+        .into_iter()
+        .map(|m| {
+            let peers: Vec<Value> = m
+                .peers
+                .into_iter()
+                .map(|p| {
+                    let mut po = serde_json::Map::new();
+                    po.insert("ip".into(), json!(p.ip));
+                    if !p.db.is_empty() {
+                        po.insert("db".into(), json!(p.db));
+                    }
+                    po.insert("active".into(), json!(p.active));
+                    po.insert("idle".into(), json!(p.idle));
+                    if p.idle_tx > 0 {
+                        po.insert("idle_tx".into(), json!(p.idle_tx));
+                    }
+                    if p.lock_wait > 0 {
+                        po.insert("lock_wait".into(), json!(p.lock_wait));
+                    }
+                    if p.slow_ms >= 1000 && !p.slow_sql.is_empty() {
+                        po.insert("slow_ms".into(), json!(p.slow_ms));
+                        po.insert("slow_sql".into(), json!(p.slow_sql));
+                    }
+                    Value::Object(po)
+                })
+                .collect();
+            let mut obj = serde_json::Map::new();
+            obj.insert("container".into(), json!(m.container));
+            obj.insert("engine".into(), json!(m.engine));
+            obj.insert("max_conns".into(), json!(m.max_conns));
+            obj.insert("total_conns".into(), json!(m.total_conns));
+            if let Some(h) = m.hit_permille {
+                obj.insert("hit_permille".into(), json!(h));
+            }
+            obj.insert("peers".into(), Value::Array(peers));
+            Value::Object(obj)
         })
         .collect();
 
@@ -190,6 +348,7 @@ fn build_output_payload(
             "elapsed_us": elapsed_us,
             "containers": out_cts,
             "web_traffic": out_web,
+            "db_metrics": out_db,
         })
     } else {
         let out_gw_routes: Vec<Value> = gw_routes
@@ -201,6 +360,7 @@ fn build_output_payload(
             "elapsed_us": elapsed_us,
             "containers": out_cts,
             "web_traffic": out_web,
+            "db_metrics": out_db,
             "gw_routes": out_gw_routes,
         })
     }
@@ -698,8 +858,8 @@ fn is_sensitive_env_key(k: &str) -> bool {
 fn collect_proc_sockets(cts: &mut [CtRaw]) {
     let host_ns = fs::read_link("/proc/1/ns/pid").ok().map(|p| p.to_string_lossy().into_owned());
     let mut ns_to_idx: HashMap<String, usize> = HashMap::new();
-    // 缓存独立 netns 的 NETLINK_SOCK_DIAG 字节与 RTT 映射（共享同一 netns 的容器只查一次）
-    let mut netns_diag_cache: HashMap<String, HashMap<u64, (u64, u64, u32)>> = HashMap::new();
+    // 缓存独立 netns 的 NETLINK_SOCK_DIAG 字节、RTT 与重传映射（共享同一 netns 的容器只查一次）
+    let mut netns_diag_cache: HashMap<String, HashMap<u64, (u64, u64, u32, u32)>> = HashMap::new();
 
     for (idx, ct) in cts.iter_mut().enumerate() {
         if ct.pid == 0 {
@@ -739,9 +899,16 @@ fn collect_proc_sockets(cts: &mut [CtRaw]) {
                     } else if row.state == 0x01 {
                         if let Some(ip) = row.remote_ip {
                             if row.remote_port > 0 {
-                                let (tx, rx, rtt_us) = diag_map.get(&row.inode).copied().unwrap_or((0, 0, 0));
+                                let (tx, rx, rtt_us, retrans) = diag_map.get(&row.inode).copied().unwrap_or((0, 0, 0, 0));
                                 let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
-                                st.record(tx, rx, rtt_us);
+                                st.record(tx, rx, rtt_us, retrans);
+                            }
+                        }
+                    } else if row.state == 0x06 {
+                        if let Some(ip) = row.remote_ip {
+                            if row.remote_port > 0 {
+                                let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
+                                st.record_time_wait();
                             }
                         }
                     }
@@ -793,9 +960,16 @@ fn collect_proc_sockets(cts: &mut [CtRaw]) {
             } else if row.state == 0x01 {
                 if let Some(ip) = row.remote_ip {
                     if row.remote_port > 0 {
-                        let (tx, rx, rtt_us) = host_diag.get(&row.inode).copied().unwrap_or((0, 0, 0));
+                        let (tx, rx, rtt_us, retrans) = host_diag.get(&row.inode).copied().unwrap_or((0, 0, 0, 0));
                         let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
-                        st.record(tx, rx, rtt_us);
+                        st.record(tx, rx, rtt_us, retrans);
+                    }
+                }
+            } else if row.state == 0x06 {
+                if let Some(ip) = row.remote_ip {
+                    if row.remote_port > 0 {
+                        let st = ct.tcp_peers.entry((ip, row.remote_port)).or_default();
+                        st.record_time_wait();
                     }
                 }
             }
@@ -841,7 +1015,7 @@ fn collect_fd_inodes(fd_dir: &Path, idx: usize, out: &mut HashMap<u64, usize>) {
 // ---- Linux NETLINK_SOCK_DIAG (`tcp_info`) 单连接字节量查询 --------------------
 
 #[cfg(target_os = "linux")]
-fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u32)> {
+fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u32, u32)> {
     use std::os::unix::io::AsRawFd;
 
     struct NetNsGuard(Option<File>);
@@ -875,7 +1049,7 @@ fn query_netns_tcp_bytes(netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u
 }
 
 #[cfg(target_os = "linux")]
-fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64, u32)>) {
+fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64, u32, u32)>) {
     const NETLINK_SOCK_DIAG: libc::c_int = 4;
     const SOCK_DIAG_BY_FAMILY: u16 = 20;
     const NLM_F_REQUEST: u16 = 0x0001;
@@ -967,12 +1141,14 @@ fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64, u32)>) {
                         if rta_type == INET_DIAG_INFO {
                             let info = &msg[aoff + 4..aoff + rta_len];
                             // struct tcp_info (Linux 4.2+, x86_64/aarch64):
-                            // tcpi_rtt @ 68..72 (us), tcpi_bytes_acked @ 120..128, tcpi_bytes_received @ 128..136
+                            // tcpi_rtt @ 68..72 (us), tcpi_total_retrans @ 100..104,
+                            // tcpi_bytes_acked @ 120..128, tcpi_bytes_received @ 128..136
                             if info.len() >= 136 {
                                 let rtt_us = u32::from_ne_bytes(info[68..72].try_into().unwrap());
+                                let retrans = u32::from_ne_bytes(info[100..104].try_into().unwrap());
                                 let acked = u64::from_ne_bytes(info[120..128].try_into().unwrap());
                                 let recvd = u64::from_ne_bytes(info[128..136].try_into().unwrap());
-                                out.insert(inode, (acked, recvd, rtt_us));
+                                out.insert(inode, (acked, recvd, rtt_us, retrans));
                             }
                             break;
                         }
@@ -990,8 +1166,234 @@ fn query_sock_diag_family(family: u8, out: &mut HashMap<u64, (u64, u64, u32)>) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn query_netns_tcp_bytes(_netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u32)> {
+fn query_netns_tcp_bytes(_netns_path: Option<&Path>) -> HashMap<u64, (u64, u64, u32, u32)> {
     HashMap::new()
+}
+
+// ---- 数据库容器（PostgreSQL / MySQL / Redis）轻量只读状态采集 --------------------
+
+fn run_cmd_timeout(args: &[&str], max_ms: u64) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(max_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut buf);
+                }
+                return Some(buf);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
+fn collect_db_metrics(cts: &[CtRaw]) -> Vec<DbInstanceMetric> {
+    let mut out = Vec::new();
+    for c in cts {
+        if c.pid == 0 {
+            continue;
+        }
+        let img = c.image.to_ascii_lowercase();
+        let name = c.name.to_ascii_lowercase();
+        if img.contains("postgres") || img.contains("timescale") || img.contains("postgis") || name.contains("postgres") {
+            if let Some(m) = probe_postgres(&c.name) {
+                out.push(m);
+            }
+        } else if img.contains("mysql") || img.contains("mariadb") || name.contains("mysql") || name.contains("mariadb") {
+            if let Some(m) = probe_mysql(&c.name) {
+                out.push(m);
+            }
+        } else if img.contains("redis") || img.contains("valkey") || name.contains("redis") || name.contains("valkey") {
+            if let Some(m) = probe_redis(&c.name) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+fn probe_postgres(container: &str) -> Option<DbInstanceMetric> {
+    let sql = concat!(
+        "SELECT 'META', current_setting('max_connections')::int, ",
+        "(SELECT count(*) FROM pg_stat_activity), ",
+        "COALESCE((SELECT round(sum(blks_hit)*1000.0/NULLIF(sum(blks_hit+blks_read),0))::int FROM pg_stat_database WHERE datname NOT LIKE 'template%'), -1);\n",
+        "SELECT 'PEER', COALESCE(host(client_addr),'local'), COALESCE(datname,''), ",
+        "count(*) FILTER (WHERE state='active'), ",
+        "count(*) FILTER (WHERE state='idle'), ",
+        "count(*) FILTER (WHERE state LIKE 'idle in transaction%'), ",
+        "count(*) FILTER (WHERE wait_event_type='Lock'), ",
+        "COALESCE(max(EXTRACT(EPOCH FROM (now()-query_start))*1000) FILTER (WHERE state='active'),0)::int, ",
+        "COALESCE(max(CASE WHEN state='active' AND now()-query_start >= interval '1 second' THEN left(replace(regexp_replace(query,E'\\\\s+',' ','g'),'|',' '),64) ELSE '' END),'') ",
+        "FROM pg_stat_activity WHERE pid<>pg_backend_pid() GROUP BY 2,3;"
+    );
+    let sh = format!(
+        "export PGPASSWORD=\"${{POSTGRES_PASSWORD:-${{PGPASSWORD:-}}}}\"; U=\"${{POSTGRES_USER:-postgres}}\"; D=\"${{POSTGRES_DB:-postgres}}\"; \
+         run_q() {{ psql -X -q -At -F '|' \"$@\" <<'OTTER_SQL_EOF'\n{sql}\nOTTER_SQL_EOF\n}}; \
+         run_q -U \"$U\" -d \"$D\" 2>/dev/null \
+         || run_q -U \"$U\" 2>/dev/null \
+         || run_q -h 127.0.0.1 -U \"$U\" -d \"$D\" 2>/dev/null \
+         || su -s /bin/sh postgres -c \"psql -X -q -At -F '|'\" <<'OTTER_SQL_EOF' 2>/dev/null\n{sql}\nOTTER_SQL_EOF"
+    );
+    let out = run_cmd_timeout(&["exec", container, "sh", "-c", &sh], 1500)?;
+    let mut inst = DbInstanceMetric {
+        container: container.to_string(),
+        engine: "postgres".to_string(),
+        ..Default::default()
+    };
+    let mut got_meta = false;
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.first().copied() == Some("META") && cols.len() >= 4 {
+            inst.max_conns = cols[1].parse().unwrap_or(0);
+            inst.total_conns = cols[2].parse().unwrap_or(0);
+            if let Ok(hp) = cols[3].parse::<i32>() {
+                if hp >= 0 {
+                    inst.hit_permille = Some(hp as u32);
+                }
+            }
+            got_meta = true;
+        } else if cols.first().copied() == Some("PEER") && cols.len() >= 9 {
+            inst.peers.push(DbPeerMetric {
+                ip: cols[1].to_string(),
+                db: cols[2].to_string(),
+                active: cols[3].parse().unwrap_or(0),
+                idle: cols[4].parse().unwrap_or(0),
+                idle_tx: cols[5].parse().unwrap_or(0),
+                lock_wait: cols[6].parse().unwrap_or(0),
+                slow_ms: cols[7].parse().unwrap_or(0),
+                slow_sql: cols[8].trim().to_string(),
+            });
+        }
+    }
+    got_meta.then_some(inst)
+}
+
+fn probe_mysql(container: &str) -> Option<DbInstanceMetric> {
+    let sh = concat!(
+        "BIN=$(command -v mariadb || command -v mysql); [ -n \"$BIN\" ] || exit 1; ",
+        "PW=\"${MYSQL_ROOT_PASSWORD:-${MARIADB_ROOT_PASSWORD:-}}\"; ",
+        "if [ -n \"$PW\" ]; then export MYSQL_PWD=\"$PW\"; fi; ",
+        "\"$BIN\" -uroot -N -B -e \"",
+        "SELECT 'META', @@max_connections, (SELECT count(*) FROM information_schema.processlist); ",
+        "SELECT 'PEER', SUBSTRING_INDEX(HOST,':',1), COALESCE(DB,''), ",
+        "SUM(CASE WHEN COMMAND<>'Sleep' THEN 1 ELSE 0 END), ",
+        "SUM(CASE WHEN COMMAND='Sleep' THEN 1 ELSE 0 END), ",
+        "SUM(CASE WHEN STATE LIKE '%lock%' THEN 1 ELSE 0 END), ",
+        "COALESCE(MAX(CASE WHEN COMMAND<>'Sleep' THEN TIME*1000 ELSE 0 END),0), ",
+        "COALESCE(LEFT(MAX(CASE WHEN COMMAND<>'Sleep' AND TIME>=1 THEN REPLACE(REPLACE(INFO,'\\n',' '),'\\t',' ') ELSE '' END),64),'') ",
+        "FROM information_schema.processlist WHERE ID<>CONNECTION_ID() GROUP BY 2,3;\" 2>/dev/null"
+    );
+    let out = run_cmd_timeout(&["exec", container, "sh", "-c", sh], 1500)?;
+    let mut inst = DbInstanceMetric {
+        container: container.to_string(),
+        engine: "mysql".to_string(),
+        ..Default::default()
+    };
+    let mut got_meta = false;
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.first().copied() == Some("META") && cols.len() >= 3 {
+            inst.max_conns = cols[1].parse().unwrap_or(0);
+            inst.total_conns = cols[2].parse().unwrap_or(0);
+            got_meta = true;
+        } else if cols.first().copied() == Some("PEER") && cols.len() >= 8 {
+            inst.peers.push(DbPeerMetric {
+                ip: cols[1].to_string(),
+                db: cols[2].to_string(),
+                active: cols[3].parse().unwrap_or(0),
+                idle: cols[4].parse().unwrap_or(0),
+                idle_tx: 0,
+                lock_wait: cols[5].parse().unwrap_or(0),
+                slow_ms: cols[6].parse().unwrap_or(0),
+                slow_sql: cols[7].trim().to_string(),
+            });
+        }
+    }
+    got_meta.then_some(inst)
+}
+
+fn probe_redis(container: &str) -> Option<DbInstanceMetric> {
+    let sh = concat!(
+        "BIN=$(command -v redis-cli || command -v valkey-cli); [ -n \"$BIN\" ] || exit 1; ",
+        "PW=\"${REDIS_PASSWORD:-${REDIS_PASS:-}}\"; ",
+        "if [ -n \"$PW\" ]; then export REDISCLI_AUTH=\"$PW\"; fi; ",
+        "\"$BIN\" INFO stats clients 2>/dev/null; echo '@@CLIENTS'; \"$BIN\" CLIENT LIST 2>/dev/null"
+    );
+    let out = run_cmd_timeout(&["exec", container, "sh", "-c", sh], 1500)?;
+    let (info_part, clients_part) = out.split_once("@@CLIENTS").unwrap_or((&out, ""));
+    let mut inst = DbInstanceMetric {
+        container: container.to_string(),
+        engine: "redis".to_string(),
+        ..Default::default()
+    };
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+    let mut got = false;
+    for line in info_part.lines() {
+        let l = line.trim();
+        if let Some((k, v)) = l.split_once(':') {
+            match k {
+                "connected_clients" => {
+                    inst.total_conns = v.parse().unwrap_or(0);
+                    got = true;
+                }
+                "maxclients" => inst.max_conns = v.parse().unwrap_or(0),
+                "keyspace_hits" => hits = v.parse().unwrap_or(0),
+                "keyspace_misses" => misses = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    if hits + misses > 0 {
+        inst.hit_permille = Some(((hits * 1000) / (hits + misses)) as u32);
+    }
+    let mut by_ip: HashMap<String, (u32, u32)> = HashMap::new();
+    for line in clients_part.lines() {
+        let mut ip = "";
+        let mut idle = 0u32;
+        for tok in line.split_whitespace() {
+            if let Some(addr) = tok.strip_prefix("addr=") {
+                ip = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
+            } else if let Some(v) = tok.strip_prefix("idle=") {
+                idle = v.parse().unwrap_or(0);
+            }
+        }
+        if !ip.is_empty() {
+            let e = by_ip.entry(ip.to_string()).or_default();
+            if idle <= 1 {
+                e.0 = e.0.saturating_add(1);
+            } else {
+                e.1 = e.1.saturating_add(1);
+            }
+        }
+    }
+    for (ip, (active, idle)) in by_ip {
+        inst.peers.push(DbPeerMetric { ip, active, idle, ..Default::default() });
+    }
+    got.then_some(inst)
 }
 
 // ---- OpenResty / Nginx 站点访问日志轻量流量统计 --------------------------------
@@ -1089,9 +1491,26 @@ fn collect_web_traffic(cts: &[CtRaw], now_unix: i64) -> BTreeMap<String, SiteTra
             let acc = out.entry(site).or_default();
             acc.reqs_60s = acc.reqs_60s.saturating_add(st.reqs_60s);
             acc.bytes_60s = acc.bytes_60s.saturating_add(st.bytes_60s);
+            acc.s2xx_60s = acc.s2xx_60s.saturating_add(st.s2xx_60s);
+            acc.s3xx_60s = acc.s3xx_60s.saturating_add(st.s3xx_60s);
+            acc.s4xx_60s = acc.s4xx_60s.saturating_add(st.s4xx_60s);
             acc.err5xx_60s = acc.err5xx_60s.saturating_add(st.err5xx_60s);
             acc.reqs_5m = acc.reqs_5m.saturating_add(st.reqs_5m);
             acc.bytes_5m = acc.bytes_5m.saturating_add(st.bytes_5m);
+            acc.s2xx_5m = acc.s2xx_5m.saturating_add(st.s2xx_5m);
+            acc.s3xx_5m = acc.s3xx_5m.saturating_add(st.s3xx_5m);
+            acc.s4xx_5m = acc.s4xx_5m.saturating_add(st.s4xx_5m);
+            acc.err5xx_5m = acc.err5xx_5m.saturating_add(st.err5xx_5m);
+            acc.long_60s = acc.long_60s.saturating_add(st.long_60s);
+            acc.long_5m = acc.long_5m.saturating_add(st.long_5m);
+            acc.lat_60s.extend(st.lat_60s);
+            acc.lat_5m.extend(st.lat_5m);
+            if st.max_60s.0 >= acc.max_60s.0 && st.max_60s.1.is_some() {
+                acc.max_60s = st.max_60s;
+            }
+            if st.max_5m.0 >= acc.max_5m.0 && st.max_5m.1.is_some() {
+                acc.max_5m = st.max_5m;
+            }
         }
     }
     out
@@ -1118,18 +1537,46 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
 fn parse_access_log_window(text: &str, now_unix: i64) -> SiteTraffic {
     let mut st = SiteTraffic::default();
     for line in text.lines() {
-        let Some((ts, status, bytes)) = parse_nginx_log_line(line) else { continue };
+        let Some((ts, status, bytes, rt_ms, req_path)) = parse_nginx_log_line(line) else { continue };
         let age = now_unix - ts;
         if !(-15..=300).contains(&age) {
             continue;
         }
         st.reqs_5m = st.reqs_5m.saturating_add(1);
         st.bytes_5m = st.bytes_5m.saturating_add(bytes);
+        match status / 100 {
+            2 => st.s2xx_5m = st.s2xx_5m.saturating_add(1),
+            3 => st.s3xx_5m = st.s3xx_5m.saturating_add(1),
+            4 => st.s4xx_5m = st.s4xx_5m.saturating_add(1),
+            5 => st.err5xx_5m = st.err5xx_5m.saturating_add(1),
+            _ => {}
+        }
+        let long_lived = rt_ms.is_some_and(|ms| is_long_lived_request(status, ms, req_path.as_deref())) || status == 101;
+        if long_lived {
+            st.long_5m = st.long_5m.saturating_add(1);
+        } else if let Some(ms) = rt_ms {
+            st.lat_5m.push(ms);
+            if ms >= st.max_5m.0 {
+                st.max_5m = (ms, req_path.clone());
+            }
+        }
         if age <= 60 {
             st.reqs_60s = st.reqs_60s.saturating_add(1);
             st.bytes_60s = st.bytes_60s.saturating_add(bytes);
-            if status >= 500 {
-                st.err5xx_60s = st.err5xx_60s.saturating_add(1);
+            match status / 100 {
+                2 => st.s2xx_60s = st.s2xx_60s.saturating_add(1),
+                3 => st.s3xx_60s = st.s3xx_60s.saturating_add(1),
+                4 => st.s4xx_60s = st.s4xx_60s.saturating_add(1),
+                5 => st.err5xx_60s = st.err5xx_60s.saturating_add(1),
+                _ => {}
+            }
+            if long_lived {
+                st.long_60s = st.long_60s.saturating_add(1);
+            } else if let Some(ms) = rt_ms {
+                st.lat_60s.push(ms);
+                if ms >= st.max_60s.0 {
+                    st.max_60s = (ms, req_path);
+                }
             }
         }
     }
@@ -1138,7 +1585,7 @@ fn parse_access_log_window(text: &str, now_unix: i64) -> SiteTraffic {
 
 /// 解析标准 Nginx / OpenResty combined/main 日志行：
 /// `1.2.3.4 - - [10/Dec/2026:16:02:15 +0800] "GET /api HTTP/2.0" 200 15432 "-" "curl" 0.012`
-fn parse_nginx_log_line(line: &str) -> Option<(i64, u16, u64)> {
+fn parse_nginx_log_line(line: &str) -> Option<(i64, u16, u64, Option<u32>, Option<String>)> {
     let lb = line.find('[')?;
     let rb_rel = line[lb + 1..].find(']')?;
     let ts_str = &line[lb + 1..lb + 1 + rb_rel];
@@ -1163,7 +1610,23 @@ fn parse_nginx_log_line(line: &str) -> Option<(i64, u16, u64)> {
         }
     }
     let q2 = q2?;
-    let mut tail = req_rest[q2 + 1..].split_whitespace();
+    let req_line = &req_rest[..q2];
+    let req_path = {
+        let mut sp = req_line.split_whitespace();
+        match (sp.next(), sp.next()) {
+            (Some(method), Some(uri)) if !method.is_empty() && !uri.is_empty() => {
+                let path_no_q = uri.split('?').next().unwrap_or(uri);
+                let mut s = format!("{method} {path_no_q}");
+                if s.len() > 56 {
+                    s.truncate(56);
+                }
+                Some(s)
+            }
+            _ => None,
+        }
+    };
+    let rest_after_req = &req_rest[q2 + 1..];
+    let mut tail = rest_after_req.split_whitespace();
     let status = tail.next()?.parse::<u16>().ok()?;
     if !(100..=599).contains(&status) {
         return None;
@@ -1172,7 +1635,19 @@ fn parse_nginx_log_line(line: &str) -> Option<(i64, u16, u64)> {
         Some("-") | None => 0,
         Some(s) => s.parse::<u64>().unwrap_or(0),
     };
-    Some((ts, status, bytes))
+    // 解析行尾 `$request_time`（秒，如 0.012 → 12ms）
+    let rt_ms = rest_after_req.split_whitespace().last().and_then(|tok| {
+        if tok.contains('"') || tok == "-" {
+            return None;
+        }
+        let secs: f64 = tok.parse().ok()?;
+        if (0.0..=3600.0).contains(&secs) && tok.contains('.') {
+            Some((secs * 1000.0).round() as u32)
+        } else {
+            None
+        }
+    });
+    Some((ts, status, bytes, rt_ms, req_path))
 }
 
 /// 解析 Nginx `$time_local`：`10/Dec/2026:16:02:15 +0800` → Unix epoch 秒
@@ -1325,15 +1800,24 @@ mod tests {
         let log = concat!(
             "10.0.0.1 - - [10/Dec/2026:16:04:40 +0800] \"GET /api/list HTTP/2.0\" 200 12000 \"-\" \"Mozilla/5.0\" 0.012\n",
             "10.0.0.2 - - [10/Dec/2026:16:04:55 +0800] \"POST /api/save HTTP/1.1\" 502 512 \"-\" \"curl\" 0.500\n",
+            "10.0.0.5 - - [10/Dec/2026:16:04:56 +0800] \"GET /v1/edge/poll HTTP/2.0\" 200 64 \"-\" \"edge\" 25.004\n",
             "10.0.0.3 - - [10/Dec/2026:16:02:00 +0800] \"GET /old HTTP/1.1\" 200 4096 \"-\" \"curl\" 0.01\n",
             "10.0.0.4 - - [10/Dec/2026:15:50:00 +0800] \"GET /too-old HTTP/1.1\" 200 99999 \"-\" \"curl\" 0.01\n",
         );
         let st = parse_access_log_window(log, now);
-        assert_eq!(st.reqs_60s, 2);
-        assert_eq!(st.bytes_60s, 12512);
+        assert_eq!(st.reqs_60s, 3);
+        assert_eq!(st.bytes_60s, 12576);
+        assert_eq!(st.s2xx_60s, 2);
         assert_eq!(st.err5xx_60s, 1);
-        assert_eq!(st.reqs_5m, 3);
-        assert_eq!(st.bytes_5m, 16608);
+        assert_eq!(st.long_60s, 1);
+        assert_eq!(st.reqs_5m, 4);
+        assert_eq!(st.bytes_5m, 16672);
+        let (avg, p50, p95, max_ms, slow) = st.summarize_latency();
+        assert_eq!(avg, Some(256));
+        assert_eq!(p50, Some(12));
+        assert_eq!(p95, Some(500));
+        assert_eq!(max_ms, Some(500));
+        assert_eq!(slow, Some("POST /api/save"));
     }
 
     #[test]
@@ -1341,17 +1825,20 @@ mod tests {
         let mut st = PeerStat::default();
         assert_eq!(st.avg_rtt_us(), 0);
 
-        st.record(100, 200, 0);
+        st.record(100, 200, 0, 0);
         assert_eq!(st.conns, 1);
         assert_eq!(st.tx_bytes, 100);
         assert_eq!(st.rx_bytes, 200);
         assert_eq!(st.rtt_samples, 0);
         assert_eq!(st.avg_rtt_us(), 0);
 
-        st.record(300, 400, 1200);
-        st.record(500, 600, 1800);
-        st.record(50, 50, 0);
+        st.record(300, 400, 1200, 2);
+        st.record(500, 600, 1800, 1);
+        st.record(50, 50, 0, 0);
+        st.record_time_wait();
         assert_eq!(st.conns, 4);
+        assert_eq!(st.time_wait, 1);
+        assert_eq!(st.retrans, 3);
         assert_eq!(st.tx_bytes, 950);
         assert_eq!(st.rx_bytes, 1250);
         assert_eq!(st.rtt_samples, 2);
@@ -1397,17 +1884,19 @@ mod tests {
         assert_eq!(gw.mounts[0].1, "/var/log/nginx");
 
         let mut peer = PeerStat::default();
-        peer.record(1024, 2048, 800);
-        peer.record(512, 1024, 1200);
+        peer.record(1024, 2048, 800, 0);
+        peer.record(512, 1024, 1200, 1);
+        peer.record_time_wait();
         app.tcp_peers.insert(("10.0.0.5".to_string(), 5432), peer);
         app.net_rx_bytes = 9999;
         app.net_tx_bytes = 8888;
 
-        let payload = build_output_payload(vec![app], BTreeMap::new(), Vec::new(), 1700000000000, 420, true);
+        let payload = build_output_payload(vec![app], BTreeMap::new(), Vec::new(), Vec::new(), 1700000000000, 420, true);
         assert_eq!(payload["traffic_only"], json!(true));
         assert_eq!(payload["ts_ms"], json!(1700000000000u64));
         assert_eq!(payload["elapsed_us"], json!(420u64));
         assert!(payload["web_traffic"].is_array());
+        assert!(payload["db_metrics"].is_array());
 
         let ct_obj = payload["containers"][0].as_object().unwrap();
         assert_eq!(ct_obj.len(), 4);
@@ -1416,18 +1905,18 @@ mod tests {
         assert_eq!(ct_obj.get("net_tx_bytes"), Some(&json!(8888)));
         assert_eq!(
             ct_obj.get("tcp_peers"),
-            Some(&json!([["10.0.0.5", 5432, 2, 1536, 3072, 1000]]))
+            Some(&json!([["10.0.0.5", 5432, 2, 1536, 3072, 1000, 1, 1]]))
         );
         assert!(!ct_obj.contains_key("env"));
         assert!(!ct_obj.contains_key("networks"));
         assert!(!ct_obj.contains_key("port_bindings"));
 
-        // 完整模式仍保留完整字段且 tcp_peers 为 6 元素，顶层不含 traffic_only
+        // 完整模式仍保留完整字段且 tcp_peers 为 8 元素，顶层不含 traffic_only
         let mut full_app = parse_inspect_json(&app_v, false).unwrap();
         let mut full_peer = PeerStat::default();
-        full_peer.record(10, 20, 500);
+        full_peer.record(10, 20, 500, 0);
         full_app.tcp_peers.insert(("10.0.0.5".to_string(), 5432), full_peer);
-        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), Vec::new(), 1700000000000, 800, false);
+        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), Vec::new(), Vec::new(), 1700000000000, 800, false);
         assert!(full_payload.get("traffic_only").is_none());
         let full_ct = full_payload["containers"][0].as_object().unwrap();
         assert!(full_ct.contains_key("env"));
@@ -1435,7 +1924,7 @@ mod tests {
         assert!(full_ct.contains_key("port_bindings"));
         assert_eq!(
             full_ct.get("tcp_peers"),
-            Some(&json!([["10.0.0.5", 5432, 1, 10, 20, 500]]))
+            Some(&json!([["10.0.0.5", 5432, 1, 10, 20, 500, 0, 0]]))
         );
     }
 }

@@ -42,9 +42,33 @@ fn pack_helper() {
     println!("cargo:rustc-env=HELPER_VERSION={ver}");
 }
 
+fn pack_logd() {
+    use std::io::Write;
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for arch in ["x86_64", "aarch64"] {
+        let path = format!("target/logd/{arch}/otter-logd");
+        println!("cargo:rerun-if-changed={path}");
+        let mut bytes = Vec::new();
+        if let Ok(data) = std::fs::read(&path) {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            enc.write_all(&data).unwrap();
+            bytes = enc.finish().unwrap();
+        }
+        std::fs::write(out.join(format!("logd-{arch}.gz")), bytes).unwrap();
+    }
+    println!("cargo:rerun-if-changed=logd/Cargo.toml");
+    let toml = std::fs::read_to_string("logd/Cargo.toml").unwrap_or_default();
+    let ver = toml
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
+        .unwrap_or("0.0.0");
+    println!("cargo:rustc-env=LOGD_VERSION={ver}");
+}
+
 fn main() {
     pack_payload();
     pack_helper();
+    pack_logd();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/logo/otter.ico");
     #[cfg(windows)]

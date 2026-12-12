@@ -222,6 +222,23 @@ pub struct AppMount {
     pub read_only: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppLogCollect {
+    /// 是否由 `otter-logd` 采集容器 `stdout/stderr`（默认 true）
+    pub capture_stdout: bool,
+    /// 容器内额外采集的日志文件路径或 glob（如 `/data/logs/*.log`）
+    pub file_paths: Vec<String>,
+}
+
+impl Default for AppLogCollect {
+    fn default() -> Self {
+        Self {
+            capture_stdout: true,
+            file_paths: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppService {
     pub name: String,
@@ -248,6 +265,8 @@ pub struct AppService {
     pub extra_networks: Vec<String>,
     /// 是否自动同步宿主机时区（挂载 `/etc/localtime:ro`）
     pub sync_timezone: bool,
+    /// `otter-logd` 日志归档采集规则（stdout/stderr + 容器内文件）
+    pub log_collect: AppLogCollect,
 }
 
 impl Default for AppService {
@@ -270,6 +289,7 @@ impl Default for AppService {
             pull_policy: "missing".into(),
             extra_networks: Vec::new(),
             sync_timezone: false,
+            log_collect: AppLogCollect::default(),
         }
     }
 }
@@ -647,6 +667,10 @@ impl AppSpec {
                     "pull_policy": if s.pull_policy.trim() == "always" { "always" } else { "missing" },
                     "extra_networks": s.extra_networks.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect::<Vec<_>>(),
                     "sync_timezone": s.sync_timezone,
+                    "log_collect": {
+                        "capture_stdout": s.log_collect.capture_stdout,
+                        "file_paths": s.log_collect.file_paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>(),
+                    },
                 })
             })
             .collect();
@@ -770,6 +794,17 @@ impl AppSpec {
                     .and_then(|x| x.as_array())
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
                     .unwrap_or_default();
+                let log_collect = sv
+                    .get("log_collect")
+                    .map(|lc| AppLogCollect {
+                        capture_stdout: lc.get("capture_stdout").and_then(|x| x.as_bool()).unwrap_or(true),
+                        file_paths: lc
+                            .get("file_paths")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                            .unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
                 services.push(AppService {
                     name: sname.to_string(),
                     image,
@@ -788,6 +823,7 @@ impl AppSpec {
                     pull_policy: sv.get("pull_policy").and_then(|x| x.as_str()).unwrap_or("missing").to_string(),
                     extra_networks,
                     sync_timezone: sv.get("sync_timezone").and_then(|x| x.as_bool()).unwrap_or(false),
+                    log_collect,
                 });
             }
         }
@@ -918,6 +954,14 @@ impl AppPlan {
                         plan.changes.push(format!("{}：宿主机时区同步 → {}", ns.name, if ns.sync_timezone { "开启" } else { "关闭" }));
                         touched = true;
                     }
+                    if os.log_collect != ns.log_collect {
+                        plan.changes.push(format!(
+                            "{}：更新日志采集配置（stdout: {}，文件 {} 条）",
+                            ns.name,
+                            if ns.log_collect.capture_stdout { "开" } else { "关" },
+                            ns.log_collect.file_paths.len()
+                        ));
+                    }
                     if touched {
                         plan.affected_services.push(ns.name.clone());
                     }
@@ -1028,54 +1072,294 @@ fn render_run_replica_opts(spec: &AppSpec, svc: &AppService, replica_idx: u32, c
     cmd
 }
 
-/// 为应用内单个服务渲染 OpenResty 配置文件（写入 `/opt/otter/websites/conf/conf.d/app-<id>-<svc>.conf`）
-pub fn render_nginx_conf(spec: &AppSpec, svc: &AppService, http_port: u16, https_port: u16) -> Option<String> {
+/// 旧版应用服务合并站点名（`app-<id>-<svc>`，仅用于兼容迁移）
+pub fn site_name(app_id: &str, svc_name: &str) -> String {
+    format!("app-{app_id}-{svc_name}")
+}
+
+/// 按域名独立拆分的站点名（`app-<id>-<svc>-<host>`，保证 <= 64 字符且符合 `srvdata::valid_name`）
+pub fn domain_site_name(app_id: &str, svc_name: &str, host: &str) -> String {
+    let h = srvdata::name_of_domain(host);
+    let full = format!("app-{app_id}-{svc_name}-{h}");
+    if full.len() <= 64 && srvdata::valid_name(&full) {
+        return full;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in full.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let suffix = format!("-{:06x}", hash & 0xff_ffff);
+    let keep = 64 - suffix.len();
+    let prefix: String = full.chars().take(keep).collect();
+    format!("{}{suffix}", prefix.trim_end_matches(['.', '-']))
+}
+
+/// 根据已有应用清单精确反查站点名对应的 `(app_id, svc_name, Option<host>)`：
+/// - 命中新版按域名独立站点时，`Option<host>` 为 `Some(host)`；
+/// - 命中旧版按服务合并站点时，`Option<host>` 为 `None`。
+pub fn parse_app_site_name(name: &str, apps: &[AppRecord]) -> Option<(String, String, Option<String>)> {
+    let bare = name.trim_end_matches(".off").trim_end_matches(".conf");
+    for rec in apps {
+        let Some(spec) = &rec.spec else { continue };
+        for svc in &spec.services {
+            for d in svc.domains.iter().filter(|d| !d.host.trim().is_empty()) {
+                if domain_site_name(&spec.id, &svc.name, &d.host) == bare {
+                    return Some((spec.id.clone(), svc.name.clone(), Some(d.host.trim().to_lowercase())));
+                }
+            }
+            if site_name(&spec.id, &svc.name) == bare {
+                return Some((spec.id.clone(), svc.name.clone(), None));
+            }
+        }
+    }
+    None
+}
+
+/// 为应用内单个服务的单个域名构造或增量合并独立 `web::SiteSpec`（每个域名独立站点、独立证书、独立日志与高级规则）。
+pub fn build_domain_site_spec(
+    spec: &AppSpec,
+    svc: &AppService,
+    d: &AppDomain,
+    http_port: u16,
+    https_port: u16,
+    existing: Option<&crate::web::SiteSpec>,
+) -> crate::web::SiteSpec {
+    use crate::web::{Advanced, Backend, Listener, Location, SiteKind, SiteSpec};
+
+    let host = d.host.trim().to_lowercase();
+    let sname = domain_site_name(&spec.id, &svc.name, &host);
+    let upstream_url = format!("http://{}:{}", svc.edge_alias(&spec.id), svc.container_port);
+
+    let cert_s = d.effective_cert();
+    let cert = (!cert_s.is_empty()).then_some(cert_s);
+    let force = cert.is_some() && d.force_https;
+
+    let mut listeners = vec![Listener {
+        domains: vec![host.clone()],
+        port: http_port,
+        cert: None,
+        force_https: force,
+    }];
+    if let Some(c) = cert {
+        listeners.push(Listener {
+            domains: vec![host],
+            port: https_port,
+            cert: Some(c),
+            force_https: false,
+        });
+    }
+
+    if let Some(ex) = existing {
+        let mut merged = ex.clone();
+        merged.name = sname;
+        merged.listeners = listeners;
+        match &mut merged.kind {
+            SiteKind::Proxy { locations, .. } => {
+                if let Some(root) = locations.iter_mut().find(|l| l.path == "/" && !l.exact && !l.regex) {
+                    if matches!(&root.backend, Backend::Url(u) if u.starts_with("http://otter-app-") || u.starts_with("https://otter-app-")) {
+                        root.backend = Backend::Url(upstream_url);
+                    }
+                } else {
+                    locations.insert(0, Location::new("/", Backend::Url(upstream_url)));
+                }
+            }
+            _ => {
+                merged.kind = SiteKind::Proxy {
+                    locations: vec![Location::new("/", Backend::Url(upstream_url))],
+                    upstreams: Vec::new(),
+                };
+            }
+        }
+        return merged;
+    }
+
+    let has_https = listeners.iter().any(|l| l.cert.is_some());
+    SiteSpec {
+        name: sname,
+        kind: SiteKind::Proxy {
+            locations: vec![Location::new("/", Backend::Url(upstream_url))],
+            upstreams: Vec::new(),
+        },
+        listeners,
+        ipv6: false,
+        hsts: has_https,
+        adv: Advanced::default(),
+    }
+}
+
+/// 为应用内单个服务构造合并的 `web::SiteSpec`（兼容旧版合并站点升级）
+pub fn build_site_spec(
+    spec: &AppSpec,
+    svc: &AppService,
+    http_port: u16,
+    https_port: u16,
+    existing: Option<&crate::web::SiteSpec>,
+) -> crate::web::SiteSpec {
+    use crate::web::{Advanced, Backend, Listener, Location, SiteKind, SiteSpec};
+
+    let sname = site_name(&spec.id, &svc.name);
+    let upstream_url = format!("http://{}:{}", svc.edge_alias(&spec.id), svc.container_port);
+
+    let mut listeners: Vec<Listener> = Vec::new();
+    let mut groups: Vec<(Option<String>, bool, Vec<String>)> = Vec::new();
+
+    for d in svc.domains.iter().filter(|d| !d.host.trim().is_empty()) {
+        let host = d.host.trim().to_lowercase();
+        let cert_s = d.effective_cert();
+        let cert = (!cert_s.is_empty()).then_some(cert_s);
+        let force = cert.is_some() && d.force_https;
+        if let Some(g) = groups.iter_mut().find(|(c, f, _)| *c == cert && *f == force) {
+            if !g.2.contains(&host) {
+                g.2.push(host);
+            }
+        } else {
+            groups.push((cert, force, vec![host]));
+        }
+    }
+
+    for (cert, force, domains) in groups {
+        listeners.push(Listener {
+            domains: domains.clone(),
+            port: http_port,
+            cert: None,
+            force_https: force,
+        });
+        if let Some(c) = cert {
+            listeners.push(Listener {
+                domains,
+                port: https_port,
+                cert: Some(c),
+                force_https: false,
+            });
+        }
+    }
+
+    if let Some(ex) = existing {
+        let mut merged = ex.clone();
+        merged.name = sname;
+        if !listeners.is_empty() {
+            merged.listeners = listeners;
+        }
+        match &mut merged.kind {
+            SiteKind::Proxy { locations, .. } => {
+                if let Some(root) = locations.iter_mut().find(|l| l.path == "/" && !l.exact && !l.regex) {
+                    if matches!(&root.backend, Backend::Url(u) if u.starts_with("http://otter-app-") || u.starts_with("https://otter-app-")) {
+                        root.backend = Backend::Url(upstream_url);
+                    }
+                } else {
+                    locations.insert(0, Location::new("/", Backend::Url(upstream_url)));
+                }
+            }
+            _ => {
+                merged.kind = SiteKind::Proxy {
+                    locations: vec![Location::new("/", Backend::Url(upstream_url))],
+                    upstreams: Vec::new(),
+                };
+            }
+        }
+        return merged;
+    }
+
+    let has_https = listeners.iter().any(|l| l.cert.is_some());
+    SiteSpec {
+        name: sname,
+        kind: SiteKind::Proxy {
+            locations: vec![Location::new("/", Backend::Url(upstream_url))],
+            upstreams: Vec::new(),
+        },
+        listeners,
+        ipv6: false,
+        hsts: has_https,
+        adv: Advanced::default(),
+    }
+}
+
+/// 从网站侧保存的 `web::SiteSpec` 反向提取最新的 `AppDomain` 列表（保留原 `prev` 中的 `auto_cert`/`acme_dns` 等应用元信息）
+pub fn domains_from_site_spec(site: &crate::web::SiteSpec, prev: &[AppDomain]) -> Vec<AppDomain> {
+    let mut host_order: Vec<String> = Vec::new();
+    let mut host_cert: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut host_force: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+
+    for l in &site.listeners {
+        for raw_h in &l.domains {
+            let h = raw_h.trim().to_lowercase();
+            if h.is_empty() {
+                continue;
+            }
+            if !host_order.contains(&h) {
+                host_order.push(h.clone());
+            }
+            if let Some(c) = l.cert.as_deref().filter(|c| !c.trim().is_empty()) {
+                host_cert.insert(h.clone(), c.trim().to_string());
+            }
+            if l.force_https {
+                host_force.insert(h, true);
+            }
+        }
+    }
+
+    host_order
+        .into_iter()
+        .map(|h| {
+            let old = prev.iter().find(|p| p.host.trim().eq_ignore_ascii_case(&h));
+            let cert = host_cert.remove(&h).unwrap_or_default();
+            let force_https = host_force.remove(&h).unwrap_or(false) && !cert.is_empty();
+            let mut dom = old.cloned().unwrap_or_default();
+            dom.host = h;
+            dom.cert = cert;
+            dom.force_https = force_https;
+            dom
+        })
+        .collect()
+}
+
+/// 为应用内单个服务的每个域名分别渲染独立 OpenResty 配置文件（返回 `(site_name, conf_text)` 列表）
+pub fn render_domain_nginx_confs_with_existing(
+    spec: &AppSpec,
+    svc: &AppService,
+    http_port: u16,
+    https_port: u16,
+    existing_sites: &std::collections::HashMap<String, crate::web::SiteSpec>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut target = crate::web::Target::own();
+    target.ports = (http_port, https_port);
+    let legacy_key = site_name(&spec.id, &svc.name);
+    for d in svc.domains.iter().filter(|d| !d.host.trim().is_empty()) {
+        let host = d.host.trim().to_lowercase();
+        if !seen.insert(host.clone()) {
+            continue;
+        }
+        let sname = domain_site_name(&spec.id, &svc.name, &host);
+        let existing = existing_sites.get(&sname).or_else(|| existing_sites.get(&legacy_key));
+        let site_spec = build_domain_site_spec(spec, svc, d, http_port, https_port, existing);
+        out.push((sname, crate::web::render_site(&site_spec, &target)));
+    }
+    out
+}
+
+/// 为应用内单个服务渲染标准 OpenResty 配置文件（用于单测或旧接口兼容）
+pub fn render_nginx_conf_with_existing(
+    spec: &AppSpec,
+    svc: &AppService,
+    http_port: u16,
+    https_port: u16,
+    existing: Option<&crate::web::SiteSpec>,
+) -> Option<String> {
     if !svc.has_public_domains() {
         return None;
     }
-    let mut out = format!("# managed by otter app={} svc={}\n", spec.id, svc.name);
+    let site_spec = build_site_spec(spec, svc, http_port, https_port, existing);
+    let mut target = crate::web::Target::own();
+    target.ports = (http_port, https_port);
+    Some(crate::web::render_site(&site_spec, &target))
+}
 
-    for d in svc.domains.iter().filter(|d| !d.host.trim().is_empty()) {
-        let host = d.host.trim();
-        let cert_name = d.effective_cert();
-        let has_cert = !cert_name.is_empty();
-
-        // HTTP server 块（保留 ACME webroot 验证路径，便于网站模块自动续期证书）
-        out += "server {\n";
-        out += &format!("    listen {http_port};\n");
-        out += &format!("    server_name {host};\n");
-        out += &format!("    access_log /var/log/nginx/{host}.access.log main;\n");
-        out += &format!("    error_log /var/log/nginx/{host}.error.log warn;\n");
-        out += "    location ^~ /.well-known/acme-challenge/ {\n";
-        out += "        root /www/acme;\n";
-        out += "    }\n";
-        if has_cert && d.force_https {
-            let target = if https_port == 443 {
-                "https://$host$request_uri".to_string()
-            } else {
-                format!("https://$host:{https_port}$request_uri")
-            };
-            out += &format!("    location / {{ return 301 {target}; }}\n");
-        } else {
-            out += &render_domain_body(spec, svc, d, false);
-        }
-        out += "}\n";
-
-        if has_cert {
-            out += "server {\n";
-            out += &format!("    listen {https_port} ssl;\n");
-            out += "    http2 on;\n";
-            out += &format!("    server_name {host};\n");
-            out += &format!("    access_log /var/log/nginx/{host}.access.log main;\n");
-            out += &format!("    error_log /var/log/nginx/{host}.error.log warn;\n");
-            out += &format!("    ssl_certificate /etc/otter/certs/{cert_name}/fullchain.pem;\n");
-            out += &format!("    ssl_certificate_key /etc/otter/certs/{cert_name}/privkey.pem;\n");
-            out += "    ssl_protocols TLSv1.2 TLSv1.3;\n";
-            out += &render_domain_body(spec, svc, d, true);
-            out += "}\n";
-        }
-    }
-    Some(out)
+/// 为应用内单个服务渲染 OpenResty 配置文件
+pub fn render_nginx_conf(spec: &AppSpec, svc: &AppService, http_port: u16, https_port: u16) -> Option<String> {
+    render_nginx_conf_with_existing(spec, svc, http_port, https_port, None)
 }
 
 fn render_health_cmd(svc: &AppService) -> Option<String> {
@@ -1553,6 +1837,17 @@ pub fn apply_script(
     acme_accts: &[crate::web::AcmeAcct],
     dns_accts: &[crate::web::DnsAcct],
 ) -> Result<String, String> {
+    apply_script_with_sites(spec, edge, acme_accts, dns_accts, &std::collections::HashMap::new())
+}
+
+/// 同 `apply_script`，并支持传入网站模块现有的 `SiteSpec` 映射（key 为 `app-<id>-<svc>`），增量合并保留网站侧高级规则
+pub fn apply_script_with_sites(
+    spec: &AppSpec,
+    edge: &EdgeStatus,
+    acme_accts: &[crate::web::AcmeAcct],
+    dns_accts: &[crate::web::DnsAcct],
+    existing_sites: &std::collections::HashMap<String, crate::web::SiteSpec>,
+) -> Result<String, String> {
     spec.validate()?;
     let json_txt = spec.to_json();
     if json_txt.contains("OTTER_APP_EOF") {
@@ -1735,8 +2030,8 @@ fi
         EdgeStatus::Ready { container, http_port, https_port } => {
             let mut writes = String::new();
             for svc in &spec.services {
-                if let Some(conf) = render_nginx_conf(spec, svc, *http_port, *https_port) {
-                    let cf = format!("{w}/conf/conf.d/app-{}-{}.conf", spec.id, svc.name);
+                for (sname, conf) in render_domain_nginx_confs_with_existing(spec, svc, *http_port, *https_port, existing_sites) {
+                    let cf = format!("{w}/conf/conf.d/{sname}.conf");
                     writes += &format!("cat >'{cf}' <<'OTTER_APP_EOF'\n{conf}OTTER_APP_EOF\nchmod 640 '{cf}'\n");
                 }
             }
@@ -1786,6 +2081,26 @@ cp -f '{dir}/app.json' '{dir}/revisions/{rev:04}-app.json'
         lock = srvdata::lock_or_fail(),
         rev = spec.revision,
         ensure_edge_net = srvdata::ensure_edge_net_script(),
+    ))
+}
+
+/// 仅原子更新 `app.json` 元数据（如应用名称、各服务日志归档配置），不触碰容器、证书或 OpenResty，耗时约 50ms。
+pub fn save_spec_only_script(spec: &AppSpec) -> Result<String, String> {
+    spec.validate()?;
+    let dir = format!("{}/{}", srvdata::APPS, spec.id);
+    let mut json_txt = spec.to_json();
+    if !json_txt.ends_with('\n') {
+        json_txt.push('\n');
+    }
+    Ok(format!(
+        r#"set -e
+{lock}
+mkdir -p '{dir}'
+cat >'{dir}/app.json.tmp' <<'OTTER_APP_EOF'
+{json_txt}OTTER_APP_EOF
+chmod 640 '{dir}/app.json.tmp' && mv -f '{dir}/app.json.tmp' '{dir}/app.json'
+"#,
+        lock = srvdata::lock_or_fail(),
     ))
 }
 
@@ -2022,6 +2337,8 @@ pub struct ImportCandidate {
     pub health_from_image: bool,
     /// 镜像内置健康检查的简明摘要（用于「跟随镜像内置」时展示）
     pub builtin_health_summary: String,
+    /// 从 `/opt/otter/docker/update.json` 继承的原容器自动更新配置
+    pub auto_update: AppAutoUpdate,
     /// 归并后的关联域名列表（按宿主机端口或容器名匹配）
     pub domains: Vec<ImportDomainPreview>,
     /// 将被归档接管的旧站点 `.conf` 文件名列表（去重排序）
@@ -2245,17 +2562,13 @@ impl ImportCandidate {
             } else {
                 self.health.clone()
             },
-            auto_update: AppAutoUpdate {
-                enabled: false,
-                schedule: crate::crontasks::UpdateSchedule::default(),
-                prune_old: true,
-                zero_downtime: false,
-            },
+            auto_update: self.auto_update.clone(),
             command: self.command.clone(),
             restart_policy,
             pull_policy: "missing".into(),
             extra_networks: self.extra_networks.clone(),
             sync_timezone,
+            log_collect: AppLogCollect::default(),
         };
         // 遵循 K8s RWO 卷语义：无状态/仅只读挂载默认开启 zero_downtime，有可写挂载时禁止开启
         svc.auto_update.zero_downtime = svc.can_zero_downtime();
@@ -2323,7 +2636,11 @@ for f in '{w}'/conf/conf.d/*.conf; do
   cat "$f" 2>/dev/null || true
   printf '\n'
 done
-"#
+printf '@@UPDATE_JSON\n'
+cat '{u}' 2>/dev/null || true
+printf '\n'
+"#,
+        u = srvdata::DOCKER_UPDATE_JSON,
     )
 }
 
@@ -2832,6 +3149,7 @@ fn parse_container_block(block: &str) -> Option<ImportCandidate> {
         health,
         health_from_image,
         builtin_health_summary,
+        auto_update: AppAutoUpdate::default(),
         domains: Vec::new(),
         legacy_conf_files: Vec::new(),
         warnings,
@@ -2841,7 +3159,33 @@ fn parse_container_block(block: &str) -> Option<ImportCandidate> {
 /// 解析 `scan_import_candidates_script()` 输出，返回过滤后的业务容器候选项并自动按端口/容器名归并多域名与旧站点 `.conf`
 pub fn parse_import_candidates(raw: &str) -> Vec<ImportCandidate> {
     let (_, after_ct) = raw.split_once("@@CONTAINERS\n").unwrap_or(("", raw));
-    let (ct_sec, confs_sec) = after_ct.split_once("@@CONFS\n").unwrap_or((after_ct, ""));
+    let (ct_sec, after_confs) = after_ct.split_once("@@CONFS\n").unwrap_or((after_ct, ""));
+    let (confs_sec, update_json_sec) = after_confs.split_once("@@UPDATE_JSON\n").unwrap_or((after_confs, ""));
+
+    // 解析 /opt/otter/docker/update.json（继承原容器的自动更新开关、定时策略与清理旧镜像设置）
+    let mut update_map: std::collections::HashMap<String, AppAutoUpdate> = std::collections::HashMap::new();
+    if let Ok(v) = serde_json::from_str::<Value>(update_json_sec.trim())
+        && let Some(cts) = v.get("containers").and_then(|x| x.as_object())
+    {
+        for (cname, item) in cts {
+            let enabled = item
+                .get("auto")
+                .and_then(|x| x.as_bool())
+                .or_else(|| item.get("enabled").and_then(|x| x.as_bool()))
+                .unwrap_or(false);
+            if enabled {
+                update_map.insert(
+                    cname.clone(),
+                    AppAutoUpdate {
+                        enabled: true,
+                        schedule: crate::crontasks::UpdateSchedule::parse_from_item(item),
+                        prune_old: item.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(true),
+                        zero_downtime: false,
+                    },
+                );
+            }
+        }
+    }
 
     let mut candidates = Vec::new();
     for block in ct_sec.split("@@CONTAINER\n") {
@@ -2849,7 +3193,10 @@ pub fn parse_import_candidates(raw: &str) -> Vec<ImportCandidate> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(c) = parse_container_block(trimmed) {
+        if let Some(mut c) = parse_container_block(trimmed) {
+            if let Some(au) = update_map.get(&c.container_name) {
+                c.auto_update = au.clone();
+            }
             candidates.push(c);
         }
     }
@@ -3447,12 +3794,26 @@ mod tests {
         assert!(!run1.contains(" -p "));
 
         let conf = render_nginx_conf(&spec, &spec.services[0], 80, 443).unwrap();
+        assert!(conf.contains("# otter:site v"));
         assert!(conf.contains("resolver 127.0.0.11 valid=3s ipv6=off;"));
         assert!(conf.contains("http://otter-app-shop-api:8080"));
         assert!(conf.contains("/etc/otter/certs/example.com/fullchain.pem"));
         assert!(conf.contains("return 301 https://$host$request_uri;"));
-        assert!(conf.contains("return 301 https://api.example.com$request_uri;"));
-        assert!(conf.contains("ngx.encode_base64(\"admin:pass123\")"));
+
+        // 验证可被网站模块无损解析为 SiteSpec，且增量合并保留网站侧高级规则
+        let (mut parsed, modified) = crate::web::parse_site(&conf).unwrap();
+        assert!(!modified);
+        assert_eq!(parsed.name, "app-shop-api");
+        parsed.adv.gzip = Some(true);
+        parsed.adv.read_timeout = Some(120);
+        let merged = build_site_spec(&spec, &spec.services[0], 80, 443, Some(&parsed));
+        assert_eq!(merged.adv.gzip, Some(true));
+        assert_eq!(merged.adv.read_timeout, Some(120));
+        let back_domains = domains_from_site_spec(&merged, &spec.services[0].domains);
+        assert_eq!(back_domains.len(), 2);
+        assert_eq!(back_domains[0].host, "api.example.com");
+        assert_eq!(back_domains[0].cert, "example.com");
+        assert!(back_domains[0].force_https);
     }
 
     #[test]

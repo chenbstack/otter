@@ -365,7 +365,7 @@ impl Home {
         if !self.dock_visible() {
             return;
         }
-        let mut redraw = self.sys_due() || self.tool_clock_due() || self.ct_due() || self.topo_due() || (self.page == Page::Database && self.dbm_retry_due());
+        let mut redraw = self.sys_due() || self.tool_clock_due() || self.ct_due() || self.apps_log_due() || self.topo_due() || (self.page == Page::Database && self.dbm_retry_due());
         // 点击后至少转 PENDING_MIN_MS,之后后台不再「进行中」就撤掉;兜底 PENDING_MAX_SECS
         if !self.dock.pending.is_empty() {
             let d = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref());

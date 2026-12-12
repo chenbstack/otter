@@ -177,6 +177,8 @@ pub(crate) struct WebUi {
     area: Vec<Entity<TextareaState>>,
     /// 站点管理抽屉的表单
     sd: Option<Box<sitedrawer::SiteDrawer>>,
+    /// 刚刚从 SiteDrawer 提交保存的站点（保存成功后若属于应用，同步回写 app.json）
+    pending_saved_site: Option<web::SiteSpec>,
     // 站点表单
     s_kind: u8,
     s_ws: bool,
@@ -397,7 +399,7 @@ impl Home {
         self.web_state()
     }
 
-    fn web_state(&self) -> Option<&WebState> {
+    pub(super) fn web_state(&self) -> Option<&WebState> {
         match &self.dock.sys.web.st {
             Some(Ok(s)) => Some(s),
             _ => None,
@@ -429,6 +431,14 @@ impl Home {
     /// 要读取一次状态
     fn web_refresh(&mut self) {
         self.dock.sys.asked.remove(&Kind::Web);
+    }
+
+    /// 供应用页预热网站状态（站点配置 + 证书列表），已有缓存或正在请求时不做重复拉取
+    pub(crate) fn web_ensure_loaded(&mut self) {
+        if self.demo || self.web_ui().st.is_some() || self.dock.sys.inflight.contains(&Kind::Web) {
+            return;
+        }
+        self.sys_ask(Kind::Web, &web::state_script(), true);
     }
 
     fn web_run(&mut self, label: &'static str, script: String, tag: OpTag, cx: &mut Context<Self>) {
@@ -498,12 +508,19 @@ impl Home {
                     self.output_open(super::logpane::Output::Web, cx);
                 }
                 OpTag::Save | OpTag::Plain => {
+                    let saved_site = self.web_mut().pending_saved_site.take();
                     if tag == OpTag::Save {
                         self.web_leave();
+                    }
+                    if let Some(sp) = saved_site {
+                        self.apps_sync_from_site_spec(&sp, cx);
                     }
                     let msg = if out.is_empty() { format!("已完成:{label}") } else { format!("{label}:{}", out.lines().next().unwrap_or("")) };
                     self.web_notice(msg, cx);
                     self.web_refresh();
+                    if self.page == Page::Apps {
+                        self.sys_ask(Kind::Web, &web::state_script(), true);
+                    }
                 }
             },
         }
@@ -2215,10 +2232,13 @@ impl Home {
                     this.web_run(if enabled { "停用站点" } else { "启用站点" }, sc, OpTag::Plain, cx);
                 }
             })));
+            let app_owner = crate::apps::parse_app_site_name(&s.file, &self.dock.apps.snap.apps);
             let entry = s.clone();
             let entry_row = s.clone();
+            let owner_btn = app_owner.clone();
+            let owner_row = app_owner.clone();
             act = act.child(tip(icon_btn(("ws-ed", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| {
-                this.web_open_drawer(&entry, window, cx)
+                this.web_open_drawer_or_upgrade(&entry, owner_btn.as_ref(), window, cx)
             })));
             if let Some(sp) = &s.spec {
                 let name = sp.name.clone();
@@ -2244,14 +2264,24 @@ impl Home {
                 .min_h(px(44.0))
                 .py(px(6.0))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| this.web_open_drawer(&entry_row, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.web_open_drawer_or_upgrade(&entry_row, owner_row.as_ref(), window, cx)))
                 .child(
                     div()
                         .w(px(COL_SITE_DOMAIN))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(if enabled { c::text() } else { c::ghost() }).child(SharedString::from(domains)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(if enabled { c::text() } else { c::ghost() }).child(SharedString::from(domains)))
+                                .when_some(app_owner, |d, (aid, sname, _)| {
+                                    d.child(pill(format!("应用 · {aid}/{sname}"), c::accent(), c::accent_soft()))
+                                }),
+                        )
                         .when_some(ports, |d, p| d.child(div().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(format!("端口 {p}")))))
                         .when(!tags.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap(px(4.0)).mt(px(3.0)).children(tags.iter().map(|t| pill(*t, c::secondary(), c::idle_soft())))))
                         .when(!enabled, |d| d.child(small("已停用", c::warn())))
@@ -2726,7 +2756,7 @@ impl Home {
     /// 当前打开的弹窗;确认框、任务面板不在这里
     pub(crate) fn web_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = Vec::new();
-        if self.page != Page::Websites {
+        if self.page != Page::Websites && !(self.page == Page::Apps && self.web_ui().dlg.is_some()) {
             return v;
         }
         if self.demo {

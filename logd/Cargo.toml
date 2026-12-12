@@ -1,0 +1,30 @@
+[package]
+name = "otter-logd"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Otter 独立轻量单机日志采集与压缩归档守护进程（支持 stdout/stderr 与容器内文件双模式采集）"
+publish = false
+
+# 独立工程，与主 crate 和 helper 解耦，保持极小静态二进制体积
+[workspace]
+
+[lib]
+name = "otter_logd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "otter-logd"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

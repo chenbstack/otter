@@ -837,7 +837,7 @@ fn sync_auto_update_json(plan: &MigratePlan) -> R {
         obj.insert("containers".into(), json!({}));
     }
     let cts = obj.get_mut("containers").and_then(Value::as_object_mut).unwrap();
-    cts.retain(|k, _| !k.starts_with(&prefix));
+    cts.retain(|k, _| !k.starts_with(&prefix) && k != &plan.source_container);
 
     let svc = &plan.service;
     if svc.auto_update_enabled {

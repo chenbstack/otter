@@ -81,7 +81,7 @@ impl Extra {
 
     /// 把输入框里的值合并进 `adv`(其余字段已经在 `self.a`)
     pub(super) fn fill(&self, base: web::Advanced, is_static: bool, is_proxy: bool, cx: &App) -> Result<web::Advanced, String> {
-        let mut a = web::Advanced { gzip: self.a.gzip, ip_mode: self.a.ip_mode, auth: self.a.auth.clone(), headers: self.a.headers.clone(), log_off: self.a.log_off, error_level: self.a.error_level.clone(), err_pages: self.a.err_pages.clone(), real_ip_header: self.a.real_ip_header.clone(), rewrites: self.a.rewrites.clone(), hotlink_none: self.a.hotlink_none, ..base };
+        let mut a = web::Advanced { gzip: self.a.gzip, ip_mode: self.a.ip_mode, auth: self.a.auth.clone(), headers: self.a.headers.clone(), log_off: self.a.log_off, error_level: self.a.error_level.clone(), err_pages: self.a.err_pages.clone(), real_ip_header: self.a.real_ip_header.clone(), rewrites: self.a.rewrites.clone(), hotlink_none: self.a.hotlink_none, proxy_buffering: self.a.proxy_buffering, ..base };
         let some = |e: &Entity<InputState>| Some(val(e, cx)).filter(|v| !v.is_empty());
         a.gzip_level = opt_num(&self.gz_level, "压缩级别", cx)?.map(|v| v.min(255) as u8);
         a.gzip_types = some(&self.gz_types);

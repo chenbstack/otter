@@ -368,6 +368,8 @@ pub struct Advanced {
     /// 连接后端 / 向后端发送的超时(秒);None 沿用全局默认
     pub connect_timeout: Option<u32>,
     pub send_timeout: Option<u32>,
+    /// 上游响应缓冲策略:0=沿用默认, 1=大内存缓冲且不落临时文件(解决 proxy_temp warn), 2=关闭缓冲(流式/SSE/大文件直通)
+    pub proxy_buffering: u8,
     /// 允许的 TLS 协议版本(`TLSv1`、`TLSv1.1`、`TLSv1.2`、`TLSv1.3`);None 用 TLSv1.2 + TLSv1.3
     pub tls_protocols: Option<Vec<String>>,
     /// `ssl_ciphers` 的值(只影响 TLS 1.2 及以下);None 用 nginx 默认
@@ -1004,6 +1006,9 @@ fn header_line(s: &SiteSpec) -> String {
     if let Some(v) = s.adv.send_timeout {
         h += &format!(" stimeout={v}");
     }
+    if s.adv.proxy_buffering > 0 {
+        h += &format!(" pb={}", s.adv.proxy_buffering);
+    }
     if let Some(v) = &s.adv.tls_protocols {
         h += &format!(" tlsv={}", esc(&v.join(",")));
     }
@@ -1200,7 +1205,12 @@ fn proxy_location(s: &SiteSpec, l: &Location, tg: &Target) -> String {
     // 去掉前缀:proxy_pass 带 URI(`/`),nginx 会把匹配到的前缀换成它
     let pass = if l.strip { format!("{}/", target.trim_end_matches('/')) } else { target };
     let mut t = format!("    location {}{} {{\n", if l.exact { "= " } else if l.regex { "~* " } else { "" }, l.path);
-    t += &format!("        proxy_pass {pass};\n        proxy_http_version 1.1;\n");
+    let is_otter_app = !l.strip && (pass.starts_with("http://otter-app-") || pass.starts_with("https://otter-app-"));
+    if is_otter_app {
+        t += &format!("        resolver 127.0.0.11 valid=3s ipv6=off;\n        set $otter_upstream {pass};\n        proxy_pass $otter_upstream;\n        proxy_http_version 1.1;\n");
+    } else {
+        t += &format!("        proxy_pass {pass};\n        proxy_http_version 1.1;\n");
+    }
     t += &format!("        proxy_set_header Host {};\n", if l.host { "$host" } else { "$proxy_host" });
     t += "        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n";
     if l.ws {
@@ -1218,6 +1228,15 @@ fn proxy_location(s: &SiteSpec, l: &Location, tg: &Target) -> String {
     }
     if let Some(v) = l.timeout.or(s.adv.read_timeout) {
         t += &format!("        proxy_read_timeout {v}s;\n");
+    }
+    match s.adv.proxy_buffering {
+        1 => {
+            t += "        proxy_buffer_size 64k;\n        proxy_buffers 32 64k;\n        proxy_busy_buffers_size 128k;\n        proxy_max_temp_file_size 0;\n";
+        }
+        2 => {
+            t += "        proxy_buffering off;\n";
+        }
+        _ => {}
     }
     if let Some(pc) = &l.cache {
         t += &format!("        proxy_cache {}_cache;\n        proxy_cache_key {};\n", zone_id(s), pc.key.as_deref().unwrap_or(DEFAULT_CACHE_KEY));
@@ -1562,6 +1581,7 @@ pub fn parse_site(text: &str) -> Option<(SiteSpec, bool)> {
         default_server: g("ds") == "1",
         connect_timeout: g("ctimeout").parse().ok(),
         send_timeout: g("stimeout").parse().ok(),
+        proxy_buffering: g("pb").parse().unwrap_or(0),
         tls_protocols: Some(g("tlsv")).filter(|v| !v.is_empty()).map(|v| v.split(',').map(str::to_string).collect()),
         ciphers: Some(g("ciphers")).filter(|v| !v.is_empty()),
         no_http2: g("h2") == "0",

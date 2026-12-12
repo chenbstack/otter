@@ -304,7 +304,22 @@ impl Home {
             self.toolbox_sync(window, cx);
             return;
         }
-        let Some((kind, script)) = spec(page) else { return };
+        let Some((kind, script)) = spec(page) else {
+            // 应用页支持原地弹出网站抽屉，需持续消费 Kind::Web / WebOp 等返回结果
+            if page == Page::Apps && !self.demo {
+                if let Some(d) = self.sys_docker() {
+                    let got: Vec<(Kind, Result<String, String>)> = [Kind::Web, Kind::WebOp, Kind::WebPoll, Kind::WebLog]
+                        .into_iter()
+                        .filter_map(|k| d.sys_take(k).map(|r| (k, r)))
+                        .collect();
+                    self.web_pump();
+                    for (k, r) in got {
+                        self.sys_store(k, r, window, cx);
+                    }
+                }
+            }
+            return;
+        };
         if self.dock.sys.search.is_none() {
             let s = cx.new(|cx| InputState::new(window, cx).placeholder("搜索"));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();

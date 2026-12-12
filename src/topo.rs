@@ -162,7 +162,7 @@ pub enum TopoEdgeKind {
 }
 
 /// 单条拓扑连线的实时流量与活跃度指标（来自 OpenResty 访问日志 + TCP 并发连接与 `tcp_info` 字节量）
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EdgeTraffic {
     /// 实时吞吐速率（bytes/sec）
     pub bytes_per_sec: f64,
@@ -172,10 +172,29 @@ pub struct EdgeTraffic {
     pub rx_bytes_per_sec: f64,
     /// 最近 60s HTTP 请求数（OpenResty 反代链路）
     pub reqs_per_min: u32,
+    /// 最近窗口 HTTP 状态码分布（2xx / 3xx / 4xx / 5xx）
+    pub s2xx: u32,
+    pub s3xx: u32,
+    pub s4xx: u32,
     /// 最近 60s 5xx 异常数（OpenResty 反代链路）
     pub err_5xx: u32,
+    /// OpenResty → 应用 响应延迟分布（毫秒）：平均 / P50 / P95 / 最大
+    pub avg_ms: Option<u32>,
+    pub p50_ms: Option<u32>,
+    pub p95_ms: Option<u32>,
+    pub max_ms: Option<u32>,
+    /// 最近窗口最慢请求（仅当 max_ms >= 300ms 时有值，如 `GET /api/sync`）
+    pub slow_req: Option<String>,
+    /// 长轮询 / WebSocket / SSE 等长连接请求数（不计入常规延迟分布）
+    pub long_reqs: u32,
+    /// 延迟加权合并时的常规请求样本权重
+    pub lat_weight: u32,
     /// 当前活跃 `ESTABLISHED` TCP 连接数
     pub active_conns: u32,
+    /// `TIME_WAIT` 连接数（短连接风暴/未开连接池信号）
+    pub time_wait: u32,
+    /// TCP 累计重传次数（链路抖动信号）
+    pub retrans: u32,
     /// 当前活跃连接累计发送字节数
     pub tx_bytes: u64,
     /// 当前活跃连接累计接收字节数
@@ -184,6 +203,17 @@ pub struct EdgeTraffic {
     pub total_bytes: u64,
     /// 活跃 TCP 连接平均往返延迟（毫秒，来自 `tcp_info.tcpi_rtt`）
     pub rtt_ms: Option<f32>,
+    /// 数据库链路感知指标（PostgreSQL / MySQL / Redis）
+    pub db_name: Option<String>,
+    pub db_active: Option<u32>,
+    pub db_idle: Option<u32>,
+    pub db_idle_tx: u32,
+    pub db_lock_wait: u32,
+    pub db_pool_used: u32,
+    pub db_pool_max: u32,
+    pub db_hit_permille: Option<u32>,
+    pub db_slow_ms: Option<u32>,
+    pub db_slow_sql: Option<String>,
     /// 归一化流量强度 `[0.0, 1.0]`，驱动光纤束股数、亮度与流光速率
     pub intensity: f32,
 }
@@ -313,16 +343,50 @@ pub struct TcpPeerMetric {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     pub rtt_us: u32,
+    pub time_wait: u32,
+    pub retrans: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DbPeerMetric {
+    pub ip: String,
+    pub db: String,
+    pub active: u32,
+    pub idle: u32,
+    pub idle_tx: u32,
+    pub lock_wait: u32,
+    pub slow_ms: u32,
+    pub slow_sql: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DbInstanceMetric {
+    pub container: String,
+    pub engine: String,
+    pub max_conns: u32,
+    pub total_conns: u32,
+    pub hit_permille: Option<u32>,
+    pub peers: Vec<DbPeerMetric>,
 }
 
 /// 单个 OpenResty / Nginx 站点的近期访问日志流量统计
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WebSiteTraffic {
     pub reqs_60s: u32,
     pub bytes_60s: u64,
     pub err5xx_60s: u32,
     pub reqs_5m: u32,
     pub bytes_5m: u64,
+    pub s2xx: u32,
+    pub s3xx: u32,
+    pub s4xx: u32,
+    pub s5xx: u32,
+    pub avg_ms: Option<u32>,
+    pub p50_ms: Option<u32>,
+    pub p95_ms: Option<u32>,
+    pub max_ms: Option<u32>,
+    pub slow_req: Option<String>,
+    pub long_reqs: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -362,6 +426,8 @@ pub struct TopoProbe {
     pub by_name: HashMap<String, ContainerProbe>,
     /// OpenResty / Nginx 站点访问日志统计（键为小写站点名，`_global` 表示未分站的全局日志）
     pub web_traffic: HashMap<String, WebSiteTraffic>,
+    /// PostgreSQL / MySQL / Redis 实时连接池与慢查询统计
+    pub db_metrics: Vec<DbInstanceMetric>,
     /// 从 OpenResty / Nginx 网关挂载目录（含 1Panel `include .../proxy/*.conf`）解析出的 `(gw_name, domain, target_url)`
     pub gw_routes: Vec<(String, String, String)>,
     /// helper 采样时间戳（Unix 毫秒）
@@ -459,6 +525,7 @@ pub fn merge_traffic_probe(base: &mut TopoProbe, raw: &str) -> bool {
         base.ts_ms = ts_ms;
     }
     base.web_traffic = parse_web_traffic_json(&v);
+    base.db_metrics = parse_db_metrics_json(&v);
     for cp in base.by_name.values_mut() {
         cp.tcp_peers.clear();
     }
@@ -486,7 +553,7 @@ pub fn parse_probe(raw: &str) -> TopoProbe {
             return parsed;
         }
     }
-    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), gw_routes: Vec::new(), ts_ms: 0, loaded: true };
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic: HashMap::new(), db_metrics: Vec::new(), gw_routes: Vec::new(), ts_ms: 0, loaded: true };
     let mut ns_to_name: HashMap<String, String> = HashMap::new();
     let mut sec = "CT";
     for line in raw.lines() {
@@ -684,7 +751,7 @@ fn push_tcp_peer_conn(peers: &mut Vec<TcpPeerMetric>, ip: String, port: u16) {
     if let Some(existing) = peers.iter_mut().find(|p| p.ip == ip && p.port == port) {
         existing.conns = existing.conns.saturating_add(1);
     } else {
-        peers.push(TcpPeerMetric { ip, port, conns: 1, tx_bytes: 0, rx_bytes: 0, rtt_us: 0 });
+        peers.push(TcpPeerMetric { ip, port, conns: 1, tx_bytes: 0, rx_bytes: 0, rtt_us: 0, time_wait: 0, retrans: 0 });
     }
 }
 
@@ -701,6 +768,16 @@ fn parse_web_traffic_json(v: &serde_json::Value) -> HashMap<String, WebSiteTraff
                 err5xx_60s: w.get("err5xx_60s").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
                 reqs_5m: w.get("reqs_5m").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
                 bytes_5m: w.get("bytes_5m").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                s2xx: w.get("s2xx").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                s3xx: w.get("s3xx").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                s4xx: w.get("s4xx").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                s5xx: w.get("s5xx").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                avg_ms: w.get("avg_ms").and_then(serde_json::Value::as_u64).map(|x| x as u32),
+                p50_ms: w.get("p50_ms").and_then(serde_json::Value::as_u64).map(|x| x as u32),
+                p95_ms: w.get("p95_ms").and_then(serde_json::Value::as_u64).map(|x| x as u32),
+                max_ms: w.get("max_ms").and_then(serde_json::Value::as_u64).map(|x| x as u32),
+                slow_req: w.get("slow_req").and_then(serde_json::Value::as_str).map(str::to_string),
+                long_reqs: w.get("long_reqs").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
             };
             web_traffic.insert(site.to_ascii_lowercase(), st);
         }
@@ -721,11 +798,62 @@ fn parse_tcp_peers_json(item: &serde_json::Value) -> Vec<TcpPeerMetric> {
                     let tx_bytes = tp.get(3).and_then(serde_json::Value::as_u64).unwrap_or(0);
                     let rx_bytes = tp.get(4).and_then(serde_json::Value::as_u64).unwrap_or(0);
                     let rtt_us = tp.get(5).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
-                    Some(TcpPeerMetric { ip, port, conns, tx_bytes, rx_bytes, rtt_us })
+                    let time_wait = tp.get(6).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+                    let retrans = tp.get(7).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+                    Some(TcpPeerMetric { ip, port, conns, tx_bytes, rx_bytes, rtt_us, time_wait, retrans })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_db_metrics_json(v: &serde_json::Value) -> Vec<DbInstanceMetric> {
+    let mut out = Vec::new();
+    let Some(arr) = v.get("db_metrics").and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    for m in arr {
+        let Some(container) = m.get("container").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let engine = m.get("engine").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let max_conns = m.get("max_conns").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+        let total_conns = m.get("total_conns").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+        let hit_permille = m.get("hit_permille").and_then(serde_json::Value::as_u64).map(|x| x as u32);
+        let peers = m
+            .get("peers")
+            .and_then(serde_json::Value::as_array)
+            .map(|pa| {
+                pa.iter()
+                    .filter_map(|p| {
+                        let ip = p.get("ip").and_then(serde_json::Value::as_str)?.trim().to_string();
+                        if ip.is_empty() {
+                            return None;
+                        }
+                        Some(DbPeerMetric {
+                            ip,
+                            db: p.get("db").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                            active: p.get("active").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                            idle: p.get("idle").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                            idle_tx: p.get("idle_tx").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                            lock_wait: p.get("lock_wait").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                            slow_ms: p.get("slow_ms").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32,
+                            slow_sql: p.get("slow_sql").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(DbInstanceMetric {
+            container: container.to_string(),
+            engine,
+            max_conns,
+            total_conns,
+            hit_permille,
+            peers,
+        });
+    }
+    out
 }
 
 /// 解析 `otter-helper topo` 输出的单行 JSON
@@ -737,6 +865,7 @@ fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
         crate::logs::push(crate::logs::Level::Debug, "helper", format!("topo: {} 个容器, helper 内部 {} µs", arr.len(), us));
     }
     let web_traffic = parse_web_traffic_json(&v);
+    let db_metrics = parse_db_metrics_json(&v);
     let gw_routes: Vec<(String, String, String)> = v
         .get("gw_routes")
         .and_then(serde_json::Value::as_array)
@@ -753,7 +882,7 @@ fn parse_helper_json(raw: &str) -> Option<TopoProbe> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, gw_routes, ts_ms, loaded: true };
+    let mut out = TopoProbe { by_name: HashMap::new(), web_traffic, db_metrics, gw_routes, ts_ms, loaded: true };
     for item in arr {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
@@ -1628,7 +1757,9 @@ pub fn build_graph(
                     let key = (n.id.clone(), tid.clone());
                     let tr = edge_traffic_map.entry(key.clone()).or_default();
                     let weight = peer.conns.max(1);
-                    tr.active_conns = tr.active_conns.saturating_add(weight);
+                    tr.active_conns = tr.active_conns.saturating_add(peer.conns);
+                    tr.time_wait = tr.time_wait.saturating_add(peer.time_wait);
+                    tr.retrans = tr.retrans.saturating_add(peer.retrans);
                     tr.tx_bytes = tr.tx_bytes.saturating_add(peer.tx_bytes);
                     tr.rx_bytes = tr.rx_bytes.saturating_add(peer.rx_bytes);
                     tr.total_bytes = tr.total_bytes.saturating_add(peer.tx_bytes.saturating_add(peer.rx_bytes));
@@ -1775,10 +1906,20 @@ pub fn build_graph(
                 err5xx_60s: wt.err5xx_60s,
                 reqs_5m: ((wt.reqs_5m as u64 + n - 1) / n) as u32,
                 bytes_5m: wt.bytes_5m / n,
+                s2xx: ((wt.s2xx as u64 + n - 1) / n) as u32,
+                s3xx: ((wt.s3xx as u64 + n - 1) / n) as u32,
+                s4xx: ((wt.s4xx as u64 + n - 1) / n) as u32,
+                s5xx: wt.s5xx,
+                avg_ms: wt.avg_ms,
+                p50_ms: wt.p50_ms,
+                p95_ms: wt.p95_ms,
+                max_ms: wt.max_ms,
+                slow_req: wt.slow_req.clone(),
+                long_reqs: wt.long_reqs,
             };
             for edge_key in &matched_gw_edges {
                 let tr = edge_traffic_map.entry(edge_key.clone()).or_default();
-                merge_web_traffic_into_edge(tr, share);
+                merge_web_traffic_into_edge(tr, share.clone());
             }
         }
     }
@@ -1901,6 +2042,62 @@ pub fn build_graph(
         }
     }
 
+    // 7d. 数据库容器实时指标关联到「应用 → 数据库」连线（按客户端容器 IP 精准归属，实例级指标兜底）
+    for dbm in &probe.db_metrics {
+        let Some(db_nid) = nodes
+            .iter()
+            .find(|n| n.replicas.iter().any(|r| r.name == dbm.container))
+            .map(|n| n.id.clone())
+        else {
+            continue;
+        };
+        let mut matched_edges: HashSet<(String, String)> = HashSet::new();
+        for peer in &dbm.peers {
+            if let Some(src_nid) = ip_to_node.get(&peer.ip) {
+                if src_nid == &db_nid {
+                    continue;
+                }
+                let key = (src_nid.clone(), db_nid.clone());
+                let tr = edge_traffic_map.entry(key.clone()).or_default();
+                if !peer.db.is_empty() && tr.db_name.is_none() {
+                    tr.db_name = Some(peer.db.clone());
+                }
+                tr.db_active = Some(tr.db_active.unwrap_or(0).saturating_add(peer.active));
+                tr.db_idle = Some(tr.db_idle.unwrap_or(0).saturating_add(peer.idle));
+                tr.db_idle_tx = tr.db_idle_tx.saturating_add(peer.idle_tx);
+                tr.db_lock_wait = tr.db_lock_wait.saturating_add(peer.lock_wait);
+                tr.db_pool_used = dbm.total_conns;
+                tr.db_pool_max = dbm.max_conns;
+                tr.db_hit_permille = dbm.hit_permille;
+                if peer.slow_ms >= 1000 && tr.db_slow_ms.is_none_or(|old| peer.slow_ms >= old) {
+                    tr.db_slow_ms = Some(peer.slow_ms);
+                    if !peer.slow_sql.is_empty() {
+                        tr.db_slow_sql = Some(peer.slow_sql.clone());
+                    }
+                }
+                matched_edges.insert(key);
+            }
+        }
+        let incoming: Vec<(String, String)> = edge_map
+            .keys()
+            .filter(|(_, dst)| *dst == db_nid)
+            .cloned()
+            .collect();
+        for key in incoming {
+            if matched_edges.contains(&key) {
+                continue;
+            }
+            let tr = edge_traffic_map.entry(key).or_default();
+            if tr.db_pool_max == 0 {
+                tr.db_pool_used = dbm.total_conns;
+                tr.db_pool_max = dbm.max_conns;
+            }
+            if tr.db_hit_permille.is_none() {
+                tr.db_hit_permille = dbm.hit_permille;
+            }
+        }
+    }
+
     // 合并同一对节点之间的反向边（如 host 网络容器在 /proc/net/tcp 中同时产生的 A→B 与 B→A），
     // 统一归并为主方向（泳道靠前者 → 靠后者，或有「反代」依据的一方），反向收发字节折算并入主方向，
     // 保证每对服务在逻辑与悬停交互上始终是一条边（视觉上由画布统一绘制双色双向流光）。
@@ -1934,6 +2131,8 @@ pub fn build_graph(
         if let Some(rev_tr) = edge_traffic_map.remove(&rev) {
             let fwd_tr = edge_traffic_map.entry(fwd).or_default();
             fwd_tr.active_conns = fwd_tr.active_conns.max(rev_tr.active_conns);
+            fwd_tr.time_wait = fwd_tr.time_wait.max(rev_tr.time_wait);
+            fwd_tr.retrans = fwd_tr.retrans.max(rev_tr.retrans);
             // 反向发送 = 正向接收，反向接收 = 正向发送
             fwd_tr.rx_bytes = fwd_tr.rx_bytes.max(rev_tr.tx_bytes);
             fwd_tr.tx_bytes = fwd_tr.tx_bytes.max(rev_tr.rx_bytes);
@@ -1941,8 +2140,40 @@ pub fn build_graph(
             if fwd_tr.rtt_ms.is_none() {
                 fwd_tr.rtt_ms = rev_tr.rtt_ms;
             }
+            if fwd_tr.db_name.is_none() {
+                fwd_tr.db_name = rev_tr.db_name;
+            }
+            if fwd_tr.db_active.is_none() {
+                fwd_tr.db_active = rev_tr.db_active;
+                fwd_tr.db_idle = rev_tr.db_idle;
+                fwd_tr.db_idle_tx = rev_tr.db_idle_tx;
+                fwd_tr.db_lock_wait = rev_tr.db_lock_wait;
+            }
+            if fwd_tr.db_pool_max == 0 {
+                fwd_tr.db_pool_used = rev_tr.db_pool_used;
+                fwd_tr.db_pool_max = rev_tr.db_pool_max;
+            }
+            if fwd_tr.db_hit_permille.is_none() {
+                fwd_tr.db_hit_permille = rev_tr.db_hit_permille;
+            }
+            if fwd_tr.db_slow_ms.is_none() {
+                fwd_tr.db_slow_ms = rev_tr.db_slow_ms;
+                fwd_tr.db_slow_sql = rev_tr.db_slow_sql;
+            }
             fwd_tr.reqs_per_min = fwd_tr.reqs_per_min.max(rev_tr.reqs_per_min);
+            fwd_tr.s2xx = fwd_tr.s2xx.max(rev_tr.s2xx);
+            fwd_tr.s3xx = fwd_tr.s3xx.max(rev_tr.s3xx);
+            fwd_tr.s4xx = fwd_tr.s4xx.max(rev_tr.s4xx);
             fwd_tr.err_5xx = fwd_tr.err_5xx.max(rev_tr.err_5xx);
+            fwd_tr.long_reqs = fwd_tr.long_reqs.max(rev_tr.long_reqs);
+            if fwd_tr.avg_ms.is_none() {
+                fwd_tr.avg_ms = rev_tr.avg_ms;
+                fwd_tr.p50_ms = rev_tr.p50_ms;
+                fwd_tr.p95_ms = rev_tr.p95_ms;
+                fwd_tr.max_ms = rev_tr.max_ms;
+                fwd_tr.slow_req = rev_tr.slow_req.clone();
+                fwd_tr.lat_weight = rev_tr.lat_weight;
+            }
         }
     }
 
@@ -2046,23 +2277,28 @@ fn find_site_traffic(
         if k.is_empty() || k == "_" {
             continue;
         }
-        if let Some(&wt) = web_traffic.get(&k) {
-            return Some((k, wt));
+        if let Some(wt) = web_traffic.get(&k) {
+            return Some((k, wt.clone()));
         }
         let norm = crate::srvdata::name_of_domain(&k);
-        if let Some(&wt) = web_traffic.get(&norm) {
-            return Some((norm, wt));
+        if let Some(wt) = web_traffic.get(&norm) {
+            return Some((norm, wt.clone()));
+        }
+        // 兼容按域名拆分的应用站点日志名：app-<id>-<svc>-<host>
+        let suffix = format!("-{norm}");
+        if let Some((mk, wt)) = web_traffic.iter().find(|(sk, _)| sk.starts_with("app-") && sk.ends_with(&suffix)) {
+            return Some((mk.clone(), wt.clone()));
         }
         if let Some(stripped) = k.strip_prefix("www.") {
-            if let Some(&wt) = web_traffic.get(stripped) {
-                return Some((stripped.to_string(), wt));
+            if let Some(wt) = web_traffic.get(stripped) {
+                return Some((stripped.to_string(), wt.clone()));
             }
         }
     }
     let tn = target_name.trim().to_ascii_lowercase();
     if !tn.is_empty() {
-        if let Some(&wt) = web_traffic.get(&tn) {
-            return Some((tn, wt));
+        if let Some(wt) = web_traffic.get(&tn) {
+            return Some((tn, wt.clone()));
         }
     }
     None
@@ -2072,13 +2308,55 @@ fn merge_web_traffic_into_edge(dst: &mut EdgeTraffic, wt: WebSiteTraffic) {
     if wt.reqs_60s > 0 || wt.bytes_60s > 0 {
         dst.reqs_per_min = dst.reqs_per_min.saturating_add(wt.reqs_60s);
         dst.bytes_per_sec += wt.bytes_60s as f64 / 60.0;
-        dst.err_5xx = dst.err_5xx.saturating_add(wt.err5xx_60s);
+        dst.err_5xx = dst.err_5xx.saturating_add(wt.err5xx_60s.max(wt.s5xx));
         dst.total_bytes = dst.total_bytes.saturating_add(wt.bytes_60s);
     } else if wt.reqs_5m > 0 || wt.bytes_5m > 0 {
         // 最近 60s 恰好无请求但 5 分钟内有流量：折算温和余温，避免刚访问完立刻变暗
         dst.reqs_per_min = dst.reqs_per_min.saturating_add((wt.reqs_5m / 5).max(1));
         dst.bytes_per_sec += wt.bytes_5m as f64 / 300.0;
         dst.total_bytes = dst.total_bytes.saturating_add(wt.bytes_5m);
+        dst.err_5xx = dst.err_5xx.saturating_add(wt.s5xx);
+    }
+    dst.s2xx = dst.s2xx.saturating_add(wt.s2xx);
+    dst.s3xx = dst.s3xx.saturating_add(wt.s3xx);
+    dst.s4xx = dst.s4xx.saturating_add(wt.s4xx);
+    dst.long_reqs = dst.long_reqs.saturating_add(wt.long_reqs);
+    // 按常规请求数加权合并 Avg / P50，避免低流量慢站点拉偏高流量快站点
+    let w_new = (wt.s2xx + wt.s3xx + wt.s4xx + wt.s5xx).saturating_sub(wt.long_reqs).max(1);
+    let w_old = dst.lat_weight;
+    if let Some(v) = wt.avg_ms {
+        dst.avg_ms = Some(match dst.avg_ms {
+            None => v,
+            Some(old) => (((old as u64) * (w_old.max(1) as u64) + (v as u64) * (w_new as u64)) / ((w_old.max(1) + w_new) as u64)) as u32,
+        });
+    }
+    if let Some(v) = wt.p50_ms {
+        dst.p50_ms = Some(match dst.p50_ms {
+            None => v,
+            Some(old) => (((old as u64) * (w_old.max(1) as u64) + (v as u64) * (w_new as u64)) / ((w_old.max(1) + w_new) as u64)) as u32,
+        });
+    }
+    if wt.avg_ms.is_some() || wt.p50_ms.is_some() {
+        dst.lat_weight = w_old.saturating_add(w_new);
+    }
+    if let Some(v) = wt.p95_ms {
+        dst.p95_ms = Some(dst.p95_ms.map_or(v, |old| old.max(v)));
+    }
+    if let Some(v) = wt.max_ms {
+        if dst.max_ms.is_none_or(|old| v >= old) {
+            dst.max_ms = Some(v);
+            if wt.slow_req.is_some() {
+                dst.slow_req = wt.slow_req;
+            }
+        }
+    }
+}
+
+pub fn format_latency_ms(ms: u32) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", ms as f64 / 1000.0)
     }
 }
 
@@ -3418,7 +3696,7 @@ mod tests {
 
         let raw = "@@CT\n/admin\t0\tfalse\t\t123\tbridge=172.17.0.2|;\t\tREDIS_PORT=6379\x1e\n/otter-mysql\t0\tfalse\t\t456\tbridge=172.17.0.3|;\tvolume|mysql-data=>/var/lib/mysql;\t\n@@TCP\nadmin\t0100007F:0CEA,\n";
         let probe = parse_probe(raw);
-        assert_eq!(probe.by_name["admin"].tcp_peers, vec![TcpPeerMetric { ip: "127.0.0.1".into(), port: 3306, conns: 1, tx_bytes: 0, rx_bytes: 0, rtt_us: 0 }]);
+        assert_eq!(probe.by_name["admin"].tcp_peers, vec![TcpPeerMetric { ip: "127.0.0.1".into(), port: 3306, conns: 1, tx_bytes: 0, rx_bytes: 0, rtt_us: 0, time_wait: 0, retrans: 0 }]);
         assert_eq!(probe.by_name["admin"].env_ports, vec![("REDIS_PORT".into(), 6379)]);
 
         let snap = Snapshot {
@@ -3619,7 +3897,7 @@ mod tests {
         assert_eq!(c.host_listen_ports, vec![8080]);
         assert_eq!(
             c.tcp_peers,
-            vec![TcpPeerMetric { ip: "127.0.0.1".into(), port: 5432, conns: 6, tx_bytes: 120000, rx_bytes: 980000, rtt_us: 0 }]
+            vec![TcpPeerMetric { ip: "127.0.0.1".into(), port: 5432, conns: 6, tx_bytes: 120000, rx_bytes: 980000, rtt_us: 0, time_wait: 0, retrans: 0 }]
         );
         assert_eq!(c.env_ports, vec![("DB_URL".into(), 5432)]);
         assert_eq!(p.web_traffic["velum.example.com"].reqs_60s, 120);
@@ -3675,7 +3953,7 @@ mod tests {
         assert_eq!(api.net_tx_bytes, 888);
         assert_eq!(
             api.tcp_peers,
-            vec![TcpPeerMetric { ip: "172.18.0.3".into(), port: 5432, conns: 4, tx_bytes: 5000, rx_bytes: 9000, rtt_us: 650 }]
+            vec![TcpPeerMetric { ip: "172.18.0.3".into(), port: 5432, conns: 4, tx_bytes: 5000, rx_bytes: 9000, rtt_us: 650, time_wait: 0, retrans: 0 }]
         );
         // worker 的已断开连接被清空
         assert!(base.by_name["worker"].tcp_peers.is_empty());
