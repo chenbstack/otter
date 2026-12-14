@@ -404,12 +404,70 @@ impl Home {
         out.push(b.into_any_element());
 
         // 真实 IP
+        const CLOUDFLARE_IPS: &str = "173.245.48.0/20\n103.21.244.0/22\n103.22.200.0/22\n103.31.4.0/22\n141.101.64.0/18\n108.162.192.0/18\n190.93.240.0/20\n188.114.96.0/20\n197.234.240.0/22\n198.41.128.0/17\n162.158.0.0/15\n104.16.0.0/13\n104.24.0.0/14\n172.64.0.0/13\n131.0.72.0/22\n2400:cb00::/32\n2606:4700::/32\n2803:f800::/32\n2405:b500::/32\n2405:8100::/32\n2a06:98c0::/29\n2c0f:f248::/32";
         let hs = web::REAL_IP_HEADERS;
         let hcur = a.real_ip_header.as_deref().and_then(|h| hs.iter().position(|x| *x == h)).unwrap_or(0);
-        let mut b = block().child(section("客户端真实 IP", "站点前面还有 CDN 或另一层代理时,日志、IP 限制、流量限制看到的都是代理的地址;在这里填可信代理,改用请求头里的真实 IP")).child(area_field("可信代理", "每行一个 IP 或 CIDR;留空表示不启用", Some(&x.real_ip), 80.0));
-        if !lines_of(&x.real_ip, cx).is_empty() {
-            b = b.child(labeled("取 IP 的请求头", "Cloudflare 用 CF-Connecting-IP,多数代理用 X-Forwarded-For", self.x_chips("web-sd-rih", &hs, hcur, |a, k| a.real_ip_header = Some(web::REAL_IP_HEADERS[k].to_string()), cx)));
-        }
+        let has_rip = !lines_of(&x.real_ip, cx).is_empty();
+        let rip_ent = x.real_ip.clone();
+        let rip_ent_clr = x.real_ip.clone();
+        let cf_preset = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("web-sd-cf-preset")
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::accent_soft())
+                    .border_1()
+                    .border_color(c::accent().opacity(0.35))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .text_size(px(t::TYPE_CAPTION))
+                    .text_color(c::accent())
+                    .hover(|s| s.bg(c::accent().opacity(0.24)))
+                    .child(icon(IconName::Cloud, 12.0, c::accent()))
+                    .child("一键填入 Cloudflare 回源 IP")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        rip_ent.update(cx, |s, cx| s.set_value(CLOUDFLARE_IPS, window, cx));
+                        if let Some(a) = this.xm() {
+                            a.real_ip_header = Some("CF-Connecting-IP".to_string());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .children(has_rip.then(|| {
+                div()
+                    .id("web-sd-rip-clear")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(t::TYPE_CAPTION))
+                    .text_color(c::ghost())
+                    .hover(|s| s.bg(c::hover()).text_color(c::text()))
+                    .child("清空")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        rip_ent_clr.update(cx, |s, cx| s.set_value("", window, cx));
+                        if let Some(a) = this.xm() {
+                            a.real_ip_header = None;
+                        }
+                        cx.notify();
+                    }))
+            }));
+        let b = block()
+            .child(section("客户端真实 IP", "站点前面还有 CDN 或另一层代理时,日志、IP 限制、流量限制看到的都是代理的地址;在这里填可信代理,改用请求头里的真实 IP"))
+            .child(cf_preset)
+            .child(area_field("可信代理", "每行一个 IP 或 CIDR;留空表示不启用", Some(&x.real_ip), 96.0))
+            .child(labeled("取 IP 的请求头", "Cloudflare 用 CF-Connecting-IP,多数代理用 X-Forwarded-For（填写可信代理后生效）", self.x_chips("web-sd-rih", &hs, hcur, |a, k| a.real_ip_header = Some(web::REAL_IP_HEADERS[k].to_string()), cx)));
         out.push(b.into_any_element());
 
         // 重写

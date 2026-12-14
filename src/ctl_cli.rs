@@ -138,8 +138,8 @@ pub fn run_ctl(args: &[String]) -> i32 {
         Some("groups") => ("list_groups", ""),
         Some("sessions") => ("list_sessions", ""),
         Some("current") => ("get_focus", ""),
-        Some(c @ ("takeover" | "release" | "run" | "type" | "key" | "screen" | "scroll" | "sudo")) => return run_leased(c, &args[1..]),
-        _ => ("", "usage: otter <nodes|groups|sessions|current|takeover|release|run|type|key|screen|scroll> (see: otter --help)"),
+        Some(c @ ("takeover" | "release" | "run" | "type" | "key" | "screen" | "scroll" | "sudo" | "upload" | "download")) => return run_leased(c, &args[1..]),
+        _ => ("", "usage: otter <nodes|groups|sessions|current|takeover|release|run|type|key|screen|scroll|upload|download> (see: otter --help)"),
     };
     if method.is_empty() {
         eprintln!("{usage}");
@@ -176,6 +176,8 @@ fn tools() -> Value {
         tool("read_screen", "读取被接管终端当前屏幕的文本和光标位置", json!({ "session": sid }), &["session"]),
         tool("read_scrollback", "读取被接管终端最近的 N 行(含已滚出屏幕的),最多 500", json!({ "session": sid, "lines": { "type": "integer" } }), &["session"]),
         tool("wait_for", "等到屏幕出现匹配 pattern(正则)、或静默 idle_ms 毫秒、或超时,然后返回屏幕。执行命令的推荐用法:send_input(execute:true) 拿到 mark,再 wait_for 带上 since=mark,读返回的 output", json!({ "session": sid, "pattern": { "type": "string" }, "idle_ms": { "type": "integer" }, "timeout_ms": { "type": "integer", "description": "默认 10000,最大 120000" }, "since": { "type": "object", "description": "send_input(execute:true) 返回的 mark。带上它,返回里多一个 output:这条命令之后的新输出(含命令回显和结束时的提示符),pattern 也只在新输出里匹配" } }), &["session"]),
+        tool("upload_file", "经被接管会话的 SSH 连接通过 SFTP 上传本机文件或目录到远端(不自动 sudo)。remote 为已存在目录或以 / 结尾时上传到该目录下;支持 ~ 展开", json!({ "session": sid, "local": { "type": "string", "description": "本机文件或目录的绝对路径" }, "remote": { "type": "string", "description": "远端目标文件或目录路径(支持 ~/...)" }, "overwrite": { "type": "boolean", "description": "远端文件已存在时是否覆盖,默认 true" } }), &["session", "local", "remote"]),
+        tool("download_file", "经被接管会话的 SSH 连接通过 SFTP 下载远端文件或目录到本机(不自动 sudo)。local 为已存在目录或以 / 结尾时下载到该目录下;remote 支持 ~ 展开", json!({ "session": sid, "remote": { "type": "string", "description": "远端文件或目录路径(支持 ~/...)" }, "local": { "type": "string", "description": "本机目标文件或目录的绝对路径" }, "overwrite": { "type": "boolean", "description": "本机文件已存在时是否覆盖,默认 true" } }), &["session", "remote", "local"]),
     ])
 }
 
@@ -279,10 +281,21 @@ mod tests {
         let t = tools();
         let names: Vec<&str> = t.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
         assert!(names.contains(&"takeover_begin") && names.contains(&"read_screen"));
+        assert!(names.contains(&"upload_file") && names.contains(&"download_file"));
         assert!(!names.contains(&"exec"));
         for x in t.as_array().unwrap() {
             assert_eq!(x["inputSchema"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn local_paths_resolve_against_cwd_and_keep_trailing_slash() {
+        let cwd = std::path::Path::new("/tmp/work");
+        assert_eq!(super::resolve_local_path_from("/var/a.txt", cwd).unwrap(), "/var/a.txt");
+        assert_eq!(super::resolve_local_path_from("a.txt", cwd).unwrap(), "/tmp/work/a.txt");
+        assert_eq!(super::resolve_local_path_from("out/", cwd).unwrap(), "/tmp/work/out/");
+        assert_eq!(super::resolve_local_path_from(".", cwd).unwrap(), "/tmp/work/.");
+        assert!(super::resolve_local_path_from("   ", cwd).is_err());
     }
 
     #[test]
@@ -311,14 +324,17 @@ Usage:
   otter key [options] <key>         press a key: enter tab esc up down ctrl+c ...
   otter screen [options]            print the current screen
   otter scroll [options] [lines]    print recent scrollback, 100 lines by default
+  otter upload [options] <local> <remote>   upload a local file or directory over SFTP
+  otter download [options] <remote> <local> download a remote file or directory over SFTP
 Options:
   --session <id>     session id; default is the session the user is looking at (see: otter sessions)
-  --reason <text>    required for takeover, run --once, run --sudo and sudo: what you are doing; shown to the user in the confirmation
+  --reason <text>    required for takeover, --once, run --sudo and sudo: what you are doing; shown to the user in the confirmation
   --wait <regex>     run: wait until the new output matches (default: wait until output goes quiet)
   --idle <ms>        run: how long output must stay quiet, default 1000
   --timeout <ms>     run: longest wait, default 10000
   --agent <name>     required (every command): which agent you are, shown in the confirmation, overlay, tab tooltip and log; or set OTTER_AGENT
   --sudo             run: the command needs root; Otter prepends `sudo` if the command has none, and Otter asks the user once to approve typing the sudo password (you never see it)
+  --no-overwrite     upload/download: fail if the destination file already exists (default: overwrite)
   --once             no persistent takeover: take over, act and release within this one command (asks every time)
 A takeover ends after 30 minutes, or after 30 idle minutes; the user can stop it in Otter at any time.";
 
@@ -373,9 +389,40 @@ fn fail(e: &CallError) -> i32 {
     }
 }
 
-/// `otter takeover|release|run|type|key|screen|scroll`。
+/// 把 CLI 传入的本地路径按当前工作目录转成绝对路径(保留末尾 `/` 的目录语义,支持 `~/` 展开)。
+fn resolve_local_path_from(raw: &str, cwd: &std::path::Path) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("本地路径不能为空".into());
+    }
+    let dir_hint = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let expanded = if trimmed == "~" {
+        std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            Ok(home) => std::path::PathBuf::from(home).join(rest).to_string_lossy().into_owned(),
+            Err(_) => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let p = std::path::PathBuf::from(&expanded);
+    let abs = if p.is_absolute() { p } else { cwd.join(p) };
+    let mut s = abs.to_string_lossy().into_owned();
+    if dir_hint && !s.ends_with('/') && !s.ends_with('\\') {
+        s.push(std::path::MAIN_SEPARATOR);
+    }
+    Ok(s)
+}
+
+fn resolve_local_path(raw: &str) -> Result<String, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("无法获取当前目录: {e}"))?;
+    resolve_local_path_from(raw, &cwd)
+}
+
+/// `otter takeover|release|run|type|key|screen|scroll|upload|download`。
 fn run_leased(cmd_name: &str, args: &[String]) -> i32 {
-    let (mut sid, mut reason, mut pattern, mut idle, mut timeout, mut once, mut sudo) = (None::<u64>, String::new(), None::<String>, 1000u64, 10_000u64, false, false);
+    let (mut sid, mut reason, mut pattern, mut idle, mut timeout, mut once, mut sudo, mut overwrite) = (None::<u64>, String::new(), None::<String>, 1000u64, 10_000u64, false, false, true);
     let mut rest: Vec<&str> = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -387,6 +434,7 @@ fn run_leased(cmd_name: &str, args: &[String]) -> i32 {
             "--timeout" => timeout = it.next().and_then(|v| v.parse().ok()).unwrap_or(timeout),
             "--once" => once = true,
             "--sudo" => sudo = true,
+            "--no-overwrite" => overwrite = false,
             "-h" | "--help" => {
                 println!("{ONCE_HELP}");
                 return 0;
@@ -399,8 +447,12 @@ fn run_leased(cmd_name: &str, args: &[String]) -> i32 {
         eprintln!("{ONCE_HELP}");
         return 2;
     }
+    if matches!(cmd_name, "upload" | "download") && rest.len() != 2 {
+        eprintln!("usage: otter {} [options] {}", cmd_name, if cmd_name == "upload" { "<local> <remote>" } else { "<remote> <local>" });
+        return 2;
+    }
     // 接管和提权都必须说明要做什么,这句话会显示在用户的确认框里
-    let needs_reason = cmd_name == "takeover" || cmd_name == "sudo" || (cmd_name == "run" && (once || sudo));
+    let needs_reason = cmd_name == "takeover" || cmd_name == "sudo" || once || (cmd_name == "run" && sudo);
     if needs_reason && reason.trim().is_empty() {
         eprintln!("bad_request: 必须用 --reason <说明> 告诉用户你要做什么(显示在确认框里)");
         return 2;
@@ -486,6 +538,16 @@ fn run_leased(cmd_name: &str, args: &[String]) -> i32 {
         "type" => c.call("send_input", with(json!({ "text": text, "execute": false }))),
         "key" => c.call("send_key", with(json!({ "key": text }))),
         "sudo" => c.call("request_sudo", with(json!({ "reason": reason }))),
+        "upload" => {
+            let local = resolve_local_path(rest[0]).map_err(|m| CallError { kind: "bad_request".into(), message: m })?;
+            let remote = rest[1];
+            c.call("upload_file", with(json!({ "local": local, "remote": remote, "overwrite": overwrite })))
+        }
+        "download" => {
+            let remote = rest[0];
+            let local = resolve_local_path(rest[1]).map_err(|m| CallError { kind: "bad_request".into(), message: m })?;
+            c.call("download_file", with(json!({ "remote": remote, "local": local, "overwrite": overwrite })))
+        }
         _ => {
             let text = if sudo { with_sudo(&text) } else { text.clone() };
             let sent = c.call("send_input", with(json!({ "text": text, "execute": true })))?;

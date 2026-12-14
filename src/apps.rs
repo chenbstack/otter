@@ -368,9 +368,9 @@ impl AppService {
         self.mounts.iter().any(|m| !m.read_only && !m.source.trim().is_empty() && !m.target.trim().is_empty())
     }
 
-    /// 当前服务是否满足单副本零中断升级条件（无宿主机端口映射且无读写存储挂载，对齐 K8s RWO 卷语义）
+    /// 当前服务是否满足单副本零中断升级条件（无宿主机端口映射；可写存储卷仅做风险警告，不做硬性拦截）
     pub fn can_zero_downtime(&self) -> bool {
-        self.replicas == 1 && self.host_port == 0 && !self.has_writable_mounts()
+        self.replicas == 1 && self.host_port == 0
     }
 
     /// 实际部署与自动更新时是否启用单副本蓝绿零中断切换
@@ -497,6 +497,13 @@ impl AppSpec {
                 && mem < 16
             {
                 return Err(format!("服务「{}」内存限制不能低于 16 MB", svc.name));
+            }
+            for m in &svc.mounts {
+                if m.source.trim().is_empty() && m.target.trim().is_empty() {
+                    continue;
+                }
+                normalize_mount(&m.source, &m.target, Some(&self.dir()))
+                    .map_err(|e| format!("服务「{}」存储挂载不合法：{e}", svc.name))?;
             }
             for d in &svc.domains {
                 let h = d.host.trim();
@@ -1031,6 +1038,87 @@ impl AppPlan {
     }
 }
 
+/// 校验并规范化单条存储挂载：
+/// - 宿主机 `source` 支持绝对路径（`/data/app`）、相对路径（`./data`，传入 `app_dir` 时自动展开到应用目录下）或 Docker 命名卷（`my_vol`）；
+/// - 容器内 `target` 必须以 `/` 开头，且均不允许包含 `..` 路径穿越段或非法字符。
+pub fn normalize_mount(source: &str, target: &str, app_dir: Option<&str>) -> Result<(String, String), String> {
+    let src = source.trim();
+    let tgt = target.trim();
+    if src.is_empty() {
+        return Err("宿主机路径或卷名不能为空".into());
+    }
+    if tgt.is_empty() {
+        return Err("容器内路径不能为空".into());
+    }
+    if src.contains([':', '\n', '\r', '\0']) {
+        return Err(format!("宿主机路径「{src}」不能包含冒号或换行"));
+    }
+    if tgt.contains([':', '\n', '\r', '\0']) {
+        return Err(format!("容器内路径「{tgt}」不能包含冒号或换行"));
+    }
+    if !tgt.starts_with('/') {
+        return Err(format!("容器内路径「{tgt}」必须以 / 开头（例如 /{tgt}）"));
+    }
+    if tgt.split('/').any(|seg| seg == "..") {
+        return Err(format!("容器内路径「{tgt}」不能包含 .. 路径段"));
+    }
+
+    let norm_src = if src == "." || src.starts_with("./") {
+        let rel = src.strip_prefix("./").unwrap_or("").trim_matches('/');
+        if rel.split('/').any(|seg| seg == "..") {
+            return Err(format!("宿主机路径「{src}」不能包含 .. 路径段"));
+        }
+        if let Some(dir) = app_dir.map(str::trim).filter(|d| !d.is_empty()) {
+            let base = dir.trim_end_matches('/');
+            if rel.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}/{rel}")
+            }
+        } else if rel.is_empty() {
+            ".".to_string()
+        } else {
+            format!("./{rel}")
+        }
+    } else if src == ".." || src.starts_with("../") {
+        return Err("宿主机挂载不支持 .. 相对路径，请使用绝对路径（如 /data/app）或 ./子目录".into());
+    } else if src.starts_with('/') {
+        if src.split('/').any(|seg| seg == "..") {
+            return Err(format!("宿主机路径「{src}」不能包含 .. 路径段"));
+        }
+        src.to_string()
+    } else {
+        // Docker 命名卷：[a-zA-Z0-9][a-zA-Z0-9_.-]*，不能含 `/`
+        let mut chars = src.chars();
+        let valid_vol = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid_vol {
+            return Err(format!(
+                "宿主机路径「{src}」格式不合法：目录请以 / 或 ./ 开头，命名卷仅允许字母、数字、._-"
+            ));
+        }
+        src.to_string()
+    };
+
+    Ok((norm_src, tgt.to_string()))
+}
+
+/// 在生成 `docker run` 参数时，将 `.` / `./xxx` 相对路径展开到应用目录 `/opt/otter/apps/<id>/xxx`。
+pub fn resolve_mount_source(source: &str, app_dir: &str) -> String {
+    let src = source.trim();
+    if src == "." || src.starts_with("./") {
+        let rel = src.strip_prefix("./").unwrap_or("").trim_matches('/');
+        let base = app_dir.trim_end_matches('/');
+        if rel.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}/{rel}")
+        }
+    } else {
+        src.to_string()
+    }
+}
+
 /// 为单个应用的单个副本生成 `docker run` 启动命令片段（不使用 docker compose，不产生 com.docker.compose.* 标签，不污染「堆栈」页）
 pub fn render_run_replica(spec: &AppSpec, svc: &AppService, replica_idx: u32) -> String {
     let cname = format!("otter-app-{}-{}-{replica_idx}", spec.id, svc.name);
@@ -1083,14 +1171,26 @@ fn render_run_replica_opts(spec: &AppSpec, svc: &AppService, replica_idx: u32, c
         let env_path = format!("{}/secrets/{}.env", spec.dir(), svc.name);
         cmd += &format!(" --env-file {}", quote(&env_path));
     }
+    let mut pre_lines = Vec::<String>::new();
+    let app_dir = spec.dir();
     for m in svc.mounts.iter().filter(|m| !m.source.trim().is_empty() && !m.target.trim().is_empty()) {
+        let raw_src = m.source.trim();
+        let resolved_src = resolve_mount_source(raw_src, &app_dir);
+        if raw_src == "." || raw_src.starts_with("./") {
+            let q = quote(&resolved_src);
+            pre_lines.push(format!("[ -e {q} ] || mkdir -p {q}"));
+        }
         let ro = if m.read_only { ":ro" } else { "" };
-        let spec_m = format!("{}:{}{}", m.source.trim(), m.target.trim(), ro);
+        let spec_m = format!("{resolved_src}:{}{}", m.target.trim(), ro);
         cmd += &format!(" -v {}", quote(&spec_m));
     }
     if svc.sync_timezone {
         // 宿主机存在 /etc/localtime 时动态挂载只读时区文件
-        cmd = format!("TZ_ARG=''; [ -e /etc/localtime ] && TZ_ARG='-v /etc/localtime:/etc/localtime:ro'\n{cmd} $TZ_ARG");
+        pre_lines.push("TZ_ARG=''; [ -e /etc/localtime ] && TZ_ARG='-v /etc/localtime:/etc/localtime:ro'".into());
+        cmd += " $TZ_ARG";
+    }
+    if !pre_lines.is_empty() {
+        cmd = format!("{}\n{cmd}", pre_lines.join("\n"));
     }
     cmd += &format!(" {}", quote(svc.image.trim()));
     if !svc.command.trim().is_empty()
@@ -2723,8 +2823,8 @@ impl ImportCandidate {
             sync_timezone,
             log_collect: AppLogCollect::default(),
         };
-        // 遵循 K8s RWO 卷语义：无状态/仅只读挂载默认开启 zero_downtime，有可写挂载时禁止开启
-        svc.auto_update.zero_downtime = svc.can_zero_downtime();
+        // 无状态/仅只读挂载默认开启 zero_downtime，有可写挂载时默认关闭（但允许用户确认风险后手动开启）
+        svc.auto_update.zero_downtime = svc.can_zero_downtime() && !svc.has_writable_mounts();
 
         AppSpec {
             id: app_id,
@@ -3582,15 +3682,10 @@ pub fn import_migrate_script(plan: &ImportPlan, edge: &EdgeStatus) -> Result<Str
         }
     }
 
-    // 拷贝一份生效 spec，确保单次仅迁入 1 个服务且挂载可写卷的服务落盘时关闭 zero_downtime（对齐 K8s RWO 语义）
-    let mut spec = plan.spec.clone();
+    // 拷贝一份生效 spec，确保单次仅迁入 1 个服务（可写卷是否开启 zero_downtime 尊重用户选择）
+    let spec = plan.spec.clone();
     if spec.services.len() != 1 {
         return Err("每次仅支持迁入单个服务".into());
-    }
-    for svc in &mut spec.services {
-        if svc.has_writable_mounts() {
-            svc.auto_update.zero_downtime = false;
-        }
     }
     spec.validate()?;
 
@@ -4045,7 +4140,7 @@ mod tests {
         assert!(apply_sh.contains("\"start_first\":true"));
         sh_ok(&apply_sh);
 
-        // 挂载可写存储卷后自动禁止零中断升级与多副本（对齐 K8s RWO 卷语义）；只读挂载仍允许
+        // 挂载可写存储卷后仅限制多副本，不再硬性禁止单副本零中断升级（改为前端风险警告）
         let mut with_ro = next.clone();
         with_ro.services[0].mounts.push(AppMount { source: "/etc/app.conf".into(), target: "/app/app.conf".into(), read_only: true });
         assert!(with_ro.services[0].effective_zero_downtime());
@@ -4055,10 +4150,10 @@ mod tests {
         let mut with_rw = next.clone();
         with_rw.services[0].mounts.push(AppMount { source: "tmdb_data".into(), target: "/data".into(), read_only: false });
         assert!(with_rw.services[0].has_writable_mounts());
-        assert!(!with_rw.services[0].effective_zero_downtime());
+        assert!(with_rw.services[0].effective_zero_downtime());
         let rw_sh = apply_script(&with_rw, &ready, &[], &[]).unwrap();
-        assert!(!rw_sh.contains("otter-app-solo-web-1-new"));
-        assert!(rw_sh.contains("\"start_first\":false"));
+        assert!(rw_sh.contains("otter-app-solo-web-1-new"));
+        assert!(rw_sh.contains("\"start_first\":true"));
         sh_ok(&rw_sh);
 
         with_rw.services[0].replicas = 2;
@@ -4350,7 +4445,7 @@ server {
         let pos_stop = sh_hot.rfind("docker stop -t 30 'tally-web'").unwrap();
         assert!(pos_run < pos_reload && pos_reload < pos_stop, "热切换应先启新容器→重载域名→再停旧容器");
 
-        // 模式 B：先停旧后启新（带可写挂载，即使误传 zero_downtime=true 也自动落盘为 false）
+        // 模式 B：先停旧后启新（带可写挂载，用户显式开启 zero_downtime=true 时保留其选择）
         let mut rw_spec = spec;
         rw_spec.id = "tmdb".into();
         rw_spec.services[0].mounts.push(AppMount { source: "tmdb_data".into(), target: "/data".into(), read_only: false });
@@ -4366,7 +4461,7 @@ server {
         sh_ok(&sh_stop);
         assert!(sh_stop.contains("OLD_STOPPED=1"));
         assert!(sh_stop.contains("docker start 'tmdb'"), "先停旧模式回滚时必须重新拉起旧容器");
-        assert!(sh_stop.contains("\"zero_downtime\": false"), "带可写挂载的服务落盘时必须关闭 zero_downtime");
+        assert!(sh_stop.contains("\"zero_downtime\": true"), "带可写挂载时应尊重用户开启 zero_downtime 的选择");
         let pos_stop_b = sh_stop.find("docker stop -t 30 'tmdb'").unwrap();
         let pos_run_b = sh_stop.find("docker run -d").unwrap();
         assert!(pos_stop_b < pos_run_b, "先停旧模式应先停止旧容器再启动新容器");
@@ -4417,5 +4512,40 @@ IMG_HEALTH_JSON=null
             "host 网络引用 127.0.0.1 应触发告警: {:?}",
             cands[0].warnings
         );
+    }
+
+    #[test]
+    fn mount_normalize_and_relative_expand() {
+        // 相对路径展开
+        assert_eq!(
+            normalize_mount("./data", "/data", Some("/opt/otter/apps/demo")).unwrap(),
+            ("/opt/otter/apps/demo/data".into(), "/data".into())
+        );
+        assert_eq!(
+            normalize_mount("./data/", "/data", None).unwrap(),
+            ("./data".into(), "/data".into())
+        );
+        // 绝对路径与命名卷
+        assert_eq!(
+            normalize_mount("/var/data", "/app/data", Some("/opt/otter/apps/demo")).unwrap(),
+            ("/var/data".into(), "/app/data".into())
+        );
+        assert_eq!(
+            normalize_mount("demo_vol", "/data", Some("/opt/otter/apps/demo")).unwrap(),
+            ("demo_vol".into(), "/data".into())
+        );
+        // 非法情况：容器路径没以 / 开头、.. 穿越、含非法字符的卷名
+        assert!(normalize_mount("/var/data", "data", Some("/opt/otter/apps/demo")).unwrap_err().contains("必须以 / 开头"));
+        assert!(normalize_mount("../secret", "/data", Some("/opt/otter/apps/demo")).is_err());
+        assert!(normalize_mount("./../secret", "/data", Some("/opt/otter/apps/demo")).is_err());
+        assert!(normalize_mount("a/b", "/data", Some("/opt/otter/apps/demo")).is_err());
+
+        // render_run_replica 自动展开 ./data 并生成 mkdir -p
+        let mut spec = AppSpec::new_default("demo", "Demo");
+        spec.services[0].image = "nginx:alpine".into();
+        spec.services[0].mounts.push(AppMount { source: "./data".into(), target: "/data".into(), read_only: false });
+        let run = render_run_replica(&spec, &spec.services[0], 1);
+        assert!(run.contains("mkdir -p '/opt/otter/apps/demo/data'"), "{run}");
+        assert!(run.contains("-v '/opt/otter/apps/demo/data:/data'"), "{run}");
     }
 }

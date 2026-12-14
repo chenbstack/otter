@@ -3776,7 +3776,7 @@ mod tests {
         svc.extra_networks.push("db-net".into());
         let app = AppSpec { id: "shop".into(), name: "商城系统".into(), revision: 1, updated_at: String::new(), services: vec![svc], log_max_mb: 0 };
         let apps = AppsSnapshot {
-            apps: vec![AppRecord { spec: Some(app), revisions: Vec::new() }],
+            apps: vec![AppRecord { spec: Some(app), revisions: Vec::new(), updates: Vec::new() }],
             ..Default::default()
         };
         let snap = Snapshot {

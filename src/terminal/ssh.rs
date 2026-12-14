@@ -68,6 +68,8 @@ pub struct Conn {
     pub auth_error: Option<String>,
     /// 不开登录 shell,而是在 pty 里直接跑这条命令(容器终端的 `docker exec -it`)。这种连接断了不自动重连
     pub exec: Option<Exec>,
+    /// SSH 前置敲门 UDP 端口序列（非空时在建 TCP 连接前按顺序发送 UDP 敲门包）
+    pub knock_ports: Vec<u16>,
 }
 
 /// pty 里直接执行的命令
@@ -91,7 +93,7 @@ impl Conn {
             Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().unwrap()),
             _ => (rest, 22),
         };
-        Conn { host: host.into(), port, user: user.into(), auth: Auth { agent: true, ..Default::default() }, auth_error: None, exec: None }
+        Conn { host: host.into(), port, user: user.into(), auth: Auth { agent: true, ..Default::default() }, auth_error: None, exec: None, knock_ports: Vec::new() }
     }
 }
 
@@ -635,6 +637,38 @@ pub(crate) fn expand(path: &str) -> PathBuf {
     }
 }
 
+/// SSH 连接前按顺序向目标主机发送 UDP 敲门包（Port Knocking），任何失败均不阻塞后续 TCP 连接
+async fn send_udp_knock(host: &str, ports: &[u16], label: &str) {
+    if ports.is_empty() {
+        return;
+    }
+    let Ok(Ok(mut addrs)) = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        tokio::net::lookup_host((host, ports[0])),
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(first_addr) = addrs.next() else {
+        return;
+    };
+    let target_ip = first_addr.ip();
+    let bind_addr = if target_ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
+        return;
+    };
+    logs::push(logs::Level::Debug, label, format!("发送 SSH 前置敲门序列: {:?}", ports));
+    for (idx, &p) in ports.iter().enumerate() {
+        let _ = sock.send_to(b"ok", (target_ip, p)).await;
+        if idx + 1 < ports.len() {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+    }
+    // 留短暂窗口让远端 otter-guard 写入防火墙放行集合
+    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+}
+
 /// 建 TCP 连接。单次只等 3 秒,没连上就立刻重试(首个 SYN 被丢,如内网首包 ARP/路由未就绪,
 /// 等满整个超时才发现不如重来一次);总时长受「连接超时」设置限制。
 async fn tcp_connect(conn: &Conn, label: &str) -> Result<tokio::net::TcpStream, String> {
@@ -647,6 +681,9 @@ async fn tcp_connect(conn: &Conn, label: &str) -> Result<tokio::net::TcpStream, 
         let left = total.saturating_sub(start.elapsed());
         if left.is_zero() {
             return Err("连接超时".into());
+        }
+        if !conn.knock_ports.is_empty() {
+            send_udp_knock(&conn.host, &conn.knock_ports, label).await;
         }
         match tokio::time::timeout(PER_TRY.min(left), tokio::net::TcpStream::connect((conn.host.as_str(), conn.port))).await {
             Ok(Ok(st)) => {
@@ -672,6 +709,7 @@ pub(crate) async fn open_authenticated(conn: &Conn, io: &Io) -> Result<client::H
     io.begin_step(STEP_LABELS[0]);
     logs::push(logs::Level::Debug, &label, format!("正在连接 {}:{}", conn.host, conn.port));
     let stream = tcp_connect(conn, &label).await?;
+    logs::push(logs::Level::Debug, &label, "TCP 已连通，开始 SSH 握手");
     let mut session = tokio::time::timeout(std::time::Duration::from_secs(connect_secs()), client::connect_stream(config, stream, handler))
         .await
         .map_err(|_| "连接超时".to_string())?

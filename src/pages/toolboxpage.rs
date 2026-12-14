@@ -43,22 +43,22 @@ impl Tool {
             Tool::Keys => "SSH 公钥",
             Tool::Ssh => "SSH 安全设置",
             Tool::Users => "用户与 sudo",
-            Tool::Fail2ban => "fail2ban",
+            Tool::Fail2ban => "入侵防护",
         }
     }
 
     fn blurb(self) -> &'static str {
         match self {
-            Tool::Ports => "哪些端口在监听、是谁在用;查一个端口为什么连不上",
-            Tool::Net => "ping、路由追踪、DNS 解析、TCP 连通性、出口公网 IP",
-            Tool::Time => "服务器时间和本机的差、时区、自动对时",
-            Tool::Swap => "查看、创建、调整、停用和删除 swap,设置 swappiness",
-            Tool::Host => "改主机名、编辑 /etc/hosts、设置 DNS 服务器",
-            Tool::Sysctl => "转发、BBR、syncookies、连接数上限等常用开关",
-            Tool::Keys => "查看、添加、删除用户的 authorized_keys 公钥",
-            Tool::Ssh => "端口、root 登录、密码登录、尝试次数,改错自动回滚",
-            Tool::Users => "新建、删除、锁定用户,改密码,授予 sudo",
-            Tool::Fail2ban => "封禁暴力破解的 IP、白名单、解封;没装时可一键安装",
+            Tool::Ports => "监听端口、占用进程与连通性诊断",
+            Tool::Net => "Ping、路由追踪、DNS 解析与出口公网 IP",
+            Tool::Time => "服务器时间、时区设置与 NTP 自动对时",
+            Tool::Swap => "创建、调整与停用 Swap，设置 swappiness",
+            Tool::Host => "修改主机名、编辑 /etc/hosts 与 DNS",
+            Tool::Sysctl => "IP 转发、BBR、syncookies 与连接数上限",
+            Tool::Keys => "查看、添加与删除 authorized_keys 公钥",
+            Tool::Ssh => "端口、root 与密码登录，改错自动回滚",
+            Tool::Users => "新建、删除、锁定用户与 sudo 权限",
+            Tool::Fail2ban => "SSH 防爆破、网站扫描拦截、白名单与解封",
         }
     }
 
@@ -73,7 +73,7 @@ impl Tool {
             Tool::Keys => IconName::KeyRound,
             Tool::Ssh => IconName::ShieldCheck,
             Tool::Users => IconName::Users,
-            Tool::Fail2ban => IconName::Ban,
+            Tool::Fail2ban => IconName::Shield,
         }
     }
 
@@ -344,7 +344,41 @@ impl Home {
     pub(crate) fn toolbox_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tool) = self.dock.sys.tool.tool else { return self.tool_cards(cx) };
         let back = chip(("tool-back", 0), "← 工具箱", false).on_click(cx.listener(|this, _, _, cx| this.tool_open(None, cx)));
-        let head_row = div().flex_shrink_0().flex().flex_row().items_center().gap(px(10.0)).child(back).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(tool.title()));
+        let busy = self.dock.sys.inflight.contains(&tool.kind());
+        let refresh = (tool != Tool::Net).then(|| {
+            div()
+                .id("tool-refresh-btn")
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(t::RADIUS_MD))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .text_size(px(t::TYPE_CONTROL))
+                .text_color(c::secondary())
+                .hover(|s| s.bg(c::hover()).text_color(c::text()))
+                .child(if busy {
+                    div().size(px(6.0)).rounded_full().bg(c::online()).into_any_element()
+                } else {
+                    icon(IconName::RefreshCw, 13.0, c::muted()).into_any_element()
+                })
+                .child("刷新")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dock.sys.asked.remove(&tool.kind());
+                    cx.notify();
+                }))
+        });
+        let head_row = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(div().flex().flex_row().items_center().gap(px(10.0)).child(back).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(tool.title())))
+            .children(refresh);
         let body = match tool {
             Tool::Ports => self.ports_tool(cx),
             Tool::Net => self.net_tool(cx),
@@ -360,59 +394,171 @@ impl Home {
         div().flex_grow(1.0).flex_shrink_0().pb(px(14.0)).flex().flex_col().gap(px(12.0)).child(head_row).child(body).into_any_element()
     }
 
-    fn tool_cards(&self, cx: &mut Context<Self>) -> AnyElement {
-        // 按窗口宽度算列数,每行等分,最后一行用空块补齐(见 guidelines 卡片网格)
-        let cols = (((self.dock.view_w - 56.0) / 300.0).floor() as usize).clamp(1, 4);
-        let cards: Vec<Stateful<Div>> = Tool::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(i, tl)| {
-                div()
-                    .id(("tool-card", i))
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(14.0))
-                    .p(px(16.0))
-                    .rounded(px(t::RADIUS_LG))
-                    .border_1()
-                    .border_color(c::dialog_border())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c::field_hover()))
-                    .child(div().size(px(36.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(t::RADIUS_MD)).bg(c::accent_soft()).child(icon(tl.icon(), 18.0, c::accent())))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(tl.title()))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tl.blurb())),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.tool_open(Some(tl), cx)))
-            })
-            .collect();
-        let mut rows = Vec::new();
-        let mut it = cards.into_iter();
-        loop {
-            let mut row = div().flex_shrink_0().flex().flex_row().gap(px(12.0));
-            let mut n = 0;
-            for c in it.by_ref().take(cols) {
-                row = row.child(c);
-                n += 1;
+    /// 卡片右上角轻量状态徽标（仅基于已加载缓存，不触发额外 SSH 请求）
+    fn tool_badge(&self, tl: Tool) -> Option<(String, gpui_kit::Rgba, gpui_kit::Rgba)> {
+        let more = &self.dock.sys.tool.more;
+        match tl {
+            Tool::Fail2ban => {
+                if let Some(Ok(g)) = &more.guard
+                    && g.active
+                {
+                    let label = if g.active_bans.is_empty() {
+                        "防护中".to_string()
+                    } else {
+                        format!("已封 {}", g.active_bans.len())
+                    };
+                    return Some((label, c::online(), c::online_soft()));
+                }
+                if let Some(Ok(f)) = &more.f2b
+                    && f.active
+                {
+                    return Some(("fail2ban".into(), c::online(), c::online_soft()));
+                }
+                None
             }
-            if n == 0 {
-                break;
+            Tool::Ssh => {
+                if let Some(Ok(s)) = &more.ssh
+                    && let Some(p) = s.ports.first()
+                {
+                    return Some((format!("端口 {p}"), c::muted(), c::idle_soft()));
+                }
+                None
             }
-            for _ in n..cols {
-                row = row.child(div().flex_1().min_w_0().p(px(16.0)).border_1());
+            Tool::Sysctl => {
+                if let Some(Ok(s)) = &more.sysctl
+                    && s.values.iter().any(|(k, v)| k == "net.ipv4.tcp_congestion_control" && v == "bbr")
+                {
+                    return Some(("BBR".into(), c::online(), c::online_soft()));
+                }
+                None
             }
-            rows.push(row);
+            _ => None,
         }
-        div().flex_grow(1.0).flex_shrink_0().pb(px(14.0)).flex().flex_col().gap(px(12.0)).children(rows).into_any_element()
+    }
+
+    fn tool_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let groups: [(&'static str, &'static str, gpui_kit::Rgba, gpui_kit::Rgba, &[Tool]); 3] = [
+            ("安全与访问", "防爆破、SSH 登录安全与用户权限", c::online(), c::online_soft(), &[Tool::Fail2ban, Tool::Ssh, Tool::Keys, Tool::Users]),
+            ("网络与诊断", "监听端口、连通性探测与主机域名", c::net(), gpui_kit::rgba(0x3FD0C922), &[Tool::Ports, Tool::Net, Tool::Host]),
+            ("系统与调优", "内核网络参数、Swap 与时钟同步", c::disk(), gpui_kit::rgba(0xE8964C22), &[Tool::Sysctl, Tool::Swap, Tool::Time]),
+        ];
+
+        let avail = (self.dock.view_w - 56.0).max(320.0);
+        let mut root = div().flex_grow(1.0).flex_shrink_0().pb(px(18.0)).flex().flex_col().gap(px(20.0));
+        let mut idx = 0usize;
+
+        for (title, sub, fg, bg, tools) in groups {
+            // 4 项组优先 4 列或 2×2（避免 3+1 落单）；3 项组优先 3 列或 2/1 列
+            let cols = if tools.len() == 4 {
+                if avail >= 1120.0 {
+                    4
+                } else if avail >= 560.0 {
+                    2
+                } else {
+                    1
+                }
+            } else if avail >= 840.0 {
+                3
+            } else if avail >= 560.0 {
+                2
+            } else {
+                1
+            };
+
+            let header = div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(title))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(sub));
+
+            let cards: Vec<Stateful<Div>> = tools
+                .iter()
+                .copied()
+                .map(|tl| {
+                    let i = idx;
+                    idx += 1;
+                    let badge = self.tool_badge(tl);
+                    div()
+                        .id(("tool-card", i))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(74.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(14.0))
+                        .px(px(16.0))
+                        .rounded(px(t::RADIUS_LG))
+                        .bg(c::chrome())
+                        .border_1()
+                        .border_color(c::dialog_border())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c::field_hover()).border_color(c::border_strong()))
+                        .child(div().size(px(36.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(t::RADIUS_MD)).bg(bg).child(icon(tl.icon(), 18.0, fg)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tl.title()))
+                                        .children(badge.map(|(txt, bfg, bbg)| {
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(t::RADIUS_SM))
+                                                .bg(bbg)
+                                                .text_size(px(t::TYPE_MICRO))
+                                                .text_color(bfg)
+                                                .child(txt)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(t::TYPE_CAPTION))
+                                        .text_color(c::ghost())
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(tl.blurb()),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.tool_open(Some(tl), cx)))
+                })
+                .collect();
+
+            let mut rows = Vec::new();
+            let mut it = cards.into_iter();
+            loop {
+                let mut row = div().flex_shrink_0().flex().flex_row().gap(px(12.0));
+                let mut n = 0;
+                for c in it.by_ref().take(cols) {
+                    row = row.child(c);
+                    n += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+                for _ in n..cols {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                rows.push(row);
+            }
+
+            root = root.child(div().flex_shrink_0().flex().flex_col().gap(px(10.0)).child(header).children(rows));
+        }
+        root.into_any_element()
     }
 
     fn tool_input_box(&self, which: u8) -> AnyElement {

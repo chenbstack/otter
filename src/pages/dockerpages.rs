@@ -1044,11 +1044,19 @@ impl Home {
                         (IconName::Download, c::accent(), "经 SSH 在服务器上以 root 执行 Docker 官方安装脚本,装完设为开机自启".into()),
                         (IconName::Globe, c::muted(), format!("安装源:{}{},失败会自动换用其他源", source.label(), spd.map_or(String::new(), |x| format!("(测速 {})", crate::docker_install::fmt_speed(x)))).into()),
                     ]
+                } else if cf.body.is_empty() && !cf.list.is_empty() {
+                    let first_icon = if calm { (IconName::Check, c::accent()) } else { (IconName::Trash, c::danger()) };
+                    std::iter::once((first_icon.0, first_icon.1, cf.list[0].clone().into()))
+                        .chain(cf.list.iter().skip(1).take(7).map(|x| (cf.tile, c::muted(), x.clone().into())))
+                        .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), format!("…还有 {} 个", cf.list.len() - 8).into())))
+                        .collect()
                 } else {
-                    std::iter::once(if calm { (IconName::Check, c::accent(), cf.body.into()) } else { (IconName::Trash, c::danger(), cf.body.into()) })
-                    .chain(cf.list.iter().take(8).map(|x| (cf.tile, c::muted(), x.clone().into())))
-                    .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), format!("…还有 {} 个", cf.list.len() - 8).into())))
-                    .collect()
+                    (!cf.body.is_empty())
+                        .then(|| if calm { (IconName::Check, c::accent(), cf.body.into()) } else { (IconName::Trash, c::danger(), cf.body.into()) })
+                        .into_iter()
+                        .chain(cf.list.iter().take(8).map(|x| (cf.tile, c::muted(), x.clone().into())))
+                        .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), format!("…还有 {} 个", cf.list.len() - 8).into())))
+                        .collect()
                 },
                 ok_label: cf.label,
                 kind: if install || calm { crate::confirm::ConfirmKind::Action } else { crate::confirm::ConfirmKind::Danger },

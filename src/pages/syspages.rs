@@ -504,7 +504,7 @@ impl Home {
                 _ => format!("{n} 上的 crontab 和 systemd 定时器;只能改自己的 crontab"),
             }),
             Page::Firewall => Some(self.fw_subtitle()),
-            Page::Toolbox => Some(format!("{n} 上的常用小工具:端口检查、网络诊断、时间与时区、Swap、主机名、内核参数、SSH 与用户安全、fail2ban")),
+            Page::Toolbox => Some(format!("{n} 上的安全防护、网络诊断与系统调优常用工具")),
             _ => None,
         }
     }

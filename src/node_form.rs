@@ -33,6 +33,7 @@ pub struct NodeForm {
     passphrase: Entity<InputState>,
     note: Entity<InputState>,
     tags: Entity<InputState>,
+    knock_ports: Entity<InputState>,
     /// 认证方式是叠加的(参考 Termius):用户名 + 密码始终显示,私钥、SSH Agent 按需添加
     use_key: bool,
     /// 私钥来源:true = 本机文件路径(旧方式),false = 钥匙串里的密钥(`key_id`)
@@ -41,6 +42,7 @@ pub struct NodeForm {
     /// 钥匙串密钥下拉是否展开
     key_menu: bool,
     use_agent: bool,
+    use_knock: bool,
     show_pwd: bool,
     /// 「添加认证方式」下拉是否展开
     add_menu: bool,
@@ -72,11 +74,13 @@ impl NodeForm {
             passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("").masked(true)),
             note: input("", "", window, cx),
             tags: input("web, db", "", window, cx),
+            knock_ports: input("如 24813, 39104, 52671", "", window, cx),
             use_key: false,
             key_path_mode: false,
             key_id: None,
             key_menu: false,
             use_agent: false,
+            use_knock: false,
             show_pwd: false,
             add_menu: false,
             group,
@@ -93,6 +97,26 @@ impl NodeForm {
 
     fn val(state: &Entity<InputState>, cx: &App) -> String {
         state.read(cx).value().trim().to_string()
+    }
+
+    fn parse_knock_ports(raw: &str) -> Result<Vec<u16>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for tok in trimmed.split(|c: char| c == ',' || c == '，' || c == '→' || c == '>' || c.is_whitespace()) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let p: u16 = t.parse().map_err(|_| format!("敲门端口「{t}」无效，请填写 1–65535 的端口号"))?;
+            if p == 0 {
+                return Err("敲门端口号不能为 0".into());
+            }
+            out.push(p);
+        }
+        Ok(out)
     }
 }
 
@@ -123,6 +147,9 @@ impl Home {
     pub(crate) fn conn_for(&mut self, id: NodeId) -> crate::terminal::ssh::Conn {
         use crate::terminal::ssh::{Auth, Conn, KeyAuth};
         let mut conn = Conn::parse(&self.node_by_id(id).map(|n| n.user_host.clone()).unwrap_or_default());
+        if let Some(store) = self.store.as_ref() {
+            conn.knock_ports = store.load_knock_ports(id);
+        }
         let Some(row) = self.store.as_ref().map(|s| s.load_auth(id)) else { return conn };
         let row = match row {
             Ok(r) => r,
@@ -252,6 +279,12 @@ impl Home {
         set(&f.user, conn.user, window, cx);
         set(&f.note, note, window, cx);
         set(&f.tags, tags, window, cx);
+        if let Some(ports) = self.store.as_ref().map(|s| s.load_knock_ports(id))
+            && !ports.is_empty()
+        {
+            f.use_knock = true;
+            set(&f.knock_ports, ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "), window, cx);
+        }
         // 回显认证信息:密码、私钥路径、口令、是否用 Agent
         if let Some(row) = self.store.as_ref().map(|s| s.load_auth(id)) {
             match row {
@@ -360,6 +393,17 @@ impl Home {
         let port = NodeForm::val(&f.port, cx).parse::<u16>().unwrap_or(22);
         let note = NodeForm::val(&f.note, cx);
         let tags: Vec<String> = NodeForm::val(&f.tags, cx).split(|c| c == ',' || c == '，').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        let knock_ports = if f.use_knock {
+            match NodeForm::parse_knock_ports(&NodeForm::val(&f.knock_ports, cx)) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.form_error(e, cx);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let g = f.group.min(self.groups.len() - 1);
         let editing = f.editing;
         let locked = f.auth_locked;
@@ -410,6 +454,9 @@ impl Home {
             },
         };
         // 认证信息(新增时要等拿到节点 id 才能加密,密文绑定了 id)
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.save_knock_ports(id, &knock_ports);
+        }
         if self.store.is_some() && !locked {
             let row = match pre {
                 Some(Ok(r)) => Ok(r),
@@ -505,11 +552,21 @@ impl Home {
             cx.notify();
             return;
         }
+        let knock_ports = match self.form.as_ref() {
+            Some(f) if f.use_knock => match NodeForm::parse_knock_ports(&NodeForm::val(&f.knock_ports, cx)) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.form_error(e, cx);
+                    return;
+                }
+            },
+            _ => Vec::new(),
+        };
         if let Some(f) = &mut self.form {
             f.test = TestState::Running;
         }
         cx.notify();
-        let conn = Conn { host, port, user: if user.is_empty() { "root".into() } else { user }, auth, auth_error: None, exec: None };
+        let conn = Conn { host, port, user: if user.is_empty() { "root".into() } else { user }, auth, auth_error: None, exec: None, knock_ports };
         cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
             let job = runtime().spawn(async move {
@@ -649,7 +706,7 @@ impl Home {
             .child(icon(if f.show_pwd { IconName::EyeOff } else { IconName::Eye }, 15.0, c::muted()))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_pwd(window, cx)));
 
-        // 密码标签行右侧「+ 私钥、SSH Agent」,点开下拉
+        // 密码标签行右侧「+ 私钥、SSH Agent、端口敲门」,点开下拉
         let mut remaining: Vec<&'static str> = vec![];
         if !f.use_key {
             remaining.push("私钥");
@@ -657,44 +714,59 @@ impl Home {
         if !f.use_agent {
             remaining.push("SSH Agent");
         }
+        if !f.use_knock {
+            remaining.push("端口敲门");
+        }
         let add_link = (!remaining.is_empty()).then(|| {
             let menu = f.add_menu.then(|| {
                 let mut items = vec![];
-                let mut kinds = vec![];
+                let mut kinds: Vec<u8> = vec![];
                 if !f.use_key {
                     items.push(MenuItem::new("私钥").sub("从钥匙串里选一把密钥").icon(IconName::KeyRound));
-                    kinds.push(true);
+                    kinds.push(0);
                 }
                 if !f.use_agent {
                     items.push(MenuItem::new("SSH Agent").sub("使用本机 ssh-agent 中的密钥").icon(IconName::FingerprintPattern));
-                    kinds.push(false);
+                    kinds.push(1);
+                }
+                if !f.use_knock {
+                    items.push(MenuItem::new("端口敲门").sub("连接前自动按顺序发送 UDP 敲门包").icon(IconName::Shield));
+                    kinds.push(2);
                 }
                 let (t1, t2) = (cx.entity(), cx.entity());
-                dropdown_menu(
-                    "add-auth-menu",
-                    items,
-                    None,
-                    MenuSide::Below,
-                    22.0,
-                    move |i, _, cx| {
-                        let key = kinds[i];
-                        t1.update(cx, |h, cx| {
-                            if let Some(f) = &mut h.form {
-                                if key {
-                                    f.use_key = true;
-                                    // 默认选钥匙串里的第一把;为空时下拉里提示先去钥匙串添加
-                                    f.key_path_mode = false;
-                                    f.key_id = h.keys.first().map(|k| k.id);
-                                } else {
-                                    f.use_agent = true
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .w(px(250.0))
+                    .h(px(0.0))
+                    .child(dropdown_menu(
+                        "add-auth-menu",
+                        items,
+                        None,
+                        MenuSide::Below,
+                        22.0,
+                        move |i, _, cx| {
+                            let kind = kinds[i];
+                            t1.update(cx, |h, cx| {
+                                if let Some(f) = &mut h.form {
+                                    match kind {
+                                        0 => {
+                                            f.use_key = true;
+                                            // 默认选钥匙串里的第一把;为空时下拉里提示先去钥匙串添加
+                                            f.key_path_mode = false;
+                                            f.key_id = h.keys.first().map(|k| k.id);
+                                        }
+                                        1 => f.use_agent = true,
+                                        _ => f.use_knock = true,
+                                    }
+                                    f.add_menu = false;
+                                    cx.notify();
                                 }
-                                f.add_menu = false;
-                                cx.notify();
-                            }
-                        })
-                    },
-                    move |_, cx| t2.update(cx, |h, cx| h.close_menus(cx)),
-                )
+                            })
+                        },
+                        move |_, cx| t2.update(cx, |h, cx| h.close_menus(cx)),
+                    ))
             });
             div()
                 .relative()
@@ -775,6 +847,23 @@ impl Home {
                     cx.notify();
                 }
             })))));
+        }
+        if f.use_knock {
+            body = body.child(
+                form_field("端口敲门")
+                    .hint("UDP 端口顺序，逗号或空格分隔；右侧 × 关闭敲门")
+                    .child(
+                        text_field(&f.knock_ports)
+                            .mono(true)
+                            .suffix(x_btn("rm-knock").on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(f) = &mut this.form {
+                                    f.use_knock = false;
+                                    f.knock_ports.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                }
+                            }))),
+                    ),
+            );
         }
         body = body
             .child(form_pair(form_field("分组").child(group_select), form_field("标签").note("可不填").hint("多个用逗号隔开").child(text_field(&f.tags))))

@@ -437,8 +437,8 @@ impl Home {
     /// 节点卡片/分组卡片的右键菜单浮层
     pub(crate) fn node_menu_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (target, pos) = self.node_menu?;
-        let item = |id: ElementId, ic: IconName, label: SharedString| {
-            div()
+        let item_base = |id: ElementId, ic: IconName, label: SharedString, is_danger: bool| {
+            let d = div()
                 .id(id)
                 .h(px(28.0))
                 .px(px(10.0))
@@ -449,12 +449,16 @@ impl Home {
                 .rounded(px(t::RADIUS_SM))
                 .text_size(px(t::TYPE_CONTROL))
                 .cursor_pointer()
-                .text_color(c::secondary())
-                .hover(|s| s.bg(c::hover()).text_color(c::text()))
-                .child(icon(ic, 14.0, c::ghost()))
-                .child(label)
+                .child(icon(ic, 14.0, if is_danger { c::danger() } else { c::ghost() }))
+                .child(label);
+            if is_danger {
+                d.text_color(c::danger()).hover(|s| s.bg(c::hover()))
+            } else {
+                d.text_color(c::secondary()).hover(|s| s.bg(c::hover()).text_color(c::text()))
+            }
         };
-        let danger = |d: Stateful<Div>| d.text_color(c::danger()).hover(|s| s.bg(c::hover()));
+        let item = |id: ElementId, ic: IconName, label: SharedString| item_base(id, ic, label, false);
+        let danger_item = |id: ElementId, ic: IconName, label: SharedString| item_base(id, ic, label, true);
         let mut panel = div()
             .id("node-menu")
             .absolute()
@@ -507,7 +511,7 @@ impl Home {
                 }
                 panel = panel
                     .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(c::border()))
-                    .child(danger(item("nm-del".into(), IconName::Trash, "删除".into())).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(danger_item("nm-del".into(), IconName::Trash, "删除".into()).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, _, cx| {
                         this.node_menu = None;
                         this.node_delete = Some(nid);
                         cx.notify();
@@ -533,7 +537,7 @@ impl Home {
                 if self.groups.len() > 1 {
                     panel = panel
                         .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(c::border()))
-                        .child(danger(item("nm-del-group".into(), IconName::Trash, "删除分组".into())).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(danger_item("nm-del-group".into(), IconName::Trash, "删除分组".into()).on_click(cx.listener(move |this, _, _, cx| {
                             this.node_menu = None;
                             this.request_delete_group(gi, cx);
                         })));

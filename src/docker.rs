@@ -1668,13 +1668,21 @@ async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, c
     }
 }
 
+fn is_cli_help_hint(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    (low.contains("--help") && (low.starts_with("run '") || low.starts_with("see '") || low.starts_with("try '")))
+        || low.starts_with("usage:")
+}
+
 fn last_line(o: &Output) -> String {
     let t = if o.stderr.trim().is_empty() { &o.stdout } else { &o.stderr };
-    t.trim()
-        .lines()
-        .last()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    lines
+        .iter()
+        .rev()
+        .find(|l| !is_cli_help_hint(l))
+        .or_else(|| lines.last())
+        .map(|s| (*s).to_string())
         .unwrap_or_else(|| format!("无输出退出 (code={})", o.code))
 }
 
@@ -3482,5 +3490,22 @@ mod tests {
         d.want_volume_sizes(true);
         wait(&|| d.snapshot().is_some_and(|s| s.volumes.iter().any(|v| v.size.is_some())), "卷体积");
         println!("{}", d.take_notice().unwrap_or_default());
+    }
+
+    #[test]
+    fn last_line_skips_docker_help_hint() {
+        let o = Output {
+            code: 125,
+            stdout: String::new(),
+            stderr: "docker: invalid reference format.\nRun 'docker run --help' for more information\n".into(),
+        };
+        assert_eq!(last_line(&o), "docker: invalid reference format.");
+
+        let o2 = Output {
+            code: 125,
+            stdout: String::new(),
+            stderr: "unknown flag: --foo\nSee 'docker run --help'.\n\nUsage:  docker run [OPTIONS] IMAGE\n".into(),
+        };
+        assert_eq!(last_line(&o2), "unknown flag: --foo");
     }
 }

@@ -440,7 +440,7 @@ impl Home {
                     let _ = reply.send(Err(RpcError::new("takeover_required", "当前没有在接管这个会话")));
                 }
             }
-            "send_input" | "send_key" | "read_screen" | "read_scrollback" | "wait_for" => self.takeover_op(client, ix, method, params, reply, cx),
+            "send_input" | "send_key" | "read_screen" | "read_scrollback" | "wait_for" | "upload_file" | "download_file" => self.takeover_op(client, ix, method, params, reply, cx),
             "request_sudo" => self.sudo_request(client, ix, params, reply, window, cx),
             _ => {
                 let _ = reply.send(Err(RpcError::new("bad_request", format!("未知方法 {method}"))));
@@ -764,9 +764,100 @@ impl Home {
                 let _ = reply.send(Ok(json!({ "text": limit_output(all[from..].join("\n")), "lines": all.len() - from })));
             }
             "wait_for" => self.takeover_wait(client.id, ix, params, reply, cx),
+            "upload_file" => self.takeover_transfer(ix, true, params, reply, cx),
+            "download_file" => self.takeover_transfer(ix, false, params, reply, cx),
             _ => unreachable!(),
         }
         cx.notify();
+    }
+
+    /// `upload_file` / `download_file`:复用当前终端的已认证 SSH 连接走 SFTP 传输文件或目录(不自动 sudo)。
+    fn takeover_transfer(&mut self, ix: usize, is_upload: bool, params: &Value, reply: Reply, cx: &mut Context<Self>) {
+        let sid = self.workspace.tabs[ix].id;
+        let node = self.node_name(self.workspace.tabs[ix].node());
+        let local_raw = params.get("local").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let remote = params.get("remote").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
+        if local_raw.is_empty() || remote.is_empty() {
+            let _ = reply.send(Err(RpcError::new("bad_request", "local 和 remote 都不能为空")));
+            return;
+        }
+        let local_is_dir_hint = local_raw.ends_with('/') || local_raw.ends_with('\\');
+        let local = std::path::PathBuf::from(&local_raw);
+        if !local.is_absolute() {
+            let _ = reply.send(Err(RpcError::new("bad_request", "local 必须是绝对路径")));
+            return;
+        }
+        let Some(term) = self.workspace.tabs[ix].term.as_ref() else {
+            let _ = reply.send(Err(RpcError::new("not_connected", "终端还没有连上")));
+            return;
+        };
+        if term.handle.status() != Status::Connected {
+            let _ = reply.send(Err(RpcError::new("not_connected", "终端已断开")));
+            return;
+        }
+        let Some(ssh_session) = term.handle.session() else {
+            let _ = reply.send(Err(RpcError::new("not_connected", "SSH 连接尚未就绪")));
+            return;
+        };
+        let dir_label = if is_upload { "上传" } else { "下载" };
+        let action_desc = if is_upload {
+            format!("上传 {} → {}", clip(&local_raw, 28), clip(&remote, 28))
+        } else {
+            format!("下载 {} → {}", clip(&remote, 28), clip(&local_raw, 28))
+        };
+        if let Some(t) = self.workspace.tabs[ix].takeover.as_mut() {
+            t.waiting = true;
+            t.last_action = action_desc.clone();
+        }
+        alog(format!("→ {node} {action_desc}"));
+        let started = Instant::now();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let remote_for_task = remote.clone();
+        crate::terminal::ssh::runtime().spawn(async move {
+            let res = if is_upload {
+                crate::sftp::transfer_upload(ssh_session, local, remote_for_task, overwrite).await
+            } else {
+                crate::sftp::transfer_download(ssh_session, remote_for_task, local, local_is_dir_hint, overwrite).await
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await.unwrap_or_else(|_| Err("传输任务异常中断".into()));
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ix) = this.tab_ix_by_id(sid) {
+                    if let Some(t) = this.workspace.tabs[ix].takeover.as_mut() {
+                        t.waiting = false;
+                        t.last_call = Instant::now();
+                        t.last_action = match &res {
+                            Ok(s) => format!("{dir_label}完成: {} 文件 ({} B)", s.files, s.bytes),
+                            Err(_) => format!("{dir_label}失败"),
+                        };
+                    }
+                }
+                match res {
+                    Ok(s) => {
+                        alog(format!("← {node} {dir_label}完成: {} 文件, {} 字节 ({elapsed_ms}ms)", s.files, s.bytes));
+                        let _ = reply.send(Ok(json!({
+                            "ok": true,
+                            "direction": if is_upload { "upload" } else { "download" },
+                            "local": s.local,
+                            "remote": s.remote,
+                            "files": s.files,
+                            "bytes": s.bytes,
+                            "elapsed_ms": elapsed_ms,
+                        })));
+                    }
+                    Err(e) => {
+                        alog(format!("← {node} {dir_label}失败: {e}"));
+                        let _ = reply.send(Err(RpcError::new("transfer_failed", e)));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// `wait_for`:每 150ms 看一次屏幕,出现 `pattern`、或静默 `idle_ms`、或超时就回。

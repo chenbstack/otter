@@ -164,6 +164,8 @@ const MIGRATIONS: &[&str] = &[
      );",
     // v11:备份存储记下厂商(阿里云、腾讯云……),编辑时回填区域选择;旧记录是 custom
     "ALTER TABLE backup_stores ADD COLUMN provider TEXT NOT NULL DEFAULT 'custom';",
+    // v12:节点 SSH 前置敲门（UDP 端口顺序，逗号分隔，空串=未启用）
+    "ALTER TABLE nodes ADD COLUMN knock_ports TEXT NOT NULL DEFAULT '';",
 ];
 
 /// 日志保留天数
@@ -637,6 +639,27 @@ impl Store {
         if n == 0 {
             return Err(format!("节点 {} 不存在", id.0));
         }
+        Ok(())
+    }
+
+    /// 读取节点配置的 SSH 前置敲门 UDP 端口顺序（空表示未启用）
+    pub fn load_knock_ports(&self, id: NodeId) -> Vec<u16> {
+        let raw: String = self
+            .conn
+            .query_row("SELECT knock_ports FROM nodes WHERE id=?1", params![id.0], |r| r.get(0))
+            .unwrap_or_default();
+        raw.split(',')
+            .filter_map(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .collect()
+    }
+
+    /// 保存节点的 SSH 前置敲门 UDP 端口顺序（传入空切片表示关闭）
+    pub fn save_knock_ports(&self, id: NodeId, ports: &[u16]) -> Result<(), String> {
+        let val = ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+        self.conn
+            .execute("UPDATE nodes SET knock_ports=?1 WHERE id=?2", params![val, id.0])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 

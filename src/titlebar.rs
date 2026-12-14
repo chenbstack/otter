@@ -128,13 +128,18 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .cursor_pointer()
                 .relative()
-                .when(on, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::MEDIUM))
-                // 没选中的标签也是胶囊,只是底色和描边更暗,选中的是玻璃质感
+                .when(on, |d| {
+                    d.bg(c::seg_active())
+                        .border_color(c::border_strong())
+                        .text_color(c::text())
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                // 未选中标签沉入背景（无边框透明底），仅悬停时轻微浮现，与选中胶囊形成清晰层次
                 .when(!on, |d| {
-                    d.bg(c::field())
-                        .border_color(c::field_border())
-                        .text_color(c::muted())
-                        .hover(|s| s.bg(c::field_hover()).text_color(c::secondary()))
+                    d.bg(gpui_kit::rgba(0x00000000))
+                        .border_color(gpui_kit::rgba(0x00000000))
+                        .text_color(c::ghost())
+                        .hover(|s| s.bg(c::hover()).text_color(c::secondary()))
                 })
                 // 被 agent 接管:整个标签描一圈强调色边,标题后面放一个呼吸的机器人徽标(后台标签也看得见)
                 .when(taken, |d| d.border_color(c::accent().opacity(0.55)).bg(c::accent().opacity(0.08)))

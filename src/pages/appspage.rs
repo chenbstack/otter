@@ -17,6 +17,31 @@ use crate::apps::{
 use crate::crontasks::UpdateSchedule;
 use crate::ui::{Glass as _, GlassHover as _, GlassStyle};
 
+/// 解析 `docker image inspect --format '{{json .Config.Entrypoint}}\n{{json .Config.Cmd}}'` 输出
+fn parse_image_builtin_cmd(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines().take(2) {
+        let t = line.trim();
+        if t.is_empty() || t == "null" {
+            continue;
+        }
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(t) {
+            for arg in arr {
+                if arg.contains(' ') || arg.contains('\t') {
+                    parts.push(format!("\"{}\"", arg.replace('"', "\\\"")));
+                } else {
+                    parts.push(arg);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 const TAG_LOAD: &str = "apps:load";
 const TAG_APPLY: &str = "apps:apply";
 const TAG_DEL: &str = "apps:del";
@@ -30,6 +55,7 @@ const TAG_LOGD_STATUS: &str = "apps:logd_status";
 const TAG_LOGD_INSTALL: &str = "apps:logd_install";
 const TAG_LOGD_DISABLE: &str = "apps:logd_disable";
 const TAG_LOGD_QUERY: &str = "apps:logd_query";
+const TAG_IMG_CMD: &str = "apps:img_cmd";
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AppTab {
@@ -244,6 +270,7 @@ pub(crate) struct AppsUi {
     mnt_src_in: Option<Entity<InputState>>,
     mnt_tgt_in: Option<Entity<InputState>>,
     mnt_ro: bool,
+    mnt_err: Option<String>,
 
     // 新建应用右侧抽屉（极简必填 + 折叠高级区）
     create_open: bool,
@@ -257,6 +284,11 @@ pub(crate) struct AppsUi {
     create_img_in: Option<Entity<InputState>>,
     create_port_in: Option<Entity<InputState>>,
     create_cmd_in: Option<Entity<InputState>>,
+    create_cmd_custom: bool,
+    /// 从服务器本地镜像解析出的内置 ENTRYPOINT / CMD
+    create_builtin_cmd: Option<String>,
+    create_builtin_cmd_img: String,
+    create_builtin_cmd_loading: bool,
     create_restart_idx: usize,
     create_restart_open: bool,
     create_pull_idx: usize,
@@ -396,7 +428,7 @@ impl Home {
         {
             self.apps_load();
         }
-        let (r_load, r_apply, r_del, r_mig, r_logs, r_acme, r_dns, r_imp_scan, r_imp_run, r_logd_st, r_logd_inst, r_logd_dis, r_logd_q) = {
+        let (r_load, r_apply, r_del, r_mig, r_logs, r_acme, r_dns, r_imp_scan, r_imp_run, r_logd_st, r_logd_inst, r_logd_dis, r_logd_q, r_img_cmd) = {
             let Some(d) = self.apps_docker() else { return };
             (
                 d.db_take(TAG_LOAD),
@@ -412,8 +444,38 @@ impl Home {
                 d.db_take(TAG_LOGD_INSTALL),
                 d.db_take(TAG_LOGD_DISABLE),
                 d.db_take(TAG_LOGD_QUERY),
+                d.db_take(TAG_IMG_CMD),
             )
         };
+        if let Some(res) = r_img_cmd {
+            self.dock.apps.create_builtin_cmd_loading = false;
+            self.dock.apps.create_builtin_cmd = res.ok().and_then(|out| parse_image_builtin_cmd(&out));
+            cx.notify();
+        }
+        // 新建/编辑服务抽屉打开时，按当前镜像名自动查询镜像内置 ENTRYPOINT / CMD
+        if self.dock.apps.create_open && !self.dock.apps.create_builtin_cmd_loading {
+            let cur_img = self
+                .dock
+                .apps
+                .create_img_in
+                .as_ref()
+                .map(|i| i.read(cx).value().trim().to_string())
+                .unwrap_or_default();
+            if cur_img != self.dock.apps.create_builtin_cmd_img {
+                self.dock.apps.create_builtin_cmd_img = cur_img.clone();
+                self.dock.apps.create_builtin_cmd = None;
+                if !cur_img.is_empty() && !cur_img.contains('\'') && !cur_img.contains('\n') {
+                    if let Some(d) = self.apps_docker() {
+                        let script = format!(
+                            "docker image inspect --format '{{{{json .Config.Entrypoint}}}}\n{{{{json .Config.Cmd}}}}' '{}' 2>/dev/null || true",
+                            cur_img
+                        );
+                        d.root_run(TAG_IMG_CMD, script, 10);
+                        self.dock.apps.create_builtin_cmd_loading = true;
+                    }
+                }
+            }
+        }
         if let Some(res) = r_logd_st {
             self.dock.apps.logd_probing = false;
             if let Ok(out) = res {
@@ -817,7 +879,7 @@ impl Home {
         let ev = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
         let eraw = cx.new(|cx| TextareaState::new(window, cx).placeholder("每行一条 KEY=VALUE，支持 # 注释与 export 前缀").rows(8));
         eraw.update(cx, |s, cx| s.set_value(&apps::format_dotenv(&svc.env), window, cx));
-        let ms = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机路径或卷名，如 /data/app"));
+        let ms = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机路径(./data、/data/app)或卷名"));
         let mt = cx.new(|cx| InputState::new(window, cx).placeholder("容器内路径，如 /app/data"));
 
         let h_tgt = cx.new(|cx| InputState::new(window, cx).placeholder("/health 或自定义探测命令"));
@@ -1272,7 +1334,7 @@ impl Home {
         hc_to.update(cx, |s, cx| s.set_value("5", window, cx));
         let hc_ret = cx.new(|cx| InputState::new(window, cx).placeholder("3"));
         hc_ret.update(cx, |s, cx| s.set_value("3", window, cx));
-        let ms = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机路径或卷名，如 /data/app"));
+        let ms = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机路径(./data、/data/app)或卷名"));
         let mt = cx.new(|cx| InputState::new(window, cx).placeholder("容器内路径，如 /app/data"));
         let log_files = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1287,6 +1349,11 @@ impl Home {
         a.create_img_in = Some(img);
         a.create_port_in = Some(port);
         a.create_cmd_in = Some(cmd_i);
+        a.create_cmd_custom = false;
+        a.create_builtin_cmd = None;
+        a.create_builtin_cmd_img.clear();
+        a.create_builtin_cmd_loading = false;
+        a.mnt_err = None;
         a.create_restart_idx = 0;
         a.create_restart_open = false;
         a.create_pull_idx = 0;
@@ -1470,6 +1537,7 @@ impl Home {
             let v = svc.command.clone();
             i.update(cx, |s, cx| s.set_value(&v, window, cx));
         }
+        a.create_cmd_custom = !svc.command.trim().is_empty();
         if let Some(i) = a.create_cpu_in.clone() {
             let v = svc.cpu_limit.map(|x| format!("{x}")).unwrap_or_default();
             i.update(cx, |s, cx| s.set_value(&v, window, cx));
@@ -1594,7 +1662,11 @@ impl Home {
                 _ => return Err("请填写有效的容器端口（1–65535）".into()),
             }
         };
-        let cmd_str = a.create_cmd_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        let cmd_str = if a.create_cmd_custom {
+            a.create_cmd_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let rst_vals = ["unless-stopped", "always", "on-failure", "no"];
         let restart_policy = rst_vals[a.create_restart_idx.min(3)].to_string();
         let pull_policy = if a.create_pull_idx == 1 { "always" } else { "missing" }.to_string();
@@ -1737,7 +1809,7 @@ impl Home {
                 prune_old: a.create_au_prune,
                 zero_downtime: a.create_replicas == 1
                     && a.create_au_zero_downtime
-                    && !a.create_mounts.iter().any(|m| !m.read_only),
+                    && a.create_access_mode != AccessMode::HostPort,
             },
             command: cmd_str,
             restart_policy,
@@ -1860,6 +1932,7 @@ impl Home {
         {
             inp.update(cx, |s, cx| s.set_value(&svc.command, window, cx));
         }
+        a.create_cmd_custom = !svc.command.trim().is_empty();
         if let Some(inp) = a.create_cpu_in.clone()
             && let Some(c) = svc.cpu_limit
         {
@@ -7784,10 +7857,8 @@ impl Home {
             }
             if svc.replicas == 1 {
                 let has_rw_mount = svc.has_writable_mounts();
-                let zd_blocked = svc.host_port > 0 || has_rw_mount;
-                let zd_hint = if has_rw_mount {
-                    "当前挂载了可写存储卷，类似 K8s RWO 卷无法双副本并行写入；移除可写挂载或改为只读后即可开启零中断升级"
-                } else if svc.host_port > 0 {
+                let zd_blocked = svc.host_port > 0;
+                let zd_hint = if svc.host_port > 0 {
                     "当前启用了宿主机端口映射，无法双副本并行；清空宿主机端口改用域名访问后即可生效"
                 } else if matches!(svc.health.kind, HealthKind::None | HealthKind::Disabled) {
                     "更新或重新部署时先启动新副本，确认稳定运行后再接入流量并平滑停止旧副本（建议同时配置健康检查）"
@@ -7807,11 +7878,6 @@ impl Home {
                     );
                 }
                 if au.zero_downtime && zd_blocked {
-                    let warn_msg = if has_rw_mount {
-                        "检测到可写存储挂载：实际更新时将自动降级为常规停旧启新，避免双实例并发写入锁冲突"
-                    } else {
-                        "检测到宿主机端口映射：实际更新时将自动降级为常规停旧启新；改用域名访问即可零中断切流"
-                    };
                     card = card.child(
                         div()
                             .px(px(10.0))
@@ -7820,7 +7886,22 @@ impl Home {
                             .bg(c::warn_soft())
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::warn())
-                            .child(warn_msg),
+                            .child("检测到宿主机端口映射：实际更新时将自动降级为常规停旧启新；改用域名访问即可零中断切流"),
+                    );
+                } else if has_rw_mount {
+                    card = card.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::warn_soft())
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(c::warn())
+                            .child(if au.zero_downtime {
+                                "警告：当前挂载了可写存储卷，零中断切换期间新旧副本会短暂同时运行；若卷内含 SQLite 等独占文件锁数据可能产生写入冲突，请确认业务支持并发访问"
+                            } else {
+                                "提示：当前挂载了可写存储卷，开启零中断升级时新旧副本会短暂并行写入，若使用 SQLite 等独占锁文件请谨慎开启"
+                            }),
                     );
                 }
             }
@@ -8065,23 +8146,32 @@ impl Home {
                                 crate::ui::button("app-mnt-add", IconName::Plus, "加入草稿").on_click(cx.listener(move |this, _, window, cx| {
                                     let src = this.dock.apps.mnt_src_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                     let tgt = this.dock.apps.mnt_tgt_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
-                                    if src.is_empty() || tgt.is_empty() {
-                                        return;
-                                    }
-                                    let ro = this.dock.apps.mnt_ro;
-                                    if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
-                                        s.mounts.push(crate::apps::AppMount { source: src, target: tgt, read_only: ro });
-                                    }
-                                    if let Some(inp) = this.dock.apps.mnt_src_in.clone() {
-                                        inp.update(cx, |s, cx| s.set_value("", window, cx));
-                                    }
-                                    if let Some(inp) = this.dock.apps.mnt_tgt_in.clone() {
-                                        inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                    let app_dir = this.dock.apps.draft.as_ref().map(|d| d.dir());
+                                    match crate::apps::normalize_mount(&src, &tgt, app_dir.as_deref()) {
+                                        Ok((norm_src, norm_tgt)) => {
+                                            this.dock.apps.mnt_err = None;
+                                            let ro = this.dock.apps.mnt_ro;
+                                            if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                                                s.mounts.push(crate::apps::AppMount { source: norm_src, target: norm_tgt, read_only: ro });
+                                            }
+                                            if let Some(inp) = this.dock.apps.mnt_src_in.clone() {
+                                                inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                            }
+                                            if let Some(inp) = this.dock.apps.mnt_tgt_in.clone() {
+                                                inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            this.dock.apps.mnt_err = Some(e);
+                                        }
                                     }
                                     cx.notify();
                                 })),
                             ),
-                    );
+                    )
+                    .when_some(a.mnt_err.clone(), |d, e| {
+                        d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e))
+                    });
             }
             col = col.child(card);
         }
@@ -9912,7 +10002,8 @@ impl Home {
             scroll_body = scroll_body.child(s2);
 
             // ---- 折叠高级配置触发栏（参考 Zeabur ImageDrawer） ----
-            let has_cmd = a.create_cmd_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
+            let has_cmd = a.create_cmd_custom
+                && a.create_cmd_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
             let adv_count = env_lines
                 + a.create_mounts.len()
                 + a.create_extra_nets.len()
@@ -10092,27 +10183,51 @@ impl Home {
                                     crate::ui::button("app-new-mnt-add", IconName::Plus, "添加挂载").on_click(cx.listener(|this, _, window, cx| {
                                         let src = this.dock.apps.mnt_src_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                         let tgt = this.dock.apps.mnt_tgt_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
-                                        if src.is_empty() || tgt.is_empty() {
-                                            return;
-                                        }
-                                        let ro = this.dock.apps.mnt_ro;
-                                        this.dock.apps.create_mounts.push(crate::apps::AppMount { source: src, target: tgt, read_only: ro });
-                                        if !ro {
-                                            if this.dock.apps.create_replicas > 1 {
-                                                this.dock.apps.create_replicas = 1;
+                                        let app_id = this
+                                            .dock
+                                            .apps
+                                            .create_edit_target
+                                            .as_ref()
+                                            .map(|(aid, _)| aid.clone())
+                                            .or_else(|| this.dock.apps.create_add_to_app.clone())
+                                            .or_else(|| {
+                                                this.dock
+                                                    .apps
+                                                    .create_id_in
+                                                    .as_ref()
+                                                    .map(|i| i.read(cx).value().trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                            });
+                                        let app_dir = app_id.map(|id| format!("{}/{id}", crate::srvdata::APPS));
+                                        match crate::apps::normalize_mount(&src, &tgt, app_dir.as_deref()) {
+                                            Ok((norm_src, norm_tgt)) => {
+                                                this.dock.apps.mnt_err = None;
+                                                let ro = this.dock.apps.mnt_ro;
+                                                this.dock.apps.create_mounts.push(crate::apps::AppMount { source: norm_src, target: norm_tgt, read_only: ro });
+                                                if !ro {
+                                                    if this.dock.apps.create_replicas > 1 {
+                                                        this.dock.apps.create_replicas = 1;
+                                                    }
+                                                    this.dock.apps.create_au_zero_downtime = false;
+                                                }
+                                                if let Some(inp) = this.dock.apps.mnt_src_in.clone() {
+                                                    inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                                }
+                                                if let Some(inp) = this.dock.apps.mnt_tgt_in.clone() {
+                                                    inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                                }
                                             }
-                                            this.dock.apps.create_au_zero_downtime = false;
-                                        }
-                                        if let Some(inp) = this.dock.apps.mnt_src_in.clone() {
-                                            inp.update(cx, |s, cx| s.set_value("", window, cx));
-                                        }
-                                        if let Some(inp) = this.dock.apps.mnt_tgt_in.clone() {
-                                            inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                            Err(e) => {
+                                                this.dock.apps.mnt_err = Some(e);
+                                            }
                                         }
                                         cx.notify();
                                     })),
                                 ),
-                        );
+                        )
+                        .when_some(a.mnt_err.clone(), |d, e| {
+                            d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e))
+                        });
                 }
                 if !a.create_mounts.is_empty() {
                     s4 = s4.child(div().flex().flex_col().gap(px(5.0)).children(a.create_mounts.iter().enumerate().map(|(mi, m)| {
@@ -10194,7 +10309,98 @@ impl Home {
                     .child(sec_head(IconName::Cpu, "启动命令、网络、策略与资源限制", None));
 
                 if let Some(cmd_i) = &a.create_cmd_in {
-                    s5 = s5.child(form_field("启动命令（可选）").child(text_field(cmd_i).mono(true)));
+                    let custom_cmd = a.create_cmd_custom;
+                    let cmd_mode_bar = div()
+                        .h(px(30.0))
+                        .p(px(2.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::sunken())
+                        .border_1()
+                        .border_color(c::border())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("app-new-cmd-builtin")
+                                .flex_1()
+                                .h_full()
+                                .px(px(10.0))
+                                .rounded(px(t::RADIUS_SM))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(t::TYPE_CONTROL))
+                                .when(!custom_cmd, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::MEDIUM))
+                                .when(custom_cmd, |d| d.text_color(c::ghost()).hover(|s| s.text_color(c::text())))
+                                .child("使用镜像内置命令")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.create_cmd_custom = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("app-new-cmd-custom")
+                                .flex_1()
+                                .h_full()
+                                .px(px(10.0))
+                                .rounded(px(t::RADIUS_SM))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(t::TYPE_CONTROL))
+                                .when(custom_cmd, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::MEDIUM))
+                                .when(!custom_cmd, |d| d.text_color(c::ghost()).hover(|s| s.text_color(c::text())))
+                                .child("自定义")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.create_cmd_custom = true;
+                                    cx.notify();
+                                })),
+                        );
+                    let mut cmd_body = div().flex().flex_col().gap(px(8.0)).child(cmd_mode_bar);
+                    if custom_cmd {
+                        cmd_body = cmd_body.child(text_field(cmd_i).mono(true));
+                    } else if a.create_builtin_cmd_loading {
+                        cmd_body = cmd_body.child(
+                            div()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::ghost())
+                                .child("正在读取镜像内置命令…"),
+                        );
+                    } else if let Some(ref bcmd) = a.create_builtin_cmd {
+                        cmd_body = cmd_body
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(t::RADIUS_MD))
+                                    .bg(c::sunken())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::secondary())
+                                    .child(bcmd.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::ghost())
+                                    .child("镜像内置 ENTRYPOINT / CMD，镜像升级后自动跟随"),
+                            );
+                    } else {
+                        cmd_body = cmd_body.child(
+                            div()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::ghost())
+                                .child("跟随镜像内置 ENTRYPOINT / CMD 启动，镜像升级后自动生效"),
+                        );
+                    }
+                    s5 = s5.child(form_field("启动命令").child(cmd_body));
                 }
 
                 let rst_items = vec![
@@ -10409,10 +10615,8 @@ impl Home {
                 }
                 if a.create_replicas == 1 {
                     let create_has_rw = a.create_mounts.iter().any(|m| !m.read_only);
-                    let create_zd_blocked = a.create_access_mode == AccessMode::HostPort || create_has_rw;
-                    let zd_hint = if create_has_rw {
-                        "当前挂载了可写存储卷，类似 K8s RWO 卷无法双副本并行写入；移除可写挂载或改为只读后即可开启零中断升级"
-                    } else if a.create_access_mode == AccessMode::HostPort {
+                    let create_zd_blocked = a.create_access_mode == AccessMode::HostPort;
+                    let zd_hint = if a.create_access_mode == AccessMode::HostPort {
                         "当前为 IP+端口直通模式，无法双实例并行；切换为域名访问后即可零中断切流"
                     } else {
                         "更新或重新部署时先启动新副本，确认正常后再切入 otter-edge 流量并平滑停旧副本"
@@ -10426,6 +10630,22 @@ impl Home {
                                 cx.notify();
                             })),
                         );
+                        if create_has_rw {
+                            s5 = s5.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::warn_soft())
+                                    .text_size(px(t::TYPE_CAPTION))
+                                    .text_color(c::warn())
+                                    .child(if a.create_au_zero_downtime {
+                                        "警告：当前挂载了可写存储卷，零中断切换期间新旧副本会短暂同时运行；若卷内含 SQLite 等独占文件锁数据可能产生写入冲突，请确认业务支持并发访问"
+                                    } else {
+                                        "提示：当前挂载了可写存储卷，开启零中断升级时新旧副本会短暂并行写入，若使用 SQLite 等独占锁文件请谨慎开启"
+                                    }),
+                            );
+                        }
                     }
                 }
                 // 健康检查：迁入时仅当镜像确有内置 HEALTHCHECK 才显示「跟随镜像内置」；新建时镜像未拉取，保留「跟随镜像内置（如有）」与「不启用」
@@ -13059,7 +13279,7 @@ impl Home {
 
             // 切流模式与升级策略
             let au_enabled = svc.is_some_and(|s| s.auto_update.enabled);
-            let zd_enabled = svc.is_some_and(|s| s.auto_update.zero_downtime) && !has_rw;
+            let zd_enabled = svc.is_some_and(|s| s.auto_update.zero_downtime);
             let mut strat_col = div().flex().flex_col().gap(px(10.0));
             strat_col = strat_col.child(
                 form_check(
@@ -13187,33 +13407,28 @@ impl Home {
                 );
                 strat_col = strat_col.child(au_box);
             }
-            let zd_check = form_check(
+            let zd_el = form_check(
                 "app-imp-zd",
                 zd_enabled,
                 "开启零中断蓝绿升级（zero_downtime）",
                 if has_rw {
-                    "当前服务存在可写存储挂载，不可开启零中断升级（移除可写挂载或改为只读后可开启）"
+                    "警告：当前服务存在可写存储挂载，零中断切换期间新旧副本会短暂并行写入；若含 SQLite 等独占锁文件请谨慎开启"
                 } else {
                     "升级时先启新副本就绪后再切流下线旧副本，避免服务中断"
                 },
-            );
-            let zd_el = if has_rw {
-                zd_check.opacity(0.55)
-            } else {
-                zd_check.on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(s) = this
-                        .dock
-                        .apps
-                        .import_plan
-                        .as_mut()
-                        .and_then(|p| p.spec.services.first_mut())
-                        && !s.has_writable_mounts()
-                    {
-                        s.auto_update.zero_downtime = !s.auto_update.zero_downtime;
-                        cx.notify();
-                    }
-                }))
-            };
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(s) = this
+                    .dock
+                    .apps
+                    .import_plan
+                    .as_mut()
+                    .and_then(|p| p.spec.services.first_mut())
+                {
+                    s.auto_update.zero_downtime = !s.auto_update.zero_downtime;
+                    cx.notify();
+                }
+            }));
             strat_col = strat_col.child(zd_el);
             body = body.child(form_field("切流与升级策略").child(strat_col));
         }

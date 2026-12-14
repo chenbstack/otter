@@ -1623,8 +1623,14 @@ impl Home {
         let card_h = ln.card_h * k;
         let compact = k < 0.62;
 
-        let updating_lbl = n.updating.as_deref().map(crate::apps::updating_stage_label);
-        let (dot_col, status_col) = if updating_lbl.is_some() {
+        let is_updating = n.updating.is_some();
+        let updating_short = n.updating.as_deref().map(|s| match s {
+            "pulling" => "拉取镜像",
+            "starting" => "启动新副本",
+            "switching" => "切换副本",
+            _ => "镜像更新中",
+        });
+        let (dot_col, status_col) = if is_updating {
             (c::accent(), c::accent())
         } else {
             health_colors(n.health)
@@ -1633,7 +1639,7 @@ impl Home {
 
         let border_col = if selected {
             c::accent()
-        } else if updating_lbl.is_some() {
+        } else if is_updating {
             c::accent().opacity(0.60)
         } else if n.health == TopoHealth::Fail {
             c::danger().opacity(0.55)
@@ -1851,17 +1857,34 @@ impl Home {
                                             .child(n.name.clone()),
                                     )
                                     .when(!compact, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.0 * k))
-                                                .py(px(1.0 * k))
-                                                .rounded(px(4.0 * k))
-                                                .bg(c::idle_soft())
-                                                .text_size(px((9.5 * k).clamp(8.0, 11.0)))
-                                                .text_color(c::muted())
-                                                .child(n.kind.tag()),
-                                        )
+                                        if is_updating {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.5 * k))
+                                                    .py(px(1.0 * k))
+                                                    .rounded(px(4.0 * k))
+                                                    .bg(c::accent_soft())
+                                                    .border_1()
+                                                    .border_color(c::accent().opacity(0.35))
+                                                    .text_size(px((9.5 * k).clamp(8.0, 11.0)))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(c::accent())
+                                                    .child("更新中"),
+                                            )
+                                        } else {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0 * k))
+                                                    .py(px(1.0 * k))
+                                                    .rounded(px(4.0 * k))
+                                                    .bg(c::idle_soft())
+                                                    .text_size(px((9.5 * k).clamp(8.0, 11.0)))
+                                                    .text_color(c::muted())
+                                                    .child(n.kind.tag()),
+                                            )
+                                        }
                                     }),
                             )
                             .when(!compact && !n.subtitle.is_empty(), |d| {
@@ -1937,7 +1960,7 @@ impl Home {
                             .text_size(px((11.0 * k).clamp(8.5, 13.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(status_col)
-                            .child(updating_lbl.map(str::to_string).unwrap_or_else(|| n.status_word.clone())),
+                            .child(updating_short.map(str::to_string).unwrap_or_else(|| n.status_word.clone())),
                     )
                     .when_some((!compact).then_some(db_alert).flatten(), |d, (txt, col)| {
                         d.child(
@@ -1964,11 +1987,12 @@ impl Home {
                         )
                     })
                     .when(n.desired > 0, |d| {
+                        let shown_ready = if is_updating { n.ready.min(n.desired) } else { n.ready };
                         d.child(
                             div()
                                 .text_size(px((11.0 * k).clamp(8.5, 13.0)))
                                 .text_color(c::muted())
-                                .child(format!("{}/{}", n.ready, n.desired)),
+                                .child(format!("{}/{}", shown_ready, n.desired)),
                         )
                     }),
             );

@@ -1173,6 +1173,206 @@ async fn relay(from_s: &SftpSession, to_s: &SftpSession, sh: &Shared, remote: St
     relist(to_s, sh, &dst_dir).await;
 }
 
+// ---- 给 CLI / MCP 接管直接复用的单次 SFTP 传输(不走自动 sudo 提权) ----------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TransferSummary {
+    pub local: String,
+    pub remote: String,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+fn expand_remote_tilde(remote: &str, home: &str) -> String {
+    let trimmed = remote.trim();
+    if trimmed == "~" {
+        return home.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return join_remote(home, rest);
+    }
+    trimmed.to_string()
+}
+
+async fn open_sftp_over(session: &SshHandle<Client>) -> Result<SftpSession, String> {
+    let ch = session.channel_open_session().await.map_err(|e| format!("打开会话失败: {e}"))?;
+    ch.request_subsystem(true, "sftp").await.map_err(|e| format!("服务器没有启用 SFTP: {e}"))?;
+    SftpSession::new(ch.into_stream()).await.map_err(|e| format!("SFTP 初始化失败: {e}"))
+}
+
+/// 按确定的远端目标路径展开待上传清单(目录先于其内容,跳过符号链接)。
+fn plan_upload_to(local: &Path, remote_dest: &str) -> Result<Vec<PlanItem>, String> {
+    let md = std::fs::symlink_metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
+    if md.file_type().is_symlink() {
+        return Err(format!("{}: 暂不支持直接上传符号链接", local.display()));
+    }
+    fn walk(local: &Path, remote: String, out: &mut Vec<PlanItem>) -> Result<(), String> {
+        let md = std::fs::symlink_metadata(local).map_err(|e| format!("{}: {e}", local.display()))?;
+        if md.file_type().is_symlink() {
+            return Ok(());
+        }
+        if md.is_dir() {
+            out.push(PlanItem { local: local.to_path_buf(), remote: remote.clone(), is_dir: true, size: 0 });
+            let mut names: Vec<_> = std::fs::read_dir(local)
+                .map_err(|e| format!("{}: {e}", local.display()))?
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            names.sort();
+            for n in names {
+                let n = n.to_string_lossy().into_owned();
+                walk(&local.join(&n), join_remote(&remote, &n), out)?;
+            }
+        } else if md.is_file() {
+            out.push(PlanItem { local: local.to_path_buf(), remote, is_dir: false, size: md.len() });
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(local, remote_dest.to_string(), &mut out)?;
+    Ok(out)
+}
+
+/// 通过已有 SSH 连接直接上传单个本地文件或目录到远端(不自动 sudo)。
+pub(crate) async fn transfer_upload(session: Arc<SshHandle<Client>>, local: PathBuf, remote: String, overwrite: bool) -> Result<TransferSummary, String> {
+    if !local.is_absolute() {
+        return Err("local 必须是绝对路径".into());
+    }
+    let local_name = local
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("无效的本地路径: {}", local.display()))?;
+
+    let sftp = open_sftp_over(&session).await?;
+    let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
+    let raw_remote = expand_remote_tilde(&remote, &home);
+    if raw_remote.is_empty() {
+        return Err("remote 不能为空".into());
+    }
+    let remote_is_dir = raw_remote.ends_with('/')
+        || sftp.metadata(raw_remote.clone()).await.map(|m| m.file_type().is_dir()).unwrap_or(false);
+    let remote_dest = if remote_is_dir {
+        join_remote(raw_remote.trim_end_matches('/'), &local_name)
+    } else {
+        raw_remote
+    };
+
+    let local_for_plan = local.clone();
+    let dest_for_plan = remote_dest.clone();
+    let plan = tokio::task::spawn_blocking(move || plan_upload_to(&local_for_plan, &dest_for_plan))
+        .await
+        .map_err(|e| format!("扫描本地文件失败: {e}"))??;
+
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for it in &plan {
+        if it.is_dir {
+            if let Err(e) = sftp.create_dir(it.remote.clone()).await {
+                if !sftp.try_exists(it.remote.clone()).await.unwrap_or(false) {
+                    return Err(format!("创建远端目录 {} 失败: {e}", it.remote));
+                }
+            }
+            continue;
+        }
+        if !overwrite && sftp.try_exists(it.remote.clone()).await.unwrap_or(false) {
+            return Err(format!("远端文件已存在: {} (去掉 --no-overwrite 可覆盖)", it.remote));
+        }
+        let mut src = tokio::fs::File::open(&it.local).await.map_err(|e| format!("{}: {e}", it.local.display()))?;
+        let mut dst = sftp.create(it.remote.clone()).await.map_err(|e| format!("{}: {e}", it.remote))?;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let n = src.read(&mut buf).await.map_err(|e| format!("{}: {e}", it.local.display()))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).await.map_err(|e| format!("{}: {e}", it.remote))?;
+            bytes += n as u64;
+        }
+        dst.shutdown().await.map_err(|e| format!("{}: {e}", it.remote))?;
+        files += 1;
+    }
+
+    Ok(TransferSummary {
+        local: local.display().to_string(),
+        remote: remote_dest,
+        files,
+        bytes,
+    })
+}
+
+/// 通过已有 SSH 连接直接下载远端文件或目录到本地(不自动 sudo)。
+pub(crate) async fn transfer_download(session: Arc<SshHandle<Client>>, remote: String, local: PathBuf, local_is_dir_hint: bool, overwrite: bool) -> Result<TransferSummary, String> {
+    if !local.is_absolute() {
+        return Err("local 必须是绝对路径".into());
+    }
+    let sftp = open_sftp_over(&session).await?;
+    let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into());
+    let remote_path = expand_remote_tilde(&remote, &home);
+    if remote_path.is_empty() {
+        return Err("remote 不能为空".into());
+    }
+    let meta = sftp.metadata(remote_path.clone()).await.map_err(|e| format!("{remote_path}: {e}"))?;
+    let is_dir = meta.file_type().is_dir();
+    let size = meta.size.unwrap_or(0);
+
+    let remote_name = remote_path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+    let local_is_dir = local_is_dir_hint || local.is_dir();
+    let target_local = if local_is_dir {
+        if !safe_component(&remote_name) {
+            return Err(format!("无法从远端路径推断安全文件名: {remote_path:?}"));
+        }
+        local.join(&remote_name)
+    } else {
+        local
+    };
+
+    let mut items = Vec::new();
+    collect_download(&sftp, remote_path.clone(), target_local.clone(), is_dir, size, &mut items).await?;
+
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for it in items {
+        match it {
+            DlItem::Dir(p) if !p.starts_with(&target_local) => return Err(format!("路径越界 {}", p.display())),
+            DlItem::File { local: l, .. } if !l.starts_with(&target_local) => return Err(format!("路径越界 {}", l.display())),
+            DlItem::Dir(p) => tokio::fs::create_dir_all(&p).await.map_err(|e| format!("{}: {e}", p.display()))?,
+            DlItem::File { remote: rpath, local: lpath, .. } => {
+                if let Some(parent) = lpath.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                let mut src = sftp.open(rpath.clone()).await.map_err(|e| format!("{rpath}: {e}"))?;
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.write(true);
+                if overwrite {
+                    opts.create(true).truncate(true);
+                } else {
+                    opts.create_new(true);
+                }
+                let mut dst = opts.open(&lpath).await.map_err(|e| format!("{}: {e}", lpath.display()))?;
+                let mut buf = vec![0u8; CHUNK];
+                loop {
+                    let n = src.read(&mut buf).await.map_err(|e| format!("{rpath}: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n]).await.map_err(|e| format!("{}: {e}", lpath.display()))?;
+                    bytes += n as u64;
+                }
+                dst.flush().await.map_err(|e| format!("{}: {e}", lpath.display()))?;
+                files += 1;
+            }
+        }
+    }
+
+    Ok(TransferSummary {
+        local: target_local.display().to_string(),
+        remote: remote_path,
+        files,
+        bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1395,5 +1595,13 @@ mod tests {
     fn transfer_names() {
         assert_eq!(transfer_name(&["a".into()]), "a");
         assert_eq!(transfer_name(&["a".into(), "b".into(), "c".into()]), "a 等 3 项");
+    }
+
+    #[test]
+    fn expand_remote_tilde_handles_home_and_abs() {
+        assert_eq!(expand_remote_tilde("~", "/home/chen"), "/home/chen");
+        assert_eq!(expand_remote_tilde("~/app/a.txt", "/home/chen"), "/home/chen/app/a.txt");
+        assert_eq!(expand_remote_tilde("/tmp/a.txt", "/home/chen"), "/tmp/a.txt");
+        assert_eq!(expand_remote_tilde("rel/a.txt", "/home/chen"), "rel/a.txt");
     }
 }
