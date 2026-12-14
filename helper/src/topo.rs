@@ -1271,7 +1271,7 @@ fn collect_db_metrics(cts: &[CtRaw]) -> Vec<DbInstanceMetric> {
 fn probe_postgres(container: &str) -> Option<DbInstanceMetric> {
     let sql = concat!(
         "SELECT 'META', current_setting('max_connections')::int, ",
-        "(SELECT count(*) FROM pg_stat_activity), ",
+        "(SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid()), ",
         "COALESCE((SELECT round(sum(blks_hit)*1000.0/NULLIF(sum(blks_hit+blks_read),0))::int FROM pg_stat_database WHERE datname NOT LIKE 'template%'), -1);\n",
         "SELECT 'PEER', COALESCE(host(client_addr),'local'), COALESCE(datname,''), ",
         "count(*) FILTER (WHERE state='active'), ",
@@ -1280,7 +1280,7 @@ fn probe_postgres(container: &str) -> Option<DbInstanceMetric> {
         "count(*) FILTER (WHERE wait_event_type='Lock'), ",
         "COALESCE(max(EXTRACT(EPOCH FROM (now()-query_start))*1000) FILTER (WHERE state='active'),0)::int, ",
         "COALESCE(max(CASE WHEN state='active' AND now()-query_start >= interval '1 second' THEN left(replace(regexp_replace(query,E'\\\\s+',' ','g'),'|',' '),64) ELSE '' END),'') ",
-        "FROM pg_stat_activity WHERE pid<>pg_backend_pid() GROUP BY 2,3;"
+        "FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid() GROUP BY 2,3;"
     );
     let sh = format!(
         "export PGPASSWORD=\"${{POSTGRES_PASSWORD:-${{PGPASSWORD:-}}}}\"; U=\"${{POSTGRES_USER:-postgres}}\"; D=\"${{POSTGRES_DB:-postgres}}\"; \

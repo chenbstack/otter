@@ -13,7 +13,7 @@ ID="${OTTER_SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\
 [ -n "$ID" ] || { [ -n "$CI" ] && ID="-"; }
 [ -n "$ID" ] || { echo "没找到代码签名证书" >&2; exit 1; }
 
-cargo build --release
+cargo build --release --bin otter-gui --bin otter
 APP="$ROOT/target/dmg/Otter.app"
 STAGE="$ROOT/target/dmg/stage"
 OUT="$ROOT/target/Otter-$VER-$ARCH.dmg"
@@ -41,8 +41,10 @@ PLIST
 codesign -f -s "$ID" -i dev.otter.app.cli "$APP/Contents/MacOS/otter"
 codesign -f -s "$ID" -i dev.otter.app "$APP"
 codesign --verify --strict "$APP"
-cp -R "$APP" "$STAGE/"
+mv "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
+# CI 发版(tag)不保存 rust-cache，构建完已拷入 Otter.app，提前清掉 target/release 避免 macos-latest 磁盘不足导致 hdiutil 失败
+[ -n "$CI" ] && rm -rf "$ROOT/target/release"
 hdiutil create -volname "Otter" -srcfolder "$STAGE" -ov -format UDZO "$OUT" >/dev/null
 echo "已生成: $OUT"
 ls -lh "$OUT"

@@ -1987,7 +1987,7 @@ impl Home {
                         )
                     })
                     .when(n.desired > 0, |d| {
-                        let shown_ready = if is_updating { n.ready.min(n.desired) } else { n.ready };
+                        let shown_ready = n.ready;
                         d.child(
                             div()
                                 .text_size(px((11.0 * k).clamp(8.5, 13.0)))

@@ -1684,10 +1684,16 @@ fn render_auto_update_sync(spec: &AppSpec) -> String {
             );
         }
     }
+    let has_enabled = !entries.is_empty();
     let patch_json = serde_json::to_string(&Value::Object(entries)).unwrap_or_else(|_| "{}".into());
     let prefix = format!("otter-app-{}-", spec.id);
     let cfg = srvdata::DOCKER_UPDATE_JSON;
-    // 若服务器上有 python3，增量同步 update.json 中本应用前缀的容器条目，保留其他容器不变
+    let ensure_cron = if has_enabled {
+        crate::crontasks::ensure_update_scheduler_snippet()
+    } else {
+        String::new()
+    };
+    // 若服务器上有 python3，增量同步 update.json 中本应用前缀的容器条目，保留其他容器不变；开启了自动更新时同时确保统一 cron 调度器已安装
     format!(
         r#"if command -v python3 >/dev/null 2>&1; then
   mkdir -p "$(dirname '{cfg}')"
@@ -1718,7 +1724,7 @@ if cts or os.path.exists(path):
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 OTTER_PY_EOF
-fi
+fi{ensure_cron}
 "#,
         prefix = quote(&prefix),
         patch = quote(&patch_json),

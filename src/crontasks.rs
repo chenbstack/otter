@@ -464,17 +464,12 @@ pub fn update_cron_remove() -> String {
     format!("{}\nrm -f '{UPDATE_CROND}'", srvdata::lock_or_fail())
 }
 
-/// 写入 `/opt/otter/docker/update.json`(0640);若开启了至少一个容器或全局检查,自动安装/对齐固定每分钟一次的统一调度任务
-pub fn save_update_cfg_script(cfg: &UpdateCfg) -> Result<String, String> {
-    let json = cfg.to_json();
-    if json.contains("OTTER_EOF") {
-        return Err("配置内容包含非法标记".into());
-    }
+/// 幂等安装/对齐统一容器自动更新脚本(`/opt/otter/bin/container-update.sh`)与每分钟调度计划任务(`/etc/cron.d/otter-container-update`)
+pub fn ensure_update_scheduler_snippet() -> String {
     let body = update_script();
     let cron_line = format!("{UPDATE_FIXED_SCHED} root {UPDATE_SH} {UPDATE_MARK}");
-    let ensure_cron = if cfg.any_enabled() {
-        format!(
-            r#"
+    format!(
+        r#"
 mkdir -p {BIN} {LOGS} || exit 1
 if [ ! -f '{UPDATE_SH}' ]; then
   cat >'{UPDATE_SH}.tmp' <<'OTTER_EOF' || exit 1
@@ -485,7 +480,17 @@ if [ ! -f '{UPDATE_CROND}' ] || [ "$(cat '{UPDATE_CROND}' 2>/dev/null)" != '{cro
   printf '%s\n' '{cron_line}' >'{UPDATE_CROND}.tmp' || exit 1
   chmod 644 '{UPDATE_CROND}.tmp' && mv -f '{UPDATE_CROND}.tmp' '{UPDATE_CROND}' || exit 1
 fi"#
-        )
+    )
+}
+
+/// 写入 `/opt/otter/docker/update.json`(0640);若开启了至少一个容器或全局检查,自动安装/对齐固定每分钟一次的统一调度任务
+pub fn save_update_cfg_script(cfg: &UpdateCfg) -> Result<String, String> {
+    let json = cfg.to_json();
+    if json.contains("OTTER_EOF") {
+        return Err("配置内容包含非法标记".into());
+    }
+    let ensure_cron = if cfg.any_enabled() {
+        ensure_update_scheduler_snippet()
     } else {
         String::new()
     };
