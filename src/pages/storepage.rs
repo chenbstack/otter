@@ -107,8 +107,8 @@ impl Home {
         if pending && !self.dock.api.st.polling && !self.demo {
             self.dock.api.st.polling = true;
             cx.spawn(async move |this, cx| {
-                for _ in 0..120 {
-                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                for _ in 0..300 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
                     let done = this
                         .update(cx, |h, cx| {
                             h.store_check_updates(cx);

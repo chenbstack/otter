@@ -485,6 +485,41 @@ impl Home {
         ))
     }
 
+    /// 一键安装 ufw / firewalld（仅安装，不自动启用）
+    fn fw_install_ask(&mut self, to: Front, cx: &mut Context<Self>) {
+        match firewall::install_script(to) {
+            Ok(s) => {
+                let mut job = self.fw_job("安装", to.label(), s);
+                job.secs = 180;
+                let (title, body) = match to {
+                    Front::Ufw => (
+                        "安装 ufw",
+                        "通过系统包管理器安装 ufw（RHEL/CentOS 系会自动尝试启用 EPEL 源）。仅安装软件包，不会自动启用防火墙，也不影响现有规则和 SSH 连接；装好后可在此切换并启用",
+                    ),
+                    Front::Firewalld => (
+                        "安装 firewalld",
+                        "通过系统包管理器安装 firewalld。仅安装软件包，不会自动启用防火墙，也不影响现有规则和 SSH 连接；装好后可在此切换并启用",
+                    ),
+                    _ => return,
+                };
+                self.ask(
+                    DockAsk {
+                        title,
+                        tile: IconName::Shield,
+                        name: to.label().to_string(),
+                        detail: "防火墙",
+                        body,
+                        label: "安装",
+                        action: DockAction::Sys(job),
+                        list: Vec::new(),
+                    },
+                    cx,
+                );
+            }
+            Err(e) => self.fw_notice(e, cx),
+        }
+    }
+
     /// 选好要切到哪个之后:列出会带走和不会带走的规则,等用户确认
     fn fw_switch_ask(&mut self, to: Front, cx: &mut Context<Self>) {
         let Some(info) = self.fw_info().cloned() else { return };
@@ -562,12 +597,27 @@ impl Home {
             .enumerate()
             .map(|(i, (f, name, usable))| {
                 let current = cur == Some(f);
-                let label = if usable { name.to_string() } else { format!("{name} 未安装") };
+                let can_install = !usable && matches!(f, Front::Ufw | Front::Firewalld);
+                let label = if usable {
+                    name.to_string()
+                } else if can_install {
+                    format!("安装 {name}")
+                } else {
+                    format!("{name} 未安装")
+                };
                 let ch = chip(("fw-set-host", i), label, current);
                 if current {
                     ch.into_any_element()
                 } else if usable {
                     ch.on_click(cx.listener(move |this, _, _, cx| if !this.fw_busy() { this.fw_switch_ask(f, cx) })).into_any_element()
+                } else if can_install {
+                    let hint = if f == Front::Ufw { "一键安装 ufw（仅安装不自动启用）" } else { "一键安装 firewalld（仅安装不自动启用）" };
+                    super::syspages::tip(
+                        ch.text_color(c::accent())
+                            .on_click(cx.listener(move |this, _, _, cx| if !this.fw_busy() { this.fw_install_ask(f, cx) })),
+                        hint,
+                    )
+                    .into_any_element()
                 } else {
                     ch.opacity(0.45).cursor_default().into_any_element()
                 }
@@ -596,7 +646,7 @@ impl Home {
             .rounded(px(t::RADIUS_LG))
             .border_1()
             .border_color(c::field_border())
-            .child(section("主防火墙", host_chips, "同一时间只用一个,只能选已装好的;切换会带走简单的端口规则,确认前会列出哪些会丢".to_string()))
+            .child(section("主防火墙", host_chips, "同一时间只用一个；未安装的 ufw / firewalld 可点击一键安装（仅安装不自动启用）；切换会带走简单的端口规则，确认前会列出哪些会丢".to_string()))
             .child(div().h(px(1.0)).bg(c::field_border()))
             .child(section("容器端口防护", du_chips, docker_note.to_string()))
             .into_any_element()

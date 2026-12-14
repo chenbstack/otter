@@ -114,6 +114,51 @@ pub fn sample_with(proc: &Path, passwd: &Path, procs: bool, extra: Option<&Extra
     o
 }
 
+fn df_output() -> String {
+    use std::process::Command;
+    let out = Command::new("df")
+        .args(["-P", "-B1", "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "efivarfs"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| Command::new("df").arg("-P").output().ok());
+    out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
+/// 持续流式采样模式：每秒输出一帧（`##end` 结尾），替代外层 `bash -c` while 循环。
+/// stdout 断开（SSH 通道关闭）时自动退出，不留僵尸进程。
+pub fn stream_loop() {
+    use std::io::Write as _;
+    let proc = Path::new("/proc");
+    if !proc.join("stat").exists() {
+        println!("##unsupported");
+        return;
+    }
+    let passwd = Path::new("/etc/passwd");
+    let sys = Path::new("/sys");
+    let os_rel = Path::new("/etc/os-release");
+    let mut out = std::io::stdout().lock();
+    let mut i: u64 = 0;
+    loop {
+        let slow = i == 1 || i % 2 == 0;
+        let x = Extra { host: i == 0, temp: slow, sys, os_release: os_rel };
+        let mut frame = sample_with(proc, passwd, slow, Some(&x));
+        if slow {
+            frame.push_str("##df\n");
+            frame.push_str(&df_output());
+            if !frame.ends_with('\n') {
+                frame.push('\n');
+            }
+        }
+        frame.push_str("##end\n");
+        if out.write_all(frame.as_bytes()).is_err() || out.flush().is_err() {
+            break;
+        }
+        i = i.wrapping_add(1);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

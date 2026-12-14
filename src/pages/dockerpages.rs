@@ -100,7 +100,7 @@ pub(crate) struct DockUi {
 const ACTS_W: f32 = 132.0;
 /// 只有一个 `⋯` 菜单的行的操作列宽
 const ACTS_W_ONE: f32 = 40.0;
-const PENDING_MIN_MS: u64 = 600;
+const PENDING_MIN_MS: u64 = 200;
 const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
@@ -243,9 +243,20 @@ impl Home {
         }
         if !self.dock.polling {
             self.dock.polling = true;
+            // 事件驱动即时唤醒：后台任何状态/数据变更（Shared::bump）毫秒级直达 UI，不干等轮询周期
+            let mut wake_rx = crate::docker::subscribe_wake();
+            cx.spawn(async move |this, cx| {
+                while wake_rx.changed().await.is_ok() {
+                    if this.update(cx, |this, cx| this.dock_tick(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            // 兜底低频心跳：驱动定时自动刷新、提示条过期和 pending 超时清理
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(400)).await;
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
                     if this.update(cx, |this, cx| this.dock_tick(cx)).is_err() {
                         break;
                     }

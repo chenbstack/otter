@@ -1754,10 +1754,15 @@ else
   printf 'MISSING\n'
 fi
 printf '@@CERTS\n'
-for d in '{w}'/certs/*; do
-  [ -d "$d" ] || continue
-  [ -f "$d/fullchain.pem" ] && printf '%s\n' "$(basename "$d")"
-done
+CERTS_DIR="${{OT_CERTS:-{w}/certs}}"
+if [ "$CERTS_DIR" != "NONE" ] && [ -d "$CERTS_DIR" ]; then
+  for d in "$CERTS_DIR"/*; do
+    [ -d "$d" ] || continue
+    if [ -f "$d/fullchain.pem" ] || [ -f "$d/cert.pem" ]; then
+      printf '%s\n' "$(basename "$d")"
+    fi
+  done
+fi
 printf '@@ACME\n'
 [ -f '{w}/accounts/acme.json' ] && cat '{w}/accounts/acme.json' 2>/dev/null || true
 printf '\n@@DNS\n'
@@ -1943,8 +1948,10 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
 
     for line in certs_sec.lines() {
         let c = line.trim();
-        if !c.is_empty() && srvdata::valid_name(c) {
-            snap.certs.push(c.to_string());
+        if !c.is_empty() && !c.contains(['/', '\\', '\'', '"', ';', ' ', '\t']) && c != "." && c != ".." {
+            if !snap.certs.iter().any(|x| x == c) {
+                snap.certs.push(c.to_string());
+            }
         }
     }
     snap.certs.sort();
@@ -2081,6 +2088,18 @@ pub fn apply_script_with_sites(
     dns_accts: &[crate::web::DnsAcct],
     existing_sites: &std::collections::HashMap<String, crate::web::SiteSpec>,
 ) -> Result<String, String> {
+    apply_script_with_sites_opts(spec, edge, acme_accts, dns_accts, existing_sites, false)
+}
+
+/// 同 `apply_script_with_sites`，`force_pull = true` 时本次部署对全部副本数 > 0 的服务强制 `docker pull`（不修改 `app.json` 中的拉取策略）
+pub fn apply_script_with_sites_opts(
+    spec: &AppSpec,
+    edge: &EdgeStatus,
+    acme_accts: &[crate::web::AcmeAcct],
+    dns_accts: &[crate::web::DnsAcct],
+    existing_sites: &std::collections::HashMap<String, crate::web::SiteSpec>,
+    force_pull: bool,
+) -> Result<String, String> {
     spec.validate()?;
     let json_txt = spec.to_json();
     if json_txt.contains("OTTER_APP_EOF") {
@@ -2125,7 +2144,7 @@ _ot_upd_mark() {\n\
 }\n",
     );
     for svc in &spec.services {
-        if svc.pull_policy == "always" && svc.replicas > 0 {
+        if (force_pull || svc.pull_policy == "always") && svc.replicas > 0 {
             let cname = format!("otter-app-{}-{}-1", spec.id, svc.name);
             run_script += &format!("_ot_upd_mark {} pulling\n", quote(&cname));
             run_script += &format!("docker pull {}\n", quote(svc.image.trim()));

@@ -1924,7 +1924,7 @@ mod tests {
         app.net_rx_bytes = 9999;
         app.net_tx_bytes = 8888;
 
-        let payload = build_output_payload(vec![app], BTreeMap::new(), Vec::new(), Vec::new(), 1700000000000, 420, true);
+        let payload = build_output_payload(vec![app], BTreeMap::new(), Vec::new(), BTreeMap::new(), Vec::new(), 1700000000000, 420, true);
         assert_eq!(payload["traffic_only"], json!(true));
         assert_eq!(payload["ts_ms"], json!(1700000000000u64));
         assert_eq!(payload["elapsed_us"], json!(420u64));
@@ -1949,7 +1949,7 @@ mod tests {
         let mut full_peer = PeerStat::default();
         full_peer.record(10, 20, 500, 0);
         full_app.tcp_peers.insert(("10.0.0.5".to_string(), 5432), full_peer);
-        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), Vec::new(), Vec::new(), 1700000000000, 800, false);
+        let full_payload = build_output_payload(vec![full_app], BTreeMap::new(), Vec::new(), BTreeMap::new(), Vec::new(), 1700000000000, 800, false);
         assert!(full_payload.get("traffic_only").is_none());
         let full_ct = full_payload["containers"][0].as_object().unwrap();
         assert!(full_ct.contains_key("env"));

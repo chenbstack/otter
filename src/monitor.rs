@@ -29,8 +29,13 @@ echo '##ps'; cat /proc/[0-9]*/stat 2>/dev/null | awk '{i=index($0,"(");j=0;for(k
 /// 进程跟着这条 SSH 通道走,断线或界面不看了就被关掉,服务器上不留任何东西。
 pub const STREAM_CMD: &str = r#"export LC_ALL=C
 [ -r /proc/stat ] || { echo '##unsupported'; exit 0; }
-# 有 otter-helper(API 6 起有 sample)就用它一次读完 /proc,少十几次 fork;没有或旧版本就用下面的 grep/cat/ps/awk(决策 0020)
-H=/opt/otter/bin/otter-helper; U=; [ -x $H ] && $H sample --host --temp >/dev/null 2>&1 && U=1
+H=/opt/otter/bin/otter-helper
+# API 11 起内置 --stream 持续采样模式:直接 exec 替换当前 shell，进程表干净且零每秒 fork 开销
+if [ -x "$H" ] && "$H" sample --stream-check >/dev/null 2>&1; then
+  exec "$H" sample --stream
+fi
+# 兼容旧版 otter-helper(API 6-10) 或未安装时的 shell 降级路径
+U=; [ -x $H ] && $H sample --host --temp >/dev/null 2>&1 && U=1
 i=0
 while :; do
 slow=; if [ "$i" -eq 1 ] || [ $((i % 2)) -eq 0 ]; then slow=1; fi

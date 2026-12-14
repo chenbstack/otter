@@ -781,6 +781,62 @@ pub fn ufw_disable() -> String {
     "PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH\nufw disable\n".into()
 }
 
+/// 一键安装 ufw 或 firewalld（仅安装软件包，绝不自动启用防火墙，也不修改现有规则）。
+pub fn install_script(f: Front) -> Result<String, String> {
+    let (pkg, bin, rhel_hint) = match f {
+        Front::Ufw => ("ufw", "ufw", "当前系统软件源中没有 ufw，建议改用系统原生的 firewalld"),
+        Front::Firewalld => ("firewalld", "firewall-cmd", "当前系统软件源中没有 firewalld，建议改用 ufw"),
+        Front::Iptables | Front::Nftables => return Err(format!("暂不支持一键安装 {}", f.label())),
+    };
+    let pf = PROGRESS_FILE;
+    let mark = PROGRESS_MARK;
+    let epel_block = if f == Front::Ufw {
+        format!(
+            "  if ! $PM install -y {pkg}; then\n\
+             \x20   echo '正在启用 EPEL 软件源' > {pf}\n\
+             \x20   $PM install -y epel-release || true\n\
+             \x20   echo '正在安装 {pkg}' > {pf}\n\
+             \x20   $PM install -y {pkg} || {{ echo '{rhel_hint}' >&2; exit 1; }}\n\
+             \x20 fi\n"
+        )
+    } else {
+        format!("  $PM install -y {pkg} || {{ echo '{rhel_hint}' >&2; exit 1; }}\n")
+    };
+    Ok(format!(
+        "{mark}\n\
+         PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH; export PATH\n\
+         set -e\n\
+         trap 'rm -f {pf}' EXIT\n\
+         if command -v {bin} >/dev/null 2>&1; then\n\
+           echo '{pkg} 已安装'\n\
+           exit 0\n\
+         fi\n\
+         if command -v apt-get >/dev/null 2>&1; then\n\
+           echo '正在更新软件源' > {pf}\n\
+           DEBIAN_FRONTEND=noninteractive apt-get update -qq\n\
+           echo '正在安装 {pkg}' > {pf}\n\
+           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {pkg}\n\
+         elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then\n\
+           PM=yum; command -v dnf >/dev/null 2>&1 && PM=dnf\n\
+           echo '正在安装 {pkg}' > {pf}\n\
+         {epel_block}\
+         elif command -v pacman >/dev/null 2>&1; then\n\
+           echo '正在安装 {pkg}' > {pf}\n\
+           pacman -Sy --noconfirm --needed {pkg}\n\
+         elif command -v zypper >/dev/null 2>&1; then\n\
+           echo '正在安装 {pkg}' > {pf}\n\
+           zypper --non-interactive install {pkg}\n\
+         elif command -v apk >/dev/null 2>&1; then\n\
+           echo '正在安装 {pkg}' > {pf}\n\
+           apk add --no-cache {pkg}\n\
+         else\n\
+           echo '未识别到支持的包管理器(apt/dnf/yum/pacman/zypper/apk)，请手动安装 {pkg}' >&2\n\
+           exit 1\n\
+         fi\n\
+         command -v {bin} >/dev/null 2>&1 || {{ echo '{pkg} 安装后未找到 {bin} 命令' >&2; exit 1; }}\n"
+    ))
+}
+
 // ---- firewalld 写入 ----
 
 pub fn valid_zone(z: &str) -> bool {
@@ -1921,6 +1977,10 @@ mod tests {
         }
         sh_ok(&fwd_enable(&[22]).unwrap());
         sh_ok(&fwd_disable());
+        sh_ok(&install_script(Front::Ufw).unwrap());
+        sh_ok(&install_script(Front::Firewalld).unwrap());
+        assert!(install_script(Front::Iptables).is_err());
+        assert!(install_script(Front::Nftables).is_err());
     }
 
     #[test]

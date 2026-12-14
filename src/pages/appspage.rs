@@ -153,6 +153,8 @@ pub(crate) struct AppsUi {
     /// 当前编辑中的应用草稿（跨 Tab 共享，供底部 DraftBar 汇总审阅）
     draft: Option<AppSpec>,
     review_open: bool,
+    /// 本次部署临时强制拉取最新镜像（提交后自动复位，不修改已保存的拉取策略）
+    force_pull_once: bool,
 
     // 日志 Tab 状态（实时副本日志 + 全应用聚合日志 + otter-logd 历史归档检索）
     log_replica: Option<String>,
@@ -1354,6 +1356,7 @@ impl Home {
         a.create_builtin_cmd_img.clear();
         a.create_builtin_cmd_loading = false;
         a.mnt_err = None;
+        a.force_pull_once = false;
         a.create_restart_idx = 0;
         a.create_restart_open = false;
         a.create_pull_idx = 0;
@@ -1736,7 +1739,8 @@ impl Home {
                 if ds.is_empty() && !typed_host.is_empty() {
                     let c_idx = a.dom_cert_idx;
                     let auto_cert = c_idx == 1;
-                    let cert = if c_idx >= 2 { a.snap.certs.get(c_idx - 2).cloned().unwrap_or_default() } else { String::new() };
+                    let avail_certs = self.apps_available_certs();
+                    let cert = if c_idx >= 2 { avail_certs.get(c_idx - 2).cloned().unwrap_or_default() } else { String::new() };
                     let (acme_ca, acme_email, acme_dns) = if auto_cert {
                         self.apps_resolve_auto_cert(cx)?
                     } else {
@@ -2395,6 +2399,20 @@ impl Home {
         cx.notify();
     }
 
+    /// 合并应用快照与网站模块已加载的证书目录名（去重排序），避免刚在网站页添加证书后在应用页看不到。
+    fn apps_available_certs(&self) -> Vec<String> {
+        let mut out = self.dock.apps.snap.certs.clone();
+        if let Some(st) = self.web_state() {
+            for c in &st.certs {
+                if !c.name.is_empty() && !out.iter().any(|x| x == &c.name) {
+                    out.push(c.name.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     fn apps_submit_apply(&mut self, mut spec: AppSpec, cx: &mut Context<Self>) {
         if self.demo {
             self.dock.notice = Some(("演示数据，不会写入服务器".into(), Instant::now()));
@@ -2415,12 +2433,14 @@ impl Home {
                     .collect()
             })
             .unwrap_or_default();
-        let script = match apps::apply_script_with_sites(
+        let force_pull = std::mem::take(&mut self.dock.apps.force_pull_once);
+        let script = match apps::apply_script_with_sites_opts(
             &spec,
             &self.dock.apps.snap.edge,
             &self.dock.apps.snap.acme_accts,
             &self.dock.apps.snap.dns_accts,
             &existing_sites,
+            force_pull,
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -5447,16 +5467,90 @@ impl Home {
                 );
             }
         } else if svc.host_port > 0 {
+            let host_ip = self
+                .workspace
+                .active
+                .and_then(|i| self.workspace.tabs.get(i))
+                .and_then(|t| t.node())
+                .and_then(|id| self.node_by_id(id))
+                .map(|n| {
+                    let h = n.user_host.rsplit_once('@').map(|(_, h)| h).unwrap_or(&n.user_host);
+                    if let Some(rest) = h.strip_prefix('[') {
+                        rest.split(']').next().map(|ip| format!("[{ip}]")).unwrap_or_else(|| h.to_string())
+                    } else {
+                        h.split(':').next().unwrap_or(h).to_string()
+                    }
+                })
+                .filter(|s| !s.is_empty());
+            let hp_url = host_ip
+                .as_deref()
+                .map(|ip| format!("http://{ip}:{}", svc.host_port));
+            let hp_open = hp_url.clone();
+            let hp_copy = hp_url.clone();
             ep_card = ep_card.child(
                 div()
                     .px(px(16.0))
-                    .py(px(11.0))
+                    .py(px(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("宿主机直通映射"))
-                    .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(format!(":{} → :{}", svc.host_port, svc.container_port))),
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("app-ov-hp-open")
+                            .flex_1()
+                            .min_w_0()
+                            .when(hp_open.is_some(), |d| d.cursor_pointer())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when_some(hp_open, |d, u| {
+                                d.on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.open_url(&u);
+                                }))
+                            })
+                            .child(icon(IconName::Globe, 13.0, c::accent()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_CONTROL))
+                                    .text_color(c::text())
+                                    .child(hp_url.unwrap_or_else(|| format!("宿主机 :{}", svc.host_port))),
+                            )
+                            .when(host_ip.is_some(), |d| d.child(div().text_size(px(11.0)).text_color(c::ghost()).child("↗"))),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(t::RADIUS_XS))
+                                    .bg(c::field())
+                                    .font_family(MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(c::muted())
+                                    .child(format!(":{} → :{}", svc.host_port, svc.container_port)),
+                            )
+                            .when_some(hp_copy, |el, u| {
+                                el.child(super::syspages::tip(
+                                    super::dockerpages::icon_btn(("app-ov-hp-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
+                                        this.dock.notice = Some((format!("已复制 {u}").into(), Instant::now()));
+                                        cx.notify();
+                                    })),
+                                    "复制访问地址",
+                                ))
+                            }),
+                    ),
             );
         } else {
             let internal_url = format!("http://{dns_val}");
@@ -7281,11 +7375,12 @@ impl Home {
         col = col.child(list);
 
         // 添加域名表单（0=仅 HTTP, 1=自动申请证书, 2..=复用已有证书）
+        let avail_certs = self.apps_available_certs();
         let mut cert_opts: Vec<String> = vec![
             "不使用证书（仅 HTTP）".into(),
             "自动申请 HTTPS 证书（ACME）".into(),
         ];
-        cert_opts.extend(self.dock.apps.snap.certs.iter().map(|c| format!("复用证书：{c}")));
+        cert_opts.extend(avail_certs.iter().map(|c| format!("复用证书：{}", crate::srvdata::display_name(c))));
         let cert_items: Vec<MenuItem> = cert_opts.iter().map(|s| MenuItem::new(s.clone())).collect();
         let c_idx = self.dock.apps.dom_cert_idx.min(cert_opts.len().saturating_sub(1));
         let is_auto_cert = c_idx == 1;
@@ -7395,8 +7490,9 @@ impl Home {
                                 let basic_auth = this.dock.apps.dom_auth_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                 let c_idx = this.dock.apps.dom_cert_idx;
                                 let auto_cert = c_idx == 1;
+                                let avail_certs = this.apps_available_certs();
                                 let cert = if c_idx >= 2 {
-                                    this.dock.apps.snap.certs.get(c_idx - 2).cloned().unwrap_or_default()
+                                    avail_certs.get(c_idx - 2).cloned().unwrap_or_default()
                                 } else {
                                     String::new()
                                 };
@@ -9446,11 +9542,12 @@ impl Home {
 
             match mode {
                 AccessMode::Domain => {
+                    let avail_certs = self.apps_available_certs();
                     let mut cert_opts: Vec<String> = vec![
                         "不使用证书（仅 HTTP）".into(),
                         "自动申请 HTTPS 证书（ACME）".into(),
                     ];
-                    cert_opts.extend(a.snap.certs.iter().map(|c| format!("复用证书：{c}")));
+                    cert_opts.extend(avail_certs.iter().map(|c| format!("复用证书：{}", crate::srvdata::display_name(c))));
 
                     // 1. 已配置域名列表置顶：每个域名独立配置 HTTPS 证书、强制 HTTPS 与反代规则
                     if !a.create_domains.is_empty() {
@@ -9458,7 +9555,7 @@ impl Home {
                             let d_cert_idx = if d.auto_cert {
                                 1
                             } else if !d.cert.is_empty() {
-                                a.snap.certs.iter().position(|c| c == &d.cert).map(|i| i + 2).unwrap_or(0)
+                                avail_certs.iter().position(|c| c == &d.cert).map(|i| i + 2).unwrap_or(0)
                             } else {
                                 0
                             };
@@ -9529,7 +9626,7 @@ impl Home {
                                             }
                                             this.dock.apps.create_err = None;
                                         } else if sel_i >= 2 {
-                                            let chosen = this.dock.apps.snap.certs.get(sel_i - 2).cloned().unwrap_or_default();
+                                            let chosen = this.apps_available_certs().get(sel_i - 2).cloned().unwrap_or_default();
                                             if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
                                                 dom.auto_cert = false;
                                                 dom.cert = chosen;
@@ -9876,8 +9973,9 @@ impl Home {
                                         let svc_n = this.dock.apps.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "web".into());
                                         let c_idx = this.dock.apps.dom_cert_idx;
                                         let auto_cert = c_idx == 1;
+                                        let avail_certs = this.apps_available_certs();
                                         let cert = if c_idx >= 2 {
-                                            this.dock.apps.snap.certs.get(c_idx - 2).cloned().unwrap_or_default()
+                                            avail_certs.get(c_idx - 2).cloned().unwrap_or_default()
                                         } else {
                                             String::new()
                                         };
@@ -11413,6 +11511,29 @@ impl Home {
                 .child(crate::ui::backdrop())
                 .child(head)
                 .child(scroll_body)
+                .when(is_edit_mode && a.create_pull_idx == 0, |d| {
+                    let fp = a.force_pull_once;
+                    d.child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(8.0))
+                            .border_t_1()
+                            .border_color(c::border())
+                            .bg(c::sunken())
+                            .child(
+                                form_check(
+                                    "app-edit-force-pull",
+                                    fp,
+                                    "本次同时拉取最新镜像",
+                                    "部署前执行 docker pull，不修改已保存的拉取策略",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.force_pull_once = !this.dock.apps.force_pull_once;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                })
                 .child(foot);
             out.push(
                 crate::ui::drawer(
@@ -12376,6 +12497,23 @@ impl Home {
             if plan.reload_nginx {
                 body = body.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child("本次部署将同步写入 OpenResty 站点配置并执行 nginx -t 校验（失败自动回滚）"));
             }
+            let fp = self.dock.apps.force_pull_once;
+            body = body.child(
+                div()
+                    .pt(px(4.0))
+                    .child(
+                        form_check(
+                            "app-rev-force-pull",
+                            fp,
+                            "本次同时拉取最新镜像",
+                            "部署前对所有服务执行 docker pull，不修改已保存的拉取策略",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dock.apps.force_pull_once = !this.dock.apps.force_pull_once;
+                            cx.notify();
+                        })),
+                    ),
+            );
             let head = form_head("审阅变更计划", "确认以下更改后将原子写入服务器并执行部署", cx.listener(|this, _, _, cx| {
                 this.dock.apps.review_open = false;
                 cx.notify();

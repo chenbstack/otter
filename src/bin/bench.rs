@@ -547,7 +547,7 @@ fn main() {
         gpui_kit::open_window(WindowOptions::default(), cx, move |_window, cx| {
             cx.new(|_| Yard::new(n, bench))
         })
-        .expect("failed to open window");
+        .detach();
         cx.activate(true);
     });
 }

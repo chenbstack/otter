@@ -418,6 +418,7 @@ pub struct Store {
     batch: usize,
     /// 真实 SFTP 的界面刷新循环是否在跑
     polling: bool,
+    wake_started: bool,
 }
 
 /// 一个文件视图的状态(浏览位置、选中、筛选)。每个标签各有一份,抽屉用所在标签的那份。
@@ -912,11 +913,27 @@ impl Home {
             if let Some(h) = home {
                 fs.path = h;
             }
+            if !self.fstore.wake_started {
+                self.fstore.wake_started = true;
+                let mut wake_rx = crate::sftp::subscribe_wake();
+                cx.spawn(async move |this, cx| {
+                    while wake_rx.changed().await.is_ok() {
+                        if this.update(cx, |this, cx| {
+                            if this.files.sftp.is_some() || this.files.left.sftp.is_some() {
+                                cx.notify();
+                            }
+                        }).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
             if busy && !self.fstore.polling {
                 self.fstore.polling = true;
                 cx.spawn(async move |this, cx| {
                     loop {
-                        cx.background_executor().timer(Duration::from_millis(120)).await;
+                        cx.background_executor().timer(Duration::from_millis(300)).await;
                         let Ok(more) = this.update(cx, |this, cx| {
                             cx.notify();
                             let more = this.files.sftp.as_ref().is_some_and(|s| s.busy());
@@ -984,11 +1001,27 @@ impl Home {
         if let Some(h) = home {
             fs.path = h;
         }
+        if !self.fstore.wake_started {
+            self.fstore.wake_started = true;
+            let mut wake_rx = crate::sftp::subscribe_wake();
+            cx.spawn(async move |this, cx| {
+                while wake_rx.changed().await.is_ok() {
+                    if this.update(cx, |this, cx| {
+                        if this.files.sftp.is_some() || this.files.left.sftp.is_some() {
+                            cx.notify();
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if busy && !self.fstore.polling {
             self.fstore.polling = true;
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(120)).await;
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
                     let Ok(more) = this.update(cx, |this, cx| {
                         cx.notify();
                         let more = this.files.sftp.as_ref().is_some_and(|s| s.busy());

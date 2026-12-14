@@ -287,6 +287,7 @@ impl Sftp {
                 }
                 io.fail_step(&e);
                 *sh2.status.lock().unwrap() = Status::Failed(e);
+                wake();
             }
         });
         Sftp { cmd: tx, sh, abort: join.abort_handle(), epoch }
@@ -474,6 +475,7 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
     *sh.home.lock().unwrap() = home;
     *sh.session.lock().unwrap() = Some(sftp.clone());
     *sh.status.lock().unwrap() = Status::Ready;
+    wake();
     logs::push(logs::Level::Debug, label, "SFTP 已就绪");
 
     let root = Arc::new(Elevate { session: session.clone(), password: conn.auth.password.clone(), login_root: conn.user == "root", bad: std::sync::atomic::AtomicBool::new(false) });
@@ -486,11 +488,26 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
     Ok(())
 }
 
+static SFTP_WAKE: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+
+fn sftp_wake_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    SFTP_WAKE.get_or_init(|| tokio::sync::watch::channel(0u64).0)
+}
+
+pub fn subscribe_wake() -> tokio::sync::watch::Receiver<u64> {
+    sftp_wake_tx().subscribe()
+}
+
+pub(crate) fn wake() {
+    sftp_wake_tx().send_modify(|v| *v = v.wrapping_add(1));
+}
+
 pub(crate) fn notice(sh: &Shared, msg: String) {
     logs::push(logs::Level::Info, "文件", msg.clone());
     if let Ok(mut n) = sh.notice.lock() {
         *n = Some(msg);
     }
+    wake();
 }
 
 /// 写入编辑结果并把等待数减一
@@ -506,12 +523,14 @@ pub(crate) fn set_edit(sh: &Shared, msg: EditMsg) {
     if let Ok(mut e) = sh.edit.lock() {
         *e = Some(msg);
     }
+    wake();
 }
 
 pub(crate) fn set_dir(sh: &Shared, path: &str, state: DirState) {
     if let Ok(mut d) = sh.dirs.lock() {
         d.insert(path.to_string(), state);
     }
+    wake();
 }
 
 async fn relist(sftp: &SftpSession, sh: &Shared, path: &str) {
@@ -830,6 +849,7 @@ pub(crate) fn progress(sh: &Shared, id: u64, add: u64) {
             x.done += add;
         }
     }
+    wake();
 }
 
 pub(crate) fn finish(sh: &Shared, id: u64, r: Result<(), String>) {
@@ -851,6 +871,8 @@ pub(crate) fn finish(sh: &Shared, id: u64, r: Result<(), String>) {
     }
     if let Some(m) = msg {
         notice(sh, m);
+    } else {
+        wake();
     }
 }
 

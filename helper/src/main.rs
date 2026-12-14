@@ -8,6 +8,7 @@ mod cert;
 mod container;
 mod der;
 mod diagnose;
+mod docker_snap;
 mod docker_sock;
 mod keys;
 mod md5crypt;
@@ -22,7 +23,7 @@ use otter_helper::{b64, config, dns, http, s3, util};
 use std::path::Path;
 
 /// 命令行接口版本。子命令只增不改;不兼容变更才加 1
-const API: u32 = 10;
+const API: u32 = 11;
 
 const USAGE: &str = "用法:
   otter-helper version
@@ -60,7 +61,7 @@ const USAGE: &str = "用法:
   (测试用:--directory URL 换 CA 目录,--ca-file PEM 换信任的根证书)";
 
 /// 不带值的选项
-const FLAGS: &[&str] = &["staging", "procs", "host", "temp", "all", "no-pull", "pull", "no-start", "force", "prune-old", "no-cascade", "dry-run", "traffic-only"];
+const FLAGS: &[&str] = &["staging", "procs", "host", "temp", "all", "no-pull", "pull", "no-start", "force", "prune-old", "no-cascade", "dry-run", "traffic-only", "full", "ver", "stream", "stream-check"];
 /// 网站模块的数据目录(账号、DNS 密钥、索引都在它下面)
 const WORK: &str = "/opt/otter/websites";
 
@@ -217,9 +218,16 @@ fn run(args: &[String]) -> R {
             diagnose::run(sock, timeout)
         }
         "sample" => {
-            let (o, p) = split_args(rest, &known(&["procs", "host", "temp"]))?;
+            let (o, p) = split_args(rest, &known(&["procs", "host", "temp", "stream", "stream-check"]))?;
             if !p.is_empty() {
                 return Err(usage("sample 不需要位置参数"));
+            }
+            if opt(&o, "stream-check").is_some() {
+                return Ok(());
+            }
+            if opt(&o, "stream").is_some() {
+                sample::stream_loop();
+                return Ok(());
             }
             let x = sample::Extra { host: opt(&o, "host").is_some(), temp: opt(&o, "temp").is_some(), sys: Path::new("/sys"), os_release: Path::new("/etc/os-release") };
             print!("{}", sample::sample_with(Path::new("/proc"), Path::new("/etc/passwd"), opt(&o, "procs").is_some(), Some(&x)));
@@ -336,6 +344,25 @@ fn container_cmd(args: &[String]) -> R {
                     println!("OK dry-run {id} {image}");
                 }
             }
+            Ok(())
+        }
+        "snapshot" => {
+            let (o, p) = split_args(rest, &["full", "ver", "compose-dir", "socket", "timeout"])?;
+            if !p.is_empty() {
+                return Err(usage("container snapshot 不需要位置参数"));
+            }
+            let sock = Path::new(opt(&o, "socket").unwrap_or(docker_sock::DEFAULT_SOCKET));
+            let compose_dir = Path::new(opt(&o, "compose-dir").unwrap_or("/opt/otter/compose"));
+            let timeout: u64 = opt(&o, "timeout").map(|v| v.parse().map_err(|_| usage("--timeout 要是秒数"))).transpose()?.unwrap_or(15);
+            let opts = docker_snap::SnapshotOpts {
+                socket: sock,
+                timeout: std::time::Duration::from_secs(timeout),
+                full: opt(&o, "full").is_some(),
+                ver: opt(&o, "ver").is_some(),
+                compose_dir,
+            };
+            let v = docker_snap::collect(&opts)?;
+            println!("{v}");
             Ok(())
         }
         "networks" => {

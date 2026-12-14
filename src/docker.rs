@@ -731,9 +731,21 @@ struct Shared {
     session: Mutex<Option<Arc<SshHandle<Client>>>>,
 }
 
+static WAKE: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+
+fn wake_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    WAKE.get_or_init(|| tokio::sync::watch::channel(0u64).0)
+}
+
+/// 订阅后台状态变更通知：任何 `Shared::bump()` 都会立即唤醒界面，消除定时轮询延迟。
+pub fn subscribe_wake() -> tokio::sync::watch::Receiver<u64> {
+    wake_tx().subscribe()
+}
+
 impl Shared {
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+        wake_tx().send_modify(|v| *v = v.wrapping_add(1));
     }
 }
 
@@ -2090,7 +2102,7 @@ async fn sys_job(r: &Runner, sh: &Shared, job: crate::sysops::Job) {
     let res = loop {
         tokio::select! {
             out = &mut run => break out,
-            _ = tokio::time::sleep(Duration::from_millis(1200)), if track => {
+            _ = tokio::time::sleep(Duration::from_millis(500)), if track => {
                 let cmd = format!("cat {} 2>/dev/null", crate::firewall::PROGRESS_FILE);
                 if let Ok(o) = sys_exec(r, &cmd, false, None, Duration::from_secs(8)).await {
                     let t = o.stdout.trim();
@@ -2122,7 +2134,10 @@ async fn sys_job(r: &Runner, sh: &Shared, job: crate::sysops::Job) {
         if track {
             set_progress(sh, Some("正在读取最新状态".into()));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // 仅 systemd 服务启停存在短暂异步收敛，其余（防火墙、计划任务、存储、SSH 等）同步生效，无需白等
+        if matches!(kind, crate::sysops::Kind::Services) {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         sys_load(r, sh, kind, &script, root).await;
     }
     if track {
@@ -2460,13 +2475,154 @@ struct Pollers {
     df_busy: Arc<AtomicBool>,
 }
 
+/// 从 `otter-helper container snapshot` 输出的 JSON 解析快照字段。
+fn parse_helper_snapshot(json_str: &str, snap: &mut Snapshot) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(json_str.trim()).map_err(|e| format!("解析 helper 快照失败: {e}"))?;
+    let arr = v.get("containers").and_then(|x| x.as_array()).ok_or_else(|| "快照缺少 containers".to_string())?;
+    let mut containers = Vec::with_capacity(arr.len());
+    for c in arr {
+        let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let id = s("id");
+        if id.is_empty() {
+            continue;
+        }
+        let project = opt(&s("project"));
+        let created_by = opt(&s("created_by"));
+        let ports: Vec<String> = c
+            .get("ports")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let publish: Vec<Publish> = c
+            .get("publish")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| {
+                        Some(Publish {
+                            ip: p.get("ip")?.as_str()?.to_string(),
+                            host: p.get("host")?.as_str()?.to_string(),
+                            container: p.get("container")?.as_str()?.to_string(),
+                            proto: p.get("proto")?.as_str()?.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mounts: Vec<String> = c
+            .get("mounts")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        containers.push(Container {
+            id,
+            name: s("name"),
+            image: s("image"),
+            state: s("state").to_lowercase(),
+            status: s("status"),
+            ports,
+            publish,
+            panel: panel_of(created_by.as_deref(), project.as_deref()),
+            project,
+            service: opt(&s("service")),
+            mounts,
+            app: opt(&s("app")),
+        });
+    }
+    snap.containers = containers;
+
+    if let Some(dirs) = v.get("compose_dirs").and_then(|x| x.as_array()) {
+        snap.idle = dirs
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim))
+            .filter(|n| valid_project(n) && !snap.containers.iter().any(|c| c.project.as_deref() == Some(*n)))
+            .map(String::from)
+            .collect();
+    }
+    if let Some(ver) = v.get("version").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        snap.version = ver.to_string();
+    }
+    if let Some(arch) = v.get("arch").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        snap.arch = crate::appstore::norm_arch(arch);
+    }
+    if let Some(imgs) = v.get("images").and_then(|x| x.as_array()) {
+        snap.images = imgs
+            .iter()
+            .filter_map(|m| {
+                let id = m.get("id")?.as_str()?.to_string();
+                if id.is_empty() {
+                    return None;
+                }
+                Some(Image {
+                    id,
+                    repo: m.get("repo").and_then(|x| x.as_str()).unwrap_or("<none>").to_string(),
+                    tag: m.get("tag").and_then(|x| x.as_str()).unwrap_or("<none>").to_string(),
+                    size: m.get("size").and_then(|x| x.as_str()).unwrap_or("0B").to_string(),
+                    size_bytes: m.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0),
+                    created: m.get("created").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                })
+            })
+            .collect();
+    }
+    if let Some(vols) = v.get("volumes").and_then(|x| x.as_array()) {
+        let old: HashMap<String, Option<String>> = snap.volumes.iter().map(|v| (v.name.clone(), v.size.clone())).collect();
+        snap.volumes = vols
+            .iter()
+            .filter_map(|vl| {
+                let name = vl.get("name")?.as_str()?.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let driver = vl.get("driver").and_then(|x| x.as_str()).unwrap_or("local").trim().to_string();
+                let size = old.get(&name).cloned().flatten();
+                Some(Volume { name, driver, size })
+            })
+            .collect();
+    }
+    Ok(())
+}
+
 async fn refresh_ps(r: &Runner, sh: &Shared, full: bool) -> Result<(), String> {
     let t = Duration::from_secs(20);
-    // 五条命令互不依赖,同一条连接上并行发,总耗时≈最慢的一条而不是它们相加
     let need_ver = {
         let g = sh.snapshot.lock().unwrap();
         g.as_deref().map(|s| s.arch.is_empty() || s.version.is_empty()).unwrap_or(true)
     };
+    // 优先走 otter-helper 直连 /var/run/docker.sock 单通道并发采集（0 个 docker CLI 子进程）；
+    // 服务器未安装或旧版 otter-helper 时自动无缝降级到下面的 CLI 5 路并行逻辑。
+    let mut hcmd = format!(
+        "[ -x {bin} ] && {bin} container snapshot --compose-dir {cdir}",
+        bin = crate::srvdata::HELPER,
+        cdir = shell_quote(crate::srvdata::COMPOSE),
+    );
+    if full {
+        hcmd.push_str(" --full");
+    }
+    if need_ver {
+        hcmd.push_str(" --ver");
+    }
+    let helper_res = match r.sudo {
+        Sudo::No => exec(&r.session, &hcmd, None, t).await,
+        _ => r.root(&hcmd, None, t).await,
+    };
+    if let Ok(o) = helper_res
+        && o.code == 0
+        && o.stdout.trim_start().starts_with('{')
+    {
+        let mut snap = sh.snapshot.lock().unwrap().as_deref().cloned().unwrap_or_default();
+        if parse_helper_snapshot(&o.stdout, &mut snap).is_ok() {
+            let alive: HashSet<&String> = snap.containers.iter().map(|c| &c.id).collect();
+            snap.stats.retain(|id, _| alive.contains(id));
+            snap.series.retain(|id, _| alive.contains(id));
+            snap.fetched_ms = now_ms();
+            *sh.snapshot.lock().unwrap() = Some(Arc::new(snap));
+            *sh.problem.lock().unwrap() = None;
+            sh.bump();
+            return Ok(());
+        }
+    }
+
+    // 降级路径：五条命令互不依赖,同一条连接上并行发,总耗时≈最慢的一条而不是它们相加
     let scan = format!("for d in {}/*/; do [ -f \"${{d}}docker-compose.yml\" ] && basename \"$d\"; done; true", crate::srvdata::COMPOSE);
     let scan_cmd = format!("sh -c {}", shell_quote(&scan));
     let ver_args = ["version".to_string(), "--format".into(), "{{.Server.Version}}|{{.Server.Arch}}".into()];
@@ -2790,9 +2946,9 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                         crate::logs::push(crate::logs::Level::Info, "Docker", format!("操作 {}", action_label(&a)));
                         let (r, sh2) = (runner.clone(), sh.clone());
                         tokio::spawn(async move { run_action(&r, &sh2, a).await });
-                        // 操作后很快刷新一次
-                        pol.last_ps = None;
+                        // run_action 内部完成后会立即 refresh_ps + bump，这里只标记磁盘统计过期，避免提前抢占通道读旧列表
                         pol.last_df = None;
+                        continue;
                     }
                 }
             }
@@ -3507,5 +3663,40 @@ mod tests {
             stderr: "unknown flag: --foo\nSee 'docker run --help'.\n\nUsage:  docker run [OPTIONS] IMAGE\n".into(),
         };
         assert_eq!(last_line(&o2), "unknown flag: --foo");
+    }
+
+    #[test]
+    fn parse_helper_snapshot_roundtrip() {
+        let raw = r#"{
+            "version": "27.5.1",
+            "arch": "amd64",
+            "containers": [{
+                "id": "abcdef012345",
+                "name": "web-1",
+                "image": "nginx:alpine",
+                "state": "running",
+                "status": "Up 2 hours",
+                "ports": ["8080->80/tcp"],
+                "publish": [{"ip": "0.0.0.0", "host": "8080", "container": "80", "proto": "tcp"}],
+                "project": "demo",
+                "service": "web",
+                "created_by": "",
+                "mounts": ["demo_data"],
+                "app": "demo"
+            }],
+            "images": [{"id": "1234567890ab", "repo": "nginx", "tag": "alpine", "size": "42.0MB", "size_bytes": 42000000, "created": "2 days ago"}],
+            "volumes": [{"name": "demo_data", "driver": "local"}],
+            "compose_dirs": ["demo", "idle-stack"]
+        }"#;
+        let mut snap = Snapshot::default();
+        parse_helper_snapshot(raw, &mut snap).unwrap();
+        assert_eq!(snap.version, "27.5.1");
+        assert_eq!(snap.arch, "amd64");
+        assert_eq!(snap.containers.len(), 1);
+        assert_eq!(snap.containers[0].name, "web-1");
+        assert_eq!(snap.containers[0].publish.len(), 1);
+        assert_eq!(snap.images.len(), 1);
+        assert_eq!(snap.volumes.len(), 1);
+        assert_eq!(snap.idle, vec!["idle-stack"]);
     }
 }
