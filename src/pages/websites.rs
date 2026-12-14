@@ -2273,17 +2273,28 @@ impl Home {
                         .flex_col()
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(if enabled { c::text() } else { c::ghost() }).child(SharedString::from(domains)))
-                                .when_some(app_owner, |d, (aid, sname, _)| {
-                                    d.child(pill(format!("应用 · {aid}/{sname}"), c::accent(), c::accent_soft()))
-                                }),
+                                .truncate()
+                                .text_size(px(t::TYPE_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if enabled { c::text() } else { c::ghost() })
+                                .child(SharedString::from(domains)),
                         )
                         .when_some(ports, |d, p| d.child(div().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(format!("端口 {p}")))))
-                        .when(!tags.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap(px(4.0)).mt(px(3.0)).children(tags.iter().map(|t| pill(*t, c::secondary(), c::idle_soft())))))
+                        .when(app_owner.is_some() || !tags.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .mt(px(3.0))
+                                    .when_some(app_owner, |r, (aid, sname, _)| {
+                                        let lbl = if aid == sname { format!("应用 · {aid}") } else { format!("应用 · {aid}/{sname}") };
+                                        r.child(pill(lbl, c::accent(), c::accent_soft()))
+                                    })
+                                    .children(tags.iter().map(|t| pill(*t, c::secondary(), c::idle_soft()))),
+                            )
+                        })
                         .when(!enabled, |d| d.child(small("已停用", c::warn())))
                         .when(s.modified && !s.from_conf, |d| d.child(small("配置被手工改过,Otter 读不懂", c::warn())))
                         .when(s.modified && s.from_conf && !s.lost.is_empty(), |d| d.child(small(format!("含 {} 项 Otter 不管理的内容", s.lost.len()), c::ghost()))),
