@@ -36,9 +36,24 @@ pub fn current() -> std::sync::Arc<Catalog> {
     c
 }
 
-pub fn set_current(c: Catalog) {
+pub fn set_current(mut c: Catalog) {
+    fill_missing_stars(&mut c);
     if let Ok(mut g) = CURRENT.write() {
         *g = Some(std::sync::Arc::new(c));
+    }
+}
+
+fn fill_missing_stars(c: &mut Catalog) {
+    if !c.apps.iter().any(|a| a.stars == 0) {
+        return;
+    }
+    let emb = embedded();
+    for a in &mut c.apps {
+        if a.stars == 0 {
+            if let Some(e) = emb.apps.iter().find(|e| e.id == a.id) {
+                a.stars = e.stars;
+            }
+        }
     }
 }
 
@@ -47,7 +62,14 @@ fn cache_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_cached() -> Option<Catalog> {
-    parse_catalog(&std::fs::read_to_string(cache_path()?).ok()?).ok()
+    let mut c = parse_catalog(&std::fs::read_to_string(cache_path()?).ok()?).ok()?;
+    let emb = embedded();
+    // 升级 Otter 后,如果本地缓存比内置目录旧、应用更少或分类更少,优先用内置快照
+    if c.updated < emb.updated || c.apps.len() < emb.apps.len() || c.categories.len() < emb.categories.len() {
+        return None;
+    }
+    fill_missing_stars(&mut c);
+    Some(c)
 }
 
 /// 本地缓存的目录多久没更新了(没有缓存返回 None)
@@ -138,6 +160,9 @@ pub struct App {
     /// 开源项目地址
     #[serde(default)]
     pub repo: Option<String>,
+    /// GitHub Stars 热度(由目录更新脚本每日自动采集;缺省为 0)
+    #[serde(default)]
+    pub stars: u64,
     /// 支持的 CPU 架构:`amd64` / `arm64`(也认 x86_64、aarch64)。缺省或空 = 不限
     #[serde(default)]
     pub arch: Vec<String>,

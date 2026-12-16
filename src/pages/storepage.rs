@@ -48,10 +48,19 @@ pub(crate) struct Uninstall {
     err: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StoreSort {
+    #[default]
+    Popular,
+    Default,
+    Name,
+}
+
 #[derive(Default)]
 pub(crate) struct StoreUi {
     q: Option<Entity<InputState>>,
     cat: usize,
+    sort: StoreSort,
     /// 0 没拉过 / 1 拉取中 / 2 成功 / 3 失败
     remote: u8,
     remote_err: String,
@@ -79,7 +88,7 @@ impl Home {
             return;
         }
         if self.dock.api.st.q.is_none() {
-            let q = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用"));
+            let q = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用…"));
             cx.observe(&q, |_, _, cx| cx.notify()).detach();
             self.dock.api.st.q = Some(q);
             // 截图用:OTTER_STORE_DETAIL=<应用 id> 直接打开详情抽屉
@@ -355,6 +364,7 @@ impl Home {
         let cat = appstore::current();
         let u = &self.dock.api.st;
         let q = u.q.as_ref().map(|q| q.read(cx).value().trim().to_lowercase()).unwrap_or_default();
+        let arch = self.dock.snap.arch.clone();
         // 已装实例及其升级状态(「已安装」「可升级」页签用)
         let installed: Vec<(&AppDef, &crate::docker::Container)> = self
             .dock
@@ -365,62 +375,223 @@ impl Home {
             .collect();
         let upgradable = |ct: &crate::docker::Container| matches!(self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.as_ref()), Some(Status::NewTag(_) | Status::NewImage));
         let up_n = installed.iter().filter(|(_, ct)| upgradable(ct)).count();
-        let mut chips: Vec<(String, String)> = vec![("".into(), "全部".into())];
-        chips.push(("@installed".into(), if installed.is_empty() { "已安装".into() } else if up_n > 0 { format!("已安装 {} · {up_n} 个可升级", installed.len()) } else { format!("已安装 {}", installed.len()) }));
-        chips.extend(cat.categories.iter().map(|c| (c.id.clone(), c.name.clone())));
+        let supported_all = cat.apps.iter().filter(|a| a.supports(&arch)).count();
+        let mut chips: Vec<(String, String)> = vec![("".into(), format!("全部 {supported_all}"))];
+        chips.push((
+            "@installed".into(),
+            if installed.is_empty() {
+                "已安装".into()
+            } else if up_n > 0 {
+                format!("已安装 {} · {up_n} 可升级", installed.len())
+            } else {
+                format!("已安装 {}", installed.len())
+            },
+        ));
+        for c_item in &cat.categories {
+            let cnt = cat.apps.iter().filter(|a| a.supports(&arch) && a.category == c_item.id).count();
+            chips.push((c_item.id.clone(), format!("{} {cnt}", c_item.name)));
+        }
         let cur = u.cat.min(chips.len() - 1);
         let sel = chips[cur].0.clone();
-        // 第一行:搜索 + 目录状态;第二行:分类
-        let search = u.q.as_ref().map(|q| crate::ui::text_field(q).bar().flex_1().min_w_0().icon(IconName::Search));
-        let row1 = div().flex_shrink_0().flex().flex_row().items_center().gap(px(12.0)).children(search);
-        let row2 = div().flex_shrink_0().flex().flex_row().items_center().gap(px(4.0)).children(chips.iter().enumerate().map(|(i, (_, n))| {
+
+        // 统一单行工具栏:左侧分类 chip + 右侧搜索框 + 排序/刷新(或已安装汇总/检查更新)
+        let cur_sort = self.dock.api.st.sort;
+        let remote_busy = u.remote == 1;
+        let search = u.q.as_ref().map(|q| crate::ui::text_field(q).bar().flex_1().min_w(px(140.0)).max_w(px(260.0)).icon(IconName::Search));
+        let cat_chips = div().flex_shrink_0().flex().flex_row().items_center().gap(px(4.0)).children(chips.iter().enumerate().map(|(i, (_, n))| {
             super::syspages::chip(("st-cat", i), n.clone(), i == cur).on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.api.st.cat = i;
                 cx.notify();
             }))
         }));
 
-        // 已安装:实例列表(搜索对容器名、应用名生效),不分类;后台静默检查,有新版本的排在最上面
+        let right_controls: AnyElement = if sel == "@installed" {
+            let running_n = installed.iter().filter(|(_, ct)| ct.running()).count();
+            let stopped_n = installed.len().saturating_sub(running_n);
+            let recheck_btn = div()
+                .id("st-recheck-upd")
+                .h(px(30.0))
+                .px(px(10.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .bg(c::field())
+                .text_size(px(t::TYPE_CAPTION))
+                .text_color(c::secondary())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
+                .child(icon(IconName::RefreshCw, 12.0, c::muted()))
+                .child("检查更新")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dock.api.st.upd.clear();
+                    this.dock.api.st.checked_at = Some(std::time::Instant::now());
+                    let ids: Vec<String> = this.dock.snap.containers.iter().filter_map(|c| c.app.clone()).collect();
+                    for id in ids {
+                        this.dock.api.forget_tags(&id);
+                    }
+                    this.store_check_updates(cx);
+                    cx.notify();
+                }));
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .when(!installed.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .text_size(px(t::TYPE_CAPTION))
+                            .child(div().flex().items_center().gap(px(5.0)).child(div().size(px(6.0)).rounded_full().bg(c::online())).child(div().text_color(c::secondary()).child(SharedString::from(format!("运行中 {running_n}")))))
+                            .when(stopped_n > 0, |d| d.child(div().flex().items_center().gap(px(5.0)).child(div().size(px(6.0)).rounded_full().bg(c::ghost())).child(div().text_color(c::muted()).child(SharedString::from(format!("已停止 {stopped_n}")))))),
+                    )
+                    .child(recheck_btn)
+                })
+                .into_any_element()
+        } else {
+            let sort_btn = |id: &'static str, label: &'static str, mode: StoreSort| {
+                let on = cur_sort == mode;
+                div()
+                    .id(id)
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(t::RADIUS_SM))
+                    .text_size(px(t::TYPE_CAPTION))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                    .when(!on, |d| d.text_color(c::muted()).hover(|s| s.text_color(c::secondary())))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dock.api.st.sort = mode;
+                        cx.notify();
+                    }))
+            };
+            let sort_bar = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::border())
+                .child(div().px(px(5.0)).flex().items_center().child(icon(IconName::ArrowUpDown, 11.0, c::ghost())))
+                .child(sort_btn("st-sort-pop", "热度", StoreSort::Popular))
+                .child(sort_btn("st-sort-def", "默认", StoreSort::Default))
+                .child(sort_btn("st-sort-name", "名称", StoreSort::Name));
+            let refresh_tip = if remote_busy {
+                "正在同步目录…"
+            } else if u.remote == 3 {
+                "目录同步失败,点击重试"
+            } else {
+                "刷新商店目录"
+            };
+            let refresh_btn = super::syspages::tip(
+                div()
+                    .id("st-refresh-cat")
+                    .size(px(30.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(t::RADIUS_MD))
+                    .border_1()
+                    .border_color(if u.remote == 3 { c::warn().opacity(0.45) } else { c::field_border() })
+                    .bg(c::field())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::field_hover()))
+                    .child(if remote_busy {
+                        crate::ui::dot_spinner(("st-sync-spin", 0), c::muted()).into_any_element()
+                    } else {
+                        icon(IconName::RefreshCw, 13.0, if u.remote == 3 { c::warn() } else { c::muted() }).into_any_element()
+                    })
+                    .when(!remote_busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.store_refresh(cx)))),
+                refresh_tip,
+            );
+            div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(sort_bar).child(refresh_btn).into_any_element()
+        };
+
+        let toolbar = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(cat_chips)
+            .child(div().flex_1().min_w_0().flex().flex_row().items_center().justify_end().gap(px(8.0)).children(search).child(right_controls));
+
+        // 已安装:同样用卡片网格展示(搜索对容器名、应用名、简介生效);有新版本的排在最上面
         if sel == "@installed" {
-            let mut rows = Vec::new();
+            let cols = (((self.dock.view_w - 56.0) / 285.0).floor() as usize).clamp(1, 4);
             let mut ordered: Vec<&(&AppDef, &crate::docker::Container)> = installed.iter().collect();
             ordered.sort_by_key(|(_, ct)| !upgradable(ct));
+            let mut inst_cards = Vec::new();
             for (app, ct) in ordered {
-                if !q.is_empty() && !format!("{} {} {}", ct.name, app.name, app.id).to_lowercase().contains(&q) {
+                if !q.is_empty() && !format!("{} {} {} {}", ct.name, app.name, app.id, app.summary).to_lowercase().contains(&q) {
                     continue;
                 }
-                let k = rows.len();
-                rows.push(self.store_instance_row(app, ct, k, cx));
+                let k = inst_cards.len();
+                inst_cards.push(self.store_instance_card(app, ct, k, cx));
             }
-            let body: AnyElement = if rows.is_empty() {
+            let body: AnyElement = if inst_cards.is_empty() {
                 let msg = if installed.is_empty() { "还没有用商店安装的应用" } else { "没有匹配的实例" };
                 div().py(px(40.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(msg).into_any_element()
             } else {
-                div().flex().flex_col().gap(px(10.0)).children(rows).into_any_element()
+                let mut rows = Vec::new();
+                let mut it = inst_cards.into_iter();
+                loop {
+                    let mut row = div().flex_shrink_0().flex().flex_row().gap(px(10.0));
+                    let mut n = 0;
+                    for c in it.by_ref().take(cols) {
+                        row = row.child(c);
+                        n += 1;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    for _ in n..cols {
+                        row = row.child(div().flex_1().min_w_0().p(px(14.0)).border_1());
+                    }
+                    rows.push(row);
+                }
+                div().flex_shrink_0().flex().flex_col().gap(px(10.0)).children(rows).into_any_element()
             };
-            return div().flex_1().flex().flex_col().gap(px(14.0)).child(row1).child(row2).child(body).into_any_element();
+            return div().flex_1().flex().flex_col().gap(px(12.0)).child(toolbar).child(body).into_any_element();
         }
 
-        // 应用卡片:按窗口宽度算列数,每行等分,最后一行用空块补齐
-        let cols = (((self.dock.view_w - 56.0) / 300.0).floor() as usize).clamp(1, 4);
-        let mut cards = Vec::new();
-        for (ai, a) in cat.apps.iter().enumerate() {
-            if !a.supports(&self.dock.snap.arch) {
-                continue;
-            }
-            if !sel.is_empty() && a.category != sel {
-                continue;
-            }
-            if !q.is_empty() && !format!("{} {} {}", a.name, a.summary, a.id).to_lowercase().contains(&q) {
-                continue;
-            }
-            cards.push(self.store_card(a, ai, &cat, cx));
+        // 应用卡片:按窗口宽度算列数(每卡约 285px),每行等分,最后一行用空块补齐
+        let cols = (((self.dock.view_w - 56.0) / 285.0).floor() as usize).clamp(1, 4);
+        let mut filtered: Vec<(usize, &AppDef)> = cat
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.supports(&arch) && (sel.is_empty() || a.category == sel) && (q.is_empty() || store_app_matches_query(a, &q)))
+            .collect();
+        match cur_sort {
+            StoreSort::Popular => filtered.sort_by(|(i1, a1), (i2, a2)| a2.stars.cmp(&a1.stars).then_with(|| i1.cmp(i2))),
+            StoreSort::Default => {}
+            StoreSort::Name => filtered.sort_by(|(_, a1), (_, a2)| a1.name.to_lowercase().cmp(&a2.name.to_lowercase())),
         }
+        let cards: Vec<Stateful<Div>> = filtered.into_iter().map(|(ai, a)| self.store_card(a, ai, &cat, cx)).collect();
         let total = cards.len();
         let mut rows = Vec::new();
         let mut it = cards.into_iter();
         loop {
-            let mut row = div().flex_shrink_0().flex().flex_row().gap(px(12.0));
+            let mut row = div().flex_shrink_0().flex().flex_row().gap(px(10.0));
             let mut n = 0;
             for c in it.by_ref().take(cols) {
                 row = row.child(c);
@@ -430,199 +601,315 @@ impl Home {
                 break;
             }
             for _ in n..cols {
-                row = row.child(div().flex_1().min_w_0().p(px(14.0)).border_1());
+                row = row.child(div().flex_1().min_w_0().p(px(12.0)).border_1());
             }
             rows.push(row);
         }
         let list = if total == 0 {
             div().py(px(40.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("没有匹配的应用").into_any_element()
         } else {
-            div().flex_shrink_0().flex().flex_col().gap(px(12.0)).children(rows).into_any_element()
+            div().flex_shrink_0().flex().flex_col().gap(px(10.0)).children(rows).into_any_element()
         };
-        div().flex_1().flex().flex_col().gap(px(14.0)).child(row1).child(row2).child(list).into_any_element()
+        div().flex_1().flex().flex_col().gap(px(12.0)).child(toolbar).child(list).into_any_element()
     }
 
-    /// 已安装列表的一行:图标、应用名+容器名、版本(有更新时 `当前 → 新版本`)、状态、端口、操作
-    fn store_instance_row(&self, app: &AppDef, ct: &crate::docker::Container, k: usize, cx: &mut Context<Self>) -> Div {
+    /// 已安装页签的应用卡片:与商店卡片同款三段式结构,右上角带更新图标+热度,底部放版本/更新与快捷操作
+    fn store_instance_card(&self, app: &AppDef, ct: &crate::docker::Container, k: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let (name, app_id, project) = (ct.name.clone(), app.id.clone(), ct.project.clone().unwrap_or_else(|| ct.name.clone()));
         let (n2, a2, p2) = (name.clone(), app_id.clone(), project.clone());
+        let detail_id = app.id.clone();
         let ver = ct.image.rsplit_once(':').map(|x| x.1.to_string()).unwrap_or_else(|| "latest".into());
         let status = self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.clone());
         let upgradable = matches!(status, Some(Status::NewTag(_) | Status::NewImage));
-        let ic = match app.icon.as_str() {
-            "database" => IconName::Database,
-            "globe" => IconName::Globe,
-            "activity" => IconName::Activity,
-            "hard-drive" => IconName::HardDrive,
-            "notebook-pen" => IconName::NotebookPen,
-            _ => IconName::Package,
-        };
-        let mono = |s: String, color: Rgba| div().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(color).child(SharedString::from(s));
-        let ver_cell = match &status {
-            Some(Status::NewTag(n)) => div().flex().flex_row().items_center().gap(px(6.0)).child(mono(ver, c::muted())).child(icon(IconName::ArrowRight, 12.0, c::accent())).child(mono(n.clone(), c::accent())),
-            Some(Status::NewImage) => div().flex().flex_row().items_center().gap(px(6.0)).child(mono(ver, c::muted())).child(icon(IconName::ArrowRight, 12.0, c::accent())).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child("新镜像")),
-            _ => div().flex().flex_row().items_center().child(mono(ver, c::muted())),
-        };
-        // 这个实例正在跑升级/卸载任务:对应按钮显示加载动画
         let job = self.dock.api.job_of(&ct.name);
         let (up_busy, un_busy) = (job.is_some_and(|t| t.starts_with("升级")), job.is_some_and(|t| t.starts_with("卸载")));
-        let (st_text, st_color) = if ct.running() { ("运行中", c::online()) } else { ("已停止", c::muted()) };
-        let port = ct.ports.iter().find(|p| p.contains("->")).and_then(|p| p.split("->").next()).map(str::to_string).unwrap_or_default();
+        let (st_text, st_color) = if ct.running() { ("运行中", c::online()) } else { ("已停止", c::ghost()) };
+        let mapped_ports: Vec<String> = ct.ports.iter().filter(|p| p.contains("->")).filter_map(|p| p.split("->").next()).map(|s| s.trim_start_matches("0.0.0.0:").trim_start_matches("[::]:").to_string()).collect();
+        let port_text = match mapped_ports.len() {
+            0 => String::new(),
+            1 => format!(":{}", mapped_ports[0]),
+            2 => format!(":{} / :{}", mapped_ports[0], mapped_ports[1]),
+            n => format!(":{} / :{} +{}", mapped_ports[0], mapped_ports[1], n - 2),
+        };
         let store_managed = ct.app.as_deref() == Some(app.id.as_str());
+
+        let status_pill = div()
+            .h(px(18.0))
+            .px(px(6.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded_full()
+            .bg(if ct.running() { c::online().opacity(0.14) } else { c::idle_soft() })
+            .text_size(px(t::TYPE_MICRO))
+            .text_color(if ct.running() { c::online() } else { c::muted() })
+            .child(div().size(px(4.5)).rounded_full().bg(st_color))
+            .child(st_text);
+
+        let upd_badge = upgradable.then(|| store_update_icon_badge(("st-inst-upd", k)));
+        let star_badge = store_star_badge(app.stars);
+
+        let ver_part = match &status {
+            Some(Status::NewTag(nv)) => format!("{ver} → {nv}"),
+            Some(Status::NewImage) => format!("{ver} → 新镜像"),
+            _ => ver.clone(),
+        };
+        let mut sub_parts = vec![name.clone(), ver_part];
+        if !port_text.is_empty() {
+            sub_parts.push(port_text);
+        }
+        let sub_text = sub_parts.join(" · ");
+        let intro_text = if !app.description.trim().is_empty() { app.description.clone() } else { app.summary.clone() };
+
+        let (_, tint) = store_app_icon_tint(app);
+        let feat_block = (!app.features.is_empty()).then(|| {
+            div()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(c::line())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(app.features.iter().take(2).map(|f| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(icon(IconName::Check, 11.0, tint.opacity(0.85)))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(f.clone())))
+                }))
+        });
+
         let up_btn = div()
             .id(("st-up", k))
-            .h(px(28.0))
-            .px(px(12.0))
+            .h(px(26.0))
+            .px(px(10.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .rounded(px(t::RADIUS_MD))
             .cursor_pointer()
-            .text_size(px(t::TYPE_CONTROL))
+            .text_size(px(t::TYPE_CAPTION))
             .when(upgradable, |d| d.bg(c::accent()).text_color(c::on_accent()).font_weight(FontWeight::SEMIBOLD).hover(|s| s.opacity(0.88)))
-            .when(!upgradable, |d| d.text_color(c::secondary()).hover(|s| s.bg(c::field_hover()).text_color(c::text())))
-            .gap(px(6.0))
+            .when(!upgradable, |d| d.border_1().border_color(c::field_border()).text_color(c::secondary()).hover(|s| s.bg(c::field_hover()).text_color(c::text())))
+            .gap(px(5.0))
             .when(up_busy, |d| d.child(crate::ui::dot_spinner(("st-up-spin", k), if upgradable { c::on_accent() } else { c::muted() })))
-            .child(if upgradable { "升级" } else { "更改版本" })
-            .when(!(up_busy || un_busy), |d| d.on_click(cx.listener(move |this, _, window, cx| this.store_upgrade_open(&n2, &a2, &p2, window, cx))));
-        let actions = if !store_managed && app.id == "openresty" {
-            let go_web = div()
-                .id(("st-go-web", k))
-                .h(px(28.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .rounded(px(t::RADIUS_MD))
-                .cursor_pointer()
-                .text_size(px(t::TYPE_CONTROL))
-                .text_color(c::secondary())
-                .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
-                .child("前往网站")
-                .child(icon(IconName::ArrowRight, 12.0, c::muted()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = crate::Page::Websites;
-                    cx.notify();
-                }));
-            div().w(px(190.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().gap(px(6.0)).child(up_btn).child(go_web)
-        } else {
-            let un_btn = div()
+            .child(if upgradable { "升级" } else { "换版本" })
+            .when(!(up_busy || un_busy), |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.store_upgrade_open(&n2, &a2, &p2, window, cx)
+                }))
+            });
+
+        let un_btn = (store_managed || app.id != "openresty").then(|| {
+            div()
                 .id(("st-un", k))
-                .h(px(28.0))
+                .h(px(26.0))
                 .px(px(10.0))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::danger().opacity(0.28))
                 .cursor_pointer()
-                .text_size(px(t::TYPE_CONTROL))
+                .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::danger())
-                .hover(|s| s.bg(c::field_hover()))
-                .gap(px(6.0))
+                .hover(|s| s.bg(c::danger().opacity(0.10)))
+                .gap(px(5.0))
                 .when(un_busy, |d| d.child(crate::ui::dot_spinner(("st-un-spin", k), c::danger())))
                 .child("卸载")
-                .when(!(up_busy || un_busy), |d| d.on_click(cx.listener(move |this, _, window, cx| this.store_uninstall_open(&project, &app_id, &project.clone(), window, cx))));
-            div().w(px(190.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().gap(px(6.0)).child(up_btn).child(un_btn)
-        };
+                .when(!(up_busy || un_busy), |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.store_uninstall_open(&project, &app_id, &project.clone(), window, cx)
+                    }))
+                })
+        });
+
         div()
-            .flex_shrink_0()
-            .h(px(64.0))
-            .px(px(14.0))
+            .id(("st-inst-card", k))
+            .flex_1()
+            .min_w_0()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(14.0))
             .rounded(px(t::RADIUS_XL))
+            .bg(c::field())
             .border_1()
             .border_color(if upgradable { c::accent().opacity(0.45) } else { c::border() })
-            .child(div().size(px(36.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).child(icon(ic, 18.0, c::secondary())))
+            .cursor_pointer()
+            .hover(|s| s.bg(c::field_hover()).border_color(c::field_border()))
             .child(
                 div()
-                    .w(px(240.0))
-                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(app.name.clone())))
-                    .child(mono(name, c::ghost())),
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(store_app_icon_box(app, 40.0, 36.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(app.name.clone())))
+                                            .child(status_pill),
+                                    )
+                                    .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(5.0)).children(upd_badge).children(star_badge)),
+                            )
+                            .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(if upgradable { c::accent() } else { c::ghost() }).child(SharedString::from(sub_text))),
+                    ),
             )
-            .child(div().flex_1().min_w(px(180.0)).child(ver_cell))
-            .child(div().w(px(84.0)).flex_shrink_0().flex().flex_row().items_center().gap(px(6.0)).child(div().size(px(6.0)).rounded_full().bg(st_color)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(st_color).child(st_text)))
-            .child(div().w(px(140.0)).flex_shrink_0().child(mono(port, c::ghost())))
-            .child(actions)
+            .child(
+                div()
+                    .h(px(36.0))
+                    .overflow_hidden()
+                    .text_size(px(t::TYPE_CAPTION))
+                    .line_height(px(18.0))
+                    .text_color(c::secondary().opacity(0.86))
+                    .child(SharedString::from(intro_text)),
+            )
+            .children(feat_block)
+            .child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(c::line())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0))
+                    .child(up_btn)
+                    .children(un_btn),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dock.api.st.detail = Some(detail_id.clone());
+                cx.notify();
+            }))
     }
 
     fn store_card(&self, a: &AppDef, ai: usize, cat: &appstore::Catalog, cx: &mut Context<Self>) -> Stateful<Div> {
-        let ic = match a.icon.as_str() {
-            "database" => IconName::Database,
-            "globe" => IconName::Globe,
-            "activity" => IconName::Activity,
-            "hard-drive" => IconName::HardDrive,
-            "notebook-pen" => IconName::NotebookPen,
-            _ => IconName::Package,
-        };
-        let n = self.dock.snap.containers.iter().filter(|c| store_matches_container(&a.id, c)).count();
+        let matched: Vec<&crate::docker::Container> = self.dock.snap.containers.iter().filter(|c| store_matches_container(&a.id, c)).collect();
+        let n = matched.len();
+        let running_n = matched.iter().filter(|c| c.running()).count();
+        let has_upgrade = matched.iter().any(|ct| matches!(self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.as_ref()), Some(Status::NewTag(_) | Status::NewImage)));
         let web_taken = a.id == "openresty"
             && n == 0
             && self.dock.sys.web.state().is_some_and(|w| w.layout.is_some() || w.container.is_some());
         let id = a.id.clone();
-        let id2 = a.id.clone();
         let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| c.name.clone()).unwrap_or_else(|| a.category.clone());
-        let pill = if n > 0 {
-            Some(div().h(px(20.0)).px(px(8.0)).flex().items_center().gap(px(5.0)).rounded_full().bg(c::online().opacity(0.14)).text_size(px(t::TYPE_MICRO)).text_color(c::online()).child(SharedString::from(format!("已安装 {n}"))))
+        let rec_ver = store_app_recommended_ver(a);
+        let def_ports = store_app_default_ports(a);
+
+        let status_pill = if n > 0 {
+            Some(
+                div()
+                    .h(px(18.0))
+                    .px(px(6.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded_full()
+                    .bg(c::online().opacity(0.14))
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::online())
+                    .child(div().size(px(4.5)).rounded_full().bg(if running_n > 0 { c::online() } else { c::ghost() }))
+                    .child(SharedString::from(if n == 1 { "已安装".into() } else { format!("已安装 {n}") })),
+            )
         } else if web_taken {
-            Some(div().h(px(20.0)).px(px(8.0)).flex().items_center().gap(px(5.0)).rounded_full().bg(c::online().opacity(0.14)).text_size(px(t::TYPE_MICRO)).text_color(c::online()).child("已接管"))
+            Some(
+                div()
+                    .h(px(18.0))
+                    .px(px(6.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(c::online().opacity(0.14))
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::online())
+                    .child("已接管"),
+            )
         } else {
             None
         };
-        let is_openresty = a.id == "openresty";
-        let openresty_ready = is_openresty && (n > 0 || web_taken);
-        let action_btn = if openresty_ready {
+
+        let upd_badge = has_upgrade.then(|| store_update_icon_badge(("st-card-upd", ai)));
+        let star_badge = store_star_badge(a.stars);
+
+        // 优先展示更丰满的详细介绍(description),为空时回退 summary
+        let intro_text = if !a.description.trim().is_empty() { a.description.clone() } else { a.summary.clone() };
+
+        // 标题下方的紧凑元数据行:分类 · 版本 · 默认端口
+        let mut meta_parts: Vec<String> = vec![cname];
+        if n > 0 {
+            let cur_ver = matched[0].image.rsplit_once(':').map(|x| x.1).unwrap_or("latest");
+            meta_parts.push(cur_ver.to_string());
+        } else if let Some(v) = rec_ver {
+            meta_parts.push(v);
+        }
+        if !def_ports.is_empty() {
+            let p_str = if def_ports.len() == 1 {
+                format!(":{}", def_ports[0].1)
+            } else {
+                format!(":{} / :{}", def_ports[0].1, def_ports[1].1)
+            };
+            meta_parts.push(p_str);
+        }
+        let meta_row = div()
+            .truncate()
+            .font_family(MONO)
+            .text_size(px(t::TYPE_MICRO))
+            .text_color(c::ghost())
+            .child(SharedString::from(meta_parts.join(" · ")));
+
+        // 前两条核心特性作为卡片亮点(无特性时为空)
+        let (_, tint) = store_app_icon_tint(a);
+        let feat_block = (!a.features.is_empty()).then(|| {
             div()
-                .id(("st-inst", ai))
-                .relative()
-                .h(px(26.0))
-                .px(px(12.0))
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(c::line())
                 .flex()
-                .items_center()
-                .gap(px(5.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .text_size(px(t::TYPE_CAPTION))
-                .text_color(c::secondary())
-                .cursor_pointer()
-                .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
-                .child("前往网站")
-                .child(icon(IconName::ArrowRight, 12.0, c::muted()))
-                .children(crate::ui_ctl::probe("button", "前往网站"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.page = crate::Page::Websites;
-                    cx.notify();
+                .flex_col()
+                .gap(px(4.0))
+                .children(a.features.iter().take(2).map(|f| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(icon(IconName::Check, 11.0, tint.opacity(0.85)))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(f.clone())))
                 }))
-        } else {
-            div()
-                .id(("st-inst", ai))
-                .relative()
-                .h(px(26.0))
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .rounded(px(t::RADIUS_MD))
-                .border_1()
-                .border_color(c::field_border())
-                .text_size(px(t::TYPE_CAPTION))
-                .text_color(c::secondary())
-                .cursor_pointer()
-                .hover(|s| s.bg(c::field_hover()))
-                .child(icon(IconName::Plus, 12.0, c::muted()))
-                .child(if n == 0 { "安装" } else { "再装一个" })
-                .children(crate::ui_ctl::probe("button", if n == 0 { "安装" } else { "再装一个" }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.api_open(&id2, window, cx)
-                }))
-        };
+        });
+
         div()
             .id(("st-card", ai))
             .flex_1()
@@ -632,8 +919,9 @@ impl Home {
             .gap(px(10.0))
             .p(px(14.0))
             .rounded(px(t::RADIUS_XL))
+            .bg(c::field())
             .border_1()
-            .border_color(c::border())
+            .border_color(if has_upgrade { c::accent().opacity(0.4) } else { c::border() })
             .cursor_pointer()
             .hover(|s| s.bg(c::field_hover()).border_color(c::field_border()))
             .child(
@@ -642,119 +930,443 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().size(px(36.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(t::RADIUS_MD)).bg(c::field()).child(icon(ic, 18.0, c::secondary())))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(a.name.clone()))).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(cname))))
-                    .children(pill),
+                    .child(store_app_icon_box(a, 40.0, 36.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(a.name.clone())))
+                                            .children(status_pill),
+                                    )
+                                    .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(5.0)).children(upd_badge).children(star_badge)),
+                            )
+                            .child(meta_row),
+                    ),
             )
-            .child(div().h(px(34.0)).overflow_hidden().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(a.summary.clone())))
-            .child(div().flex().flex_row().justify_end().child(action_btn))
+            .child(
+                div()
+                    .h(px(36.0))
+                    .overflow_hidden()
+                    .text_size(px(t::TYPE_CAPTION))
+                    .line_height(px(18.0))
+                    .text_color(c::secondary().opacity(0.86))
+                    .child(SharedString::from(intro_text)),
+            )
+            .children(feat_block)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.api.st.detail = Some(id.clone());
                 cx.notify();
             }))
     }
 
-    /// 升级、卸载的确认框
-    /// 应用详情抽屉:介绍、主要功能、官网和开源地址
+    /// 应用详情抽屉:Hero 头部(Logo+简介+外链)、横向指标条、本机已装实例、无框核心特性清单、部署须知
     fn store_detail(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.dock.api.st.detail.clone()?;
         let cat = appstore::current();
         let a = cat.apps.iter().find(|a| a.id == id)?.clone();
         let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| c.name.clone()).unwrap_or_else(|| a.category.clone());
-        let ic = match a.icon.as_str() {
-            "database" => IconName::Database,
-            "globe" => IconName::Globe,
-            "activity" => IconName::Activity,
-            "hard-drive" => IconName::HardDrive,
-            "notebook-pen" => IconName::NotebookPen,
-            _ => IconName::Package,
-        };
+        let (_, tint) = store_app_icon_tint(&a);
         let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.dock.api.st.detail = None;
             cx.notify();
         };
-        let tag = |t: String| div().h(px(20.0)).px(px(8.0)).flex().items_center().rounded(px(t::RADIUS_SM)).bg(c::idle_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(t));
-        let mut tags = vec![tag(cname)];
-        if !a.arch.is_empty() {
-            tags.push(tag(a.arch.join(" / ")));
-        }
-        let head = div()
-            .h(px(52.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(16.0))
-            .border_b_1()
-            .border_color(c::border())
-            .child(icon(ic, 16.0, c::secondary()))
-            .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(a.name.clone())))
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("st-d-x", 0), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| close(this, cx))), "关闭"));
-        let section = |title: &'static str| div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).child(title);
-        let intro = if a.description.is_empty() { a.summary.clone() } else { a.description.clone() };
-        let mut body = div().id("st-detail-body").flex_1().min_h_0().overflow_y_scroll().p(px(16.0)).flex().flex_col().gap(px(16.0));
-        body = body.child(div().flex().flex_row().gap(px(6.0)).children(tags));
-        body = body.child(div().flex().flex_col().gap(px(6.0)).child(section("介绍")).child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).line_height(px(20.0)).child(SharedString::from(intro))));
-        if !a.features.is_empty() {
-            body = body.child(
-                div().flex().flex_col().gap(px(6.0)).child(section("主要功能")).children(a.features.iter().map(|f| {
-                    div().flex().flex_row().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(div().mt(px(8.0)).size(px(4.0)).flex_shrink_0().rounded_full().bg(c::ghost())).child(div().flex_1().min_w_0().child(SharedString::from(f.clone())))
-                })),
-            );
-        }
-        let links: Vec<(&'static str, &'static str, IconName, String)> = [("st-d-web", "官网", IconName::Globe, a.website.clone()), ("st-d-repo", "开源项目", IconName::ExternalLink, a.repo.clone())].into_iter().filter_map(|(i, l, ic, u)| u.map(|u| (i, l, ic, u))).collect();
-        if !links.is_empty() {
-            body = body.child(div().flex().flex_col().gap(px(6.0)).child(section("链接")).children(links.into_iter().map(|(i, l, ic, u)| {
-                let u2 = u.clone();
-                div()
-                    .id(i)
-                    .h(px(28.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .cursor_pointer()
-                    .rounded(px(t::RADIUS_SM))
-                    .hover(|s| s.bg(c::field_hover()))
-                    .child(icon(ic, 13.0, c::muted()))
-                    .child(div().w(px(56.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(l))
-                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(SharedString::from(u)))
-                    .on_click(move |_, _, _| crate::update::open_page(&u2))
-            })));
-        }
-        let aid = a.id.clone();
-        let n = self.dock.snap.containers.iter().filter(|c| store_matches_container(&a.id, c)).count();
+
+        let matched: Vec<crate::docker::Container> = self.dock.snap.containers.iter().filter(|c| store_matches_container(&a.id, c)).cloned().collect();
+        let n = matched.len();
         let web_taken = a.id == "openresty"
             && n == 0
             && self.dock.sys.web.state().is_some_and(|w| w.layout.is_some() || w.container.is_some());
         let openresty_ready = a.id == "openresty" && (n > 0 || web_taken);
-        let foot = div().h(px(56.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().px(px(16.0)).border_t_1().border_color(c::border()).child(
+
+        // 顶部极简标题栏:仅放关闭按钮与镜像路径
+        let repo_full = store_app_image_full(&a);
+        let head = div()
+            .h(px(46.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(20.0))
+            .border_b_1()
+            .border_color(c::border())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(icon(IconName::Package, 13.0, c::ghost()))
+                    .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(repo_full))),
+            )
+            .child(super::syspages::tip(super::dockerpages::icon_btn(("st-d-x", 0), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| close(this, cx))), "关闭"));
+
+        // Hero 区域:大 Logo + 应用名/分类/热度 + 完整简介 + 轻量外链按钮
+        let intro = if !a.description.trim().is_empty() { a.description.clone() } else { a.summary.clone() };
+        let links: Vec<(&'static str, &'static str, IconName, String)> = [
+            ("st-d-web", "官方网站", IconName::Globe, a.website.clone()),
+            ("st-d-repo", "开源仓库", IconName::ExternalLink, a.repo.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(i, l, ic, u)| u.map(|u| (i, l, ic, u)))
+        .collect();
+        let link_row = (!links.is_empty()).then(|| {
+            div().flex().flex_row().flex_wrap().items_center().gap(px(8.0)).pt(px(2.0)).children(links.into_iter().map(|(i, l, ic, u)| {
+                let u2 = u.clone();
+                div()
+                    .id(i)
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .rounded(px(t::RADIUS_SM))
+                    .bg(c::field())
+                    .border_1()
+                    .border_color(c::border())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::field_hover()).border_color(c::field_border()).text_color(c::text()))
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::secondary())
+                    .child(icon(ic, 11.0, c::muted()))
+                    .child(l)
+                    .on_click(move |_, _, _| crate::update::open_page(&u2))
+            }))
+        });
+
+        let hero = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(16.0))
+            .child(store_app_icon_box(&a, 54.0, 50.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .child(div().truncate().text_size(px(18.0)).font_weight(FontWeight::BOLD).child(SharedString::from(a.name.clone())))
+                            .child(
+                                div()
+                                    .h(px(20.0))
+                                    .px(px(7.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(tint.opacity(0.14))
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(tint)
+                                    .child(SharedString::from(cname.clone())),
+                            )
+                            .children(store_star_badge(a.stars)),
+                    )
+                    .child(div().text_size(px(t::TYPE_CONTROL)).line_height(px(20.0)).text_color(c::muted()).child(SharedString::from(intro)))
+                    .children(link_row),
+            );
+
+        // 横向紧凑指标条(3 列竖线分隔,取代原来 4 个独立灰框)
+        let ver_count = appstore::fallback_versions(&a).map(|l| l.len()).unwrap_or(0);
+        let rec_ver = store_app_recommended_ver(&a).unwrap_or_else(|| "latest".into());
+        let ver_sub = if ver_count > 1 { format!("{ver_count} 个版本可选") } else { "固定标签".into() };
+        let def_ports = store_app_default_ports(&a);
+        let (port_val, port_sub) = if def_ports.is_empty() {
+            ("无".into(), "无需端口映射".into())
+        } else {
+            let vals = def_ports.iter().map(|(_, p)| p.to_string()).collect::<Vec<_>>().join(" · ");
+            let subs = def_ports.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(" / ");
+            (vals, subs)
+        };
+        let arch_val = if a.arch.is_empty() { "全架构".into() } else { a.arch.join(" / ") };
+        let arch_sub = if a.limits { "支持 CPU/内存限制" } else { "容器化部署" }.to_string();
+
+        let metric_col = |label: &'static str, val: String, sub: String, left_border: bool| {
             div()
-                .id("st-d-install")
-                .h(px(34.0))
-                .px(px(18.0))
+                .flex_1()
+                .min_w_0()
+                .px(px(12.0))
+                .when(left_border, |d| d.border_l_1().border_color(c::line()))
                 .flex()
-                .items_center()
-                .rounded(px(t::RADIUS_MD))
-                .bg(c::accent())
-                .text_size(px(t::TYPE_CONTROL))
-                .text_color(c::on_accent())
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.9))
-                .child(if openresty_ready { "前往网站" } else if n == 0 { "安装" } else { "再装一个" })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.dock.api.st.detail = None;
-                    if openresty_ready {
-                        this.page = crate::Page::Websites;
-                        cx.notify();
-                    } else {
-                        this.api_open(&aid, window, cx);
-                    }
-                })),
-        );
+                .flex_col()
+                .gap(px(3.0))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(label))
+                .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(SharedString::from(val)))
+                .child(div().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(sub)))
+        };
+
+        let metrics_bar = div()
+            .py(px(12.0))
+            .rounded(px(t::RADIUS_LG))
+            .bg(c::field())
+            .border_1()
+            .border_color(c::border())
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .child(metric_col("推荐版本", rec_ver, ver_sub, false))
+            .child(metric_col("默认端口", port_val, port_sub, true))
+            .child(metric_col("支持架构", arch_val, arch_sub, true));
+
+        let section_head = |title: &'static str| {
+            div()
+                .text_size(px(t::TYPE_MICRO))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c::ghost())
+                .child(title)
+        };
+
+        let mut body = div().id("st-detail-body").flex_1().min_h_0().overflow_y_scroll().p(px(20.0)).flex().flex_col().gap(px(20.0));
+        body = body.child(hero).child(metrics_bar);
+
+        // 当前服务器已安装实例
+        if !matched.is_empty() {
+            let mut inst_rows = Vec::new();
+            for (idx, ct) in matched.iter().enumerate() {
+                let ver = ct.image.rsplit_once(':').map(|x| x.1.to_string()).unwrap_or_else(|| "latest".into());
+                let st = self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.clone());
+                let is_up = matches!(st, Some(Status::NewTag(_) | Status::NewImage));
+                let dot_c = if ct.running() { c::online() } else { c::ghost() };
+                let (cn, aid2, proj) = (ct.name.clone(), a.id.clone(), ct.project.clone().unwrap_or_else(|| ct.name.clone()));
+                let (aid3, proj3) = (a.id.clone(), proj.clone());
+                let store_managed = ct.app.as_deref() == Some(a.id.as_str());
+                let ver_text = match &st {
+                    Some(Status::NewTag(nv)) => format!("{ver} → {nv}"),
+                    Some(Status::NewImage) => format!("{ver} → 新镜像"),
+                    _ => ver,
+                };
+                let un_btn = (store_managed || a.id != "openresty").then(|| {
+                    div()
+                        .id(("st-d-un", idx))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(t::RADIUS_SM))
+                        .cursor_pointer()
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::danger())
+                        .hover(|s| s.bg(c::danger().opacity(0.10)))
+                        .child("卸载")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dock.api.st.detail = None;
+                            this.store_uninstall_open(&proj3, &aid3, &proj3.clone(), window, cx);
+                        }))
+                });
+                inst_rows.push(
+                    div()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(if is_up { c::accent().opacity(0.45) } else { c::border() })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot_c))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(SharedString::from(ct.name.clone())))
+                                .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(if is_up { c::accent() } else { c::muted() }).child(SharedString::from(ver_text))),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("st-d-up", idx))
+                                        .h(px(24.0))
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(t::RADIUS_SM))
+                                        .cursor_pointer()
+                                        .text_size(px(t::TYPE_MICRO))
+                                        .when(is_up, |d| d.bg(c::accent()).text_color(c::on_accent()).font_weight(FontWeight::SEMIBOLD))
+                                        .when(!is_up, |d| d.border_1().border_color(c::field_border()).text_color(c::secondary()).hover(|s| s.bg(c::field_hover())))
+                                        .child(if is_up { "升级" } else { "换版本" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dock.api.st.detail = None;
+                                            this.store_upgrade_open(&cn, &aid2, &proj, window, cx);
+                                        })),
+                                )
+                                .children(un_btn),
+                        ),
+                );
+            }
+            body = body.child(div().flex().flex_col().gap(px(8.0)).child(section_head("当前服务器已安装")).children(inst_rows));
+        }
+
+        // 无框透气核心特性清单
+        if !a.features.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(section_head("核心特性"))
+                    .child(
+                        div().flex().flex_col().gap(px(9.0)).children(a.features.iter().map(|f| {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(10.0))
+                                .text_size(px(t::TYPE_CONTROL))
+                                .text_color(c::secondary())
+                                .child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .size(px(18.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(tint.opacity(0.14))
+                                        .child(icon(IconName::Check, 11.0, tint)),
+                                )
+                                .child(div().flex_1().min_w_0().line_height(px(20.0)).child(SharedString::from(f.clone())))
+                        })),
+                    ),
+            );
+        }
+
+        // 部署须知 + 默认安全特性标签
+        let mut hints: Vec<&'static str> = Vec::new();
+        if a.params.iter().any(|p| p.generate && p.secret) {
+            hints.push("自动生成随机强密码");
+        }
+        if a.params.iter().any(|p| p.id == "public" && p.default.as_bool() == Some(false)) {
+            hints.push("默认仅绑定 127.0.0.1");
+        }
+        if a.compose.contains("restart: unless-stopped") {
+            hints.push("随系统自动重启");
+        }
+        let notes = a.post.as_ref().map(|p| p.notes.trim()).filter(|s| !s.is_empty());
+        if notes.is_some() || !hints.is_empty() {
+            let mut sec = div().flex().flex_col().gap(px(8.0)).child(section_head("部署说明"));
+            if let Some(n_txt) = notes {
+                sec = sec.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::accent_soft().opacity(0.45))
+                        .border_1()
+                        .border_color(c::accent().opacity(0.25))
+                        .text_size(px(t::TYPE_CAPTION))
+                        .line_height(px(19.0))
+                        .text_color(c::secondary())
+                        .child(SharedString::from(n_txt.to_string())),
+                );
+            }
+            if !hints.is_empty() {
+                sec = sec.child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(hints.into_iter().map(|h| {
+                    div()
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(c::border())
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::muted())
+                        .child(h)
+                })));
+            }
+            body = body.child(sec);
+        }
+
+        let aid = a.id.clone();
+        let foot_status = if n > 0 {
+            format!("当前服务器已运行/安装 {n} 个实例")
+        } else if web_taken {
+            "当前服务器已由「网站」页接管".into()
+        } else {
+            "单容器 Docker Compose 部署 · 一键回滚".into()
+        };
+        let foot = div()
+            .h(px(58.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(20.0))
+            .border_t_1()
+            .border_color(c::border())
+            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(foot_status)))
+            .child(
+                div()
+                    .id("st-d-install")
+                    .h(px(34.0))
+                    .px(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(t::RADIUS_MD))
+                    .bg(c::accent())
+                    .text_size(px(t::TYPE_CONTROL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c::on_accent())
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .child(if openresty_ready { "前往网站" } else if n == 0 { "立即安装" } else { "再装一个" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.dock.api.st.detail = None;
+                        if openresty_ready {
+                            this.page = crate::Page::Websites;
+                            cx.notify();
+                        } else {
+                            this.api_open(&aid, window, cx);
+                        }
+                    })),
+            );
         Some(
-            crate::ui::drawer("st-detail", 520.0, true, cx.listener(move |this, _, _, cx| close(this, cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()])
+            crate::ui::drawer("st-detail", 540.0, true, cx.listener(move |this, _, _, cx| close(this, cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()])
                 .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         this.dock.api.st.detail = None;
@@ -770,14 +1382,147 @@ impl Home {
         let mut v = Vec::new();
         v.extend(self.store_detail(cx));
         if let Some(u) = &self.dock.api.st.up {
-            let title = format!("升级 {}({})", u.app.name, u.container);
-            let (cur, body): (String, AnyElement) = match (&u.rec, &u.err) {
-                (_, Some(e)) => (String::new(), crate::ui::form_body().child(div().text_size(px(t::TYPE_BODY)).text_color(c::danger()).child(SharedString::from(e.clone()))).into_any_element()),
-                (None, _) => (String::new(), crate::ui::form_body().child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("正在读取实例记录…")).into_any_element()),
+            let ready = u.rec.is_some();
+            let target_now = u.ver.read(cx).value().trim().to_string();
+            let cur_ver = u.rec.as_ref().map(|(r, _)| r.version.clone()).unwrap_or_default();
+            let is_repull = !cur_ver.is_empty() && target_now == cur_ver && u.repull;
+            let action_label = if is_repull {
+                "重新拉取"
+            } else if u.suggest.is_some() {
+                "立即升级"
+            } else {
+                "确认更换"
+            };
+            let title_prefix = if u.suggest.is_some() { "升级" } else { "更换版本" };
+
+            let head = div()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(16.0))
+                .border_b_1()
+                .border_color(c::border())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(store_app_icon_box(&u.app, 38.0, 34.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(format!("{title_prefix} · {}", u.app.name))))
+                        .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(u.container.clone()))),
+                )
+                .child(super::syspages::tip(
+                    super::dockerpages::icon_btn(("st-up-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| {
+                        this.dock.api.st.up = None;
+                        cx.notify();
+                    })),
+                    "关闭",
+                ));
+
+            let body: AnyElement = match (&u.rec, &u.err) {
+                (_, Some(e)) => div()
+                    .p(px(20.0))
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(t::RADIUS_LG))
+                            .bg(c::danger().opacity(0.10))
+                            .border_1()
+                            .border_color(c::danger().opacity(0.28))
+                            .text_size(px(t::TYPE_CONTROL))
+                            .text_color(c::danger())
+                            .child(SharedString::from(e.clone())),
+                    )
+                    .into_any_element(),
+                (None, _) => div()
+                    .p(px(24.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(crate::ui::dot_spinner(("st-up-rec-load", 0), c::muted()))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在读取服务器上的实例配置…"))
+                    .into_any_element(),
                 (Some((rec, old)), _) => {
-                    let target = u.ver.read(cx).value().trim().to_string();
-                    let diff: Vec<(char, String)> = appstore::render(&u.app, &rec.values_for(&u.app, &target)).map(|p| appstore::diff_lines(old, &p.compose).into_iter().filter(|(k, _)| *k != ' ').collect()).unwrap_or_default();
-                    let empty = diff.is_empty();
+                    let target = target_now.clone();
+                    let new_compose = if u.compose_only {
+                        appstore::replace_compose_image_tag(old, &target).ok()
+                    } else {
+                        appstore::render(&u.app, &rec.values_for(&u.app, &target)).map(|p| p.compose).ok()
+                    };
+                    let diff: Vec<(char, String)> = new_compose
+                        .as_deref()
+                        .map(|nc| appstore::diff_lines(old, nc).into_iter().filter(|(k, _)| *k != ' ').collect())
+                        .unwrap_or_default();
+                    let add_n = diff.iter().filter(|(k, _)| *k == '+').count();
+                    let del_n = diff.iter().filter(|(k, _)| *k == '-').count();
+                    let check_warn = if target.is_empty() || (u.repull && target == rec.version) {
+                        None
+                    } else {
+                        appstore::check_upgrade(&u.app, &rec.version, &target).err()
+                    };
+
+                    // 版本流向对照卡
+                    let same_ver = !target.is_empty() && target == rec.version;
+                    let target_display = if target.is_empty() { "请选择版本".to_string() } else { target.clone() };
+                    let ver_banner = div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(t::RADIUS_LG))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(if !same_ver && !target.is_empty() { c::accent().opacity(0.32) } else { c::border() })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("当前版本"))
+                                .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(SharedString::from(rec.version.clone()))),
+                        )
+                        .child(
+                            div()
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(if !same_ver && !target.is_empty() { c::accent_soft() } else { c::idle_soft() })
+                                .child(icon(IconName::ArrowRight, 13.0, if !same_ver && !target.is_empty() { c::accent() } else { c::muted() })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if same_ver { "重新拉取同标签" } else { "目标版本" }))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(MONO)
+                                        .text_size(px(t::TYPE_BODY))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if target.is_empty() { c::ghost() } else if same_ver { c::secondary() } else { c::accent() })
+                                        .child(SharedString::from(target_display)),
+                                ),
+                        );
+
                     let list = self.dock.api.tags_of(&u.app.id);
                     let mut items: Vec<crate::ui::MenuItem> = match &list {
                         Some(l) => l.iter().map(|v| crate::ui::MenuItem::new(v.clone())).collect(),
@@ -827,40 +1572,118 @@ impl Home {
                         },
                         list.is_none().then(|| crate::ui::dot_spinner(("st-up-ver-load", 0), c::muted()).into_any_element()),
                     );
-                    let lines = diff.into_iter().map(|(k, l)| div().whitespace_nowrap().text_color(if k == '+' { c::online() } else { c::danger() }).child(SharedString::from(format!("{k} {l}"))));
-                    (
-                        rec.version.clone(),
-                        crate::ui::form_body()
-                            .child(crate::ui::form_field("目标版本").child(ver_select))
-                            .children(u.custom.then(|| crate::ui::form_field("自定义版本号").required().child(crate::ui::text_field(&u.ver).mono(true))))
-                            .child(if empty {
-                                crate::ui::form_field("配置变化").child(crate::ui::field_static(if target == rec.version { "和当前版本相同,配置没有变化" } else { "配置没有变化" }, false)).into_any_element()
-                            } else {
-                                crate::ui::form_field("配置变化").hint("+ 新增的行,- 去掉的行").child(div().p(px(10.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).bg(c::field()).font_family(MONO).text_size(px(t::TYPE_CAPTION)).children(lines)).into_any_element()
-                            })
-                            .into_any_element(),
-                    )
+
+                    // Diff 预览块
+                    let diff_block: AnyElement = if diff.is_empty() {
+                        let msg = if same_ver {
+                            "版本号未变，将重新拉取该标签最新镜像并重建容器"
+                        } else {
+                            "compose.yml 配置无差异"
+                        };
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(t::RADIUS_MD))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::border())
+                            .text_size(px(t::TYPE_CAPTION))
+                            .text_color(c::muted())
+                            .child(msg)
+                            .into_any_element()
+                    } else {
+                        let lines = diff.into_iter().map(|(k, l)| {
+                            let is_add = k == '+';
+                            div()
+                                .px(px(10.0))
+                                .py(px(2.0))
+                                .bg(if is_add { c::online().opacity(0.10) } else { c::danger().opacity(0.10) })
+                                .text_color(if is_add { c::online() } else { c::danger() })
+                                .whitespace_nowrap()
+                                .child(SharedString::from(format!("{k} {l}")))
+                        });
+                        div()
+                            .rounded(px(t::RADIUS_LG))
+                            .border_1()
+                            .border_color(c::border())
+                            .bg(c::field())
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .border_b_1()
+                                    .border_color(c::line())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("compose.yml 变更预览"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .child(div().text_color(c::online()).child(SharedString::from(format!("+{add_n}"))))
+                                            .child(div().text_color(c::danger()).child(SharedString::from(format!("-{del_n}")))),
+                                    ),
+                            )
+                            .child(div().py(px(6.0)).font_family(MONO).text_size(px(t::TYPE_CAPTION)).flex().flex_col().children(lines))
+                            .into_any_element()
+                    };
+
+                    div()
+                        .p(px(20.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(ver_banner)
+                        .child(crate::ui::form_field("选择目标版本").child(ver_select))
+                        .children(u.custom.then(|| crate::ui::form_field("自定义版本号").required().child(crate::ui::text_field(&u.ver).mono(true))))
+                        .children(check_warn.map(|w| {
+                            div()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded(px(t::RADIUS_MD))
+                                .bg(c::warn().opacity(0.10))
+                                .border_1()
+                                .border_color(c::warn().opacity(0.30))
+                                .text_size(px(t::TYPE_CAPTION))
+                                .text_color(c::warn())
+                                .child(SharedString::from(w))
+                        }))
+                        .child(diff_block)
+                        .into_any_element()
                 }
             };
-            let ready = u.rec.is_some();
-            let head = crate::ui::form_head(
-                title,
-                if cur.is_empty() { String::new() } else { format!("当前版本 {cur};会拉取新镜像并重建容器,失败时自动还原配置(compose.yml.bak)") },
-                cx.listener(|this, _, _, cx| {
-                    this.dock.api.st.up = None;
-                    cx.notify();
-                }),
-            );
+
             let cancel = crate::node_form::ctl_btn("st-up-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.api.st.up = None;
                 cx.notify();
             }));
-            let go = crate::ui::pri_btn("st-up-go", "升级", ready, None).on_click(cx.listener(move |this, _, _, cx| {
+            let go = crate::ui::pri_btn("st-up-go", action_label, ready, None).on_click(cx.listener(move |this, _, _, cx| {
                 if ready {
                     this.store_upgrade_go(cx)
                 }
             }));
-            let foot = crate::ui::form_foot(None, [cancel.into_any_element(), go.into_any_element()]);
+            let foot = div()
+                .h(px(58.0))
+                .flex_shrink_0()
+                .px(px(20.0))
+                .border_t_1()
+                .border_color(c::border())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("自动备份 compose.yml.bak，启动失败自动回滚"))
+                .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(cancel).child(go));
             let body = div().id("st-up-body").flex_1().min_h_0().overflow_y_scroll().child(body);
             let _ = &u.project;
             let esc = cx.listener(|this: &mut Self, e: &KeyDownEvent, _, cx| {
@@ -870,7 +1693,7 @@ impl Home {
                     cx.stop_propagation();
                 }
             });
-            v.push(crate::ui::modal("st-up-dialog", 560.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element());
+            v.push(crate::ui::modal("st-up-dialog", 540.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element());
         }
         if let Some(u) = &self.dock.api.st.un {
             let name = u.container.clone();
@@ -923,4 +1746,165 @@ fn store_matches_container(app_id: &str, ct: &crate::docker::Container) -> bool 
 /// 卸载用的容器名:Otter 装的应用堆栈名和容器名相同;这里取堆栈名
 fn name_of(project: &str, _app: &str) -> String {
     project.to_string()
+}
+
+/// 商店应用图标盒:优先直接显示内置的官方 PNG Logo(无外框和背景),未知应用回退到语义色矢量图标
+fn store_app_icon_box(a: &AppDef, box_size: f32, img_size: f32) -> Div {
+    if let Some(path) = crate::assets::app_logo_path(&a.id) {
+        return div()
+            .size(px(box_size))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(gpui::img(path).size(px(img_size)).object_fit(gpui::ObjectFit::Contain).rounded(px(6.0)));
+    }
+    let (ic, tint) = store_app_icon_tint(a);
+    div()
+        .size(px(box_size))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(t::RADIUS_MD))
+        .bg(tint.opacity(0.13))
+        .border_1()
+        .border_color(tint.opacity(0.26))
+        .child(icon(ic, (img_size - 4.0).max(16.0), tint))
+}
+
+/// 卡片右上角「有新版本可升级」图标徽章(放在 star 左侧)
+fn store_update_icon_badge(id: (&'static str, usize)) -> Stateful<Div> {
+    super::syspages::tip(
+        div()
+            .id(id)
+            .size(px(20.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(t::RADIUS_SM))
+            .bg(c::accent_soft())
+            .border_1()
+            .border_color(c::accent().opacity(0.35))
+            .child(icon(IconName::ArrowUp, 11.0, c::accent())),
+        "有新版本可升级",
+    )
+}
+
+/// 卡片右上角 GitHub Stars 热度徽章
+fn store_star_badge(stars: u64) -> Option<Div> {
+    (stars > 0).then(|| {
+        div()
+            .h(px(20.0))
+            .px(px(6.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0))
+            .rounded(px(t::RADIUS_SM))
+            .bg(c::warn().opacity(0.12))
+            .text_color(c::warn())
+            .child(div().text_size(px(13.0)).line_height(px(13.0)).mt(px(-1.0)).child("★"))
+            .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).child(SharedString::from(fmt_stars(stars))))
+    })
+}
+
+/// 格式化 GitHub Stars(如 95620 -> "95.6k", 182400 -> "182k")
+fn fmt_stars(n: u64) -> String {
+    if n >= 100_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        let s = format!("{:.1}", n as f64 / 1_000.0);
+        format!("{}k", s.trim_end_matches(".0"))
+    } else {
+        n.to_string()
+    }
+}
+
+/// 根据应用图标和分类返回图标与语义主题色
+fn store_app_icon_tint(a: &AppDef) -> (IconName, Rgba) {
+    let ic = match a.icon.as_str() {
+        "database" => IconName::Database,
+        "globe" => IconName::Globe,
+        "activity" => IconName::Activity,
+        "hard-drive" => IconName::HardDrive,
+        "notebook-pen" => IconName::NotebookPen,
+        "file-text" => IconName::FileText,
+        _ => IconName::Package,
+    };
+    let tint = match a.category.as_str() {
+        "database" => c::net(),
+        "ai" => c::mem(),
+        "web" => c::accent(),
+        "storage" => c::disk(),
+        "monitor" => c::online(),
+        "dev" => c::folder(),
+        _ => c::secondary(),
+    };
+    (ic, tint)
+}
+
+/// 提取完整镜像仓库名(详情页规格用)
+fn store_app_image_full(a: &AppDef) -> String {
+    for line in a.compose.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("image:") {
+            let img = rest.trim().trim_matches('"').trim_matches('\'');
+            let base = img.split(':').next().unwrap_or(img);
+            return base.to_string();
+        }
+    }
+    match &a.versions {
+        appstore::Versions::Dockerhub { repo, .. } => repo.clone(),
+        _ => a.id.clone(),
+    }
+}
+
+/// 获取推荐默认版本号(同时支持 Dockerhub、Static、None 三种版本源)
+fn store_app_recommended_ver(a: &AppDef) -> Option<String> {
+    if let Some(list) = appstore::fallback_versions(a) {
+        if !list.is_empty() {
+            let idx = appstore::default_index(a, &list);
+            return list.get(idx).or_else(|| list.first()).cloned();
+        }
+    }
+    match &a.versions {
+        appstore::Versions::Static { list, default } => {
+            if !default.is_empty() {
+                Some(default.clone())
+            } else {
+                list.first().cloned()
+            }
+        }
+        appstore::Versions::None { tag } => Some(tag.clone()),
+        appstore::Versions::Dockerhub { .. } => None,
+    }
+}
+
+/// 提取应用的默认端口列表 `(标签, 端口号)`
+fn store_app_default_ports(a: &AppDef) -> Vec<(String, i64)> {
+    a.params
+        .iter()
+        .filter(|p| p.ty == appstore::PType::Port)
+        .filter_map(|p| {
+            let port = p.default.as_i64().or_else(|| p.default.as_str().and_then(|s| s.parse().ok()))?;
+            let short_label = p.label.replace("宿主机", "").replace("端口", "").trim().to_string();
+            Some((if short_label.is_empty() { "默认".into() } else { short_label }, port))
+        })
+        .collect()
+}
+
+/// 扩展搜索匹配:名称、ID、简介、详细介绍、镜像名、特性
+fn store_app_matches_query(a: &AppDef, q: &str) -> bool {
+    if a.name.to_lowercase().contains(q)
+        || a.id.to_lowercase().contains(q)
+        || a.summary.to_lowercase().contains(q)
+        || a.description.to_lowercase().contains(q)
+        || store_app_image_full(a).to_lowercase().contains(q)
+    {
+        return true;
+    }
+    a.features.iter().any(|f| f.to_lowercase().contains(q))
 }
