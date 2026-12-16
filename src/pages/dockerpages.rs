@@ -1448,8 +1448,9 @@ impl Home {
                 (docker::uptime_text(ct), if fg == c::muted() { c::ghost() } else { fg })
             };
             let (img_name, img_tag) = short_image(&ct.image);
-            let ports = ct.ports.iter().take(2).map(|p| tag(p.clone())).collect::<Vec<_>>();
-            let more = ct.ports.len().saturating_sub(2);
+            let host_ports: Vec<&String> = ct.ports.iter().filter(|p| p.contains("->")).collect();
+            let ports = host_ports.iter().take(2).map(|p| tag((*p).clone())).collect::<Vec<_>>();
+            let more = host_ports.len().saturating_sub(2);
             rows.push(
                 row(("ct", i))
                     .group("ct-row")

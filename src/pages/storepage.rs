@@ -334,7 +334,13 @@ impl Home {
         let u = &self.dock.api.st;
         let q = u.q.as_ref().map(|q| q.read(cx).value().trim().to_lowercase()).unwrap_or_default();
         // 已装实例及其升级状态(「已安装」「可升级」页签用)
-        let installed: Vec<(&AppDef, &crate::docker::Container)> = self.dock.snap.containers.iter().filter(|c| c.app.is_some()).filter_map(|ct| cat.apps.iter().find(|a| Some(&a.id) == ct.app.as_ref()).map(|a| (a, ct))).collect();
+        let installed: Vec<(&AppDef, &crate::docker::Container)> = self
+            .dock
+            .snap
+            .containers
+            .iter()
+            .filter_map(|ct| cat.apps.iter().find(|a| store_matches_container(&a.id, ct)).map(|a| (a, ct)))
+            .collect();
         let upgradable = |ct: &crate::docker::Container| matches!(self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.as_ref()), Some(Status::NewTag(_) | Status::NewImage));
         let up_n = installed.iter().filter(|(_, ct)| upgradable(ct)).count();
         let mut chips: Vec<(String, String)> = vec![("".into(), "全部".into())];
@@ -507,11 +513,20 @@ impl Home {
             "notebook-pen" => IconName::NotebookPen,
             _ => IconName::Package,
         };
-        let n = self.dock.snap.containers.iter().filter(|c| c.app.as_deref() == Some(a.id.as_str())).count();
+        let n = self.dock.snap.containers.iter().filter(|c| store_matches_container(&a.id, c)).count();
+        let web_taken = a.id == "openresty"
+            && n == 0
+            && self.dock.sys.web.state().is_some_and(|w| w.layout.is_some() || w.container.is_some());
         let id = a.id.clone();
         let id2 = a.id.clone();
         let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| c.name.clone()).unwrap_or_else(|| a.category.clone());
-        let pill = (n > 0).then(|| div().h(px(20.0)).px(px(8.0)).flex().items_center().gap(px(5.0)).rounded_full().bg(c::online().opacity(0.14)).text_size(px(t::TYPE_MICRO)).text_color(c::online()).child(SharedString::from(format!("已安装 {n}"))));
+        let pill = if n > 0 {
+            Some(div().h(px(20.0)).px(px(8.0)).flex().items_center().gap(px(5.0)).rounded_full().bg(c::online().opacity(0.14)).text_size(px(t::TYPE_MICRO)).text_color(c::online()).child(SharedString::from(format!("已安装 {n}"))))
+        } else if web_taken {
+            Some(div().h(px(20.0)).px(px(8.0)).flex().items_center().gap(px(5.0)).rounded_full().bg(c::online().opacity(0.14)).text_size(px(t::TYPE_MICRO)).text_color(c::online()).child("已接管"))
+        } else {
+            None
+        };
         div()
             .id(("st-card", ai))
             .flex_1()
@@ -553,7 +568,7 @@ impl Home {
                         .cursor_pointer()
                         .hover(|s| s.bg(c::field_hover()))
                         .child(icon(IconName::Plus, 12.0, c::muted()))
-                        .child(if n == 0 { "安装" } else { "再装一个" })
+                        .child(if n == 0 && !web_taken { "安装" } else { "再装一个" })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.api_open(&id2, window, cx)
@@ -804,6 +819,21 @@ impl Home {
         }
         v
     }
+}
+
+/// 判断容器是否属于指定商店应用:除商店安装的 `otter.app` 标签外,
+/// 通过「应用」或「网站」页安装/接管的 OpenResty 容器(如 `otter-openresty`)也一并识别。
+fn store_matches_container(app_id: &str, ct: &crate::docker::Container) -> bool {
+    if ct.app.as_deref() == Some(app_id) {
+        return true;
+    }
+    if app_id == "openresty" {
+        return ct.name == crate::web::CONTAINER
+            || ct.name.starts_with("otter-openresty-")
+            || ct.project.as_deref() == Some(crate::web::CONTAINER)
+            || ct.image.to_lowercase().contains("openresty");
+    }
+    false
 }
 
 /// 卸载用的容器名:Otter 装的应用堆栈名和容器名相同;这里取堆栈名

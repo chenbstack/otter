@@ -685,14 +685,14 @@ pub(crate) fn service_card(
             pill("已停止", c::muted(), c::idle_soft())
         });
 
-    // 端口能放几个:卡片宽 - 内边距 - 右侧操作按钮 - 插头图标,按等宽字估算每个标签宽度,
-    // 放不下的折叠成 "+N"(只要有折叠,就给 +N 标签预留位置)。
+    // 端口能放几个:只显示真正映射到宿主机的端口(含 `->`),过滤镜像自带未映射的 EXPOSE 端口
+    let host_ports: Vec<String> = svc.ports.iter().filter(|p| p.contains("->")).cloned().collect();
     let port_w = |p: &str| 14.0 + p.chars().count() as f32 * PORT_CHAR_W + 5.0;
     let actions_w = ACTIONS_W + if on_import.is_some() { 26.0 } else { 0.0 };
     let mut room = w - 24.0 - actions_w - 17.0;
     let mut shown = 0;
-    for (i, p) in svc.ports.iter().enumerate() {
-        let need = port_w(p) + if i + 1 < svc.ports.len() { PORT_MORE_W } else { 0.0 };
+    for (i, p) in host_ports.iter().enumerate() {
+        let need = port_w(p) + if i + 1 < host_ports.len() { PORT_MORE_W } else { 0.0 };
         if need > room && shown > 0 {
             break;
         }
@@ -709,11 +709,11 @@ pub(crate) fn service_card(
         .h(px(22.0))
         .overflow_hidden()
         .child(icon(IconName::Plug, 12.0, c::ghost()))
-        .children(svc.ports[..shown].iter().map(|p| tag(p.clone()).mono().small()))
-        .when(shown < svc.ports.len(), |d| {
-            let all = svc.ports.clone();
+        .children(host_ports[..shown].iter().map(|p| tag(p.clone()).mono().small()))
+        .when(shown < host_ports.len(), |d| {
+            let all = host_ports.clone();
             d.child(
-                tag(format!("+{}", svc.ports.len() - shown)).mono().small().color(c::muted()).decorate(move |pill| {
+                tag(format!("+{}", host_ports.len() - shown)).mono().small().color(c::muted()).decorate(move |pill| {
                     pill.id(("more-ports", key))
                         .cursor_default()
                         .hover(|s| s.bg(c::selected()).text_color(c::text()))

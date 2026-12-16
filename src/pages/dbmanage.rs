@@ -764,7 +764,7 @@ impl Home {
                 .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(fg))
                 .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(inst.container.name.clone()))
                 .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(format!("{} {}", inst.kind.label(), inst.version)))
-                .children(inst.container.ports.iter().take(2).map(|p| tag(p.clone())))
+                .children(inst.container.ports.iter().filter(|p| p.contains("->")).take(2).map(|p| tag(p.clone())))
                 .children(inst.container.panel.map(|p| tag(format!("{p} · 只读")))),
         )
     }
@@ -1682,7 +1682,7 @@ impl Home {
     fn dbm_cred_card(&mut self, card: CredCard, cx: &mut Context<Self>) -> Option<AnyElement> {
         let inst = self.dbm_inst()?;
         let host = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.node()).and_then(|id| self.groups.iter().flat_map(|g| g.nodes.iter()).find(|n| n.id == id)).map(|n| crate::ctl::split_user_host(&n.user_host).1).unwrap_or_default();
-        let local_only = inst.container.ports.first().is_some_and(|p| p.starts_with("127.0.0.1:"));
+        let local_only = inst.container.ports.iter().find(|p| p.contains("->")).is_some_and(|p| p.starts_with("127.0.0.1:"));
         let show = self.dock.dbm.conn_show;
         let CredCard { title, desc, db, user, pw, status, foot, close, pw_missing, uri_user } = card;
         let uri_db = db.clone().unwrap_or_default();
@@ -2257,5 +2257,5 @@ impl Home {
 
 /// 实例的主端口(如 `5432`),没有映射时显示容器名
 fn inst_port(d: &DbInstance) -> String {
-    d.container.ports.first().and_then(|p| p.split("->").next()).map(|p| p.rsplit(':').next().unwrap_or(p).to_string()).unwrap_or_else(|| d.kind.port().to_string())
+    d.container.ports.iter().find(|p| p.contains("->")).and_then(|p| p.split("->").next()).map(|p| p.rsplit(':').next().unwrap_or(p).to_string()).unwrap_or_else(|| d.kind.port().to_string())
 }
