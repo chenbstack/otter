@@ -1470,6 +1470,1372 @@
         "notes": "纯静态前端工具箱,打开即可直接使用",
         "url": "http://<服务器>:${port}"
       }
+    },
+    {
+      "id": "new-api",
+      "name": "New API",
+      "category": "tool",
+      "icon": "activity",
+      "summary": "大模型 API 统一中转、分发与额度管理网关",
+      "description": "兼容 OpenAI / Claude / Gemini / DeepSeek 等主流大模型接口的聚合分发网关,支持多渠道负载均衡、令牌管理与计费统计。",
+      "features": [
+        "统一 OpenAI / Anthropic / Gemini 格式接口转发",
+        "多上游渠道权重轮询、故障切换与限流",
+        "API Key 令牌签发、额度控制与用量明细",
+        "内置 SQLite 单容器开箱即用,也支持外接数据库"
+      ],
+      "website": "https://github.com/QuantumNous/new-api",
+      "repo": "https://github.com/QuantumNous/new-api",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "calciumion/new-api",
+        "match": "^v\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "extra": [
+          "latest"
+        ],
+        "pages": 5,
+        "fallback": [
+          "v0.13.2",
+          "v0.13.1",
+          "v0.13.0",
+          "v0.12.15",
+          "v0.12.14",
+          "v0.12.13",
+          "v0.12.12",
+          "v0.12.11",
+          "v0.12.10",
+          "v0.12.9",
+          "v0.12.8",
+          "v0.12.7",
+          "v0.12.6",
+          "v0.12.5",
+          "v0.12.4",
+          "v0.12.3",
+          "v0.12.2",
+          "v0.12.1",
+          "v0.12.0",
+          "v0.11.9",
+          "v0.11.8",
+          "v0.11.7",
+          "v0.11.6",
+          "v0.11.5",
+          "v0.11.4",
+          "v0.11.2",
+          "v0.11.0"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 3000,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "session_secret",
+          "label": "会话密钥",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "NEW_API_SESSION_SECRET"
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: calciumion/new-api:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:3000\"\n    volumes:\n      - ./data:/data\n    environment:\n      TZ: Asia/Shanghai\n      SESSION_SECRET: ${env.session_secret}\n    labels:\n      otter.managed: app\n      otter.app: new-api\n",
+      "post": {
+        "notes": "首次访问页面按引导设置管理员账号密码,即可添加模型渠道并签发 API Key",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "open-webui",
+      "name": "Open WebUI",
+      "category": "tool",
+      "icon": "activity",
+      "summary": "功能完备的自托管 AI 大模型对话与知识库前端",
+      "description": "流行的自托管 AI 对话平台,支持接入 Ollama 本地模型以及任意 OpenAI 兼容接口(如 New API),内置 RAG 文档问答与联网搜索。",
+      "features": [
+        "同时对接 Ollama 与任意 OpenAI 兼容 API",
+        "内置文档上传、知识库 RAG 检索与联网搜索",
+        "多用户权限、角色提示词与模型预设管理",
+        "支持代码高亮、LaTeX 公式、Artifacts 预览"
+      ],
+      "website": "https://openwebui.com",
+      "repo": "https://github.com/open-webui/open-webui",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "static",
+        "list": [
+          "main",
+          "ollama"
+        ],
+        "default": "main"
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 3000,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "secret_key",
+          "label": "会话密钥",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "WEBUI_SECRET_KEY"
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: ghcr.io/open-webui/open-webui:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    ports:\n      - \"${bind}${port}:8080\"\n    volumes:\n      - data:/app/backend/data\n    environment:\n      WEBUI_SECRET_KEY: ${env.secret_key}\n    labels:\n      otter.managed: app\n      otter.app: open-webui\nvolumes:\n  data:\n",
+      "post": {
+        "notes": "首次打开页面注册的第一个账号即为管理员;可在后台「连接」中配置 OpenAI 兼容 API 或 Ollama 地址",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "qdrant",
+      "name": "Qdrant",
+      "category": "database",
+      "icon": "database",
+      "summary": "Rust 编写的高性能开源向量数据库(AI/RAG 必备)",
+      "description": "面向相似度检索与 AI RAG 场景的现代向量搜索引擎,单容器极轻量,自带 Web 管理面板与过滤查询能力。",
+      "features": [
+        "Rust 编写,高性能 HNSW 向量索引与量化压缩",
+        "支持稠密向量、稀疏向量与 Payload 条件过滤",
+        "提供 REST HTTP 与 gRPC 双接口",
+        "内置 Web Dashboard 可视化查看集合与点位"
+      ],
+      "website": "https://qdrant.tech",
+      "repo": "https://github.com/qdrant/qdrant",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "qdrant/qdrant",
+        "match": "^v\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "fallback": [
+          "v1.20.4",
+          "v1.20.3",
+          "v1.20.2",
+          "v1.20.1",
+          "v1.20.0",
+          "v1.19.2",
+          "v1.19.1",
+          "v1.19.0",
+          "v1.18.3"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "http_port",
+          "label": "HTTP / 面板端口",
+          "type": "port",
+          "default": 6333,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "grpc_port",
+          "label": "gRPC 端口",
+          "type": "port",
+          "default": 6334,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "api_key",
+          "label": "API Key",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "QDRANT_API_KEY",
+          "showOnce": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": false,
+          "warn": "对外开放后请务必通过 API Key 鉴权并配置防火墙"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: qdrant/qdrant:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${http_port}:6333\"\n      - \"${bind}${grpc_port}:6334\"\n    volumes:\n      - ./data:/qdrant/storage\n    environment:\n      QDRANT__SERVICE__API_KEY: ${env.api_key}\n    labels:\n      otter.managed: app\n      otter.app: qdrant\n",
+      "post": {
+        "notes": "API Key 只显示这一次;Web 控制台地址为 /dashboard,输入 API Key 即可登录",
+        "url": "http://<服务器>:${http_port}/dashboard",
+        "show": [
+          "api_key"
+        ]
+      }
+    },
+    {
+      "id": "rabbitmq",
+      "name": "RabbitMQ",
+      "category": "database",
+      "icon": "database",
+      "summary": "经典可靠的开源消息队列中间件(带 Web 管理后台)",
+      "description": "广泛使用的 AMQP 消息代理服务,内置 Web Management 控制台,适合异步任务、微服务解耦与削峰填谷。",
+      "features": [
+        "支持 AMQP / MQTT / STOMP 等多种消息协议",
+        "灵活的 Exchange 路由、死信队列与延迟投递",
+        "自带 Web 控制台实时监控队列、连接与吞吐",
+        "高可靠持久化与确认机制(ACK)"
+      ],
+      "website": "https://www.rabbitmq.com",
+      "repo": "https://github.com/rabbitmq/rabbitmq-server",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "library/rabbitmq",
+        "match": "^\\d+\\.\\d+\\.\\d+-management-alpine$",
+        "default": "latest",
+        "pages": 5,
+        "search": "-management-alpine",
+        "fallback": [
+          "4.4.2-management-alpine",
+          "4.4.1-management-alpine",
+          "4.4.0-management-alpine",
+          "4.3.9-management-alpine",
+          "4.3.8-management-alpine",
+          "4.3.7-management-alpine",
+          "4.3.6-management-alpine",
+          "4.3.5-management-alpine",
+          "4.3.4-management-alpine",
+          "4.3.3-management-alpine",
+          "4.3.2-management-alpine",
+          "4.3.1-management-alpine",
+          "4.3.0-management-alpine",
+          "4.2.9-management-alpine",
+          "4.2.8-management-alpine",
+          "4.2.7-management-alpine",
+          "4.2.6-management-alpine",
+          "4.2.5-management-alpine",
+          "4.2.4-management-alpine",
+          "4.2.3-management-alpine",
+          "4.2.2-management-alpine",
+          "4.2.1-management-alpine",
+          "4.2.0-management-alpine",
+          "4.1.8-management-alpine",
+          "4.1.7-management-alpine",
+          "4.1.6-management-alpine",
+          "4.1.5-management-alpine",
+          "4.1.4-management-alpine",
+          "4.1.3-management-alpine",
+          "4.1.2-management-alpine"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "amqp_port",
+          "label": "AMQP 端口",
+          "type": "port",
+          "default": 5672,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "console_port",
+          "label": "管理后台端口",
+          "type": "port",
+          "default": 15672,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "user",
+          "label": "管理员账号",
+          "type": "text",
+          "default": "admin",
+          "required": true,
+          "pattern": "^[A-Za-z0-9_-]{3,32}$"
+        },
+        {
+          "id": "password",
+          "label": "管理员密码",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "RABBITMQ_PASSWORD",
+          "showOnce": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": false,
+          "warn": "消息队列暴露在公网上有安全风险,请确认防火墙和密码强度"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: rabbitmq:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${amqp_port}:5672\"\n      - \"${bind}${console_port}:15672\"\n    volumes:\n      - ./data:/var/lib/rabbitmq\n    environment:\n      RABBITMQ_DEFAULT_USER: \"${user}\"\n      RABBITMQ_DEFAULT_PASS: ${env.password}\n    labels:\n      otter.managed: app\n      otter.app: rabbitmq\n",
+      "post": {
+        "notes": "管理后台用上面的账号密码登录;密码只显示这一次",
+        "url": "http://<服务器>:${console_port}",
+        "show": [
+          "password"
+        ]
+      }
+    },
+    {
+      "id": "valkey",
+      "name": "Valkey",
+      "category": "database",
+      "icon": "database",
+      "summary": "Linux 基金会主导的 Redis 开源社区继任者",
+      "description": "由 Linux 基金会与原 Redis 核心维护者共同推进的开源内存键值数据库,协议与客户端生态完全兼容 Redis。",
+      "features": [
+        "100% 兼容 Redis 协议与现有客户端驱动",
+        "BSD-3 彻底开源协议,社区持续性能优化",
+        "支持 AOF 持久化、流、发布订阅与多种数据结构",
+        "默认开启密码鉴权与 AOF 持久化"
+      ],
+      "website": "https://valkey.io",
+      "repo": "https://github.com/valkey-io/valkey",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "valkey/valkey",
+        "match": "^\\d+\\.\\d+\\.\\d+-alpine$",
+        "default": "latest",
+        "pages": 5,
+        "search": "-alpine",
+        "fallback": [
+          "9.2.2-alpine",
+          "9.2.1-alpine",
+          "9.2.0-alpine",
+          "9.1.5-alpine",
+          "9.1.4-alpine",
+          "9.1.3-alpine",
+          "9.1.2-alpine",
+          "9.1.1-alpine",
+          "9.1.0-alpine",
+          "9.0.9-alpine",
+          "9.0.8-alpine",
+          "9.0.7-alpine",
+          "9.0.6-alpine",
+          "9.0.5-alpine",
+          "9.0.4-alpine",
+          "9.0.3-alpine",
+          "9.0.2-alpine",
+          "9.0.1-alpine",
+          "9.0.0-alpine",
+          "8.1.13-alpine",
+          "8.1.12-alpine",
+          "8.1.11-alpine",
+          "8.1.10-alpine",
+          "8.1.9-alpine",
+          "8.1.8-alpine",
+          "8.1.7-alpine",
+          "8.1.6-alpine",
+          "8.1.5-alpine",
+          "8.1.4-alpine",
+          "8.1.3-alpine"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 6379,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "password",
+          "label": "访问密码",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "VALKEY_PASSWORD",
+          "showOnce": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": false,
+          "warn": "缓存数据库暴露在公网上有被扫描、爆破的风险,请确认防火墙和密码强度"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: valkey/valkey:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:6379\"\n    volumes:\n      - ./data:/data\n    environment:\n      VALKEY_PASSWORD: ${env.password}\n    command: [\"sh\", \"-c\", \"exec valkey-server --appendonly yes --requirepass \\\"$$VALKEY_PASSWORD\\\"\"]\n    labels:\n      otter.managed: app\n      otter.app: valkey\n",
+      "post": {
+        "notes": "访问密码只显示这一次,请妥善保存",
+        "show": [
+          "password"
+        ]
+      }
+    },
+    {
+      "id": "pocketbase",
+      "name": "PocketBase",
+      "category": "database",
+      "icon": "database",
+      "summary": "单二进制轻量开源后端即服务(SQLite + 鉴权 + 实时 API)",
+      "description": "开箱即用的轻量级 BaaS 后端,内置 SQLite 数据库、可视化表管理后台、用户认证、文件存储与实时订阅 API。",
+      "features": [
+        "单文件内置 SQLite(WAL 模式),性能极佳",
+        "自带可视化后台管理数据表、权限规则与日志",
+        "内置邮箱/OAuth2 登录认证与 REST/实时 API",
+        "极适合独立开发、原型验证与轻量级全栈项目"
+      ],
+      "website": "https://pocketbase.io",
+      "repo": "https://github.com/pocketbase/pocketbase",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "static",
+        "list": [
+          "latest"
+        ],
+        "default": "latest"
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 8090,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: ghcr.io/muchobien/pocketbase:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:8090\"\n    volumes:\n      - ./data:/pb_data\n      - ./public:/pb_public\n    labels:\n      otter.managed: app\n      otter.app: pocketbase\n",
+      "post": {
+        "notes": "首次启动可在容器日志中查看初始化链接,或访问 /_/ 创建超级管理员账号",
+        "url": "http://<服务器>:${port}/_/"
+      }
+    },
+    {
+      "id": "rustfs",
+      "name": "RustFS",
+      "category": "tool",
+      "icon": "hard-drive",
+      "summary": "Rust 编写的高性能 S3 兼容对象存储(MinIO 开源替代)",
+      "description": "基于 Apache 2.0 协议的现代分布式对象存储,兼容 AWS S3 API 并内置 Web 管理控制台,内存占用低、部署简单。",
+      "features": [
+        "完全兼容 AWS S3 协议与主流 SDK / rclone",
+        "Rust 编写,高性能低延迟且资源占用小",
+        "内置可视化 Web Console 管理存储桶与密钥",
+        "Apache 2.0 开源协议,适合替代 MinIO 社区版"
+      ],
+      "website": "https://rustfs.com",
+      "repo": "https://github.com/rustfs/rustfs",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "rustfs/rustfs",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "fallback": [
+          "1.0.7",
+          "1.0.6",
+          "1.0.5",
+          "1.0.4",
+          "1.0.3",
+          "1.0.2",
+          "1.0.1",
+          "1.0.0"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "api_port",
+          "label": "S3 API 端口",
+          "type": "port",
+          "default": 9000,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "console_port",
+          "label": "控制台端口",
+          "type": "port",
+          "default": 9001,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "user",
+          "label": "Access Key",
+          "type": "text",
+          "default": "rustfsadmin",
+          "required": true,
+          "pattern": "^[A-Za-z0-9_-]{3,32}$"
+        },
+        {
+          "id": "password",
+          "label": "Secret Key",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "RUSTFS_SECRET_KEY",
+          "showOnce": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": false,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: rustfs/rustfs:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${api_port}:9000\"\n      - \"${bind}${console_port}:9001\"\n    volumes:\n      - data:/data\n      - logs:/logs\n    environment:\n      RUSTFS_ADDRESS: \"0.0.0.0:9000\"\n      RUSTFS_CONSOLE_ADDRESS: \"0.0.0.0:9001\"\n      RUSTFS_CONSOLE_ENABLE: \"true\"\n      RUSTFS_ACCESS_KEY: \"${user}\"\n      RUSTFS_SECRET_KEY: ${env.password}\n    labels:\n      otter.managed: app\n      otter.app: rustfs\nvolumes:\n  data:\n  logs:\n",
+      "post": {
+        "notes": "控制台使用上面的 Access Key / Secret Key 登录;密钥只显示这一次",
+        "url": "http://<服务器>:${console_port}",
+        "show": [
+          "password"
+        ]
+      }
+    },
+    {
+      "id": "adminer",
+      "name": "Adminer",
+      "category": "tool",
+      "icon": "database",
+      "summary": "极轻量的 Web 数据库管理客户端(支持 PG/MySQL/MongoDB)",
+      "description": "小巧快速的浏览器端数据库管理工具,一套界面即可连接管理服务器上的 PostgreSQL、MySQL、MariaDB、MongoDB 等多种数据库。",
+      "features": [
+        "一套 Web 界面支持 PostgreSQL / MySQL / MariaDB / MongoDB",
+        "支持执行 SQL、浏览编辑表数据与导入导出",
+        "内置 host.docker.internal 映射,方便直连宿主机数据库",
+        "无状态超轻量镜像,几十 MB 内存即可运行"
+      ],
+      "website": "https://www.adminer.org",
+      "repo": "https://github.com/vrana/adminer",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "library/adminer",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "fallback": [
+          "6.3.2",
+          "6.3.1",
+          "6.3.0",
+          "6.2.0",
+          "6.1.2",
+          "6.1.1",
+          "6.1.0",
+          "6.0.1",
+          "5.5.1",
+          "5.5.0",
+          "5.4.2",
+          "5.4.1",
+          "5.4.0",
+          "5.3.0",
+          "5.2.1",
+          "5.1.0",
+          "5.0.6",
+          "5.0.5",
+          "5.0.4",
+          "5.0.2",
+          "4.17.1",
+          "4.8.1",
+          "4.8.0",
+          "4.7.9",
+          "4.7.8",
+          "4.7.7",
+          "4.7.6",
+          "4.7.5"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 8083,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": false,
+          "help": "建议保持仅本机,需要公网访问时通过网站页配置 HTTPS 反代"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: adminer:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    ports:\n      - \"${bind}${port}:8080\"\n    environment:\n      ADMINER_DEFAULT_SERVER: host.docker.internal\n    labels:\n      otter.managed: app\n      otter.app: adminer\n",
+      "post": {
+        "notes": "服务器地址默认指向 host.docker.internal,若数据库仅监听 127.0.0.1 请按实际网络地址填写",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "halo",
+      "name": "Halo",
+      "category": "web",
+      "icon": "globe",
+      "summary": "强大易用的开源现代建站与博客系统",
+      "description": "国内社区最活跃的开源建站工具,内置富文本/Markdown 编辑器、主题市场与插件生态,单容器开箱即用。",
+      "features": [
+        "所见即所得富文本与 Markdown 双模式写作",
+        "丰富的主题商店与插件扩展生态(SEO、评论、图床等)",
+        "内置 H2 数据库单容器启动,支持后续切换外接库",
+        "完善的多用户权限、自定义页面与备份能力"
+      ],
+      "website": "https://www.halo.run",
+      "repo": "https://github.com/halo-dev/halo",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "halohub/halo",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "pages": 5,
+        "fallback": [
+          "2.27.4",
+          "2.27.3",
+          "2.27.2",
+          "2.27.1",
+          "2.27.0",
+          "2.26.1",
+          "2.26.0",
+          "2.25.4",
+          "2.25.3",
+          "2.25.2",
+          "2.25.1",
+          "2.25.0",
+          "2.24.2",
+          "2.24.1",
+          "2.24.0",
+          "2.23.3",
+          "2.23.2",
+          "2.23.1",
+          "2.23.0",
+          "2.22.14",
+          "2.22.13",
+          "2.22.12",
+          "2.22.11",
+          "2.22.10",
+          "2.22.9",
+          "2.22.8",
+          "2.22.7",
+          "2.22.6",
+          "2.22.5",
+          "2.22.4"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 8090,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: halohub/halo:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:8090\"\n    volumes:\n      - ./data:/root/.halo2\n    environment:\n      TZ: Asia/Shanghai\n    labels:\n      otter.managed: app\n      otter.app: halo\n",
+      "post": {
+        "notes": "首次访问 /console 进入初始化向导,设置站点名称和管理员账号",
+        "url": "http://<服务器>:${port}/console"
+      }
+    },
+    {
+      "id": "wikijs",
+      "name": "Wiki.js",
+      "category": "web",
+      "icon": "file-text",
+      "summary": "高颜值、现代化的开源团队文档与知识库",
+      "description": "基于 Node.js 的现代开源 Wiki 平台,界面简洁美观,支持 Markdown 编写、Git 双向同步与细粒度权限管理。",
+      "features": [
+        "内置 SQLite 单容器即装即用,启动迅速",
+        "支持 Markdown、流程图、数学公式与全文搜索",
+        "支持与 GitHub / Gitea 仓库双向同步备份",
+        "完善的团队成员分组与页面级读写权限"
+      ],
+      "website": "https://js.wiki",
+      "repo": "https://github.com/requarks/wiki",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "requarks/wiki",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "pages": 5,
+        "fallback": [
+          "3.10.1",
+          "3.10.0",
+          "3.9.0",
+          "3.8.1",
+          "3.8.0",
+          "3.7.0",
+          "3.6.1",
+          "3.6.0",
+          "3.5.0",
+          "3.4.0",
+          "3.3.1",
+          "3.3.0",
+          "3.2.0",
+          "3.1.1",
+          "3.1.0",
+          "3.0.2",
+          "3.0.1",
+          "2.5.317",
+          "2.5.316",
+          "2.5.315",
+          "2.5.314",
+          "2.5.313"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 3000,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: requarks/wiki:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:3000\"\n    volumes:\n      - ./data:/wiki/data\n    environment:\n      DB_TYPE: sqlite\n      DB_FILEPATH: /wiki/data/wiki.sqlite\n    labels:\n      otter.managed: app\n      otter.app: wikijs\n",
+      "post": {
+        "notes": "首次打开页面按向导创建管理员账号并设置站点地址",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "sun-panel",
+      "name": "Sun-Panel",
+      "category": "web",
+      "icon": "globe",
+      "summary": "轻量美观的服务器导航页与 NAS/个人主页",
+      "description": "极简风格的开源导航面板,纯网页可视化配置图标、内外网自动切换地址与壁纸,无需挂载 docker.sock。",
+      "features": [
+        "纯前端可视化拖拽排版与图标库管理",
+        "支持一键切换内网 / 外网访问地址",
+        "内置系统资源状态卡片与多用户隔离",
+        "极轻量零依赖,几十 MB 内存即可稳定运行"
+      ],
+      "website": "https://doc.sun-panel.top",
+      "repo": "https://github.com/hslr-s/sun-panel",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "hslr/sun-panel",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "pages": 5,
+        "fallback": [
+          "2.0.2",
+          "1.8.1",
+          "1.8.0",
+          "1.7.0",
+          "1.6.1",
+          "1.6.0",
+          "1.5.3",
+          "1.5.2",
+          "1.5.1",
+          "1.5.0",
+          "1.4.0",
+          "1.3.0",
+          "1.2.1",
+          "1.2.0",
+          "1.1.0",
+          "1.0.0"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 3002,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: hslr/sun-panel:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:3002\"\n    volumes:\n      - ./conf:/app/conf\n      - ./uploads:/app/uploads\n      - ./database:/app/database\n    environment:\n      TZ: Asia/Shanghai\n    labels:\n      otter.managed: app\n      otter.app: sun-panel\n",
+      "post": {
+        "notes": "默认管理员账号 admin@sun.cc,密码 12345678,首次登录后请及时修改密码",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "ntfy",
+      "name": "ntfy",
+      "category": "tool",
+      "icon": "activity",
+      "summary": "极轻量的自托管 HTTP 消息推送与告警通知服务",
+      "description": "一条 curl 就能把服务器告警、定时任务结果推送到手机(iOS/Android)和桌面浏览器的开源推送服务。",
+      "features": [
+        "最简 HTTP PUT/POST 推送,一行 curl 即可发消息",
+        "配套 iOS / Android 官方 App 与 Web 订阅客户端",
+        "支持消息优先级、附件、按钮动作与定时发送",
+        "完美配合计划任务、Uptime Kuma 与备份脚本告警"
+      ],
+      "website": "https://ntfy.sh",
+      "repo": "https://github.com/binwiederhier/ntfy",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "binwiederhier/ntfy",
+        "match": "^v\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "fallback": [
+          "v2.38.4",
+          "v2.38.3",
+          "v2.38.2",
+          "v2.38.1",
+          "v2.38.0",
+          "v2.37.2",
+          "v2.37.1",
+          "v2.37.0",
+          "v2.36.0",
+          "v2.35.0",
+          "v2.34.0",
+          "v2.33.1",
+          "v2.33.0",
+          "v2.32.0",
+          "v2.31.1",
+          "v2.31.0",
+          "v2.30.0",
+          "v2.29.0"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 8084,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,建议配合网站页反向代理开启 HTTPS"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: binwiederhier/ntfy:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    command: [\"serve\"]\n    ports:\n      - \"${bind}${port}:80\"\n    volumes:\n      - ./cache:/var/cache/ntfy\n      - ./etc:/etc/ntfy\n    environment:\n      TZ: Asia/Shanghai\n      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db\n      NTFY_AUTH_FILE: /var/cache/ntfy/user.db\n    labels:\n      otter.managed: app\n      otter.app: ntfy\n",
+      "post": {
+        "notes": "打开网页订阅主题后,用 curl -d \"hello\" http://<服务器>:${port}/<主题名> 即可推送测试消息",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "stirling-pdf",
+      "name": "Stirling-PDF",
+      "category": "tool",
+      "icon": "file-text",
+      "summary": "私有部署的全能 Web PDF 工具箱",
+      "description": "功能全面的自托管 PDF 处理平台,文件全程留在自己服务器本地处理,支持合并、拆分、压缩、OCR 与格式互转。",
+      "features": [
+        "50+ PDF 操作:合并、拆分、旋转、压缩、去密码、加水印",
+        "支持 PDF 与图片、Word、Markdown、HTML 互转",
+        "内置 OCR 文字识别与批量处理",
+        "隐私安全,敏感文档无需上传第三方在线网站"
+      ],
+      "website": "https://stirlingpdf.com",
+      "repo": "https://github.com/Stirling-Tools/Stirling-PDF",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "stirlingtools/stirling-pdf",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "pages": 5,
+        "fallback": [
+          "3.6.1",
+          "3.6.0",
+          "3.5.0",
+          "3.4.0",
+          "3.3.0",
+          "3.2.2",
+          "3.2.1",
+          "3.2.0",
+          "3.1.0",
+          "3.0.2",
+          "3.0.0",
+          "2.14.3",
+          "2.14.2",
+          "2.14.1",
+          "2.14.0",
+          "2.13.2",
+          "2.13.1",
+          "2.13.0",
+          "2.12.0",
+          "2.11.0",
+          "2.10.1",
+          "2.10.0",
+          "2.9.2",
+          "2.9.1",
+          "2.9.0",
+          "2.8.0",
+          "2.7.3",
+          "2.7.2",
+          "2.7.1",
+          "2.7.0"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 8085,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: stirlingtools/stirling-pdf:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:8080\"\n    volumes:\n      - ./data:/configs\n      - ./logs:/logs\n    environment:\n      DOCKER_ENABLE_SECURITY: \"false\"\n      LANGS: zh_CN\n    labels:\n      otter.managed: app\n      otter.app: stirling-pdf\n",
+      "post": {
+        "notes": "打开网页即可直接使用全部 PDF 工具,界面可在右上角切换简体中文",
+        "url": "http://<服务器>:${port}"
+      }
+    },
+    {
+      "id": "grafana",
+      "name": "Grafana",
+      "category": "tool",
+      "icon": "activity",
+      "summary": "行业标准的开源监控指标可视化与告警看板",
+      "description": "强大的可观测性与数据可视化平台,可对接 Prometheus、PostgreSQL、MySQL、Loki 等上百种数据源并配置告警。",
+      "features": [
+        "支持 Prometheus / Loki / PostgreSQL / MySQL 等百种数据源",
+        "海量社区 Dashboard 模板一键导入",
+        "灵活的多维度告警规则与 Webhook / 邮件 / 钉钉通知",
+        "支持多团队组织、权限管理与分享快照"
+      ],
+      "website": "https://grafana.com",
+      "repo": "https://github.com/grafana/grafana",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "grafana/grafana",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "pages": 5,
+        "fallback": [
+          "13.4.0",
+          "13.3.3",
+          "13.3.2",
+          "13.3.1",
+          "13.3.0",
+          "13.2.8",
+          "13.2.7",
+          "13.2.6",
+          "13.2.5",
+          "13.2.4",
+          "13.2.3",
+          "13.2.2",
+          "13.2.1",
+          "13.2.0",
+          "13.1.12",
+          "13.1.11",
+          "13.1.10",
+          "13.1.9",
+          "13.1.8",
+          "13.1.7",
+          "13.1.6",
+          "13.1.5",
+          "13.1.4",
+          "13.1.3",
+          "13.1.2",
+          "13.1.1",
+          "13.1.0",
+          "13.0.15",
+          "13.0.14",
+          "13.0.13"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "宿主机端口",
+          "type": "port",
+          "default": 3000,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "user",
+          "label": "管理员账号",
+          "type": "text",
+          "default": "admin",
+          "required": true,
+          "pattern": "^[A-Za-z0-9_-]{3,32}$"
+        },
+        {
+          "id": "password",
+          "label": "管理员密码",
+          "type": "password",
+          "generate": true,
+          "secret": true,
+          "env": "GF_ADMIN_PASSWORD",
+          "showOnce": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放端口",
+          "type": "bool",
+          "default": true,
+          "help": "关闭则只绑定 127.0.0.1,配合网站页的反向代理使用"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: grafana/grafana:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:3000\"\n    volumes:\n      - data:/var/lib/grafana\n    environment:\n      GF_SECURITY_ADMIN_USER: \"${user}\"\n      GF_SECURITY_ADMIN_PASSWORD: ${env.password}\n      TZ: Asia/Shanghai\n    labels:\n      otter.managed: app\n      otter.app: grafana\nvolumes:\n  data:\n",
+      "post": {
+        "notes": "使用上面的管理员账号密码登录;密码只显示这一次",
+        "url": "http://<服务器>:${port}",
+        "show": [
+          "password"
+        ]
+      }
+    },
+    {
+      "id": "syncthing",
+      "name": "Syncthing",
+      "category": "tool",
+      "icon": "hard-drive",
+      "summary": "去中心化、端到端加密的跨设备文件实时同步工具",
+      "description": "开源点对点持续文件同步服务,可在多台服务器、Mac、Windows 和手机之间自动实时同步目录,无需第三方网盘中转。",
+      "features": [
+        "端到端 TLS 加密传输,数据完全掌握在自己手中",
+        "支持多设备增量同步、历史版本回滚与忽略规则",
+        "全平台客户端覆盖(macOS / Linux / Windows / Android)",
+        "自带 Web 控制台直观管理同步目录与设备"
+      ],
+      "website": "https://syncthing.net",
+      "repo": "https://github.com/syncthing/syncthing",
+      "arch": [
+        "amd64",
+        "arm64"
+      ],
+      "versions": {
+        "source": "dockerhub",
+        "repo": "syncthing/syncthing",
+        "match": "^\\d+\\.\\d+\\.\\d+$",
+        "default": "latest",
+        "fallback": [
+          "2.2.0",
+          "2.1.7",
+          "2.1.6",
+          "2.1.5",
+          "2.1.4",
+          "2.1.3",
+          "2.1.2",
+          "2.1.1",
+          "2.1.0",
+          "2.0.16",
+          "2.0.15",
+          "2.0.14",
+          "2.0.13",
+          "2.0.12",
+          "2.0.11",
+          "2.0.10",
+          "2.0.9",
+          "2.0.8",
+          "2.0.7",
+          "2.0.6",
+          "2.0.5",
+          "2.0.4",
+          "2.0.3",
+          "2.0.2",
+          "2.0.1",
+          "2.0.0",
+          "1.30.0",
+          "1.29.7",
+          "1.29.6",
+          "1.29.5"
+        ]
+      },
+      "limits": true,
+      "params": [
+        {
+          "id": "port",
+          "label": "Web 控制台端口",
+          "type": "port",
+          "default": 8384,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "sync_port",
+          "label": "数据同步端口",
+          "type": "port",
+          "default": 22000,
+          "min": 1024,
+          "autoFree": true
+        },
+        {
+          "id": "public",
+          "label": "对外开放控制台",
+          "type": "bool",
+          "default": false,
+          "help": "关闭则 Web 控制台只绑定 127.0.0.1(同步端口仍对外开放以便跨设备直连)"
+        }
+      ],
+      "derive": [
+        {
+          "id": "bind",
+          "from": "public",
+          "map": {
+            "true": "",
+            "false": "127.0.0.1:"
+          }
+        }
+      ],
+      "compose": "services:\n  app:\n    image: syncthing/syncthing:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ${limits}\n    ports:\n      - \"${bind}${port}:8384\"\n      - \"${sync_port}:22000/tcp\"\n      - \"${sync_port}:22000/udp\"\n    volumes:\n      - ./data:/var/syncthing\n    environment:\n      PUID: \"1000\"\n      PGID: \"1000\"\n      TZ: Asia/Shanghai\n    labels:\n      otter.managed: app\n      otter.app: syncthing\n",
+      "post": {
+        "notes": "首次打开 Web 控制台后建议在「设置 → 图形界面」中设置登录用户名和密码",
+        "url": "http://<服务器>:${port}"
+      }
     }
   ]
 }
