@@ -1090,12 +1090,135 @@ pub fn uninstall_script(dir: &str, container: &str, delete_data: bool) -> Result
 
 /// 读实例记录和当前 compose(升级预览用)
 pub fn read_record_script(dir: &str) -> String {
-    format!("D={}\ncat \"$D/{RECORD_FILE}\" 2>/dev/null || echo 'NO-RECORD'\necho '--COMPOSE--'\ncat \"$D/{COMPOSE_FILE}\" 2>/dev/null\n", quote(dir))
+    format!(
+        "D={}\ncat \"$D/{RECORD_FILE}\" 2>/dev/null || echo 'NO-RECORD'\necho '--COMPOSE--'\n(cat \"$D/{COMPOSE_FILE}\" 2>/dev/null || cat \"$D/docker-compose.yml\" 2>/dev/null) || true\n",
+        quote(dir)
+    )
 }
 
 pub fn parse_record_output(raw: &str) -> Option<(Record, String)> {
     let (a, b) = raw.split_once("--COMPOSE--\n")?;
     Some((Record::parse(a)?, b.to_string()))
+}
+
+/// 当实例不是由商店安装(缺少 `.otter-app.json`)、但存在 compose 文件时,
+/// 从 compose 里的 `image:` 行提取当前版本构造只读升级记录(返回 `(Record, compose原文, compose_only=true)`),
+/// 升级时仅精准替换 `image:` 的 tag,完整保留原有挂载与网络配置。
+pub fn parse_record_or_compose(raw: &str, app_id: &str, project: &str, container: &str) -> Option<(Record, String, bool)> {
+    if let Some((rec, compose)) = parse_record_output(raw) {
+        return Some((rec, compose, false));
+    }
+    let (_, compose) = raw.split_once("--COMPOSE--\n")?;
+    if compose.trim().is_empty() {
+        return None;
+    }
+    let version = extract_compose_image_tag(compose)?;
+    let rec = Record {
+        app: app_id.to_string(),
+        schema: 1,
+        version,
+        project: project.to_string(),
+        container: container.to_string(),
+        cpus: String::new(),
+        memory: String::new(),
+        values: BTreeMap::new(),
+        installed: 0,
+    };
+    Some((rec, compose.to_string(), true))
+}
+
+/// 从 compose 原文提取第一个 `image:` 行的 tag(没写 tag 时返回 `"latest"`)。
+pub fn extract_compose_image_tag(compose: &str) -> Option<String> {
+    for line in compose.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("image:") else { continue };
+        let img = rest.split('#').next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'');
+        if img.is_empty() {
+            continue;
+        }
+        let no_digest = img.split('@').next().unwrap_or(img);
+        let tag = match no_digest.rsplit_once(':') {
+            Some((_, t)) if !t.contains('/') => t.to_string(),
+            _ => "latest".to_string(),
+        };
+        return Some(tag);
+    }
+    None
+}
+
+/// 精准替换 compose 原文中第一个 `image:` 行的 tag(保留原缩进、引号风格与仓库名)。
+pub fn replace_compose_image_tag(compose: &str, new_tag: &str) -> Result<String, String> {
+    let tag = new_tag.trim();
+    if tag.is_empty() || tag.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+        return Err("版本号不合法".into());
+    }
+    let mut replaced = false;
+    let mut out = Vec::new();
+    for line in compose.lines() {
+        if !replaced {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with('#') {
+                if let Some(after) = trimmed.strip_prefix("image:") {
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let (val_part, comment) = match after.find('#') {
+                        Some(i) => (&after[..i], &after[i..]),
+                        None => (after, ""),
+                    };
+                    let val = val_part.trim();
+                    let quote_ch = if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                        Some('"')
+                    } else if val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2 {
+                        Some('\'')
+                    } else {
+                        None
+                    };
+                    let img = val.trim_matches(|c| c == '"' || c == '\'');
+                    let no_digest = img.split('@').next().unwrap_or(img);
+                    let repo = match no_digest.rsplit_once(':') {
+                        Some((r, t)) if !t.contains('/') => r,
+                        _ => no_digest,
+                    };
+                    let new_img = match quote_ch {
+                        Some(q) => format!("{q}{repo}:{tag}{q}"),
+                        None => format!("{repo}:{tag}"),
+                    };
+                    let tail = if comment.is_empty() { String::new() } else { format!(" {comment}") };
+                    out.push(format!("{indent}image: {new_img}{tail}"));
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !replaced {
+        return Err("compose 文件里找不到 image: 配置行".into());
+    }
+    let mut res = out.join("\n");
+    if compose.ends_with('\n') {
+        res.push('\n');
+    }
+    Ok(res)
+}
+
+/// 仅更新 compose 文件中镜像 tag 的升级脚本(用于网站/应用页安装、无 `.otter-app.json` 的实例),
+/// 备份原 compose 文件,拉取或启动失败自动回滚。
+pub fn upgrade_compose_image_script(dir: &str, container: &str, new_compose: &str, app_name: &str, new_version: &str) -> String {
+    let d = quote(dir);
+    let mut s = format!(
+        "set -e\nD={d}; N={}\n{COMPOSE_UP}\ncd \"$D\"\nCF={COMPOSE_FILE}; [ -f \"$CF\" ] || CF=docker-compose.yml\n[ -f \"$CF\" ] || {{ echo '找不到 compose 文件'; exit 1; }}\ncp -f \"$CF\" \"$CF.bak\"\n",
+        quote(container)
+    );
+    s += "echo \"==> 写入新版本配置\"\n";
+    s += &format!("printf %s {} | base64 -d > \"$D/$CF\" && chmod 644 \"$D/$CF\"\n", quote(&b64(new_compose.as_bytes())));
+    s += "echo \"==> 拉取镜像\"\nif ! $DC pull; then cp -f \"$CF.bak\" \"$CF\"; echo '拉取失败,已还原配置'; exit 1; fi\necho \"==> 重建容器\"\n";
+    s += "if ! $DC up -d; then cp -f \"$CF.bak\" \"$CF\"; $DC up -d || true; echo '启动失败,已还原到旧版本'; exit 1; fi\nsleep 2\n";
+    s += "if ! docker inspect -f '{{.State.Running}}' \"$N\" | grep -q true; then docker logs --tail 20 \"$N\" 2>&1 || true; cp -f \"$CF.bak\" \"$CF\"; $DC up -d || true; echo '新版本没有跑起来,已还原到旧版本'; exit 1; fi\n";
+    s += &format!("echo \"==> {} 已升级到 {}\"\n", app_name, new_version);
+    s
 }
 
 // ---------------------------------------------------------------- 后台任务

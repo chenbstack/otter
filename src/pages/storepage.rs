@@ -24,6 +24,8 @@ pub(crate) struct Upgrade {
     /// 目标版本下拉是否展开;选了「自定义版本号…」后显示输入框
     open: bool,
     custom: bool,
+    /// 无 `.otter-app.json` 商店记录,仅精准替换原 compose 文件里的 `image:` 版本号
+    compose_only: bool,
 }
 
 /// 一个已装实例的升级检查进度(见 `appupdate`)
@@ -129,9 +131,12 @@ impl Home {
             let _ = u;
             if let Some(r) = r {
                 let up = self.dock.api.st.up.as_mut().unwrap();
-                match r.ok().and_then(|o| appstore::parse_record_output(&o)) {
-                    Some(rec) => up.rec = Some(rec),
-                    None => up.err = Some("这个实例没有 Otter 的安装记录(不是用商店装的,或记录被删了),不能升级".into()),
+                match r.ok().and_then(|o| appstore::parse_record_or_compose(&o, &up.app.id, &up.project, &up.container)) {
+                    Some((rec, compose, compose_only)) => {
+                        up.rec = Some((rec, compose));
+                        up.compose_only = compose_only;
+                    }
+                    None => up.err = Some("这个实例没有 Otter 的安装记录或 compose 文件,不能升级".into()),
                 }
             }
         }
@@ -270,7 +275,7 @@ impl Home {
             Some(Status::NewImage) => (None, true),
             _ => (None, false),
         };
-        self.dock.api.st.up = Some(Upgrade { app, container: container.into(), project: project.into(), dir, rec: None, err: None, ver, filled: false, suggest, repull, open: false, custom: false });
+        self.dock.api.st.up = Some(Upgrade { app, container: container.into(), project: project.into(), dir, rec: None, err: None, ver, filled: false, suggest, repull, open: false, custom: false, compose_only: false });
         cx.notify();
     }
 
@@ -289,7 +294,24 @@ impl Home {
         let target = u.ver.read(cx).value().trim().to_string();
         let app = u.app.clone();
         let dir = u.dir.clone();
+        let container = u.container.clone();
+        let compose_only = u.compose_only;
         let repull = self.dock.api.st.up.as_ref().is_some_and(|u| u.repull) && target == rec.version;
+        if compose_only {
+            let err = (if repull { Ok(()) } else { appstore::check_upgrade(&app, &rec.version, &target) })
+                .err()
+                .or_else(|| appstore::replace_compose_image_tag(&old, &target).err());
+            if let Some(e) = err {
+                self.dock.api.st.up.as_mut().unwrap().err = Some(e);
+                cx.notify();
+                return;
+            }
+            let new_compose = appstore::replace_compose_image_tag(&old, &target).unwrap();
+            let script = appstore::upgrade_compose_image_script(&dir, &container, &new_compose, &app.name, &target);
+            self.dock.api.st.up = None;
+            self.api_job_raw(&app, &container, String::new(), format!("升级 {}", app.name), script, Vec::new(), false, cx);
+            return;
+        }
         let err = (if repull { Ok(()) } else { appstore::check_upgrade(&app, &rec.version, &target) }).err().or_else(|| appstore::render(&app, &rec.values_for(&app, &target)).err());
         if let Some(e) = err {
             self.dock.api.st.up.as_mut().unwrap().err = Some(e);
@@ -445,7 +467,8 @@ impl Home {
         let job = self.dock.api.job_of(&ct.name);
         let (up_busy, un_busy) = (job.is_some_and(|t| t.starts_with("升级")), job.is_some_and(|t| t.starts_with("卸载")));
         let (st_text, st_color) = if ct.running() { ("运行中", c::online()) } else { ("已停止", c::muted()) };
-        let port = ct.ports.first().and_then(|p| p.split("->").next()).map(str::to_string).unwrap_or_default();
+        let port = ct.ports.iter().find(|p| p.contains("->")).and_then(|p| p.split("->").next()).map(str::to_string).unwrap_or_default();
+        let store_managed = ct.app.as_deref() == Some(app.id.as_str());
         let up_btn = div()
             .id(("st-up", k))
             .h(px(28.0))
@@ -461,21 +484,44 @@ impl Home {
             .when(up_busy, |d| d.child(crate::ui::dot_spinner(("st-up-spin", k), if upgradable { c::on_accent() } else { c::muted() })))
             .child(if upgradable { "升级" } else { "更改版本" })
             .when(!(up_busy || un_busy), |d| d.on_click(cx.listener(move |this, _, window, cx| this.store_upgrade_open(&n2, &a2, &p2, window, cx))));
-        let un_btn = div()
-            .id(("st-un", k))
-            .h(px(28.0))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .rounded(px(t::RADIUS_MD))
-            .cursor_pointer()
-            .text_size(px(t::TYPE_CONTROL))
-            .text_color(c::danger())
-            .hover(|s| s.bg(c::field_hover()))
-            .gap(px(6.0))
-            .when(un_busy, |d| d.child(crate::ui::dot_spinner(("st-un-spin", k), c::danger())))
-            .child("卸载")
-            .when(!(up_busy || un_busy), |d| d.on_click(cx.listener(move |this, _, window, cx| this.store_uninstall_open(&project, &app_id, &project.clone(), window, cx))));
+        let actions = if !store_managed && app.id == "openresty" {
+            let go_web = div()
+                .id(("st-go-web", k))
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .rounded(px(t::RADIUS_MD))
+                .cursor_pointer()
+                .text_size(px(t::TYPE_CONTROL))
+                .text_color(c::secondary())
+                .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
+                .child("前往网站")
+                .child(icon(IconName::ArrowRight, 12.0, c::muted()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.page = crate::Page::Websites;
+                    cx.notify();
+                }));
+            div().w(px(190.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().gap(px(6.0)).child(up_btn).child(go_web)
+        } else {
+            let un_btn = div()
+                .id(("st-un", k))
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .rounded(px(t::RADIUS_MD))
+                .cursor_pointer()
+                .text_size(px(t::TYPE_CONTROL))
+                .text_color(c::danger())
+                .hover(|s| s.bg(c::field_hover()))
+                .gap(px(6.0))
+                .when(un_busy, |d| d.child(crate::ui::dot_spinner(("st-un-spin", k), c::danger())))
+                .child("卸载")
+                .when(!(up_busy || un_busy), |d| d.on_click(cx.listener(move |this, _, window, cx| this.store_uninstall_open(&project, &app_id, &project.clone(), window, cx))));
+            div().w(px(190.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().gap(px(6.0)).child(up_btn).child(un_btn)
+        };
         div()
             .flex_shrink_0()
             .h(px(64.0))
@@ -501,7 +547,7 @@ impl Home {
             .child(div().flex_1().min_w(px(180.0)).child(ver_cell))
             .child(div().w(px(84.0)).flex_shrink_0().flex().flex_row().items_center().gap(px(6.0)).child(div().size(px(6.0)).rounded_full().bg(st_color)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(st_color).child(st_text)))
             .child(div().w(px(140.0)).flex_shrink_0().child(mono(port, c::ghost())))
-            .child(div().w(px(170.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().gap(px(6.0)).child(up_btn).child(un_btn))
+            .child(actions)
     }
 
     fn store_card(&self, a: &AppDef, ai: usize, cat: &appstore::Catalog, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -527,6 +573,56 @@ impl Home {
         } else {
             None
         };
+        let is_openresty = a.id == "openresty";
+        let openresty_ready = is_openresty && (n > 0 || web_taken);
+        let action_btn = if openresty_ready {
+            div()
+                .id(("st-inst", ai))
+                .relative()
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .text_size(px(t::TYPE_CAPTION))
+                .text_color(c::secondary())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
+                .child("前往网站")
+                .child(icon(IconName::ArrowRight, 12.0, c::muted()))
+                .children(crate::ui_ctl::probe("button", "前往网站"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.page = crate::Page::Websites;
+                    cx.notify();
+                }))
+        } else {
+            div()
+                .id(("st-inst", ai))
+                .relative()
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .rounded(px(t::RADIUS_MD))
+                .border_1()
+                .border_color(c::field_border())
+                .text_size(px(t::TYPE_CAPTION))
+                .text_color(c::secondary())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::field_hover()))
+                .child(icon(IconName::Plus, 12.0, c::muted()))
+                .child(if n == 0 { "安装" } else { "再装一个" })
+                .children(crate::ui_ctl::probe("button", if n == 0 { "安装" } else { "再装一个" }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.api_open(&id2, window, cx)
+                }))
+        };
         div()
             .id(("st-card", ai))
             .flex_1()
@@ -551,30 +647,7 @@ impl Home {
                     .children(pill),
             )
             .child(div().h(px(34.0)).overflow_hidden().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(a.summary.clone())))
-            .child(
-                div().flex().flex_row().justify_end().child(
-                    div()
-                        .id(("st-inst", ai))
-                        .h(px(26.0))
-                        .px(px(12.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .rounded(px(t::RADIUS_MD))
-                        .border_1()
-                        .border_color(c::field_border())
-                        .text_size(px(t::TYPE_CAPTION))
-                        .text_color(c::secondary())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c::field_hover()))
-                        .child(icon(IconName::Plus, 12.0, c::muted()))
-                        .child(if n == 0 && !web_taken { "安装" } else { "再装一个" })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.api_open(&id2, window, cx)
-                        })),
-                ),
-            )
+            .child(div().flex().flex_row().justify_end().child(action_btn))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.api.st.detail = Some(id.clone());
                 cx.notify();
@@ -651,7 +724,11 @@ impl Home {
             })));
         }
         let aid = a.id.clone();
-        let n = self.dock.snap.containers.iter().filter(|c| c.app.as_deref() == Some(a.id.as_str())).count();
+        let n = self.dock.snap.containers.iter().filter(|c| store_matches_container(&a.id, c)).count();
+        let web_taken = a.id == "openresty"
+            && n == 0
+            && self.dock.sys.web.state().is_some_and(|w| w.layout.is_some() || w.container.is_some());
+        let openresty_ready = a.id == "openresty" && (n > 0 || web_taken);
         let foot = div().h(px(56.0)).flex_shrink_0().flex().flex_row().items_center().justify_end().px(px(16.0)).border_t_1().border_color(c::border()).child(
             div()
                 .id("st-d-install")
@@ -665,10 +742,15 @@ impl Home {
                 .text_color(c::on_accent())
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.9))
-                .child(if n == 0 { "安装" } else { "再装一个" })
+                .child(if openresty_ready { "前往网站" } else if n == 0 { "安装" } else { "再装一个" })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.dock.api.st.detail = None;
-                    this.api_open(&aid, window, cx);
+                    if openresty_ready {
+                        this.page = crate::Page::Websites;
+                        cx.notify();
+                    } else {
+                        this.api_open(&aid, window, cx);
+                    }
                 })),
         );
         Some(
@@ -821,17 +903,19 @@ impl Home {
     }
 }
 
-/// 判断容器是否属于指定商店应用:除商店安装的 `otter.app` 标签外,
-/// 通过「应用」或「网站」页安装/接管的 OpenResty 容器(如 `otter-openresty`)也一并识别。
+/// 判断容器是否属于指定商店应用:排除外部面板容器(如 1Panel/宝塔),
+/// 除商店安装的 `otter.app` 标签外,通过「应用」或「网站」页安装的 Otter OpenResty(`otter-openresty`)也一并识别。
 fn store_matches_container(app_id: &str, ct: &crate::docker::Container) -> bool {
+    if ct.panel.is_some() {
+        return false;
+    }
     if ct.app.as_deref() == Some(app_id) {
         return true;
     }
     if app_id == "openresty" {
         return ct.name == crate::web::CONTAINER
             || ct.name.starts_with("otter-openresty-")
-            || ct.project.as_deref() == Some(crate::web::CONTAINER)
-            || ct.image.to_lowercase().contains("openresty");
+            || ct.project.as_deref() == Some(crate::web::CONTAINER);
     }
     false
 }
