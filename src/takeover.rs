@@ -89,9 +89,11 @@ pub struct Takeover {
     /// agent 最近一次执行(send_input 带 execute)的命令。提权确认框里给用户看,免得屏幕上的「密码提示」是 agent 自己造的
     last_cmd: String,
     /// 终端前台现在是不是 root shell(定时在服务器上查,遮罩上提示)
-    root_shell: bool,
+    pub root_shell: bool,
     rs_checked: Instant,
     rs_busy: bool,
+    /// 用户按 Esc 暂停了当前接管(挂起面板动作与终端写入,等待用户点继续或再按 Esc 停止)
+    pub paused: bool,
 }
 
 /// 一次「N 分钟内同意」的提权授权。随接管结束而消失,不落盘。
@@ -153,7 +155,7 @@ pub fn is_sudo_prompt(line: &str) -> bool {
 
 impl Takeover {
     /// 这次调用是不是接管的持有者:同一个连接,或者带着正确的令牌。
-    fn owned_by(&self, client: &Client, params: &Value) -> bool {
+    pub(crate) fn owned_by(&self, client: &Client, params: &Value) -> bool {
         self.client_id == client.id || self.lease.as_deref().is_some_and(|l| params.get("token").and_then(Value::as_str) == Some(l))
     }
 }
@@ -452,14 +454,10 @@ impl Home {
         let tab = &self.workspace.tabs[ix];
         let sid = tab.id;
         let TabKind::Node(node) = tab.kind else {
-            let _ = reply.send(Err(RpcError::new("bad_request", "只能接管节点的终端标签")));
+            let _ = reply.send(Err(RpcError::new("bad_request", "只能接管服务器节点标签")));
             return;
         };
-        if tab.mode != NodeMode::Terminal || tab.term.is_none() {
-            let _ = reply.send(Err(RpcError::new("bad_request", "这个标签不在终端模式")));
-            return;
-        }
-        if tab.term.as_ref().is_some_and(|t| t.handle.status() != Status::Connected) {
+        if tab.mode == NodeMode::Terminal && tab.term.as_ref().is_some_and(|t| t.handle.status() != Status::Connected) {
             let _ = reply.send(Err(RpcError::new("not_connected", "终端还没有连上")));
             return;
         }
@@ -528,6 +526,7 @@ impl Home {
             root_shell: false,
             rs_checked: now,
             rs_busy: false,
+            paused: false,
         });
         alog(format!("{} 开始接管 {}{}", client.name, self.node_name(node), if reason.is_empty() { String::new() } else { format!("(原因:{reason})") }));
         let fh = self.takeover_focus.get_or_insert_with(|| cx.focus_handle()).clone();
@@ -562,6 +561,7 @@ impl Home {
     pub(crate) fn end_takeover(&mut self, tab_id: u64, revoked: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.tab_ix_by_id(tab_id) else { return };
         let Some(t) = self.workspace.tabs[ix].takeover.take() else { return };
+        self.ui_ctl_on_takeover_ended(tab_id, revoked.unwrap_or("released"));
         self.drop_sudo_prompt(tab_id);
         let node = self.node_name(self.workspace.tabs[ix].node());
         match revoked {
@@ -598,6 +598,7 @@ impl Home {
             let ix = self.tab_ix_by_id(id);
             if let Some(ix) = ix {
                 if let Some(t) = self.workspace.tabs[ix].takeover.take() {
+                    self.ui_ctl_on_takeover_ended(id, "disconnected");
                     alog(format!("{} 断开了连接,接管已结束", t.client_name));
                 }
                 self.refocus_terminal(ix, window, cx);
@@ -612,6 +613,7 @@ impl Home {
         let Some(tab) = self.workspace.tabs.get_mut(ix) else { return };
         let id = tab.id;
         if let Some(t) = tab.takeover.take() {
+            self.ui_ctl_on_takeover_ended(id, "tab_closed");
             alog(format!("{} 的接管随标签关闭而结束", t.client_name));
             self.record_revoked(&t, id, "tab_closed");
         }
@@ -659,6 +661,10 @@ impl Home {
         let sid = self.workspace.tabs[ix].id;
         match self.workspace.tabs[ix].takeover.as_mut() {
             Some(t) if t.owned_by(client, params) => {
+                if t.paused && matches!(method, "send_input" | "send_key" | "upload_file" | "download_file") {
+                    let _ = reply.send(Err(RpcError::new("paused", "用户已按 Esc 暂停接管，请等待用户恢复")));
+                    return;
+                }
                 t.last_call = Instant::now();
                 // 持久接管换了连接:此后这个连接就是持有者
                 t.client_id = client.id;
@@ -673,6 +679,17 @@ impl Home {
                     None => RpcError::new("takeover_required", "先调用 takeover_begin 接管这个会话"),
                 };
                 let _ = reply.send(Err(err));
+                return;
+            }
+        }
+        // 操作终端必须停留在当前服务器的「终端」界面(文件传输 upload_file/download_file 除外)
+        if !matches!(method, "upload_file" | "download_file") {
+            if self.workspace.active != Some(ix) {
+                let _ = reply.send(Err(RpcError::new("not_focused", "当前窗口未聚焦到被接管的服务器标签,不能操作终端")));
+                return;
+            }
+            if self.workspace.tabs[ix].mode != NodeMode::Terminal {
+                let _ = reply.send(Err(RpcError::new("wrong_mode", "当前不在终端界面,请先调用 ui_mode 切换到 terminal 后再操作终端")));
                 return;
             }
         }
@@ -1042,106 +1059,12 @@ impl Home {
     }
 
     /// 当前活动标签被接管时盖在终端区上的遮罩。
-    pub(crate) fn takeover_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn takeover_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let a = self.workspace.active?;
         let tab = &self.workspace.tabs[a];
-        let k = tab.takeover.as_ref()?;
+        let _ = tab.takeover.as_ref()?;
         let id = tab.id;
-        let fh = self.takeover_focus.clone()?;
-        // 停止按钮:危险操作不做红底,红色描边 + 红字,悬停才出浅红底
-        let stop = div()
-            .id("takeover-stop")
-            .h(px(32.0))
-            .px(px(12.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .rounded(px(t::RADIUS_XS))
-            .border_1()
-            .border_color(c::danger().opacity(0.45))
-            .text_color(c::danger())
-            .text_size(px(t::TYPE_CONTROL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(|s| s.bg(c::danger().opacity(0.14)).border_color(c::danger()))
-            .child(icon(IconName::OctagonX, 14.0, c::danger()))
-            .child("停止接管")
-            .on_click(cx.listener(move |this, _, window, cx| this.end_takeover(id, Some("user_stopped"), window, cx)));
-        // HUD 风格的卡片,全部静态:不做循环动画(接管可能持续很久,逐帧动画会让整窗每帧重绘,白占 CPU)
-        // 中间内容不加底板,保持透明,靠柔和暗影托住可读性。全部静态,不做循环动画(接管可能持续很久,逐帧动画会让整窗每帧重绘,白占 CPU)
-        let hue = gpui::Hsla::from(c::accent());
-        let mono = |size: f32| div().text_size(px(size)).font_family(crate::MONO).font_weight(FontWeight::BOLD);
-        let mark = div()
-            .size(px(52.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(t::RADIUS_LG))
-            .bg(c::accent().opacity(0.14))
-            .border_1()
-            .border_color(c::accent().opacity(0.45))
-            .shadow(vec![gpui::BoxShadow { color: gpui::hsla(hue.h, 0.9, 0.65, 0.28), offset: point(px(0.0), px(0.0)), blur_radius: px(22.0), spread_radius: px(0.0), inset: false }])
-            .child(icon(IconName::Bot, 26.0, c::accent()));
-        // 状态行:等宽小字,像终端提示符
-        let state = div().max_w(px(TAKEOVER_CARD_W)).truncate().text_size(px(t::TYPE_CAPTION)).font_family(crate::MONO).text_color(c::secondary()).child(format!("› {}", k.last_action));
-        // 提醒条:黄色软底
-        let warn_bar = |ic: IconName, kids: Div| div().flex().flex_row().items_center().gap(px(8.0)).px(px(10.0)).py(px(7.0)).bg(c::warn_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child(icon(ic, 12.0, c::warn())).child(kids);
-        let hint = div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("Esc 也可以停止 · 停止不会中断正在运行的命令");
-        Some(
-            div()
-                .id("takeover-overlay")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .track_focus(&fh)
-                .bg(c::scrim_takeover())
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                    this.takeover_hotkey(e, window, cx);
-                    cx.stop_propagation();
-                }))
-                .on_mouse_down(MouseButton::Left, {
-                    let fh = fh.clone();
-                    move |_, window, cx| window.focus(&fh, cx)
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .px(px(24.0))
-                        .py(px(8.0))
-                        .max_w(relative(0.92))
-                        .shadow(crate::ui::shadow_overlay_content())
-                        .child(mark)
-                        // 身份:标题和 agent 名字紧挨着,是一组
-                        .child(div().mt(px(14.0)).text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).text_color(c::text()).child("Agent 接管中"))
-                        .child(mono(t::TYPE_CONTROL).mt(px(4.0)).text_color(gpui::hsla(hue.h, 0.85, 0.78, 1.0)).child(k.client_name.clone()))
-                        // 它正在做什么:和身份隔开一段
-                        .child(div().mt(px(12.0)).child(state))
-                        .children(k.root_shell.then(|| div().id("takeover-root-shell").mt(px(14.0)).child(warn_bar(IconName::TriangleAlert, div().child("终端当前是 root shell,agent 的命令以 root 运行")))))
-                        .children(k.sudo.as_ref().map(|g| {
-                            let mins = g.until.saturating_duration_since(Instant::now()).as_secs().div_ceil(60);
-                            div().id("takeover-sudo").mt(px(14.0)).child(warn_bar(
-                                IconName::KeyRound,
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(format!("已授权提权,剩余约 {mins} 分钟"))
-                                    .child(div().id("takeover-sudo-revoke").cursor_pointer().text_color(c::muted()).hover(|s| s.text_color(c::text())).child("撤销").on_click(cx.listener(move |this, _, _, cx| this.revoke_sudo(id, cx)))),
-                            ))
-                        }))
-                        // 操作:按钮和提示是一组,离上面的信息再远一点
-                        .child(div().mt(px(20.0)).child(stop))
-                        .child(div().mt(px(10.0)).child(hint)),
-                )
-                .into_any_element(),
-        )
+        self.ui_ctl_overlay_for_takeover(id, window, cx)
     }
 
     /// 接管申请的确认框:头部 agent 图标 +「X 想接管 节点」+ 来源路径,右上角 ×;原因卡片;能做什么;
@@ -1175,11 +1098,13 @@ impl Home {
         let caps = div()
             .flex()
             .flex_row()
-            .gap(px(16.0))
+            .flex_wrap()
+            .gap(px(14.0))
             .text_size(px(t::TYPE_CONTROL))
             .text_color(c::secondary())
-            .child(can(IconName::Keyboard, "能输入命令"))
-            .child(can(IconName::ScanEye, "能读取屏幕和历史内容"));
+            .child(can(IconName::Keyboard, "操作终端与命令"))
+            .child(can(IconName::MousePointerClick, "操控当前服务器面板"))
+            .child(can(IconName::Shield, "仅限当前服务器 · Esc 随时暂停"));
         let body = div().flex().flex_col().gap(px(16.0)).px(px(20.0)).pt(px(20.0)).pb(px(18.0)).child(head).children(reason).child(caps);
         // 底栏
         let deny = crate::node_form::ctl_btn("tp-deny", None, "拒绝", 34.0).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx)));
@@ -1301,6 +1226,10 @@ impl Home {
                 let _ = reply.send(Err(RpcError::new("takeover_required", "先调用 takeover_begin 接管这个会话")));
                 return;
             }
+        }
+        if self.workspace.active != Some(ix) || self.workspace.tabs[ix].mode != NodeMode::Terminal {
+            let _ = reply.send(Err(RpcError::new("wrong_mode", "当前不在终端界面,请先调用 ui_mode 切换到 terminal 后再请求提权")));
+            return;
         }
         if params.get("reason").and_then(Value::as_str).is_none_or(|r| r.trim().is_empty()) {
             let _ = reply.send(Err(RpcError::new("bad_request", "必须提供 reason:告诉用户为什么需要提权、要执行什么")));
@@ -1695,7 +1624,7 @@ mod tests {
 
     fn takeover(client_id: u64, lease: Option<&str>) -> Takeover {
         let now = Instant::now();
-        Takeover { client_id, client_name: "c".into(), started: now, last_call: now, last_action: String::new(), waiting: false, lease: lease.map(String::from), sudo: None, typed: Vec::new(), last_cmd: String::new(), root_shell: false, rs_checked: now, rs_busy: false }
+        Takeover { client_id, client_name: "c".into(), started: now, last_call: now, last_action: String::new(), waiting: false, lease: lease.map(String::from), sudo: None, typed: Vec::new(), last_cmd: String::new(), root_shell: false, rs_checked: now, rs_busy: false, paused: false }
     }
 
     fn snap(lines: &[&str], screen_start: usize, cursor_line: usize, history_total: usize) -> gpui_xterm::TextSnapshot {

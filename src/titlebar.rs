@@ -345,6 +345,7 @@ impl Home {
         let item = |id: &'static str, ic: IconName, label: &'static str, enabled: bool| {
             div()
                 .id(id)
+                .relative()
                 .h(px(28.0))
                 .px(px(10.0))
                 .flex()
@@ -357,6 +358,7 @@ impl Home {
                 .when(!enabled, |d| d.text_color(c::ghost()))
                 .child(icon(ic, 14.0, c::ghost()))
                 .child(label)
+                .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("menuitem", label).disabled(!enabled)))
         };
         let panel = div()
             .id("tab-menu")

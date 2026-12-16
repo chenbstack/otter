@@ -70,6 +70,7 @@ mod guard;
 mod logd;
 mod vuln;
 mod ui;
+mod ui_ctl;
 mod update;
 mod update_ui;
 mod winstate;
@@ -298,6 +299,8 @@ struct Home {
     sort_menu: bool,
     /// 已经记过「最近连接」的 (标签 id, 连接代数),避免每帧写库
     connect_noted: std::collections::HashSet<(u64, u32)>,
+    /// Agent 面板操控状态(授权、焦点原点、暂停/恢复)
+    ui_ctl: ui_ctl::UiControl,
 }
 
 impl Home {
@@ -400,6 +403,7 @@ impl Home {
             node_sort,
             sort_menu: false,
             connect_noted: Default::default(),
+            ui_ctl: Default::default(),
         }
     }
 
@@ -463,6 +467,8 @@ impl Home {
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::modal_key_reset();
+        let active_taken = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).is_some_and(|t| t.takeover.is_some());
+        ui_ctl::begin_frame_probes(active_taken);
         self.track_window(window, cx);
         self.track_tabs();
         self.sync_conn_secret(window, cx);
@@ -508,7 +514,7 @@ impl Render for Home {
         };
         // 终端连接中断、自动重连时,整个标签内容区盖一层加载状态(透过它能看到后面的内容)
         let overlay = self.reconnect_overlay(cx);
-        let takeover = self.takeover_overlay(cx);
+        let takeover = self.takeover_overlay(window, cx);
         let body = div().relative().flex_1().min_h_0().flex().flex_col().child(body).children(overlay).children(takeover);
         let drawer = if is_files_tab { None } else { self.files_drawer(window, cx) };
         let dialog = self.fedit_dialog(cx).or_else(|| self.leave_dialog(cx)).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.bs_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
@@ -538,6 +544,10 @@ impl Render for Home {
 }
 
 fn main() {
+    // 启用 GPUI 可访问性树,以便 `otter ui snapshot` 无需截图即可读取屏幕文本与控件结构
+    if std::env::var_os("GPUI_A11Y_ACTIVE").is_none() {
+        unsafe { std::env::set_var("GPUI_A11Y_ACTIVE", "1") };
+    }
     update::wait_for_old_process();
     // 调试参数:--shot <png> --node <g>,<n> --tabs n:<节点名>(容器模式),t:<节点名>(终端模式),f:<节点名>[@堆栈/服务](SFTP 模式),... --active <k> --expand <k> --plain --page <0..10> --add(打开添加节点弹窗) --files <host|堆栈/服务> --fcd <目录> --fsel <名字>
     let args: Vec<String> = std::env::args().collect();
@@ -596,6 +606,16 @@ fn main() {
                 let weak: WeakEntity<Home> = cx.entity().downgrade();
                 cx.intercept_keystrokes(move |ev, window, app| {
                     let m = &ev.keystroke.modifiers;
+                    // 接管中用户按 Esc:优先暂停/停止接管,不透传到底层弹窗或终端
+                    if ev.keystroke.key == "escape" && !m.platform && !m.control && !m.alt && !m.shift && !ui_ctl::is_synthetic_input() {
+                        if let Some(me) = weak.upgrade() {
+                            let handled = me.update(app, |this, cx| this.ui_ctl_handle_escape(window, cx));
+                            if handled {
+                                app.stop_propagation();
+                                return;
+                            }
+                        }
+                    }
                     // Esc 关弹窗:全局拦截,不管焦点在哪个元素里(焦点不在弹窗里时,弹窗自己的按键监听收不到)
                     if ev.keystroke.key == "escape" && !m.platform && !m.control && !m.alt && !m.shift && ui::modal_key_active() {
                         let down = KeyDownEvent { keystroke: ev.keystroke.clone(), is_held: false, prefer_character_input: false };

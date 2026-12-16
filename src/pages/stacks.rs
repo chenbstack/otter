@@ -97,6 +97,7 @@ impl Home {
                 list = list.child(
                     div()
                         .id(("m", i))
+                        .relative()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -115,6 +116,7 @@ impl Home {
                         })
                         .child(icon(p.icon(), 15.0, if active { c::accent() } else { c::ghost() }))
                         .child(div().flex_1().child(p.label()))
+                        .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("nav", p.label()).selected(active)))
                         .when_some(count.filter(|n| *n > 0), |d, n| {
                             d.child(
                                 div()

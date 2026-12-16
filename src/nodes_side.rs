@@ -53,6 +53,7 @@ impl Home {
             col = col.child(
                 div()
                     .id(("nodes-side", i))
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -71,6 +72,7 @@ impl Home {
                     })
                     .child(icon(v.icon(), 15.0, if active { c::accent() } else { c::ghost() }))
                     .child(div().flex_1().child(v.label()))
+                    .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("nav", v.label()).selected(active)))
                     .when(v == NodesView::Settings, |d| d.child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," })))
                     .when(n > 0, |d| {
                         d.child(

@@ -444,6 +444,7 @@ pub(super) fn field(label: &'static str, hint: &'static str, input: &Entity<Inpu
 pub(super) fn switch(id: &'static str, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .w(px(36.0))
         .h(px(20.0))
         .flex_none()
@@ -455,6 +456,7 @@ pub(super) fn switch(id: &'static str, on: bool) -> Stateful<Div> {
         .rounded_full()
         .cursor_pointer()
         .child(div().size(px(16.0)).rounded_full().bg(c::on_accent()))
+        .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("switch", id).checked(on)))
 }
 
 /// 多行输入,一行一个

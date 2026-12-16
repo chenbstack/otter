@@ -139,8 +139,8 @@ struct CredCard {
     user: String,
     pw: Option<String>,
     status: CredStatus,
-    /// 一次性:底部有「我已保存」
-    one_time: bool,
+    /// 底部栏:(提示文案, 颜色, 主按钮文案);为 None 时不显示底部栏
+    foot: Option<(&'static str, Rgba, &'static str)>,
     close: CredClose,
     /// 取不到密码时的说明
     pw_missing: &'static str,
@@ -1673,7 +1673,7 @@ impl Home {
             Some(Err(e)) => (CredStatus::Error(e.clone()), String::new(), None),
             Some(Ok((u, p))) => (CredStatus::Ready, u.clone(), (!p.is_empty()).then(|| p.to_string())),
         };
-        let card = CredCard { title: "连接信息", desc: Some("管理员账号取自容器的环境变量,只在这里显示,关闭后不保留。".into()), db: None, user, pw, status, one_time: false, close: CredClose::Conn, pw_missing: "容器环境变量里没有", uri_user: None };
+        let card = CredCard { title: "连接信息", desc: Some("管理员账号取自容器的环境变量,只在这里显示,关闭后不保留。".into()), db: None, user, pw, status, foot: None, close: CredClose::Conn, pw_missing: "容器环境变量里没有", uri_user: None };
         self.dbm_cred_card(card, cx)
     }
 
@@ -1684,7 +1684,7 @@ impl Home {
         let host = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.node()).and_then(|id| self.groups.iter().flat_map(|g| g.nodes.iter()).find(|n| n.id == id)).map(|n| crate::ctl::split_user_host(&n.user_host).1).unwrap_or_default();
         let local_only = inst.container.ports.first().is_some_and(|p| p.starts_with("127.0.0.1:"));
         let show = self.dock.dbm.conn_show;
-        let CredCard { title, desc, db, user, pw, status, one_time, close, pw_missing, uri_user } = card;
+        let CredCard { title, desc, db, user, pw, status, foot, close, pw_missing, uri_user } = card;
         let uri_db = db.clone().unwrap_or_default();
         let ready = matches!(status, CredStatus::Ready);
         let do_close = move |this: &mut Self, cx: &mut Context<Self>| {
@@ -1782,10 +1782,10 @@ impl Home {
         if local_only {
             body = body.child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(icon(IconName::Info, 13.0, c::muted())).child("端口只绑定在服务器本机(127.0.0.1),外部要通过 SSH 隧道连接"));
         }
-        let foot = one_time.then(|| {
+        let foot = foot.map(|(hint, col, btn)| {
             crate::ui::form_foot(
-                Some(("密码只显示这一次,关闭前请保存好".into(), c::warn())),
-                [crate::ui::pri_btn("dbm-cred-ok", "我已保存", true, None).on_click(cx.listener(move |this, _, _, cx| do_close(this, cx))).into_any_element()],
+                Some((hint.into(), col)),
+                [crate::ui::pri_btn("dbm-cred-ok", btn, true, None).on_click(cx.listener(move |this, _, _, cx| do_close(this, cx))).into_any_element()],
             )
         });
         let esc = cx.listener(move |this: &mut Self, e: &KeyDownEvent, _, cx| {
@@ -2011,6 +2011,11 @@ impl Home {
             (DoneSave::Failed(e), 1) => format!("原密码已立即失效。服务器上保存的密码没能更新:{e}。新密码只在这里显示这一次,请现在复制。"),
             (DoneSave::Failed(e), _) => format!("已创建,但密码没能保存到服务器:{e}。{one_time}"),
         };
+        let foot = match &self.dock.dbm.done_save {
+            DoneSave::Saved => Some(("密码已保存到服务器,可在「用户」页随时查看", c::muted(), "完成")),
+            DoneSave::Saving => Some(("正在保存密码到服务器…", c::muted(), "完成")),
+            DoneSave::No | DoneSave::Failed(_) => Some(("密码只显示这一次,关闭前请保存好", c::warn(), "我已保存")),
+        };
         let card = CredCard {
             title: ["数据库已创建", "密码已重置", "用户已创建"][kind.min(2) as usize],
             desc: Some(desc),
@@ -2018,7 +2023,7 @@ impl Home {
             user,
             pw: Some(pw),
             status: CredStatus::Ready,
-            one_time: true,
+            foot,
             close: CredClose::Done,
             pw_missing: "",
             uri_user: None,
@@ -2036,7 +2041,7 @@ impl Home {
         };
         let uri_user = Some(user.clone());
         let who = if host.is_empty() { user } else { format!("{user}@{host}") };
-        let card = CredCard { title: "已保存的密码", desc: Some("取自服务器上保存的文件(只有 root 能读),只在这里显示,关闭后不保留。".into()), db: self.dock.dbm.secret_db.clone(), user: who, pw, status, one_time: false, close: CredClose::Secret, pw_missing: "文件里没有密码", uri_user };
+        let card = CredCard { title: "已保存的密码", desc: Some("取自服务器上保存的文件(只有 root 能读),只在这里显示,关闭后不保留。".into()), db: self.dock.dbm.secret_db.clone(), user: who, pw, status, foot: None, close: CredClose::Secret, pw_missing: "文件里没有密码", uri_user };
         self.dbm_cred_card(card, cx)
     }
 

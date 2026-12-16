@@ -27,6 +27,18 @@ Act (needs an active takeover):
   otter upload [options] <local> <remote>   upload a local file or directory over SFTP
   otter download [options] <remote> <local> download a remote file or directory over SFTP
 
+Panel UI Control (reuses the same `otter takeover` session; scoped to that server only, header hidden):
+  otter ui snapshot [--session <id>] [--interactive]    structured JSON of content-area controls & data
+  otter ui screenshot [--session <id>] [--out <png>]    capture content-area screenshot (header cropped)
+  otter ui mode [--session <id>] <terminal|sftp|manage> switch mode within the taken-over server
+  otter ui move [--session <id>] (<x> <y> | --ref <eN> | --text <label>)
+  otter ui click [--session <id>] (<x> <y> | --ref <eN> | --text <label>) [--right] [--double]
+  otter ui scroll [--session <id>] [<x> <y> | --ref <eN>] [--dx <n>] [--dy <n>]
+  otter ui drag [--session <id>] <x1> <y1> <x2> <y2>
+  otter ui type [--session <id>] <text>
+  otter ui key [--session <id>] <key>
+  otter ui status | pause | resume [--session <id>]
+
 For agents:
   otter mcp [--agent <name>]        run as an MCP server over stdio
 
@@ -41,7 +53,7 @@ in Otter which agent is acting; without it MCP uses the client's own name and th
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(String::as_str) {
-        Some("nodes" | "groups" | "sessions" | "current" | "takeover" | "release" | "run" | "type" | "key" | "screen" | "scroll" | "sudo" | "upload" | "download") => ctl_cli::run_ctl(&args[1..]),
+        Some("nodes" | "groups" | "sessions" | "current" | "takeover" | "release" | "run" | "type" | "key" | "screen" | "scroll" | "sudo" | "upload" | "download" | "ui") => ctl_cli::run_ctl(&args[1..]),
         // 旧写法 `otter ctl <命令>` 继续能用
         Some("ctl") => ctl_cli::run_ctl(&args[2..]),
         Some("mcp") => ctl_cli::run_mcp(&args[2..]),

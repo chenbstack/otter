@@ -1779,6 +1779,7 @@ impl Home {
         let main_card = div()
             .id(("topo-card", idx))
             .relative()
+            .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("card", n.name.clone()).selected(selected)))
             .w(px(sw))
             .h(px(card_h))
             .p(px((9.0 * k).clamp(5.0, 11.0)))

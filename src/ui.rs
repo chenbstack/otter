@@ -330,6 +330,7 @@ pub fn alert_body(hero: Div, target: Option<Div>, rows: Div, buttons: Div) -> Di
 pub fn alert_solid_btn(id: &'static str, ic: Option<IconName>, label: &'static str, w: Option<f32>, bg: Rgba) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .when_some(w, |d, w| d.w(px(w)).flex_none())
         .when(w.is_none(), |d| d.w_full())
         .flex()
@@ -347,6 +348,7 @@ pub fn alert_solid_btn(id: &'static str, ic: Option<IconName>, label: &'static s
         .hover(|s| s.opacity(0.88))
         .when_some(ic, |d, ic| d.child(icon(ic, 14.0, c::on_accent())))
         .child(label)
+        .children(crate::ui_ctl::probe("button", label))
 }
 
 /// 主色的实心按钮(默认项)。
@@ -754,6 +756,11 @@ impl RenderOnce for TextField {
         use gpui_kit::component::Sizable as _;
         use gpui_kit::component::input::Input;
         let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
+        let probe = crate::ui_ctl::is_recording().then(|| {
+            let st = self.state.read(cx);
+            let val = st.value().to_string();
+            crate::ui_ctl::UiProbe::new("input", "输入框").value(val).selected(focused)
+        });
         let lead = self.icon.is_some() || !self.prefix.is_empty();
         // Input 自己左右各带约 8px 内边距:没有前导内容时外框左边只留 6,文字落在 14;有图标时把 Input 往左拉 8
         let input = div()
@@ -767,7 +774,9 @@ impl RenderOnce for TextField {
         let pl = if lead { 14.0 } else { 6.0 };
         let pr = if self.suffix.is_empty() { 6.0 } else { 8.0 };
         self.base
+            .relative()
             .flex_shrink_0()
+            .children(probe)
             .flex()
             .flex_row()
             .items_center()
@@ -796,9 +805,12 @@ impl RenderOnce for TextField {
 
 /// 选项卡片:图标 + 名称 + 一句说明;选中是强调色描边 + 淡紫底。2–3 个有含义差别的互斥选项用它
 pub fn option_card(id: impl Into<ElementId>, ic: IconName, title: impl Into<SharedString>, desc: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    let title: SharedString = title.into();
     let desc: SharedString = desc.into();
+    let probe = crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("option", title.to_string()).selected(on));
     div()
         .id(id)
+        .relative()
         .flex_1()
         .min_w_0()
         .min_h(px(OPTION_H))
@@ -820,16 +832,20 @@ pub fn option_card(id: impl Into<ElementId>, ic: IconName, title: impl Into<Shar
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(ic, 15.0, if on { c::accent() } else { c::muted() }))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(title.into())),
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(title)),
         )
         .when(!desc.is_empty(), |d| d.child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(desc)))
+        .children(probe)
 }
 
 /// 快捷填入的小标签(常用端口、加载到的 bucket):放在输入框下面,点一下把值填进输入框;`on` 是输入框里已有这个值。
 /// 不是选择控件,单选请用选项卡片或下拉
 pub fn fill_tag(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let probe = crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("button", label.to_string()).selected(on));
     div()
         .id(id)
+        .relative()
         .h(px(24.0))
         .px(px(10.0))
         .flex()
@@ -840,7 +856,8 @@ pub fn fill_tag(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bo
         .text_size(px(t::TYPE_CAPTION))
         .when(on, |d| d.bg(c::accent_soft()).border_color(c::accent().opacity(0.6)).text_color(c::accent()).font_weight(FontWeight::MEDIUM))
         .when(!on, |d| d.bg(c::field()).border_color(c::field_border()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-        .child(label.into())
+        .child(label)
+        .children(probe)
 }
 
 /// 一排选项卡片,等宽
@@ -864,9 +881,12 @@ fn check_box(on: bool) -> Div {
 
 /// 复选框行:框 + 标题 + 说明,整行可点
 pub fn form_check(id: impl Into<ElementId>, on: bool, title: impl Into<SharedString>, desc: impl Into<SharedString>) -> Stateful<Div> {
+    let title: SharedString = title.into();
     let desc: SharedString = desc.into();
+    let probe = crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("checkbox", title.to_string()).checked(on));
     div()
         .id(id)
+        .relative()
         .flex()
         .flex_row()
         .items_start()
@@ -880,15 +900,19 @@ pub fn form_check(id: impl Into<ElementId>, on: bool, title: impl Into<SharedStr
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(title.into()))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(title))
                 .when(!desc.is_empty(), |d| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(desc))),
         )
+        .children(probe)
 }
 
 /// 文字链接按钮(强调色),如字段标签右侧的「+ 添加账号」
 pub fn form_link(id: impl Into<ElementId>, ic: Option<IconName>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    let probe = crate::ui_ctl::probe("link", text.to_string());
     div()
         .id(id)
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -898,14 +922,18 @@ pub fn form_link(id: impl Into<ElementId>, ic: Option<IconName>, text: impl Into
         .text_color(c::accent())
         .hover(|s| s.text_color(c::text()))
         .children(ic.map(|ic| icon(ic, 12.0, c::accent())))
-        .child(text.into())
+        .child(text)
+        .children(probe)
 }
 
 /// 「显示高级选项 ⌄」:点开后内容在原处展开
 pub fn form_more(id: impl Into<ElementId>, open: bool, text: impl Into<SharedString>) -> Stateful<Div> {
     let text: SharedString = text.into();
+    let display = if open { format!("收起{text}") } else { format!("显示{text}") };
+    let probe = crate::ui_ctl::probe("button", display.clone());
     div()
         .id(id)
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -914,15 +942,19 @@ pub fn form_more(id: impl Into<ElementId>, open: bool, text: impl Into<SharedStr
         .text_size(px(t::TYPE_CONTROL))
         .text_color(c::accent())
         .hover(|s| s.text_color(c::text()))
-        .child(if open { SharedString::from(format!("收起{text}")) } else { SharedString::from(format!("显示{text}")) })
+        .child(SharedString::from(display))
         .child(icon(if open { IconName::ChevronUp } else { IconName::ChevronDown }, 13.0, c::accent()))
+        .children(probe)
 }
 
 /// 主按钮:实心强调色;不可用时淡底灰字;`busy` 时前面加转圈并显示 `busy` 文字
 pub fn pri_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool, busy: Option<SharedString>) -> Stateful<Div> {
     let on = enabled && busy.is_none();
+    let text: SharedString = busy.clone().unwrap_or_else(|| label.into());
+    let probe = crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("button", text.to_string()).disabled(!on));
     div()
         .id(id)
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -935,7 +967,8 @@ pub fn pri_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled
         .when(on, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
         .when(!on, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
         .when(busy.is_some(), |d| d.child(dot_spinner(("pri-btn-spin", 0), c::muted())))
-        .child(busy.unwrap_or_else(|| label.into()))
+        .child(text)
+        .children(probe)
 }
 
 /// 弹窗底栏:上分隔线;左边提示或错误(`(文字, 颜色)`),右边按钮
@@ -1081,8 +1114,10 @@ fn dropdown_menu_impl(
     let rows = items.into_iter().enumerate().map(|(i, it)| {
             let pick = on_pick.clone();
             let on = selected == Some(i);
+            let label_str = it.label.to_string();
             div()
                 .id((id, i + 1))
+                .relative()
                 .min_h(px(if compact { 30.0 } else if it.sub.is_some() { 46.0 } else { 36.0 }))
                 .px(px(if compact { 9.0 } else { 12.0 }))
                 .flex()
@@ -1107,6 +1142,7 @@ fn dropdown_menu_impl(
                         .when_some(it.sub, |d, sub| d.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(sub))),
                 )
                 .when(on, |d| d.child(icon(IconName::Check, 13.0, c::accent())))
+                .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("menuitem", label_str).selected(on)))
                 .on_click(move |_, window, cx| pick(i, window, cx))
         });
     let menu = match header {
@@ -1580,8 +1616,11 @@ pub fn page_tabs_row(tabs: impl IntoIterator<Item = Stateful<Div>>) -> Div {
 
 /// 一个页签:文字 + 可选计数;选中是亮字半粗 + 底下 2px 强调色下划线;没选中的平时不画线,悬停时出灰色下划线(`border.strong`)
 pub fn page_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, count: Option<usize>, active: bool) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let probe = crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("tab", label.to_string()).selected(active));
     div()
         .id(id)
+        .relative()
         .h_full()
         .flex()
         .flex_row()
@@ -1593,8 +1632,9 @@ pub fn page_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, count:
         .border_b_2()
         .when(active, |d| d.border_color(c::accent()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
         .when(!active, |d| d.border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.text_color(c::secondary()).border_color(c::border_strong())))
-        .child(label.into())
+        .child(label)
         .when_some(count, |d, n| d.child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).font_weight(FontWeight::NORMAL).text_color(if active { c::accent() } else { c::ghost() }).child(n.to_string())))
+        .children(probe)
 }
 pub const STACK_GAP: f32 = 10.0;
 pub const SVC_GAP: f32 = 12.0;
@@ -1780,6 +1820,7 @@ pub fn button(id: &'static str, ic: IconName, label: &'static str) -> Stateful<D
 pub fn button_busy(id: &'static str, ic: IconName, label: &'static str, busy: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -1796,6 +1837,7 @@ pub fn button_busy(id: &'static str, ic: IconName, label: &'static str, busy: bo
         })
         .child(if busy { dot_spinner((id, 0), c::muted()).into_any_element() } else { icon(ic, 13.0, c::muted()).into_any_element() })
         .child(label)
+        .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("button", label).disabled(busy)))
 }
 
 /// 3×3 小方格,一个亮点沿外圈 8 格转圈,用作按钮的加载动画

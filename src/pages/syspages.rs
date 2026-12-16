@@ -140,8 +140,11 @@ fn reload_every(k: Kind) -> Option<Duration> {
 }
 
 pub(crate) fn chip(id: (&'static str, usize), label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let probe = crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("tab", label.to_string()).selected(active));
     div()
         .id(id)
+        .relative()
         .h(px(30.0))
         .px(px(12.0))
         .flex()
@@ -150,11 +153,14 @@ pub(crate) fn chip(id: (&'static str, usize), label: impl Into<SharedString>, ac
         .text_size(px(t::TYPE_CONTROL))
         .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
         .when(!active, |d| d.rounded(px(t::RADIUS_MD)).border_1().border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-        .child(label.into())
+        .child(label)
+        .children(probe)
 }
 
 pub(crate) fn tip(b: Stateful<Div>, text: &'static str) -> Stateful<Div> {
-    b.tooltip(move |_, cx| cx.new(|_| crate::files::Tip(text.into())).into())
+    b.relative()
+        .children(crate::ui_ctl::probe("button", text))
+        .tooltip(move |_, cx| cx.new(|_| crate::files::Tip(text.into())).into())
 }
 
 fn cell(w: f32, s: impl Into<SharedString>) -> Div {

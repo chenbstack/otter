@@ -726,7 +726,9 @@ impl Home {
         // 所属分组:名称右上角的小字;进了某个分组之后都在同一组,就不再显示;「未分组」也不显示
         let group = if self.node_group.is_none() { self.groups.get(self.locate(id).0).filter(|g| g.name != "未分组").map(|g| g.name.clone()) } else { None };
         Self::card_shell(("node", id.0 as usize).into(), w)
+            .relative()
             .group(format!("node-card-{}", id.0))
+            .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("card", n.name.clone()).value(n.user_host.clone())))
             .child(Self::os_tile(n.os))
             // 分组名在右上角;鼠标移到卡片上时隐藏,免得和编辑按钮叠在一起
             .when_some(group.clone(), |d, g| d.child(div().absolute().top(px(7.0)).right(px(12.0)).max_w(px(88.0)).group_hover(format!("node-card-{}", id.0), |s| s.opacity(0.0)).truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(g)))

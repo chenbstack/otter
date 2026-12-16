@@ -4271,6 +4271,8 @@ impl Home {
 
             let card = div()
                 .id(("app-card", i))
+                .relative()
+                .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("card", spec.name.clone())))
                 .flex_1()
                 .min_w_0()
                 .p(px(15.0))

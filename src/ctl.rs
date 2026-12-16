@@ -198,8 +198,14 @@ impl Home {
                 "get_focus" => {
                     let _ = reply.send(Ok(self.ctl_get_focus()));
                 }
-                // 其余方法(接管相关)由 takeover.rs 接手,reply 也交给它回
-                _ => self.takeover_call(&client, &method, &params, reply, window, cx),
+                // 面板操控方法由 ui_ctl.rs 接手;其余方法(终端接管相关)由 takeover.rs 接手
+                _ => {
+                    if !method.starts_with("ui_") {
+                        self.takeover_call(&client, &method, &params, reply, window, cx);
+                    } else {
+                        self.ui_ctl_call(&client, &method, &params, reply, window, cx);
+                    }
+                }
             },
         }
     }

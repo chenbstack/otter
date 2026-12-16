@@ -138,8 +138,9 @@ pub fn run_ctl(args: &[String]) -> i32 {
         Some("groups") => ("list_groups", ""),
         Some("sessions") => ("list_sessions", ""),
         Some("current") => ("get_focus", ""),
+        Some("ui") => return run_ui(&args[1..]),
         Some(c @ ("takeover" | "release" | "run" | "type" | "key" | "screen" | "scroll" | "sudo" | "upload" | "download")) => return run_leased(c, &args[1..]),
-        _ => ("", "usage: otter <nodes|groups|sessions|current|takeover|release|run|type|key|screen|scroll|upload|download> (see: otter --help)"),
+        _ => ("", "usage: otter <nodes|groups|sessions|current|takeover|release|run|type|key|screen|scroll|upload|download|ui> (see: otter --help)"),
     };
     if method.is_empty() {
         eprintln!("{usage}");
@@ -168,9 +169,9 @@ fn tools() -> Value {
         tool("list_nodes", "列出 Otter 里的服务器节点(不含密码、私钥等秘密)。可用 group 只看某个分组", json!({ "group": { "description": "分组 id(数字)或分组名;不给则列出全部节点", "type": ["integer", "string"] } }), &[]),
         tool("list_sessions", "列出 Otter 里当前打开的会话(标签),含是否被接管", json!({}), &[]),
         tool("get_focus", "用户当前看着的会话;没有则返回 null", json!({}), &[]),
-        tool("takeover_begin", "接管一个已连上的终端会话。每次都会弹窗请用户确认;用户随时能中止。之后才能输入、读屏幕", json!({ "session": sid, "reason": { "type": "string", "description": "必填:告诉用户你要做什么" } }), &["session", "reason"]),
+        tool("takeover_begin", "接管一个服务器会话(同时获得该服务器的终端与管理面板操控权限,仅限当前这台服务器,不暴露顶部标题栏与其他服务器)。每次都会弹窗请用户确认;用户随时可按 Esc 暂停或停止", json!({ "session": sid, "reason": { "type": "string", "description": "必填:告诉用户你要做什么" } }), &["session", "reason"]),
         tool("takeover_end", "交还接管。不会向终端发送任何按键", json!({ "session": sid }), &["session"]),
-        tool("send_input", "向被接管的终端输入文本。单次最多 8KB。execute 为 true 时在末尾自动按回车执行,不要在 text 里自己带换行,并返回 mark(命令开始的位置,交给 wait_for 的 since)", json!({ "session": sid, "text": { "type": "string" }, "execute": { "type": "boolean", "description": "输入后自动回车执行,默认 false" } }), &["session", "text"]),
+        tool("send_input", "向被接管的终端输入文本(必须处于「终端」界面,否则先调 ui_mode 切到 terminal)。单次最多 8KB。execute 为 true 时在末尾自动按回车执行,不要在 text 里自己带换行,并返回 mark(命令开始的位置,交给 wait_for 的 since)", json!({ "session": sid, "text": { "type": "string" }, "execute": { "type": "boolean", "description": "输入后自动回车执行,默认 false" } }), &["session", "text"]),
         tool("request_sudo", "屏幕上出现 sudo 或 su 的密码提示(「[sudo] password for …」「[sudo: authenticate] Password:」之类)后调用。命令行里 `otter run --sudo '<命令>'` 会自动完成这一步:请用户同意由 Otter 代为输入 sudo 密码,你拿不到密码。用户可选「仅这一次 / 10 分钟 / 30 分钟」;授权期内再遇到 sudo 提示,调用即直接代填不再弹窗。屏幕上不是 sudo/su 提示会被拒绝(no_sudo_prompt);su 要 root 密码,由用户在确认框里自己输入(只用一次);用户拒绝返回 sudo_denied。成功后用 wait_for 等命令继续", json!({ "session": sid, "reason": { "type": "string", "description": "必填:告诉用户为什么需要提权、要执行什么" } }), &["session", "reason"]),
         tool("send_key", "向被接管的终端发送一个按键:enter、tab、esc、up、down、left、right、home、end、pageup、pagedown、backspace、delete、space、ctrl+<字母>", json!({ "session": sid, "key": { "type": "string" } }), &["session", "key"]),
         tool("read_screen", "读取被接管终端当前屏幕的文本和光标位置", json!({ "session": sid }), &["session"]),
@@ -178,6 +179,18 @@ fn tools() -> Value {
         tool("wait_for", "等到屏幕出现匹配 pattern(正则)、或静默 idle_ms 毫秒、或超时,然后返回屏幕。执行命令的推荐用法:send_input(execute:true) 拿到 mark,再 wait_for 带上 since=mark,读返回的 output", json!({ "session": sid, "pattern": { "type": "string" }, "idle_ms": { "type": "integer" }, "timeout_ms": { "type": "integer", "description": "默认 10000,最大 120000" }, "since": { "type": "object", "description": "send_input(execute:true) 返回的 mark。带上它,返回里多一个 output:这条命令之后的新输出(含命令回显和结束时的提示符),pattern 也只在新输出里匹配" } }), &["session"]),
         tool("upload_file", "经被接管会话的 SSH 连接通过 SFTP 上传本机文件或目录到远端(不自动 sudo)。remote 为已存在目录或以 / 结尾时上传到该目录下;支持 ~ 展开", json!({ "session": sid, "local": { "type": "string", "description": "本机文件或目录的绝对路径" }, "remote": { "type": "string", "description": "远端目标文件或目录路径(支持 ~/...)" }, "overwrite": { "type": "boolean", "description": "远端文件已存在时是否覆盖,默认 true" } }), &["session", "local", "remote"]),
         tool("download_file", "经被接管会话的 SSH 连接通过 SFTP 下载远端文件或目录到本机(不自动 sudo)。local 为已存在目录或以 / 结尾时下载到该目录下;remote 支持 ~ 展开", json!({ "session": sid, "remote": { "type": "string", "description": "远端文件或目录路径(支持 ~/...)" }, "local": { "type": "string", "description": "本机目标文件或目录的绝对路径" }, "overwrite": { "type": "boolean", "description": "本机文件已存在时是否覆盖,默认 true" } }), &["session", "remote", "local"]),
+        tool("ui_status", "查询当前被接管服务器会话的面板操控状态(是否聚焦、当前模式、是否暂停、焦点原点位置)", json!({ "session": sid }), &["session"]),
+        tool("ui_pause", "暂停当前被接管会话的操控", json!({ "session": sid }), &["session"]),
+        tool("ui_resume", "恢复当前被接管会话的操控", json!({ "session": sid }), &["session"]),
+        tool("ui_mode", "在当前被接管的这一台服务器内部切换视图模式(terminal / sftp / manage),不会切换到其他服务器", json!({ "session": sid, "mode": { "type": "string", "enum": ["terminal", "sftp", "manage"], "description": "目标模式" } }), &["session", "mode"]),
+        tool("ui_snapshot", "获取当前被接管服务器管理面板内容区的结构化 JSON 快照(必须处于「服务器」界面,否则先调 ui_mode 切到 manage;不含顶部标题栏与其他标签):包含当前页面业务数据 content 以及可见按钮/输入框/开关/卡片的 ref 与坐标", json!({ "session": sid, "interactive": { "type": "boolean", "description": "仅返回可交互控件,省略 content 业务摘要(默认 false)" } }), &["session"]),
+        tool("ui_screenshot", "截取当前被接管服务器管理面板内容区画面(必须处于「服务器」界面;自动裁切掉顶部标题栏)并保存为 PNG 文件,返回路径与尺寸", json!({ "session": sid, "out": { "type": "string", "description": "可选输出 PNG 路径,默认存到系统临时目录" } }), &["session"]),
+        tool("ui_move", "将可视化焦点原点平滑移动到当前服务器内容区的目标控件或坐标(触发真实 hover,禁止操作顶部标题栏)", json!({ "session": sid, "ref": { "type": "string", "description": "来自 ui_snapshot 的元素引用如 e1" }, "text": { "type": "string", "description": "按控件可见文案匹配" }, "x": { "type": "number" }, "y": { "type": "number" } }), &["session"]),
+        tool("ui_click", "将焦点原点平滑移动到目标并点击(带点击波纹动画),支持 ref / text / (x,y),禁止操作顶部标题栏", json!({ "session": sid, "ref": { "type": "string", "description": "来自 ui_snapshot 的元素引用如 e1" }, "text": { "type": "string", "description": "按控件可见文案匹配" }, "x": { "type": "number" }, "y": { "type": "number" }, "right": { "type": "boolean", "description": "右键点击" }, "double": { "type": "boolean", "description": "双击" } }), &["session"]),
+        tool("ui_scroll", "将焦点原点移动到目标区域并分帧平滑滚动(dy < 0 向下滚动,dy > 0 向上滚动)", json!({ "session": sid, "ref": { "type": "string" }, "text": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "dx": { "type": "number", "description": "水平滚动像素,默认 0" }, "dy": { "type": "number", "description": "垂直滚动像素,默认 -320(向下)" } }), &["session"]),
+        tool("ui_drag", "按住左键将焦点原点在内容区从 (x1,y1) 平滑拖拽到 (x2,y2)", json!({ "session": sid, "x1": { "type": "number" }, "y1": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" } }), &["session", "x1", "y1", "x2", "y2"]),
+        tool("ui_type", "向当前聚焦的输入框逐字输入文本(支持中文与多行)", json!({ "session": sid, "text": { "type": "string" } }), &["session", "text"]),
+        tool("ui_key", "向当前窗口发送按键或快捷键(enter/tab/esc/backspace/up/down/cmd+a/ctrl+c 等)", json!({ "session": sid, "key": { "type": "string" } }), &["session", "key"]),
     ])
 }
 
@@ -282,6 +295,8 @@ mod tests {
         let names: Vec<&str> = t.as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
         assert!(names.contains(&"takeover_begin") && names.contains(&"read_screen"));
         assert!(names.contains(&"upload_file") && names.contains(&"download_file"));
+        assert!(names.contains(&"ui_mode") && names.contains(&"ui_snapshot") && names.contains(&"ui_click") && names.contains(&"ui_scroll"));
+        assert!(!names.contains(&"ui_request") && !names.contains(&"ui_release"));
         assert!(!names.contains(&"exec"));
         for x in t.as_array().unwrap() {
             assert_eq!(x["inputSchema"]["type"], "object");
@@ -592,6 +607,229 @@ fn run_leased(cmd_name: &str, args: &[String]) -> i32 {
                 lease_clear(sid);
                 eprintln!("{}: {} (token discarded; to continue run: otter takeover --session {sid})", e.kind, e.message);
                 return 1;
+            }
+            fail(&e)
+        }
+    }
+}
+
+// ---- 面板 UI 操控子命令: `otter ui <subcommand>`(复用单服务器 `otter takeover` 权限) ----
+
+const UI_HELP: &str = "Panel UI Control (reuses the same `otter takeover` permission; scoped to that single server, header hidden):
+
+Usage:
+  otter ui status [--session <id>]                                               show active/mode/paused/cursor state
+  otter ui pause | resume [--session <id>]                                       pause or resume takeover
+  otter ui mode [--session <id>] <terminal|sftp|manage>                          switch mode within the taken-over server
+  otter ui snapshot [--session <id>] [--interactive]                             structured JSON of content-area controls & data
+  otter ui screenshot [--session <id>] [--out <path.png>]                        capture content-area PNG (header cropped)
+  otter ui move [--session <id>] (<x> <y> | --ref <eN> | --text <label>)         smoothly move focus dot
+  otter ui click [--session <id>] (<x> <y> | --ref <eN> | --text <label>) [--right] [--double]
+  otter ui scroll [--session <id>] [<x> <y> | --ref <eN> | --text <label>] [--dx <n>] [--dy <n>]
+  otter ui drag [--session <id>] <x1> <y1> <x2> <y2>                             smoothly drag
+  otter ui type [--session <id>] <text>                                          type text into focused input
+  otter ui key [--session <id>] <key>                                            press key or shortcut";
+
+fn run_ui(args: &[String]) -> i32 {
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("{UI_HELP}");
+        return 0;
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{UI_HELP}");
+        return 0;
+    }
+    let raw_rest = &args[1..];
+    if raw_rest.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{UI_HELP}");
+        return 0;
+    }
+    // 提前抽出 `--session <id>`
+    let mut sid: Option<u64> = None;
+    let mut rest_args: Vec<String> = Vec::with_capacity(raw_rest.len());
+    let mut it = raw_rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--session" {
+            sid = it.next().and_then(|v| v.parse().ok());
+        } else {
+            rest_args.push(a.clone());
+        }
+    }
+
+    let mut c = match open_conn(None) {
+        Ok(c) => c,
+        Err(e) => return fail(&e),
+    };
+
+    let sid = match sid {
+        Some(s) => s,
+        None => match c.call("get_focus", Value::Null).map(|v| v.get("session").and_then(Value::as_u64)) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                eprintln!("no session is open in Otter; pick one with --session (see: otter sessions)");
+                return 1;
+            }
+            Err(e) => return fail(&e),
+        },
+    };
+
+    let Some(token) = lease_read(sid) else {
+        eprintln!("takeover_required: session {sid} is not taken over; run: otter takeover --session {sid} --reason \"...\"");
+        return 1;
+    };
+
+    let mut params = json!({ "session": sid, "token": token });
+    let method = match sub {
+        "status" => "ui_status",
+        "pause" => "ui_pause",
+        "resume" => "ui_resume",
+        "mode" => {
+            let Some(m) = rest_args.first() else {
+                eprintln!("usage: otter ui mode [--session <id>] <terminal|sftp|manage>");
+                return 2;
+            };
+            params["mode"] = json!(m);
+            "ui_mode"
+        }
+        "snapshot" => {
+            if rest_args.iter().any(|a| a == "--interactive") {
+                params["interactive"] = json!(true);
+            }
+            "ui_snapshot"
+        }
+        "screenshot" => {
+            let mut it = rest_args.iter();
+            while let Some(a) = it.next() {
+                if a == "--out" {
+                    if let Some(path) = it.next() {
+                        match resolve_local_path(path) {
+                            Ok(abs) => params["out"] = json!(abs),
+                            Err(m) => {
+                                eprintln!("bad_request: {m}");
+                                return 2;
+                            }
+                        }
+                    }
+                }
+            }
+            "ui_screenshot"
+        }
+        "move" | "click" => {
+            let mut nums: Vec<f64> = Vec::new();
+            let mut it = rest_args.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--ref" => {
+                        if let Some(v) = it.next() {
+                            params["ref"] = json!(v);
+                        }
+                    }
+                    "--text" => {
+                        if let Some(v) = it.next() {
+                            params["text"] = json!(v);
+                        }
+                    }
+                    "--right" => params["right"] = json!(true),
+                    "--double" => params["double"] = json!(true),
+                    other => match other.parse::<f64>() {
+                        Ok(n) => nums.push(n),
+                        Err(_) => {
+                            eprintln!("unknown argument: {other}\n{UI_HELP}");
+                            return 2;
+                        }
+                    },
+                }
+            }
+            if nums.len() >= 2 {
+                params["x"] = json!(nums[0]);
+                params["y"] = json!(nums[1]);
+            }
+            if sub == "move" { "ui_move" } else { "ui_click" }
+        }
+        "scroll" => {
+            let mut nums: Vec<f64> = Vec::new();
+            let mut it = rest_args.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--ref" => {
+                        if let Some(v) = it.next() {
+                            params["ref"] = json!(v);
+                        }
+                    }
+                    "--text" => {
+                        if let Some(v) = it.next() {
+                            params["text"] = json!(v);
+                        }
+                    }
+                    "--dx" => {
+                        if let Some(v) = it.next().and_then(|s| s.parse::<f64>().ok()) {
+                            params["dx"] = json!(v);
+                        }
+                    }
+                    "--dy" => {
+                        if let Some(v) = it.next().and_then(|s| s.parse::<f64>().ok()) {
+                            params["dy"] = json!(v);
+                        }
+                    }
+                    other => match other.parse::<f64>() {
+                        Ok(n) => nums.push(n),
+                        Err(_) => {
+                            eprintln!("unknown argument: {other}\n{UI_HELP}");
+                            return 2;
+                        }
+                    },
+                }
+            }
+            if nums.len() >= 2 {
+                params["x"] = json!(nums[0]);
+                params["y"] = json!(nums[1]);
+            }
+            "ui_scroll"
+        }
+        "drag" => {
+            let nums: Vec<f64> = rest_args.iter().filter_map(|s| s.parse::<f64>().ok()).collect();
+            if nums.len() != 4 {
+                eprintln!("usage: otter ui drag [--session <id>] <x1> <y1> <x2> <y2>");
+                return 2;
+            }
+            params["x1"] = json!(nums[0]);
+            params["y1"] = json!(nums[1]);
+            params["x2"] = json!(nums[2]);
+            params["y2"] = json!(nums[3]);
+            "ui_drag"
+        }
+        "type" => {
+            let text = rest_args.join(" ");
+            if text.is_empty() {
+                eprintln!("usage: otter ui type [--session <id>] <text>");
+                return 2;
+            }
+            params["text"] = json!(text);
+            "ui_type"
+        }
+        "key" => {
+            let key = rest_args.join(" ");
+            if key.is_empty() {
+                eprintln!("usage: otter ui key [--session <id>] <key>");
+                return 2;
+            }
+            params["key"] = json!(key);
+            "ui_key"
+        }
+        other => {
+            eprintln!("unknown ui subcommand: {other}\n\n{UI_HELP}");
+            return 2;
+        }
+    };
+
+    match c.call(method, params) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            if matches!(e.kind.as_str(), "takeover_required" | "takeover_revoked" | "no_such_session") {
+                lease_clear(sid);
             }
             fail(&e)
         }
