@@ -65,6 +65,7 @@ mod pages;
 mod terminal;
 mod titlebar;
 mod topo;
+mod tunnel;
 mod diagnose;
 mod guard;
 mod logd;
@@ -106,11 +107,12 @@ enum Page {
     Cron,
     Websites,
     Store,
+    Tunnels,
     Toolbox,
 }
 
 impl Page {
-    const ALL: [Page; 19] = [
+    const ALL: [Page; 20] = [
         Page::Overview,
         Page::Diagnose,
         Page::Apps,
@@ -129,6 +131,7 @@ impl Page {
         Page::Cron,
         Page::Websites,
         Page::Store,
+        Page::Tunnels,
         Page::Toolbox,
     ];
     /// 容器相关的页(侧栏的「容器」项下面用页签切换)
@@ -137,7 +140,7 @@ impl Page {
     }
     /// 整页(页头 + 内容)一起滚动的列表页;配置页有定高的编辑器、堆栈页是虚拟列表,不在其中
     fn scrolls_whole(self) -> bool {
-        matches!(self, Page::Diagnose | Page::Apps | Page::Containers | Page::Images | Page::Volumes | Page::Registry | Page::Database | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox)
+        matches!(self, Page::Diagnose | Page::Apps | Page::Containers | Page::Images | Page::Volumes | Page::Registry | Page::Database | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Tunnels | Page::Toolbox)
     }
     /// 服务器运维页:读 SSH 命令的输出,不依赖 Docker
     fn is_sys(self) -> bool {
@@ -163,6 +166,7 @@ impl Page {
             Page::Cron => "计划任务",
             Page::Websites => "网站",
             Page::Store => "应用商店",
+            Page::Tunnels => "隧道",
             Page::Toolbox => "工具箱",
         }
     }
@@ -186,6 +190,7 @@ impl Page {
             Page::Cron => IconName::CalendarClock,
             Page::Websites => IconName::Globe,
             Page::Store => IconName::Store,
+            Page::Tunnels => IconName::ArrowRightLeft,
             Page::Toolbox => IconName::Wrench,
         }
     }
@@ -231,6 +236,7 @@ struct Home {
     key_modal: Option<keychain::KeyModal>,
     /// 备份存储(对象存储账号)和它的弹窗
     bstores: Vec<store::BackupStoreRow>,
+    tunnels: pages::tunnelpage::TunnelUi,
     /// 连上服务器后自动检查/更新 otter-helper 的进度
     helper_sync: helper_sync::HelperSync,
     bs_modal: Option<backupstore_ui::BsModal>,
@@ -342,6 +348,8 @@ impl Home {
             None => vec![],
         };
         let bstores = store.as_ref().and_then(|s| s.list_backup_stores().ok()).unwrap_or_default();
+        let mut tunnels = pages::tunnelpage::TunnelUi::default();
+        tunnels.list = store.as_ref().and_then(|s| s.list_tunnels().ok()).unwrap_or_default();
         let node_sort = store.as_ref().and_then(|s| s.get_setting("node_sort")).map_or(nodes::NodeSort::Manual, |v| nodes::NodeSort::from_key(&v));
         Self {
             store,
@@ -367,6 +375,7 @@ impl Home {
             keys,
             key_modal: None,
             bstores,
+            tunnels,
             helper_sync: Default::default(),
             bs_modal: None,
             bs_browse: None,
@@ -517,7 +526,7 @@ impl Render for Home {
         let takeover = self.takeover_overlay(window, cx);
         let body = div().relative().flex_1().min_h_0().flex().flex_col().child(body).children(overlay).children(takeover);
         let drawer = if is_files_tab { None } else { self.files_drawer(window, cx) };
-        let dialog = self.fedit_dialog(cx).or_else(|| self.leave_dialog(cx)).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.bs_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
+        let dialog = self.fedit_dialog(cx).or_else(|| self.leave_dialog(cx)).or_else(|| self.sudo_prompt_dialog(window, cx)).or_else(|| self.takeover_prompt_dialog(cx)).or_else(|| self.node_dialog(window, cx)).or_else(|| self.key_modal_view(window, cx)).or_else(|| self.bs_modal_view(window, cx)).or_else(|| self.tunnel_modal_view(window, cx)).or_else(|| self.import_dialog(cx)).or_else(|| self.group_delete_dialog(cx)).or_else(|| self.node_delete_dialog(cx)).or_else(|| self.logs_clear_dialog(cx)).or_else(|| self.group_form_dialog(window, cx));
         // 容器页的抽屉、确认框、提示盖在整个窗口上(含标题栏)
         let dock_layer = if self.dock_visible() { self.dock_overlays(window, cx) } else { Vec::new() };
         let term_body = on_node_tab && self.active_term().is_some();

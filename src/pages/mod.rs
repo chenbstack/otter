@@ -26,4 +26,5 @@ pub mod appspage;
 pub mod diagnosepage;
 pub mod topopage;
 pub mod websites;
+pub(crate) mod tunnelpage;
 mod ui_snapshot;

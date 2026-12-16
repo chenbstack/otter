@@ -755,6 +755,24 @@ impl Home {
     pub(crate) fn dbm_header_info(&self) -> Option<Div> {
         let inst = &self.dbm_current()?;
         let (fg, _) = state_color(&inst.container);
+        let tun_badge = inst_port(inst).parse::<u16>().ok().and_then(|p| self.tunnel_find_local(self.sel, p)).and_then(|(r, s)| {
+            s.state.is_running().then(|| {
+                div()
+                    .h(px(20.0))
+                    .px(px(7.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded_full()
+                    .bg(c::online_soft())
+                    .font_family(MONO)
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::online())
+                    .child(div().size(px(5.0)).rounded_full().bg(c::online()))
+                    .child(format!("隧道 :{}", r.local_port))
+            })
+        });
         Some(
             div()
                 .flex()
@@ -765,6 +783,7 @@ impl Home {
                 .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(inst.container.name.clone()))
                 .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(format!("{} {}", inst.kind.label(), inst.version)))
                 .children(inst.container.ports.iter().filter(|p| p.contains("->")).take(2).map(|p| tag(p.clone())))
+                .children(tun_badge)
                 .children(inst.container.panel.map(|p| tag(format!("{p} · 只读")))),
         )
     }
@@ -1754,7 +1773,7 @@ impl Home {
             });
             fields = fields.child(row(ADDR_IDS[i], label, a.clone(), Some(a.clone()), uri_btn));
         }
-        fields = fields.child(row("dbm-cred-port", "端口", port.clone(), Some(port), None));
+        fields = fields.child(row("dbm-cred-port", "端口", port.clone(), Some(port.clone()), None));
         match &status {
             CredStatus::Loading => fields = fields.child(div().py(px(10.0)).child(loading("正在读取账号…"))),
             CredStatus::Error(e) => fields = fields.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(e.clone())),
@@ -1779,8 +1798,285 @@ impl Home {
             body = body.child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(d));
         }
         body = body.child(fields);
-        if local_only {
-            body = body.child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(icon(IconName::Info, 13.0, c::muted())).child("端口只绑定在服务器本机(127.0.0.1),外部要通过 SSH 隧道连接"));
+        let active_nid = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| match t.kind {
+            crate::workspace::TabKind::Node(id) => Some(id),
+            _ => None,
+        });
+        let port_num = port.parse::<u16>().ok().filter(|&p| p > 0);
+        if let Some((nid, pnum)) = active_nid.zip(port_num) {
+            let existing = self.tunnel_find_local(nid, pnum);
+            if let Some((trow, tsnap)) = existing {
+                let tid = trow.id;
+                let lp_str = trow.local_port.to_string();
+                let addr_str = format!("127.0.0.1:{lp_str}");
+                if tsnap.state.is_running() {
+                    let copy_uri_btn = ready.then(|| {
+                        let (kind, lp_s, u, sec, udb) = (inst.kind, lp_str.clone(), uri_user.clone().unwrap_or_else(|| user.clone()), secret.clone(), uri_db.clone());
+                        div()
+                            .id("dbm-tun-copy-uri")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .bg(c::online())
+                            .cursor_pointer()
+                            .text_size(px(t::TYPE_MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c::on_accent())
+                            .hover(|s| s.opacity(0.9))
+                            .child(icon(IconName::Link, 11.0, c::on_accent()))
+                            .child("复制隧道连接串")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(dbinst::conn_uri(kind, &u, &sec, "127.0.0.1", &lp_s, &udb, false)));
+                                this.dock.notice = Some(("已复制 SSH 隧道连接串".into(), std::time::Instant::now()));
+                                cx.notify();
+                            }))
+                    });
+                    let addr_cp = addr_str.clone();
+                    body = body.child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(t::RADIUS_MD))
+                            .bg(c::online_soft())
+                            .border_1()
+                            .border_color(c::online().opacity(0.35))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(c::online()))
+                                            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::online()).child("SSH 隧道运行中")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_CAPTION))
+                                            .child(div().text_color(c::text()).child(addr_str))
+                                            .child(div().text_color(c::muted()).child(format!("→ 远程 :{pnum}"))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(copy_uri_btn)
+                                    .child(
+                                        super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-cp", 0), IconName::Copy, c::online()), "复制隧道地址").on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(addr_cp.clone()));
+                                            this.dock.notice = Some(("已复制隧道地址".into(), std::time::Instant::now()));
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dbm-tun-stop")
+                                            .h(px(24.0))
+                                            .px(px(7.0))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(t::RADIUS_SM))
+                                            .cursor_pointer()
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(c::danger())
+                                            .hover(|s| s.bg(c::danger().opacity(0.12)))
+                                            .child("停止")
+                                            .on_click(cx.listener(move |this, _, _, cx| this.tunnel_stop_id(tid, cx))),
+                                    )
+                                    .child(
+                                        super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-del-r", 0), IconName::Trash, c::danger()), "删除隧道")
+                                            .on_click(cx.listener(move |this, _, _, cx| this.tunnel_delete_id(tid, cx))),
+                                    ),
+                            ),
+                    );
+                } else {
+                    let active = tsnap.state.is_active();
+                    body = body.child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .rounded(px(t::RADIUS_MD))
+                            .bg(c::field())
+                            .border_1()
+                            .border_color(c::border())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(icon(IconName::ArrowRightLeft, 13.0, c::accent()))
+                                            .child(div().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("已有隧道 · {}", trow.name))),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_CAPTION))
+                                            .text_color(c::muted())
+                                            .child(format!("{addr_str} → 远程 :{pnum}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-del-s", 0), IconName::Trash, c::danger()), "删除隧道")
+                                            .on_click(cx.listener(move |this, _, _, cx| this.tunnel_delete_id(tid, cx))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dbm-tun-start")
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(t::RADIUS_SM))
+                                            .bg(c::accent())
+                                            .cursor_pointer()
+                                            .text_size(px(t::TYPE_CAPTION))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c::on_accent())
+                                            .hover(|s| s.opacity(0.9))
+                                            .child(if active { "连接中…" } else { "一键启动隧道" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !active {
+                                                    this.tunnel_start_id(tid, cx);
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+            } else {
+                let tun_name = format!("{} ({})", inst.kind.label(), inst.container.name);
+                let tun_name_custom = tun_name.clone();
+                let hint_text = if local_only {
+                    "端口仅绑定在服务器本机(127.0.0.1)，需通过隧道访问"
+                } else {
+                    "无需向公网开放数据库防火墙端口"
+                };
+                body = body.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::field())
+                        .border_1()
+                        .border_color(c::border())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon(IconName::ArrowRightLeft, 13.0, c::accent()))
+                                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("SSH 隧道安全连接")),
+                                )
+                                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(hint_text)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("dbm-tun-custom")
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(t::RADIUS_SM))
+                                        .cursor_pointer()
+                                        .text_size(px(t::TYPE_CAPTION))
+                                        .text_color(c::secondary())
+                                        .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
+                                        .child("自定义")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            do_close(this, cx);
+                                            this.tunnel_open_preset(nid, tun_name_custom.clone(), pnum, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("dbm-open-tunnel")
+                                        .h(px(28.0))
+                                        .px(px(11.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .rounded(px(t::RADIUS_SM))
+                                        .bg(c::accent())
+                                        .cursor_pointer()
+                                        .text_size(px(t::TYPE_CAPTION))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c::on_accent())
+                                        .hover(|s| s.opacity(0.9))
+                                        .child(icon(IconName::ArrowRightLeft, 11.0, c::on_accent()))
+                                        .child("一键开启隧道")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.tunnel_quick_create_local(nid, tun_name.clone(), pnum, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
         }
         let foot = foot.map(|(hint, col, btn)| {
             crate::ui::form_foot(

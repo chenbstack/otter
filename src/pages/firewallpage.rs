@@ -382,7 +382,7 @@ impl Home {
         }
         items.sort_by(|a, b| (a.p.host.parse::<u32>().unwrap_or(u32::MAX), &a.who).cmp(&(b.p.host.parse::<u32>().unwrap_or(u32::MAX), &b.who)));
         let front = info.manage().map(|f| f.label()).unwrap_or("防火墙");
-        let header = div().child(head("容器").w(px(170.0))).child(head("端口").w(px(150.0))).child(head("绑定").w(px(120.0))).child(head("现在谁能访问").flex_1().min_w_0()).child(div().w(px(250.0)));
+        let header = div().child(head("容器").w(px(160.0))).child(head("端口").w(px(140.0))).child(head("绑定").w(px(110.0))).child(head("现在谁能访问").flex_1().min_w_0()).child(div().w(px(300.0)));
         let rows: Vec<Stateful<Div>> = items
             .iter()
             .enumerate()
@@ -403,7 +403,16 @@ impl Home {
                         None => (format!("任何人(不受 {front} 规则约束)"), c::warn()),
                     }
                 };
-                let mut act = div().w(px(250.0)).flex_shrink_0().flex().flex_row().justify_end().gap(px(6.0));
+                let mut act = div().w(px(300.0)).flex_shrink_0().flex().flex_row().justify_end().items_center().gap(px(6.0));
+                if let (Some(n), "tcp") = (port, p.proto.as_str()) {
+                    let nid = self.sel;
+                    let who_t = it.who.clone();
+                    let running_lp = self.tunnel_find_local(nid, n).and_then(|(r, s)| s.state.is_running().then_some(r.local_port));
+                    let lbl = if let Some(lp) = running_lp { format!("隧道 :{lp}") } else { "SSH 隧道".to_string() };
+                    act = act.child(chip(("fw-tun", i), lbl, running_lp.is_some()).on_click(cx.listener(move |this, _, window, cx| {
+                        this.tunnel_quick_local(nid, format!("{who_t} :{n}"), n, true, window, cx);
+                    })));
+                }
                 if let (Some(n), true, false, true) = (port, p.wildcard(), busy, info.du_ok()) {
                     let (proto, who) = (p.proto.clone(), it.who.clone());
                     if limit.is_some() {
@@ -415,9 +424,9 @@ impl Home {
                     act = act.child(chip(("fw-du-deny", i), "禁止外部", false).on_click(cx.listener(move |this, _, _, cx| this.fw_du_ask(&proto, n, &who, Some(PortMode::Deny), cx))));
                 }
                 row(("fw-x", i))
-                    .child(div().w(px(170.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).child(SharedString::from(it.who.clone())))
-                    .child(div().w(px(150.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).child(SharedString::from(format!("{}/{} → {}", p.host, p.proto, p.container))))
-                    .child(div().w(px(120.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(SharedString::from(if p.wildcard() { "0.0.0.0".to_string() } else { p.ip.clone() })))
+                    .child(div().w(px(160.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).child(SharedString::from(it.who.clone())))
+                    .child(div().w(px(140.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).child(SharedString::from(format!("{}/{} → {}", p.host, p.proto, p.container))))
+                    .child(div().w(px(110.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(SharedString::from(if p.wildcard() { "0.0.0.0".to_string() } else { p.ip.clone() })))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(fg).child(SharedString::from(text)))
                     .child(act)
             })
@@ -920,11 +929,66 @@ impl Home {
             this.dock.sys.fwf.pick = false;
             cx.notify();
         };
+        let first_tcp_port = picked.first().and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0);
+        let nid = self.sel;
+        let tun_tip = (f.action() == Action::Allow).then(|| {
+            div()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::field())
+                .border_1()
+                .border_color(c::border())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::muted())
+                        .child(icon(IconName::ArrowRightLeft, 13.0, c::accent()))
+                        .child("只需要自己临时访问？改用 SSH 隧道，不用向公网放行防火墙端口"),
+                )
+                .child(
+                    div()
+                        .id("fw-use-tun")
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::accent_soft())
+                        .border_1()
+                        .border_color(c::accent().opacity(0.35))
+                        .cursor_pointer()
+                        .text_size(px(t::TYPE_MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c::accent())
+                        .hover(|s| s.bg(c::accent()).text_color(c::on_accent()))
+                        .child("改建 SSH 隧道")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            close(this, cx);
+                            if let Some(p) = first_tcp_port {
+                                this.tunnel_open_preset(nid, format!("端口 :{p}"), p, window, cx);
+                            } else {
+                                this.tunnel_open_modal_for_node(nid, window, cx);
+                            }
+                        })),
+                )
+        });
         let title = crate::ui::form_head("新增防火墙规则", "保存后立即生效", cx.listener(move |this, _, _, cx| close(this, cx)));
         let body = crate::ui::form_body()
             .child(form_field("动作").child(acts))
             .child(form_field("端口").required().hint("单个端口或一段,如 80、8000-8100;多个用逗号隔开。点下面的常用端口可直接填入").child(text_field(&ins[0]).mono(true)).child(presets))
-            .child(form_pair(form_field("协议").child(protos), form_field("来源").note("可不填").hint("留空表示任意地址").child(text_field(&ins[1]).mono(true))));
+            .child(form_pair(form_field("协议").child(protos), form_field("来源").note("可不填").hint("留空表示任意地址").child(text_field(&ins[1]).mono(true))))
+            .children(tun_tip);
         let cancel = crate::node_form::ctl_btn("fw-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
         let submit = crate::ui::pri_btn("fw-ok", "保存", can, None).on_click(cx.listener(|this, _, _, cx| this.fw_submit(cx)));
         let footer = crate::ui::form_foot(Some((summary.into(), if can { c::ghost() } else { c::danger() })), [cancel.into_any_element(), submit.into_any_element()]);

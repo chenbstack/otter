@@ -36,7 +36,7 @@ pub mod c {
     pub fn raised_hi() -> Rgba { pick(rgba(0xFFFFFF2B), rgba(0x18172618)) }
     pub fn sunken() -> Rgba { pick(rgba(0x00000080), rgba(0x1817260A)) }
     pub fn selected() -> Rgba { pick(rgba(0xFFFFFF2B), rgba(0x18172616)) }
-    pub fn hover() -> Rgba { pick(rgba(0xFFFFFF14), rgba(0x1817260C)) }
+    pub fn hover() -> Rgba { pick(rgba(0xFFFFFF14), rgba(0x18172610)) }
     pub fn border() -> Rgba { pick(rgba(0xFFFFFF0F), rgba(0x18172614)) }
     pub fn border_strong() -> Rgba { pick(rgba(0xFFFFFF38), rgba(0x1817262E)) }
     pub fn text() -> Rgba { pick(rgb(0xF5F4F7), rgb(0x16161D)) }
@@ -66,8 +66,8 @@ pub mod c {
     pub fn drawer() -> Rgba { pick(rgb(0x131216), rgb(0xFAFAFC)) }
     pub fn dialog_border() -> Rgba { pick(rgba(0xFFFFFF1C), rgba(0x1817261C)) }
     pub fn line() -> Rgba { pick(rgba(0xFFFFFF12), rgba(0x18172612)) }
-    pub fn field() -> Rgba { pick(rgba(0xFFFFFF08), rgba(0xFFFFFFD8)) }
-    pub fn field_hover() -> Rgba { pick(rgba(0xFFFFFF10), rgba(0xFFFFFFFA)) }
+    pub fn field() -> Rgba { pick(rgba(0xFFFFFF08), rgba(0xFFFFFFE6)) }
+    pub fn field_hover() -> Rgba { pick(rgba(0xFFFFFF10), rgba(0x1817260E)) }
     pub fn field_border() -> Rgba { pick(rgba(0xFFFFFF18), rgba(0x1817261F)) }
     pub fn on_accent() -> Rgba { rgb(0xFFFFFF) }
     // 遮罩
@@ -129,15 +129,15 @@ impl GlassStyle {
     pub const CARD: Self = Self { fill_top: 0x17161BE6, fill_bottom: 0x17161BE6, hover_top: 0x201F26F0, hover_bottom: 0x201F26F0, border: 0xFFFFFF14, hover_border: 0xFFFFFF26, sheen: 0.0, shadow: false, flat: true };
     pub const CONTROL: Self = Self { fill_top: 0x1B1A1FE8, fill_bottom: 0x1B1A1FE8, hover_top: 0x25242BF2, hover_bottom: 0x25242BF2, border: 0xFFFFFF1A, hover_border: 0xFFFFFF2C, sheen: 0.0, shadow: false, flat: true };
 
-    fn resolved(self) -> Self {
+    pub fn resolved(self) -> Self {
         if !c::is_light() {
             return self;
         }
-        // 亮色主题下将默认深色卡片/控件样式映射为纯白浮起表面 + 细冷灰描边
+        // 亮色主题下将默认深色卡片/控件样式映射为纯白浮起表面 + 柔和浅灰悬停 + 细冷灰描边
         if self.fill_top == Self::CARD.fill_top {
-            Self { fill_top: 0xFFFFFFEC, fill_bottom: 0xFFFFFFEC, hover_top: 0xFFFFFFFF, hover_bottom: 0xFFFFFFFF, border: 0x18172618, hover_border: 0x1817262E, sheen: 0.0, shadow: false, flat: true }
+            Self { fill_top: 0xFFFFFFEC, fill_bottom: 0xFFFFFFEC, hover_top: 0xF5F5FAFF, hover_bottom: 0xF5F5FAFF, border: 0x18172618, hover_border: 0x18172630, sheen: 0.0, shadow: false, flat: true }
         } else if self.fill_top == Self::CONTROL.fill_top {
-            Self { fill_top: 0xFFFFFFF2, fill_bottom: 0xFFFFFFF2, hover_top: 0xFFFFFFFF, hover_bottom: 0xFFFFFFFF, border: 0x1817261F, hover_border: 0x18172634, sheen: 0.0, shadow: false, flat: true }
+            Self { fill_top: 0xFFFFFFF2, fill_bottom: 0xFFFFFFF2, hover_top: 0xF0F0F5FF, hover_bottom: 0xF0F0F5FF, border: 0x1817261F, hover_border: 0x18172634, sheen: 0.0, shadow: false, flat: true }
         } else {
             self
         }
@@ -1873,7 +1873,7 @@ pub fn button_busy(id: &'static str, ic: IconName, label: &'static str, busy: bo
         .text_size(px(t::TYPE_CONTROL))
         .text_color(c::secondary())
         .hover(|s| {
-            let g = GlassStyle::CONTROL;
+            let g = GlassStyle::CONTROL.resolved();
             s.bg(glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)).text_color(c::text())
         })
         .child(if busy { dot_spinner((id, 0), c::muted()).into_any_element() } else { icon(ic, 13.0, c::muted()).into_any_element() })

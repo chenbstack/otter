@@ -727,6 +727,9 @@ impl Home {
         if self.page == Page::Topology {
             v.extend(self.topo_header_actions(cx));
         }
+        if self.page == Page::Tunnels {
+            v.extend(self.tunnel_header_actions(cx));
+        }
         if self.page == Page::Containers {
             let checking = self.dock.ct.checking.is_some();
             let auto_on = self.dock.ct.cfg.as_ref().is_some_and(|c| c.auto_check);
@@ -965,6 +968,7 @@ impl Home {
             Page::Containers => self.docker_info_line(),
             Page::Database => format!("{n} 上的数据库容器"),
             Page::Store => "一键安装常用应用;列表来自 GitHub 上的应用目录".to_string(),
+            Page::Tunnels => format!("{n} 的 SSH 端口转发隧道(本地转发 -L / 远程转发 -R)"),
             Page::Stacks => self.docker_info_line(),
             Page::Images => self.images_info_line(),
             Page::Volumes => self.volumes_info_line(),
@@ -983,6 +987,7 @@ impl Home {
             Page::Containers => self.containers_page(cx),
             Page::Database => self.database_page(cx),
             Page::Store => self.store_page(cx),
+            Page::Tunnels => self.tunnel_panel_page(cx),
             Page::Images => self.images_page(cx),
             Page::Volumes => self.volumes_page(cx),
             Page::Registry => self.registry_page(cx),
@@ -1451,7 +1456,18 @@ impl Home {
             };
             let (img_name, img_tag) = short_image(&ct.image);
             let host_ports: Vec<&String> = ct.ports.iter().filter(|p| p.contains("->")).collect();
-            let ports = host_ports.iter().take(2).map(|p| tag((*p).clone())).collect::<Vec<_>>();
+            let ports = host_ports
+                .iter()
+                .take(2)
+                .enumerate()
+                .map(|(pi, p)| {
+                    if let Some(hp) = super::tunnelpage::parse_host_port(p) {
+                        self.tunnel_port_pill(("ct-port-tun", i * 10 + pi), (*p).clone(), ct.name.clone(), hp, false, cx)
+                    } else {
+                        tag((*p).clone()).into_any_element()
+                    }
+                })
+                .collect::<Vec<_>>();
             let more = host_ports.len().saturating_sub(2);
             rows.push(
                 row(("ct", i))

@@ -166,6 +166,19 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE backup_stores ADD COLUMN provider TEXT NOT NULL DEFAULT 'custom';",
     // v12:节点 SSH 前置敲门（UDP 端口顺序，逗号分隔，空串=未启用）
     "ALTER TABLE nodes ADD COLUMN knock_ports TEXT NOT NULL DEFAULT '';",
+    // v13:SSH 端口转发隧道(仅精确单端口本地转发 local / 远程转发 remote)
+    "CREATE TABLE tunnels (
+         id             INTEGER PRIMARY KEY,
+         name           TEXT NOT NULL,
+         node_id        INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+         kind           TEXT NOT NULL DEFAULT 'local',
+         local_host     TEXT NOT NULL DEFAULT '127.0.0.1',
+         local_port     INTEGER NOT NULL,
+         remote_host    TEXT NOT NULL DEFAULT '127.0.0.1',
+         remote_port    INTEGER NOT NULL,
+         auto_reconnect INTEGER NOT NULL DEFAULT 1,
+         created_at     INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+     );",
 ];
 
 /// 日志保留天数
@@ -176,6 +189,46 @@ pub const LOG_KEEP_ROWS: i64 = 50_000;
 /// 当前 Unix 时间(秒)
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// 一条 SSH 端口转发隧道规则的类型
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TunnelKind {
+    /// 本地转发(-L):远程目标端口 -> 本机监听端口
+    #[default]
+    Local,
+    /// 远程转发(-R):本机目标端口 -> 远程监听端口
+    Remote,
+}
+
+impl TunnelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TunnelKind::Local => "local",
+            TunnelKind::Remote => "remote",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "remote" => TunnelKind::Remote,
+            _ => TunnelKind::Local,
+        }
+    }
+}
+
+/// 一条 SSH 隧道持久化记录
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelRow {
+    pub id: i64,
+    pub name: String,
+    pub node_id: NodeId,
+    pub kind: TunnelKind,
+    pub local_host: String,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub auto_reconnect: bool,
 }
 
 /// 一条「总是允许」的 agent 接管授权。
@@ -756,10 +809,88 @@ impl Store {
         tx.commit().map_err(e)?;
         Ok(NodeId(id as u32))
     }
+
+    pub fn list_tunnels(&self) -> Result<Vec<TunnelRow>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id, name, node_id, kind, local_host, local_port, remote_host, remote_port, auto_reconnect FROM tunnels ORDER BY id DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map([], |r| {
+                let kind_s: String = r.get(3)?;
+                let nid: i64 = r.get(2)?;
+                let lp: i64 = r.get(5)?;
+                let rp: i64 = r.get(7)?;
+                let ar: i64 = r.get(8)?;
+                Ok(TunnelRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    node_id: NodeId(nid as u32),
+                    kind: TunnelKind::from_str(&kind_s),
+                    local_host: r.get(4)?,
+                    local_port: lp.clamp(1, 65535) as u16,
+                    remote_host: r.get(6)?,
+                    remote_port: rp.clamp(1, 65535) as u16,
+                    auto_reconnect: ar != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn add_tunnel(&self, t: &TunnelRow) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT INTO tunnels (name, node_id, kind, local_host, local_port, remote_host, remote_port, auto_reconnect)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![t.name, t.node_id.0 as i64, t.kind.as_str(), t.local_host, t.local_port as i64, t.remote_host, t.remote_port as i64, if t.auto_reconnect { 1 } else { 0 }],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_tunnel(&self, t: &TunnelRow) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE tunnels SET name=?1, node_id=?2, kind=?3, local_host=?4, local_port=?5, remote_host=?6, remote_port=?7, auto_reconnect=?8 WHERE id=?9",
+                params![t.name, t.node_id.0 as i64, t.kind.as_str(), t.local_host, t.local_port as i64, t.remote_host, t.remote_port as i64, if t.auto_reconnect { 1 } else { 0 }, t.id],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("隧道不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn delete_tunnel(&self, id: i64) -> Result<(), String> {
+        self.conn.execute("DELETE FROM tunnels WHERE id=?1", params![id]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tunnel_crud_and_cascade() {
+        let mut s = Store::open_memory().unwrap();
+        let gid = s.load_groups().unwrap()[0].id;
+        let nid = s.add_node(&NewNode { group_id: gid, name: "n", user: "u", host: "h", port: 22, note: "", tags: &[] }).unwrap();
+        let mut t = TunnelRow { id: 0, name: "pg".into(), node_id: nid, kind: TunnelKind::Local, local_host: "127.0.0.1".into(), local_port: 15432, remote_host: "127.0.0.1".into(), remote_port: 5432, auto_reconnect: true };
+        let id = s.add_tunnel(&t).unwrap();
+        let list = s.list_tunnels().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].id, list[0].local_port, list[0].kind), (id, 15432, TunnelKind::Local));
+        t.id = id;
+        t.kind = TunnelKind::Remote;
+        t.remote_port = 8080;
+        s.update_tunnel(&t).unwrap();
+        let list2 = s.list_tunnels().unwrap();
+        assert_eq!((list2[0].kind, list2[0].remote_port), (TunnelKind::Remote, 8080));
+        s.delete_node(nid).unwrap();
+        assert!(s.list_tunnels().unwrap().is_empty(), "删节点要级联删隧道");
+    }
+
     #[test]
     fn backup_store_crud() {
         let mut s = Store::open_memory().unwrap();

@@ -576,6 +576,8 @@ pub(crate) struct Client {
     io: Io,
     host: String,
     port: u16,
+    /// 远程端口转发(-R)入站通道回调;非隧道会话为 None
+    forwarded: Option<tokio_mpsc::UnboundedSender<russh::Channel<client::Msg>>>,
 }
 
 impl client::Handler for Client {
@@ -587,6 +589,22 @@ impl client::Handler for Client {
             return Ok(false);
         };
         verify_host(&self.io, &self.host, self.port, key).await
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _handle: russh::ChannelOpenHandleInner<client::Msg>,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(tx) = &self.forwarded {
+            let _ = tx.send(channel);
+        }
+        Ok(())
     }
 }
 
@@ -703,8 +721,17 @@ async fn tcp_connect(conn: &Conn, label: &str) -> Result<tokio::net::TcpStream, 
 /// 连接服务器、校验主机密钥、认证,返回已认证的会话(终端和 SFTP 共用)。
 /// 过程会通过 `io` 记录步骤和日志;首次连接的指纹确认走 `io.confirm_host`。
 pub(crate) async fn open_authenticated(conn: &Conn, io: &Io) -> Result<client::Handle<Client>, String> {
+    open_authenticated_with_forward(conn, io, None).await
+}
+
+/// 同 `open_authenticated`,额外支持为远程端口转发(-R)注册入站通道回调。
+pub(crate) async fn open_authenticated_with_forward(
+    conn: &Conn,
+    io: &Io,
+    forwarded: Option<tokio_mpsc::UnboundedSender<russh::Channel<client::Msg>>>,
+) -> Result<client::Handle<Client>, String> {
     let config = Arc::new(client::Config { inactivity_timeout: None, keepalive_interval: Some(std::time::Duration::from_secs(keepalive_secs())), ..Default::default() });
-    let handler = Client { io: io.clone(), host: conn.host.clone(), port: conn.port };
+    let handler = Client { io: io.clone(), host: conn.host.clone(), port: conn.port, forwarded };
     let label = format!("{}@{}:{}", conn.user, conn.host, conn.port);
     io.begin_step(STEP_LABELS[0]);
     logs::push(logs::Level::Debug, &label, format!("正在连接 {}:{}", conn.host, conn.port));

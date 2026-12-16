@@ -37,10 +37,11 @@ impl Render for NodeGhost {
     }
 }
 
-/// 节点页侧栏的四个视图
+/// 节点页侧栏视图
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum NodesView {
     Hosts,
+    Tunnels,
     Keychain,
     BackupStores,
     KnownHosts,
@@ -49,11 +50,12 @@ pub(crate) enum NodesView {
 }
 
 impl NodesView {
-    pub(crate) const ALL: [NodesView; 6] = [NodesView::Hosts, NodesView::Keychain, NodesView::BackupStores, NodesView::KnownHosts, NodesView::Logs, NodesView::Settings];
+    pub(crate) const ALL: [NodesView; 7] = [NodesView::Hosts, NodesView::Tunnels, NodesView::Keychain, NodesView::BackupStores, NodesView::KnownHosts, NodesView::Logs, NodesView::Settings];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             NodesView::Hosts => "主机",
+            NodesView::Tunnels => "隧道",
             NodesView::Keychain => "钥匙串",
             NodesView::BackupStores => "备份存储",
             NodesView::KnownHosts => "信任",
@@ -65,6 +67,7 @@ impl NodesView {
     pub(crate) fn icon(self) -> IconName {
         match self {
             NodesView::Hosts => IconName::Server,
+            NodesView::Tunnels => IconName::ArrowRightLeft,
             NodesView::Keychain => IconName::KeyRound,
             NodesView::BackupStores => IconName::CloudBackup,
             NodesView::KnownHosts => IconName::ShieldCheck,

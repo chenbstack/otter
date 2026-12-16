@@ -3602,7 +3602,7 @@ impl Home {
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| {
-                        let g = GlassStyle::CONTROL;
+                        let g = GlassStyle::CONTROL.resolved();
                         s.bg(crate::ui::glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border))
                     })
                     .child(if loading {
@@ -13797,7 +13797,7 @@ fn row_btn(id: (&'static str, usize), ic: IconName, label: &'static str) -> Stat
         .gap(px(4.5))
         .cursor_pointer()
         .hover(|s| {
-            let g = GlassStyle::CONTROL;
+            let g = GlassStyle::CONTROL.resolved();
             s.bg(crate::ui::glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)).text_color(c::text())
         })
         .text_size(px(t::TYPE_CAPTION))

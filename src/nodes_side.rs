@@ -9,6 +9,7 @@ impl Home {
     pub(crate) fn nodes_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let body = match self.nodes_view {
             NodesView::Hosts => self.hosts_view(window, cx),
+            NodesView::Tunnels => self.tunnels_view(cx),
             NodesView::Keychain => self.keychain_view(cx),
             NodesView::BackupStores => self.backup_stores_view(cx),
             NodesView::KnownHosts => self.known_hosts_view(cx),
@@ -21,6 +22,10 @@ impl Home {
     fn view_count(&self, v: NodesView) -> usize {
         match v {
             NodesView::Hosts => self.groups.iter().map(|g| g.nodes.len()).sum(),
+            NodesView::Tunnels => {
+                let running = self.tunnels.mgr.running_count();
+                if running > 0 { running } else { self.tunnels.list.len() }
+            }
             NodesView::Keychain => self.keys.len(),
             NodesView::BackupStores => self.bstores.len(),
             NodesView::KnownHosts => self.known_hosts.len() + self.grants.len(),

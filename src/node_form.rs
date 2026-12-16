@@ -657,7 +657,7 @@ pub(crate) fn ctl_btn(id: &'static str, ic: Option<IconName>, text: &'static str
         .text_size(px(t::TYPE_CONTROL))
         .text_color(c::secondary())
         .hover(|s| {
-            let g = GlassStyle::CONTROL;
+            let g = GlassStyle::CONTROL.resolved();
             s.bg(crate::ui::glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)).text_color(c::text())
         })
         .when_some(ic, |d, ic| d.child(icon(ic, 13.0, c::muted())))

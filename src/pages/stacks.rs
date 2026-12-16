@@ -4,7 +4,7 @@ use super::super::*;
 
 pub(crate) fn menu_count(node: &Node, snap: &crate::docker::Snapshot, page: Page) -> Option<usize> {
     match page {
-        Page::Overview | Page::Diagnose | Page::Apps | Page::Topology | Page::Registry | Page::Config | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Toolbox => None,
+        Page::Overview | Page::Diagnose | Page::Apps | Page::Topology | Page::Registry | Page::Config | Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Store | Page::Tunnels | Page::Toolbox => None,
         Page::Containers => Some(snap.containers.len()),
         Page::Database => Some(crate::dbinst::detect(&snap.containers).len()),
         Page::Stacks => Some(node.stacks.len()),
@@ -74,7 +74,7 @@ impl Home {
             ("总览", &[Page::Overview, Page::Diagnose, Page::Apps, Page::Topology]),
             ("运行时", &[Page::Containers, Page::Websites, Page::Database]),
             ("主机", &[Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron]),
-            ("工具", &[Page::Store, Page::Toolbox]),
+            ("工具", &[Page::Store, Page::Tunnels, Page::Toolbox]),
         ];
         let mut list = div().id("menu-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.0));
         let mut idx = 0usize;
@@ -93,7 +93,13 @@ impl Home {
                 let i = idx;
                 idx += 1;
                 let active = if p == Page::Containers { self.page.is_docker() } else { self.page == p };
-                let count = menu_count(node, &self.dock.snap, p);
+                let count = if p == Page::Tunnels {
+                    let n = self.tunnels.list.iter().filter(|t| t.node_id == self.sel).count();
+                    (n > 0).then_some(n)
+                } else {
+                    menu_count(node, &self.dock.snap, p)
+                };
+                let tun_running = p == Page::Tunnels && self.tunnel_running_for_node(self.sel) > 0;
                 list = list.child(
                     div()
                         .id(("m", i))
@@ -127,10 +133,10 @@ impl Home {
                                     .items_center()
                                     .justify_center()
                                     .rounded_full()
-                                    .bg(if active { c::accent_soft() } else { c::idle_soft() })
+                                    .bg(if tun_running { c::online_soft() } else if active { c::accent_soft() } else { c::idle_soft() })
                                     .text_size(px(t::TYPE_MICRO))
                                     .font_family(MONO)
-                                    .text_color(if active { c::accent() } else { c::muted() })
+                                    .text_color(if tun_running { c::online() } else if active { c::accent() } else { c::muted() })
                                     .child(n.to_string()),
                             )
                         })
@@ -547,7 +553,20 @@ impl Home {
                             })) as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>
                         });
                     let busy = self.ct_busy(&s.name, &svc.name);
-                    r = r.child(service_card(ix * 1000 + ri * 10 + ci, svc, svc_h, self.svc_w, hide, busy, on_files, on_term, on_logs, on_import, on_toggle, on_restart, on_remove));
+                    let card_key = ix * 1000 + ri * 10 + ci;
+                    let host_ports: Vec<String> = svc.ports.iter().filter(|p| p.contains("->")).cloned().collect();
+                    let port_pills: Vec<AnyElement> = host_ports
+                        .iter()
+                        .enumerate()
+                        .map(|(pi, p)| {
+                            if let Some(hp) = super::tunnelpage::parse_host_port(p) {
+                                self.tunnel_port_pill(("svc-port-tun", card_key * 10 + pi), p.clone(), svc.name.clone(), hp, true, cx)
+                            } else {
+                                tag(p.clone()).mono().small().into_any_element()
+                            }
+                        })
+                        .collect();
+                    r = r.child(service_card(card_key, svc, svc_h, self.svc_w, hide, busy, port_pills, on_files, on_term, on_logs, on_import, on_toggle, on_restart, on_remove));
                 }
                 for _ in row.len()..self.cols {
                     r = r.child(div().flex_1());
@@ -595,6 +614,7 @@ pub(crate) fn service_card(
     w: f32,
     hide_charts: bool,
     busy: Option<&'static str>,
+    mut port_pills: Vec<AnyElement>,
     on_files: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_term: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_logs: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -700,6 +720,7 @@ pub(crate) fn service_card(
         room -= port_w(p);
         shown += 1;
     }
+    let shown_pills: Vec<AnyElement> = port_pills.drain(..shown.min(port_pills.len())).collect();
     let ports = div()
         .flex_1()
         .min_w_0()
@@ -710,7 +731,7 @@ pub(crate) fn service_card(
         .h(px(22.0))
         .overflow_hidden()
         .child(icon(IconName::Plug, 12.0, c::ghost()))
-        .children(host_ports[..shown].iter().map(|p| tag(p.clone()).mono().small()))
+        .children(shown_pills)
         .when(shown < host_ports.len(), |d| {
             let all = host_ports.clone();
             d.child(

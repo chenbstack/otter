@@ -1766,7 +1766,17 @@ impl Home {
     fn web_tab_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = Vec::new();
         match self.web_ui().tab {
-            0 => v.push(button("web-site-add", IconName::Plus, "新建站点").on_click(cx.listener(|this, _, window, cx| this.web_open_site(None, window, cx))).into_any_element()),
+            0 => {
+                let nid = self.sel;
+                v.push(
+                    button("web-tun-r", IconName::ArrowRightLeft, "本地联调 (-R)")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.tunnel_open_remote_preset(nid, "本地联调 Webhook".into(), 3000, 18080, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+                v.push(button("web-site-add", IconName::Plus, "新建站点").on_click(cx.listener(|this, _, window, cx| this.web_open_site(None, window, cx))).into_any_element());
+            }
             1 => {
                 v.push(button("web-acct-dns", IconName::Cloud, "DNS 账号").on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(true, cx))).into_any_element());
                 v.push(button("web-acct-acme", IconName::Mail, "证书账号").on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(false, cx))).into_any_element());
@@ -3061,7 +3071,84 @@ impl Home {
         }
         match kind {
             0 => {
-                form = form.child(url_row("后端地址", "例:127.0.0.1:8080 或内网地址"));
+                let nid = self.sel;
+                let remote_tuns: Vec<_> = self
+                    .tunnels
+                    .list
+                    .iter()
+                    .filter(|t| t.node_id == nid && t.kind == crate::store::TunnelKind::Remote)
+                    .cloned()
+                    .collect();
+                let cur_up = ins[1].read(cx).value().trim().to_string();
+                let mut rchips = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
+                for (ri, rt) in remote_tuns.iter().enumerate() {
+                    let target_addr = format!("127.0.0.1:{}", rt.remote_port);
+                    let running = self.tunnels.mgr.snapshot(rt.id).state.is_running();
+                    let selected = cur_up == target_addr;
+                    let tid = rt.id;
+                    let up_in = ins[1].clone();
+                    let label = format!("{} (127.0.0.1:{} ← 本机:{})", rt.name, rt.remote_port, rt.local_port);
+                    rchips = rchips.child(
+                        div()
+                            .id(("ws-rtun", ri))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .rounded(px(t::RADIUS_SM))
+                            .border_1()
+                            .border_color(if selected { c::accent().opacity(0.55) } else { c::border() })
+                            .bg(if selected { c::accent_soft() } else { c::field() })
+                            .cursor_pointer()
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(if selected { c::accent() } else { c::secondary() })
+                            .hover(|s| s.bg(c::field_hover()))
+                            .child(div().size(px(5.0)).rounded_full().bg(if running { c::online() } else { c::ghost() }))
+                            .child(SharedString::from(label))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.web_mut().s_scheme = 0;
+                                up_in.update(cx, |s, cx| s.set_value(target_addr.clone(), window, cx));
+                                if !this.tunnels.mgr.snapshot(tid).state.is_active() {
+                                    this.tunnel_start_id(tid, cx);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                rchips = rchips.child(
+                    div()
+                        .id("ws-rtun-new")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::accent_soft())
+                        .border_1()
+                        .border_color(c::accent().opacity(0.35))
+                        .cursor_pointer()
+                        .text_size(px(t::TYPE_MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c::accent())
+                        .hover(|s| s.bg(c::accent()).text_color(c::on_accent()))
+                        .child(icon(IconName::ArrowRightLeft, 11.0, c::accent()))
+                        .child("新建远程转发 (-R)")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.tunnel_open_remote_preset(nid, "本地联调 Webhook".into(), 3000, 18080, window, cx);
+                        })),
+                );
+                form = form.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(url_row("后端地址", "例:127.0.0.1:8080 或内网地址;也可直接选用下方远程转发(-R)联调本机服务"))
+                        .child(rchips),
+                );
             }
             1 => {
                 form = form.child(
