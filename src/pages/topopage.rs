@@ -1784,11 +1784,17 @@ impl Home {
             .h(px(card_h))
             .p(px((9.0 * k).clamp(5.0, 11.0)))
             .rounded(px((9.0 * k).clamp(6.0, 11.0)))
-            .bg(if selected { rgb(0x212028) } else { rgb(0x161519) })
+            .bg(if c::is_light() {
+                if selected { rgb(0xF2F1FF) } else { rgb(0xFFFFFF) }
+            } else if selected {
+                rgb(0x212028)
+            } else {
+                rgb(0x161519)
+            })
             .border_1()
             .border_color(border_col)
             .cursor_pointer()
-            .when(!selected, |d| d.hover(|s| s.bg(rgb(0x1E1D23)).border_color(c::border_strong())))
+            .when(!selected, |d| d.hover(|s| s.bg(if c::is_light() { rgb(0xF8F8FC) } else { rgb(0x1E1D23) }).border_color(c::border_strong())))
             .flex()
             .flex_col()
             .justify_between()
@@ -2011,7 +2017,7 @@ impl Home {
                         .h(px(VOL_H * k))
                         .px(px(8.0 * k))
                         .rounded_b(px((8.0 * k).clamp(5.0, 10.0)))
-                        .bg(rgb(0x11101B))
+                        .bg(c::drawer())
                         .border_1()
                         .border_t_0()
                         .border_color(c::dialog_border())
@@ -2144,13 +2150,13 @@ fn paint_lane_frame(window: &mut Window, ox: f32, oy: f32, pan_x: f32, pan_y: f3
 
     // 淡中性碳灰面板（对齐方案 1 中性碳灰表面）
     window.paint_quad(
-        ::gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), rgba(0x14131858))
+        ::gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), if c::is_light() { rgba(0x18172608) } else { rgba(0x14131858) })
             .corner_radii(::gpui::Corners::all(px(r))),
     );
 
     // 采样圆角矩形周长并绘制克制中性虚线边框
     let pts = sample_rounded_rect(x, y, w, h, r);
-    paint_dashed_polyline(window, &pts, 1.0, (5.5 * k).clamp(3.0, 7.0), (4.5 * k).clamp(2.5, 6.0), 0.0, rgba(0xFFFFFF1A));
+    paint_dashed_polyline(window, &pts, 1.0, (5.5 * k).clamp(3.0, 7.0), (4.5 * k).clamp(2.5, 6.0), 0.0, if c::is_light() { rgba(0x18172622) } else { rgba(0xFFFFFF1A) });
 }
 
 fn sample_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Point<Pixels>> {

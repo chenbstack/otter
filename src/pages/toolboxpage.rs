@@ -163,7 +163,7 @@ fn level_style(l: Level) -> (IconName, Rgba) {
 }
 
 pub(super) fn card() -> Div {
-    div().flex_shrink_0().flex().flex_col().gap(px(10.0)).p(px(16.0)).rounded(px(t::RADIUS_LG)).border_1().border_color(c::dialog_border())
+    div().flex_shrink_0().flex().flex_col().gap(px(10.0)).p(px(16.0)).rounded(px(t::RADIUS_LG)).when(c::is_light(), |d| d.bg(c::field())).border_1().border_color(c::dialog_border())
 }
 
 pub(super) fn section(title: &'static str) -> Div {
@@ -491,7 +491,7 @@ impl Home {
                         .gap(px(14.0))
                         .px(px(16.0))
                         .rounded(px(t::RADIUS_LG))
-                        .bg(c::chrome())
+                        .bg(if c::is_light() { c::field() } else { c::chrome() })
                         .border_1()
                         .border_color(c::dialog_border())
                         .cursor_pointer()

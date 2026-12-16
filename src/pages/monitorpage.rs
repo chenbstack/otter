@@ -85,7 +85,7 @@ fn graph_box(id: &'static str, tips: Vec<String>, h: f32, canvas: impl IntoEleme
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(t::RADIUS_SM))
-            .bg(rgb(0x1E1D2E))
+            .bg(if c::is_light() { c::dialog() } else { rgb(0x1E1D2E) })
             .border_1()
             .border_color(c::dialog_border())
             .shadow_md()

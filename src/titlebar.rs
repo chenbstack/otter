@@ -261,6 +261,7 @@ impl Home {
             .gap(px(4.0))
             .h(px(TITLEBAR_H))
             .flex_shrink_0()
+            .when(c::is_light(), |d| d.bg(c::chrome()).border_b_1().border_color(c::border()))
             .pl(px(pad_l))
             .pr(px(if has_buttons { 0.0 } else { CONTENT_PAD }))
             .child(brand)

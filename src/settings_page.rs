@@ -134,7 +134,7 @@ impl Home {
     fn setting_group(title: &'static str, rows: Vec<Div>) -> Div {
         let n = rows.len();
         // 和容器页的列表同一套外框:圆角描边、不加底色
-        let mut card = div().flex().flex_col().rounded(px(t::RADIUS_XL)).border_1().border_color(c::dialog_border()).overflow_hidden();
+        let mut card = div().flex().flex_col().rounded(px(t::RADIUS_XL)).when(c::is_light(), |d| d.bg(c::field())).border_1().border_color(c::dialog_border()).overflow_hidden();
         for (i, r) in rows.into_iter().enumerate() {
             card = card.child(r);
             if i + 1 < n {
@@ -358,6 +358,49 @@ impl Home {
             );
         }
         row
+    }
+
+    fn settings_appearance_group(&self, cx: &mut Context<Self>) -> Div {
+        let cur = crate::prefs::appearance();
+        let seg = |id: &'static str, label: &'static str, val: u64| {
+            let on = cur == val;
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .rounded(px(t::RADIUS_SM))
+                .text_size(px(t::TYPE_CAPTION))
+                .cursor_pointer()
+                .when(on, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(c::muted()).hover(|s| s.text_color(c::secondary())))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    crate::prefs::set_appearance(val);
+                    this.save_pref(crate::prefs::KEY_APPEARANCE, &val.to_string());
+                    let ap = window.appearance();
+                    crate::ui::apply_appearance(val, Some(ap), Some(window), cx);
+                    cx.notify();
+                }))
+        };
+        let switcher = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(t::RADIUS_MD))
+            .bg(c::sunken())
+            .border_1()
+            .border_color(c::border())
+            .child(seg("set-ap-dark", "深色", 0))
+            .child(seg("set-ap-light", "亮色", 1))
+            .child(seg("set-ap-sys", "跟随系统", 2));
+        Self::setting_group(
+            "外观",
+            vec![Self::setting_row("界面主题", "切换 Otter 界面配色;终端配色仍在「终端」页签独立设置", switcher)],
+        )
     }
 
     fn settings_general_group(&self, cx: &mut Context<Self>) -> Div {
@@ -701,7 +744,7 @@ impl Home {
     pub(crate) fn settings_page(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         let content = match self.settings.tab {
             SettingsTab::Terminal => div().flex().flex_col().gap(px(20.0)).child(self.settings_term_group(cx)).child(self.settings_term_behavior_group(cx)),
-            SettingsTab::General => div().flex().flex_col().gap(px(20.0)).child(self.settings_start_group(cx)).child(self.settings_general_group(cx)).child(self.settings_conn_group(cx)).child(self.settings_takeover_group(cx)).child(self.settings_logs_group(cx)),
+            SettingsTab::General => div().flex().flex_col().gap(px(20.0)).child(self.settings_appearance_group(cx)).child(self.settings_start_group(cx)).child(self.settings_general_group(cx)).child(self.settings_conn_group(cx)).child(self.settings_takeover_group(cx)).child(self.settings_logs_group(cx)),
             SettingsTab::About => self.settings_about_group(cx),
         };
         // 标题在上、页签在下,一起放在滚动区里;标题滚出去后,页签吸附在顶部(同一排页签再画一份盖在上面)

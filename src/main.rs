@@ -598,6 +598,17 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 let mut h = Home::new(demo);
+                // 按已恢复的外观偏好初始化深色/亮色主题,并监听 macOS 系统外观变化
+                let sys_ap = window.appearance();
+                ui::apply_appearance(prefs::appearance(), Some(sys_ap), Some(window), cx);
+                cx.observe_window_appearance(window, |_, window, cx| {
+                    if prefs::appearance() == 2 {
+                        let ap = window.appearance();
+                        ui::apply_appearance(2, Some(ap), Some(window), cx);
+                        cx.notify();
+                    }
+                })
+                .detach();
                 if !demo {
                     appstore::start_daily_refresh();
                 }

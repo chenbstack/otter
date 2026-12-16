@@ -494,6 +494,7 @@ impl Home {
         let mut card = div()
             .w_full()
             .rounded(px(t::RADIUS_XL))
+            .when(c::is_light(), |d| d.bg(c::field()))
             .border_1()
             .border_color(c::dialog_border())
             .overflow_hidden()
@@ -773,7 +774,7 @@ pub(crate) fn service_card(
         .rounded(px(t::RADIUS_LG))
         .border_1()
         .border_color(c::border())
-        .bg(c::sunken())
+        .bg(if c::is_light() { c::field() } else { c::sunken() })
         .overflow_hidden()
         .child(head)
         .child(

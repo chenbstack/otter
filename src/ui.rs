@@ -9,56 +9,73 @@ use gpui_kit::*;
 
 use crate::mock::SPARK_N;
 
-// ---- 色板(中性碳黑点阵底 + 碳灰控件 + 克制品牌靛紫强调色)------------------------
+// ---- 色板(深色碳黑点阵底 / 亮色柔灰点阵底 + 克制品牌靛紫强调色)----------------
 pub mod c {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use gpui_kit::{Rgba, rgb, rgba};
-    pub fn bg() -> Rgba { rgb(0x0F0E11) }
-    pub fn backdrop_dot() -> Rgba { rgba(0xFFFFFF22) }
-    pub fn chrome() -> Rgba { rgba(0x0B0A0F6B) }
-    pub fn raised() -> Rgba { rgba(0xFFFFFF1B) }
-    pub fn raised_hi() -> Rgba { rgba(0xFFFFFF2B) }
-    pub fn sunken() -> Rgba { rgba(0x00000080) }
-    pub fn selected() -> Rgba { rgba(0xFFFFFF2B) }
-    pub fn hover() -> Rgba { rgba(0xFFFFFF14) }
-    pub fn border() -> Rgba { rgba(0xFFFFFF0F) }
-    pub fn border_strong() -> Rgba { rgba(0xFFFFFF38) }
-    pub fn text() -> Rgba { rgb(0xF5F4F7) }
-    pub fn secondary() -> Rgba { rgb(0xC9C8D0) }
-    pub fn muted() -> Rgba { rgb(0x9E9DA9) }
-    pub fn ghost() -> Rgba { rgb(0x605F6C) }
+
+    static LIGHT: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_light() -> bool {
+        LIGHT.load(Ordering::Relaxed)
+    }
+
+    pub fn set_light(on: bool) {
+        LIGHT.store(on, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn pick(dark: Rgba, light: Rgba) -> Rgba {
+        if is_light() { light } else { dark }
+    }
+
+    pub fn bg() -> Rgba { pick(rgb(0x0F0E11), rgb(0xF5F5F8)) }
+    pub fn backdrop_dot() -> Rgba { pick(rgba(0xFFFFFF22), rgba(0x1817261A)) }
+    pub fn chrome() -> Rgba { pick(rgba(0x0B0A0F6B), rgba(0xEAEAEF68)) }
+    pub fn raised() -> Rgba { pick(rgba(0xFFFFFF1B), rgba(0x1817260D)) }
+    pub fn raised_hi() -> Rgba { pick(rgba(0xFFFFFF2B), rgba(0x18172618)) }
+    pub fn sunken() -> Rgba { pick(rgba(0x00000080), rgba(0x1817260A)) }
+    pub fn selected() -> Rgba { pick(rgba(0xFFFFFF2B), rgba(0x18172616)) }
+    pub fn hover() -> Rgba { pick(rgba(0xFFFFFF14), rgba(0x1817260C)) }
+    pub fn border() -> Rgba { pick(rgba(0xFFFFFF0F), rgba(0x18172614)) }
+    pub fn border_strong() -> Rgba { pick(rgba(0xFFFFFF38), rgba(0x1817262E)) }
+    pub fn text() -> Rgba { pick(rgb(0xF5F4F7), rgb(0x16161D)) }
+    pub fn secondary() -> Rgba { pick(rgb(0xC9C8D0), rgb(0x3D3C4A)) }
+    pub fn muted() -> Rgba { pick(rgb(0x9E9DA9), rgb(0x686777)) }
+    pub fn ghost() -> Rgba { pick(rgb(0x605F6C), rgb(0x9190A0)) }
     /// 强调色(主按钮、选中图标、页签下划线、焦点);绿色 `online` 只表示成功/运行中/已连接
-    pub fn accent() -> Rgba { rgb(0x7C72F5) }
-    pub fn accent_soft() -> Rgba { rgba(0x7C72F528) }
-    /// 分段控件选中项底色(中性亮碳灰，避免紫上加紫)
-    pub fn seg_active() -> Rgba { rgb(0x2B2A32) }
-    pub fn online() -> Rgba { rgb(0x46D9A0) }
-    pub fn warn() -> Rgba { rgb(0xFFB24A) }
-    pub fn danger() -> Rgba { rgb(0xFF5C6C) }
-    pub fn online_soft() -> Rgba { rgba(0x46D9A02B) }
-    pub fn warn_soft() -> Rgba { rgba(0xFFB24A2B) }
-    pub fn idle_soft() -> Rgba { rgba(0xFFFFFF14) }
-    pub fn cpu() -> Rgba { rgb(0x7f89f0) }
-    pub fn mem() -> Rgba { rgb(0xb18cf2) }
-    pub fn net() -> Rgba { rgb(0x3fd0c9) }
-    pub fn disk() -> Rgba { rgb(0xe8964c) }
+    pub fn accent() -> Rgba { pick(rgb(0x7C72F5), rgb(0x5F55E8)) }
+    pub fn accent_soft() -> Rgba { pick(rgba(0x7C72F528), rgba(0x5F55E81C)) }
+    /// 分段控件选中项底色(中性亮碳灰/纯白，避免紫上加紫)
+    pub fn seg_active() -> Rgba { pick(rgb(0x2B2A32), rgb(0xFFFFFF)) }
+    pub fn online() -> Rgba { pick(rgb(0x46D9A0), rgb(0x0E9F6E)) }
+    pub fn warn() -> Rgba { pick(rgb(0xFFB24A), rgb(0xD97706)) }
+    pub fn danger() -> Rgba { pick(rgb(0xFF5C6C), rgb(0xE11D48)) }
+    pub fn online_soft() -> Rgba { pick(rgba(0x46D9A02B), rgba(0x0E9F6E1C)) }
+    pub fn warn_soft() -> Rgba { pick(rgba(0xFFB24A2B), rgba(0xD977061C)) }
+    pub fn idle_soft() -> Rgba { pick(rgba(0xFFFFFF14), rgba(0x1817260E)) }
+    pub fn cpu() -> Rgba { pick(rgb(0x7f89f0), rgb(0x5B66E0)) }
+    pub fn mem() -> Rgba { pick(rgb(0xb18cf2), rgb(0x8B5CF6)) }
+    pub fn net() -> Rgba { pick(rgb(0x3fd0c9), rgb(0x0D9488)) }
+    pub fn disk() -> Rgba { pick(rgb(0xe8964c), rgb(0xD97706)) }
     // 弹窗、抽屉:要盖住下层内容,所以不透明
-    pub fn dialog() -> Rgba { rgb(0x161519) }
-    /// 半透明的弹窗底(确认框用):约 94% 不透明的中性碳黑,隐约透出下层
-    pub fn dialog_glass() -> Rgba { rgba(0x19181DF0) }
-    /// 抽屉底:不透明的深碳黑
-    pub fn drawer() -> Rgba { rgb(0x131216) }
-    pub fn dialog_border() -> Rgba { rgba(0xFFFFFF1C) }
-    pub fn line() -> Rgba { rgba(0xFFFFFF12) }
-    pub fn field() -> Rgba { rgba(0xFFFFFF08) }
-    pub fn field_hover() -> Rgba { rgba(0xFFFFFF10) }
-    pub fn field_border() -> Rgba { rgba(0xFFFFFF18) }
+    pub fn dialog() -> Rgba { pick(rgb(0x161519), rgb(0xFFFFFF)) }
+    /// 半透明的弹窗底(确认框用)
+    pub fn dialog_glass() -> Rgba { pick(rgba(0x19181DF0), rgba(0xFFFFFFF5)) }
+    /// 抽屉底:不透明的深碳黑/柔白
+    pub fn drawer() -> Rgba { pick(rgb(0x131216), rgb(0xFAFAFC)) }
+    pub fn dialog_border() -> Rgba { pick(rgba(0xFFFFFF1C), rgba(0x1817261C)) }
+    pub fn line() -> Rgba { pick(rgba(0xFFFFFF12), rgba(0x18172612)) }
+    pub fn field() -> Rgba { pick(rgba(0xFFFFFF08), rgba(0xFFFFFFD8)) }
+    pub fn field_hover() -> Rgba { pick(rgba(0xFFFFFF10), rgba(0xFFFFFFFA)) }
+    pub fn field_border() -> Rgba { pick(rgba(0xFFFFFF18), rgba(0x1817261F)) }
     pub fn on_accent() -> Rgba { rgb(0xFFFFFF) }
     // 遮罩
-    pub fn scrim_dialog() -> Rgba { rgba(0x0000008C) }
-    pub fn scrim_takeover() -> Rgba { rgba(0x0B0A0F66) }
-    pub fn scrim_drop() -> Rgba { rgba(0x0B0A0FE6) }
+    pub fn scrim_dialog() -> Rgba { pick(rgba(0x0000008C), rgba(0x0F0E1848)) }
+    pub fn scrim_takeover() -> Rgba { pick(rgba(0x0B0A0F66), rgba(0x0F0E1833)) }
+    pub fn scrim_drop() -> Rgba { pick(rgba(0x0B0A0FE6), rgba(0xF5F5F8E8)) }
     // 文件类型
-    pub fn folder() -> Rgba { rgb(0x7fa8f0) }
+    pub fn folder() -> Rgba { pick(rgb(0x7fa8f0), rgb(0x3B82F6)) }
 }
 
 /// 玻璃的顶边镜面亮线:一条两头渐隐的 1px 白线(不再有左上角的白色柔光,那会让卡片发白发灰)。
@@ -111,6 +128,20 @@ pub struct GlassStyle {
 impl GlassStyle {
     pub const CARD: Self = Self { fill_top: 0x17161BE6, fill_bottom: 0x17161BE6, hover_top: 0x201F26F0, hover_bottom: 0x201F26F0, border: 0xFFFFFF14, hover_border: 0xFFFFFF26, sheen: 0.0, shadow: false, flat: true };
     pub const CONTROL: Self = Self { fill_top: 0x1B1A1FE8, fill_bottom: 0x1B1A1FE8, hover_top: 0x25242BF2, hover_bottom: 0x25242BF2, border: 0xFFFFFF1A, hover_border: 0xFFFFFF2C, sheen: 0.0, shadow: false, flat: true };
+
+    fn resolved(self) -> Self {
+        if !c::is_light() {
+            return self;
+        }
+        // 亮色主题下将默认深色卡片/控件样式映射为纯白浮起表面 + 细冷灰描边
+        if self.fill_top == Self::CARD.fill_top {
+            Self { fill_top: 0xFFFFFFEC, fill_bottom: 0xFFFFFFEC, hover_top: 0xFFFFFFFF, hover_bottom: 0xFFFFFFFF, border: 0x18172618, hover_border: 0x1817262E, sheen: 0.0, shadow: false, flat: true }
+        } else if self.fill_top == Self::CONTROL.fill_top {
+            Self { fill_top: 0xFFFFFFF2, fill_bottom: 0xFFFFFFF2, hover_top: 0xFFFFFFFF, hover_bottom: 0xFFFFFFFF, border: 0x1817261F, hover_border: 0x18172634, sheen: 0.0, shadow: false, flat: true }
+        } else {
+            self
+        }
+    }
 }
 
 pub(crate) fn glass_fill(top: u32, bottom: u32) -> ::gpui::Background {
@@ -134,13 +165,16 @@ pub trait Glass: Styled + ParentElement + Sized {
     fn glass(self, radius: f32, g: GlassStyle) -> Self {
         use ::gpui::{BoxShadow, Hsla};
         use gpui_kit::rgba;
+        let g = g.resolved();
         let h = |c: gpui_kit::Rgba| -> Hsla { c.into() };
         let mut shadows = Vec::new();
         if g.shadow {
-            shadows.push(BoxShadow::new(px(0.0), px(6.0), h(rgba(0x0000004D))).blur_radius(px(22.0)));
+            let shadow_c = if c::is_light() { rgba(0x18172616) } else { rgba(0x0000004D) };
+            shadows.push(BoxShadow::new(px(0.0), px(6.0), h(shadow_c)).blur_radius(px(22.0)));
         }
         if !g.flat {
-            shadows.push(BoxShadow::new(px(0.0), px(-1.0), h(rgba(0x00000040))).inset());
+            let inset_c = if c::is_light() { rgba(0x1817260D) } else { rgba(0x00000040) };
+            shadows.push(BoxShadow::new(px(0.0), px(-1.0), h(inset_c)).inset());
         }
         self.relative()
             .rounded(px(radius))
@@ -156,6 +190,7 @@ impl<T: Styled + ParentElement + Sized> Glass for T {}
 pub trait GlassHover: Styled + StatefulInteractiveElement + Sized {
     fn glass_hover(self, g: GlassStyle) -> Self {
         use gpui_kit::rgba;
+        let g = g.resolved();
         self.cursor_pointer().hover(move |s| s.bg(glass_fill(g.hover_top, g.hover_bottom)).border_color(rgba(g.hover_border)))
     }
 }
@@ -484,7 +519,13 @@ pub fn drawer(
                 .flex()
                 .flex_col()
                 .bg(c::bg())
-                .shadow(vec![::gpui::BoxShadow { color: ::gpui::Hsla::from(rgba(0x00000073)), offset: point(px(-14.0), px(0.0)), blur_radius: px(36.0), spread_radius: px(0.0), inset: false }])
+                .shadow(vec![::gpui::BoxShadow {
+            color: ::gpui::Hsla::from(if c::is_light() { rgba(0x18172624) } else { rgba(0x00000073) }),
+            offset: point(px(-14.0), px(0.0)),
+            blur_radius: px(36.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(backdrop())
                 .children(content)
@@ -1903,6 +1944,21 @@ pub fn blur_on_click(skip: bool) -> impl IntoElement {
     .size_0()
 }
 
+/// 根据偏好(0 深色 / 1 亮色 / 2 跟随系统)与当前系统外观应用主题,同步更新 `c::` 色板、gpui_kit 主题和编辑器高亮
+pub fn apply_appearance(mode: u64, sys_appearance: Option<::gpui::WindowAppearance>, window: Option<&mut ::gpui::Window>, cx: &mut ::gpui::App) {
+    let light = match mode {
+        1 => true,
+        2 => matches!(sys_appearance, Some(::gpui::WindowAppearance::Light | ::gpui::WindowAppearance::VibrantLight)),
+        _ => false,
+    };
+    c::set_light(light);
+    let tm = if light { gpui_kit::component::ThemeMode::Light } else { gpui_kit::component::ThemeMode::Dark };
+    gpui_kit::component::Theme::change(tm, window, cx);
+    if let Some(ht) = editor_highlight_theme() {
+        gpui_kit::component::Theme::update(cx, |t| t.highlight_theme = ht);
+    }
+}
+
 /// 代码编辑器(`Editor`)的配色:背景透明(外面的容器负责底色),文字、行号、当前行和语法高亮都取自 `mod c` 色板,
 /// 这样编辑器和界面同一套风格。语法名见 gpui-component 的 `SyntaxColors`
 pub fn editor_highlight_theme() -> Option<std::sync::Arc<gpui_kit::component::highlighter::HighlightTheme>> {
@@ -1911,7 +1967,7 @@ pub fn editor_highlight_theme() -> Option<std::sync::Arc<gpui_kit::component::hi
     let it = |col: Rgba| serde_json::json!({ "color": hex(col), "font_style": "italic" });
     let v = serde_json::json!({
         "name": "otter",
-        "appearance": "dark",
+        "appearance": if c::is_light() { "light" } else { "dark" },
         "style": {
             "editor.background": "#00000000",
             "editor.gutter.background": "#00000000",

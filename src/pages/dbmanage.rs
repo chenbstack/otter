@@ -2223,6 +2223,7 @@ impl Home {
                 .gap(px(12.0))
                 .p(px(16.0))
                 .rounded(px(t::RADIUS_XL))
+                .when(c::is_light(), |d| d.bg(c::field()))
                 .border_1()
                 .border_color(c::dialog_border())
                 .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::BOLD).text_color(c::muted()).child(title))
