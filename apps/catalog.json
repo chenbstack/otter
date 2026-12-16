@@ -517,7 +517,7 @@
           "type": "port",
           "default": 80,
           "min": 1,
-          "help": "容器用 host 网络,由 OpenResty 直接占用;默认站点监听它,新建站点也以它为默认端口。证书的 HTTP 验证需要公网能访问 80"
+          "help": "容器接入共享边缘网络 otter-edge 并显式映射端口;默认站点监听它,新建站点也以它为默认端口。证书的 HTTP 验证需要公网能访问 80"
         },
         {
           "id": "https",
@@ -527,7 +527,7 @@
           "min": 1
         }
       ],
-      "compose": "# managed by otter (layout 1)\nservices:\n  openresty:\n    image: openresty/openresty:${version}\n    container_name: ${container}\n    network_mode: host\n    restart: unless-stopped\n    ${limits}\n    labels:\n      otter.managed: websites\n      otter.app: openresty\n    volumes:\n      - /opt/otter/websites/conf/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro\n      - /opt/otter/websites/conf/conf.d:/etc/nginx/conf.d:ro\n      - /opt/otter/websites/certs:/etc/otter/certs:ro\n      - /opt/otter/websites/sites:/www/sites:ro\n      - /opt/otter/websites/acme-webroot:/www/acme:ro\n      - /opt/otter/websites/logs:/var/log/nginx\n"
+      "compose": "# managed by otter (layout 2)\nservices:\n  openresty:\n    image: openresty/openresty:${version}\n    container_name: ${container}\n    restart: unless-stopped\n    ports:\n      - \"${http}:${http}\"\n      - \"${https}:${https}\"\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    networks:\n      - otter-edge\n    ${limits}\n    labels:\n      otter.managed: websites\n      otter.app: openresty\n    volumes:\n      - /opt/otter/websites/conf/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro\n      - /opt/otter/websites/conf/conf.d:/etc/nginx/conf.d:ro\n      - /opt/otter/websites/certs:/etc/otter/certs:ro\n      - /opt/otter/websites/sites:/www/sites:ro\n      - /opt/otter/websites/acme-webroot:/www/acme:ro\n      - /opt/otter/websites/logs:/var/log/nginx\nnetworks:\n  otter-edge:\n    external: true\n"
     },
     {
       "id": "uptime-kuma",

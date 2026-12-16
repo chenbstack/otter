@@ -1012,9 +1012,10 @@ fn profile_pre(a: &App, plan: &Plan) -> String {
     let target = crate::web::Target { container: plan.container.clone(), ports: (http, https), ..crate::web::Target::own() }.env_text().unwrap_or_default();
     let w = srvdata::WEB;
     format!(
-        "echo \"==> 初始化数据目录 {r}\"\n{init}\n[ -f {w}/conf/nginx.conf ] || {{ {nginx}; }}\n{default}\n{target}\n",
+        "echo \"==> 初始化数据目录 {r}\"\n{init}\n{edge}\n[ -f {w}/conf/nginx.conf ] || {{ {nginx}; }}\n{default}\n{target}\n",
         r = srvdata::ROOT,
         init = srvdata::init_script(),
+        edge = srvdata::ensure_edge_net_script(),
         nginx = write_file_cmd(&format!("{w}/conf/nginx.conf"), &crate::web::nginx_conf(), "640"),
         default = write_file_cmd(&format!("{w}/conf/conf.d/00-default.conf"), &crate::web::default_conf(http, https), "640"),
         target = write_file_cmd(&format!("{w}/target.env"), &target, "640"),
@@ -1061,6 +1062,9 @@ pub fn install_script(a: &App, plan: &Plan, rec: &Record, purge: bool) -> String
 pub fn upgrade_script(a: &App, plan: &Plan, rec: &Record) -> String {
     let d = quote(&plan.dir);
     let mut s = format!("set -e\nD={d}; N={}\n{COMPOSE_UP}\ncd \"$D\"\n[ -f {COMPOSE_FILE} ] || {{ echo '找不到 {COMPOSE_FILE}'; exit 1; }}\ncp -f {COMPOSE_FILE} {COMPOSE_FILE}.bak\n", quote(&plan.container));
+    if a.profile.as_deref() == Some("openresty") {
+        s += &format!("{}\n", srvdata::ensure_edge_net_script());
+    }
     s += "echo \"==> 写入新配置\"\n";
     s += &write_file_cmd(&format!("{}/{COMPOSE_FILE}", plan.dir), &plan.compose, "644");
     s += "\n";
