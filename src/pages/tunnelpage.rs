@@ -63,7 +63,7 @@ impl Home {
         self.tunnels.polling = true;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
                 let keep = this
                     .update(cx, |h, cx| {
                         let active = h.tunnels.mgr.any_active();
@@ -192,9 +192,30 @@ impl Home {
         cx.notify();
     }
 
+    /// 挑选一个本机真正空闲的监听端口:同时避开已有本地转发隧道与本机其他进程占用的端口
+    pub(crate) fn pick_free_local_port(&self, preferred: u16) -> u16 {
+        let mut port = if preferred < 1024 { preferred.saturating_add(10000) } else { preferred };
+        for _ in 0..200 {
+            let used_by_tunnel = self.tunnels.list.iter().any(|t| t.kind == TunnelKind::Local && t.local_port == port);
+            if !used_by_tunnel && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+            port = if port == u16::MAX { 10000 } else { port + 1 };
+            if port < 1024 {
+                port = 10000;
+            }
+        }
+        port
+    }
+
     /// 供数据库/容器/防火墙等场景一键预填新建本地转发隧道(留在当前页直接弹窗)
     pub(crate) fn tunnel_open_preset(&mut self, node_id: NodeId, name: String, remote_port: u16, window: &mut Window, cx: &mut Context<Self>) {
-        let local_port = if remote_port < 1024 { remote_port.saturating_add(10000) } else { remote_port };
+        self.tunnel_open_preset_to(node_id, name, "127.0.0.1".into(), remote_port, window, cx);
+    }
+
+    /// 同 `tunnel_open_preset`,但可指定远端目标地址(如未映射宿主机端口的容器内网 IP)
+    pub(crate) fn tunnel_open_preset_to(&mut self, node_id: NodeId, name: String, remote_host: String, remote_port: u16, window: &mut Window, cx: &mut Context<Self>) {
+        let local_port = self.pick_free_local_port(remote_port);
         let preset = TunnelRow {
             id: 0,
             name,
@@ -202,7 +223,7 @@ impl Home {
             kind: TunnelKind::Local,
             local_host: "127.0.0.1".into(),
             local_port,
-            remote_host: "127.0.0.1".into(),
+            remote_host,
             remote_port,
             auto_reconnect: true,
         };
@@ -235,19 +256,18 @@ impl Home {
 
     /// 一键创建并立即启动本地转发隧道(用于数据库「连接信息」弹窗内免跳转直开)
     pub(crate) fn tunnel_quick_create_local(&mut self, node_id: NodeId, name: String, remote_port: u16, cx: &mut Context<Self>) {
+        self.tunnel_quick_create_local_to(node_id, name, "127.0.0.1".into(), remote_port, cx);
+    }
+
+    /// 同 `tunnel_quick_create_local`,支持指定远端目标地址(如容器内网 IP)
+    pub(crate) fn tunnel_quick_create_local_to(&mut self, node_id: NodeId, name: String, remote_host: String, remote_port: u16, cx: &mut Context<Self>) {
         if let Some((row, snap)) = self.tunnel_find_local(node_id, remote_port) {
             if !snap.state.is_active() {
                 self.tunnel_start_id(row.id, cx);
             }
             return;
         }
-        let mut local_port = if remote_port < 1024 { remote_port.saturating_add(10000) } else { remote_port };
-        while self.tunnels.list.iter().any(|t| t.kind == TunnelKind::Local && t.local_port == local_port) {
-            local_port = local_port.saturating_add(1);
-            if local_port == 0 {
-                local_port = 10000;
-            }
-        }
+        let local_port = self.pick_free_local_port(remote_port);
         let mut row = TunnelRow {
             id: 0,
             name,
@@ -255,7 +275,7 @@ impl Home {
             kind: TunnelKind::Local,
             local_host: "127.0.0.1".into(),
             local_port,
-            remote_host: "127.0.0.1".into(),
+            remote_host,
             remote_port,
             auto_reconnect: true,
         };
@@ -277,6 +297,22 @@ impl Home {
             self.tunnel_ensure_poll(cx);
             cx.notify();
         }
+    }
+
+    /// 一键将已有隧道的远端地址更新为指定地址(如容器内网 IP)并立即重启生效
+    pub(crate) fn tunnel_update_remote_host(&mut self, id: i64, remote_host: String, cx: &mut Context<Self>) {
+        let Some(mut row) = self.tunnels.list.iter().find(|t| t.id == id).cloned() else { return };
+        row.remote_host = remote_host;
+        if let Some(st) = self.store.as_ref() {
+            let _ = st.update_tunnel(&row);
+            self.reload_tunnels();
+        } else if let Some(slot) = self.tunnels.list.iter_mut().find(|x| x.id == id) {
+            *slot = row.clone();
+        }
+        let conn = self.conn_for(row.node_id);
+        self.tunnels.mgr.start(row, conn);
+        self.tunnel_ensure_poll(cx);
+        cx.notify();
     }
 
     /// 容器/防火墙端口一键通过本地隧道访问:已有则直接启动/打开,没有则弹出预填表单
@@ -595,11 +631,38 @@ impl Home {
                 .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("通过精确单端口转发安全访问远程 127.0.0.1 数据库与内网服务"))
                 .into_any_element()
         } else {
-            let cards: Vec<Div> = filtered.iter().enumerate().map(|(i, row)| self.tunnel_card(row, i, cx)).collect();
+            let show_host = node_filter.is_none();
+            let th = |label: &'static str| div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(c::ghost()).child(label);
+            let header = div()
+                .h(px(34.0))
+                .px(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
+                .bg(if c::is_light() { c::sunken() } else { c::sunken().opacity(0.45) })
+                .border_b_1()
+                .border_color(c::line())
+                .child(th("隧道").w(px(275.0)).flex_shrink_0())
+                .child(th("转发链路").flex_1().min_w(px(320.0)))
+                .child(th("状态 / 流量").w(px(140.0)).flex_shrink_0())
+                .child(th("操作").w(px(148.0)).flex_shrink_0().flex().justify_end());
+            let rows: Vec<Div> = filtered.iter().enumerate().map(|(i, row)| self.tunnel_row(row, i, show_host, i + 1 == filtered.len(), cx)).collect();
+            let table = div()
+                .w_full()
+                .rounded(px(t::RADIUS_LG))
+                .when(c::is_light(), |d| d.bg(c::field()))
+                .border_1()
+                .border_color(c::dialog_border())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(header)
+                .children(rows);
             if with_pad {
-                div().id("tun-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(10.0)).pb(px(20.0)).children(cards).into_any_element()
+                div().id("tun-scroll").flex_1().min_h_0().overflow_y_scroll().pb(px(20.0)).child(table).into_any_element()
             } else {
-                div().flex().flex_col().gap(px(10.0)).pb(px(20.0)).children(cards).into_any_element()
+                div().pb(px(20.0)).child(table).into_any_element()
             }
         };
 
@@ -615,7 +678,7 @@ impl Home {
             .into_any_element()
     }
 
-    fn tunnel_card(&self, row: &TunnelRow, idx: usize, cx: &mut Context<Self>) -> Div {
+    fn tunnel_row(&self, row: &TunnelRow, idx: usize, show_host: bool, is_last: bool, cx: &mut Context<Self>) -> Div {
         let snap = self.tunnels.mgr.snapshot(row.id);
         let active = snap.state.is_active();
         let is_local = row.kind == TunnelKind::Local;
@@ -627,14 +690,14 @@ impl Home {
             TunnelState::Running => ("运行中".to_string(), c::online(), c::online_soft()),
             TunnelState::Connecting => ("连接中…".to_string(), c::accent(), c::accent_soft()),
             TunnelState::Reconnecting(n) => (format!("重连中 #{n}"), c::warn(), c::warn_soft()),
-            TunnelState::Error(_) => ("异常".to_string(), c::danger(), c::danger().opacity(0.14)),
+            TunnelState::Error(_) => ("异常".to_string(), c::danger(), c::danger().opacity(0.12)),
             TunnelState::Stopped => ("已停止".to_string(), c::muted(), c::idle_soft()),
         };
 
-        let (kind_label, kind_fg, kind_bg) = if is_local {
-            ("本地转发 -L", c::net(), c::net().opacity(0.14))
+        let (kind_tag, kind_fg, kind_bg) = if is_local {
+            ("-L", c::net(), c::net().opacity(0.12))
         } else {
-            ("远程转发 -R", c::disk(), c::disk().opacity(0.14))
+            ("-R", c::disk(), c::disk().opacity(0.12))
         };
 
         let tid = row.id;
@@ -643,197 +706,274 @@ impl Home {
         let local_addr = format!("{}:{}", row.local_host, row.local_port);
         let remote_addr = format!("{}:{}", row.remote_host, row.remote_port);
         let copied = self.tunnels.copied_id.is_some_and(|(id, at)| id == row.id && at.elapsed() < std::time::Duration::from_secs(2));
+        let copy_addr = local_addr.clone();
+        let copy_addr_inline = local_addr.clone();
+        let open_url = format!("http://{}:{}", if row.local_host == "0.0.0.0" { "127.0.0.1" } else { &row.local_host }, row.local_port);
 
-        let flow_row = div()
-            .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(t::RADIUS_MD))
-            .bg(if c::is_light() { c::sunken() } else { c::sunken().opacity(0.65) })
-            .border_1()
-            .border_color(c::border())
+        let err_text = match &snap.state {
+            TunnelState::Error(msg) => Some(msg.clone()),
+            _ => snap.last_err.clone(),
+        };
+
+        let name_col = div()
+            .w(px(275.0))
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .font_family(MONO)
-            .text_size(px(t::TYPE_CAPTION))
+            .gap(px(8.0))
+            .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if snap.state.is_running() {
+                c::online()
+            } else if matches!(snap.state, TunnelState::Error(_)) {
+                c::danger()
+            } else if active {
+                c::warn()
+            } else {
+                c::ghost().opacity(0.45)
+            }))
+            .child(div().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(SharedString::from(row.name.clone())))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("本机"))
-                    .child(div().text_color(c::text()).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(local_addr.clone()))),
-            )
-            .child(icon(if is_local { IconName::ArrowLeft } else { IconName::ArrowRight }, 13.0, kind_fg))
-            .child(
-                div()
-                    .h(px(20.0))
-                    .px(px(7.0))
+                    .h(px(17.0))
+                    .px(px(5.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .bg(c::idle_soft())
-                    .text_size(px(t::TYPE_MICRO))
-                    .text_color(c::secondary())
-                    .child(icon(IconName::Server, 10.0, c::muted()))
-                    .child(SharedString::from(node_name)),
-            )
-            .child(icon(if is_local { IconName::ArrowLeft } else { IconName::ArrowRight }, 13.0, kind_fg))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("远程"))
-                    .child(div().truncate().text_color(c::secondary()).child(SharedString::from(remote_addr))),
+                    .rounded(px(4.0))
+                    .bg(kind_bg)
+                    .font_family(MONO)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(kind_fg)
+                    .child(kind_tag),
             );
 
-        let err_bar = match &snap.state {
-            TunnelState::Error(msg) => Some(
-                div()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(t::RADIUS_SM))
-                    .bg(c::danger().opacity(0.10))
-                    .border_1()
-                    .border_color(c::danger().opacity(0.25))
-                    .text_size(px(t::TYPE_MICRO))
-                    .text_color(c::danger())
-                    .child(SharedString::from(msg.clone())),
-            ),
-            _ => None,
+        let arrow = || icon(if is_local { IconName::ArrowLeft } else { IconName::ArrowRight }, 12.0, kind_fg);
+        let docker_cname = crate::tunnel::docker_target(&row.remote_host).map(str::to_string);
+        let tip_data = TunnelFlowTip {
+            is_local,
+            local_addr: local_addr.clone(),
+            remote_host: row.remote_host.clone(),
+            remote_port: row.remote_port,
+            resolved_remote: snap.resolved_remote.clone(),
+            node_name: node_name.clone(),
+            node_addr,
+            auto_reconnect: row.auto_reconnect,
         };
-
-        let left_meta: AnyElement = if snap.state.is_running() {
+        let remote_el: AnyElement = if let Some(cname) = docker_cname {
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .font_family(MONO)
-                .text_size(px(t::TYPE_MICRO))
-                .text_color(c::muted())
-                .child(SharedString::from(format!("连接 {} (累计 {})", snap.active_conns, snap.total_conns)))
-                .child(SharedString::from(format!("↑ {}", fmt_bytes(snap.bytes_up))))
-                .child(SharedString::from(format!("↓ {}", fmt_bytes(snap.bytes_down))))
-                .into_any_element()
-        } else {
-            let auto_str = if row.auto_reconnect { "自动重连" } else { "不自动重连" };
-            let txt = if node_addr.is_empty() { auto_str.into() } else { format!("{node_addr} · {auto_str}") };
-            div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(txt)).into_any_element()
-        };
-
-        let copy_addr = local_addr.clone();
-        let open_url = format!("http://{}:{}", if row.local_host == "0.0.0.0" { "127.0.0.1" } else { &row.local_host }, row.local_port);
-
-        let small_btn = |id: (&'static str, usize), ic: IconName, label: &'static str, danger: bool| {
-            div()
-                .id(id)
-                .h(px(24.0))
-                .px(px(8.0))
+                .h(px(20.0))
+                .px(px(7.0))
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
                 .rounded(px(t::RADIUS_SM))
-                .cursor_pointer()
+                .bg(c::accent_soft())
                 .text_size(px(t::TYPE_MICRO))
-                .text_color(if danger { c::danger() } else { c::secondary() })
-                .hover(move |s| s.bg(if danger { c::danger().opacity(0.10) } else { c::field_hover() }))
-                .child(icon(ic, 11.0, if danger { c::danger() } else { c::muted() }))
-                .child(label)
+                .text_color(c::accent())
+                .child(icon(IconName::Container, 11.0, c::accent()))
+                .child(div().min_w_0().truncate().font_family(MONO).child(SharedString::from(format!("{cname}:{}", row.remote_port))))
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(MONO)
+                .text_color(if is_local { c::muted() } else { c::text() })
+                .when(!is_local, |d| d.font_weight(FontWeight::MEDIUM))
+                .child(SharedString::from(remote_addr))
+                .into_any_element()
         };
-
-        let mut acts = div().flex_shrink_0().flex().flex_row().items_center().gap(px(4.0));
-        if is_local && snap.state.is_running() {
-            acts = acts
-                .child(
-                    small_btn(("tun-cp", idx), if copied { IconName::Check } else { IconName::Copy }, if copied { "已复制" } else { "复制地址" }, false).on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_addr.clone()));
+        let flow_col = div()
+            .id(("tun-flow", idx))
+            .flex_1()
+            .min_w(px(320.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .text_size(px(t::TYPE_CAPTION))
+            .child(
+                div()
+                    .id(("tun-addr", idx))
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if c::is_light() { c::sunken() } else { c::sunken().opacity(0.55) })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::field_hover()))
+                    .font_family(MONO)
+                    .text_color(if is_local { c::text() } else { c::muted() })
+                    .when(is_local, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(SharedString::from(local_addr))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_addr_inline.clone()));
                         this.tunnels.copied_id = Some((tid, std::time::Instant::now()));
                         cx.notify();
                     })),
+            )
+            .child(arrow())
+            .when(show_host, |d| {
+                d.child(
+                    div()
+                        .h(px(20.0))
+                        .px(px(7.0))
+                        .flex_shrink_0()
+                        .max_w(px(180.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::idle_soft())
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::secondary())
+                        .child(icon(IconName::Server, 10.0, c::muted()))
+                        .child(div().min_w_0().truncate().child(SharedString::from(node_name.clone()))),
                 )
-                .child(small_btn(("tun-open", idx), IconName::ExternalLink, "访问", false).on_click(move |_, _, _| crate::update::open_page(&open_url)));
+                .child(arrow())
+            })
+            .child(remote_el)
+            .tooltip(move |_, cx| {
+                let d = tip_data.clone();
+                cx.new(|_| d).into()
+            });
+
+        let status_col: AnyElement = if snap.state.is_running() {
+            div()
+                .w(px(140.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child("运行中"))
+                        .child(div().font_family(MONO).text_size(px(10.0)).text_color(c::ghost()).child(SharedString::from(format!("{} 连接", snap.active_conns)))),
+                )
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(10.0))
+                        .text_color(c::muted())
+                        .child(SharedString::from(format!("↑{}  ↓{}", fmt_bytes(snap.bytes_up), fmt_bytes(snap.bytes_down)))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(140.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .h(px(20.0))
+                        .px(px(7.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded_full()
+                        .bg(st_bg)
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(st_color)
+                        .child(div().size(px(5.0)).rounded_full().bg(st_color))
+                        .child(SharedString::from(st_text)),
+                )
+                .into_any_element()
+        };
+
+        let mut acts = div()
+            .w(px(148.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(2.0));
+        if is_local {
+            acts = acts.child(
+                super::syspages::tip(
+                    super::dockerpages::icon_btn(("tun-cp", idx), if copied { IconName::Check } else { IconName::Copy }, if copied { c::online() } else { c::muted() }),
+                    if copied { "已复制" } else { "复制本地地址" },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_addr.clone()));
+                    this.tunnels.copied_id = Some((tid, std::time::Instant::now()));
+                    cx.notify();
+                })),
+            );
+            if snap.state.is_running() {
+                acts = acts.child(
+                    super::syspages::tip(super::dockerpages::icon_btn(("tun-open", idx), IconName::ExternalLink, c::muted()), "浏览器访问")
+                        .on_click(move |_, _, _| crate::update::open_page(&open_url)),
+                );
+            }
         }
         acts = acts
-            .child(small_btn(("tun-edit", idx), IconName::Pencil, "编辑", false).on_click(cx.listener(move |this, _, window, cx| this.tunnel_open_modal(Some(row_edit.clone()), window, cx))))
-            .child(small_btn(("tun-del", idx), IconName::Trash, "删除", true).on_click(cx.listener(move |this, _, _, cx| {
-                this.tunnels.del = Some(row_del.clone());
-                cx.notify();
-            })));
-
-        div()
-            .flex_shrink_0()
-            .p(px(14.0))
-            .rounded(px(t::RADIUS_XL))
-            .bg(c::field())
-            .border_1()
-            .border_color(if snap.state.is_running() { c::online().opacity(0.35) } else { c::border() })
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
+            .child(
+                super::syspages::tip(super::dockerpages::icon_btn(("tun-edit", idx), IconName::Pencil, c::muted()), "编辑隧道")
+                    .on_click(cx.listener(move |this, _, window, cx| this.tunnel_open_modal(Some(row_edit.clone()), window, cx))),
+            )
+            .child(
+                super::syspages::tip(super::dockerpages::icon_btn(("tun-del", idx), IconName::Trash, c::danger()), "删除隧道").on_click(cx.listener(move |this, _, _, cx| {
+                    this.tunnels.del = Some(row_del.clone());
+                    cx.notify();
+                })),
+            )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().size(px(32.0)).flex_shrink_0().flex().items_center().justify_center().rounded(px(t::RADIUS_MD)).bg(kind_bg).child(icon(IconName::ArrowRightLeft, 15.0, kind_fg)))
-                            .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(SharedString::from(row.name.clone())))
-                            .child(div().h(px(18.0)).px(px(6.0)).flex_shrink_0().flex().items_center().rounded(px(t::RADIUS_SM)).bg(kind_bg).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(kind_fg).child(kind_label))
-                            .child(
-                                div()
-                                    .h(px(18.0))
-                                    .px(px(6.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .rounded_full()
-                                    .bg(st_bg)
-                                    .text_size(px(t::TYPE_MICRO))
-                                    .text_color(st_color)
-                                    .child(div().size(px(5.0)).rounded_full().bg(st_color))
-                                    .child(SharedString::from(st_text)),
-                            ),
-                    )
+                    .pl(px(6.0))
                     .child(
                         Self::pill_switch("tun-sw", active)
                             .id(("tun-sw", idx))
                             .on_click(cx.listener(move |this, _, _, cx| this.tunnel_toggle(tid, cx))),
                     ),
-            )
-            .child(flow_row)
-            .children(err_bar)
+            );
+
+        div()
+            .when(!is_last, |d| d.border_b_1().border_color(c::line()))
+            .flex()
+            .flex_col()
+            .hover(|s| s.bg(c::hover()))
             .child(
                 div()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(c::line())
+                    .min_h(px(52.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(div().flex_1().min_w_0().child(left_meta))
+                    .gap(px(16.0))
+                    .child(name_col)
+                    .child(flow_col)
+                    .child(status_col)
                     .child(acts),
             )
+            .when_some(err_text, |d, msg| {
+                d.child(
+                    div()
+                        .mx(px(14.0))
+                        .mb(px(10.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .bg(c::danger().opacity(0.08))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(IconName::TriangleAlert, 12.0, c::danger()))
+                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_MICRO)).text_color(c::danger()).child(SharedString::from(msg))),
+                )
+            })
     }
 
     pub(crate) fn tunnel_modal_view(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -1001,7 +1141,13 @@ impl Home {
                     .flex()
                     .flex_row()
                     .gap(px(10.0))
-                    .child(div().flex_1().min_w_0().child(crate::ui::form_field(if is_local { "远程目标地址" } else { "远程监听地址" }).child(crate::ui::text_field(&m.remote_host).mono(true))))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            crate::ui::form_field(if is_local { "远程目标地址" } else { "远程监听地址" })
+                                .when(is_local, |f| f.hint("支持 127.0.0.1 或 docker:<容器名>（动态解析容器内网 IP）"))
+                                .child(crate::ui::text_field(&m.remote_host).mono(true)),
+                        ),
+                    )
                     .child(div().w(px(130.0)).flex_shrink_0().child(crate::ui::form_field(if is_local { "远程目标端口" } else { "远程监听端口" }).required().child(crate::ui::text_field(&m.remote_port).mono(true)))),
             )
             .children(public_listen.then(|| {
@@ -1046,5 +1192,78 @@ impl Home {
             }
         });
         Some(crate::ui::modal("tun-modal", 520.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]))
+    }
+}
+
+#[derive(Clone)]
+struct TunnelFlowTip {
+    is_local: bool,
+    local_addr: String,
+    remote_host: String,
+    remote_port: u16,
+    resolved_remote: Option<String>,
+    node_name: String,
+    node_addr: String,
+    auto_reconnect: bool,
+}
+
+impl Render for TunnelFlowTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let kind_label = if self.is_local { "本地转发 (-L)" } else { "远程转发 (-R)" };
+        let kind_color = if self.is_local { c::net() } else { c::disk() };
+        let row = |k: &'static str, v: String, mono: bool| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().w(px(34.0)).flex_shrink_0().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(k))
+                .child(div().text_size(px(t::TYPE_CAPTION)).when(mono, |d| d.font_family(MONO)).text_color(c::text()).child(SharedString::from(v)))
+        };
+        let host_line = if self.node_addr.is_empty() {
+            self.node_name.clone()
+        } else {
+            format!("{} ({})", self.node_name, self.node_addr)
+        };
+        let docker_cname = crate::tunnel::docker_target(&self.remote_host).map(str::to_string);
+        let remote_line = match &docker_cname {
+            Some(cname) => format!("容器 {cname}:{}", self.remote_port),
+            None => format!("{}:{}", self.remote_host, self.remote_port),
+        };
+        let dynamic_ip_line = docker_cname.as_ref().map(|_| match &self.resolved_remote {
+            Some(ip) => format!("{ip} (动态解析)"),
+            None => "启动时自动解析".to_string(),
+        });
+        div().pt(px(crate::ui::TIP_OFFSET_Y)).child(
+            div()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(t::RADIUS_MD))
+                .bg(c::dialog())
+                .border_1()
+                .border_color(c::dialog_border())
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .pb(px(4.0))
+                        .border_b_1()
+                        .border_color(c::line())
+                        .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::SEMIBOLD).text_color(kind_color).child(kind_label))
+                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if self.auto_reconnect { "自动重连" } else { "不自动重连" })),
+                )
+                .child(row("本机", self.local_addr.clone(), true))
+                .child(row("主机", host_line, false))
+                .child(row("远端", remote_line, docker_cname.is_none()))
+                .when_some(dynamic_ip_line, |d, line| d.child(row("内网", line, true)))
+                .child(div().pt(px(2.0)).text_size(px(10.0)).text_color(c::ghost()).child("点击本机地址可直接复制")),
+        )
     }
 }

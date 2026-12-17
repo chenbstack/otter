@@ -12,7 +12,14 @@ use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 use crate::logs;
 use crate::store::{TunnelKind, TunnelRow};
-use crate::terminal::ssh::{Conn, Io, open_authenticated_with_forward, runtime};
+use crate::terminal::ssh::{Client, Conn, Io, open_authenticated_with_forward, runtime};
+
+/// 远端目标地址前缀:形如 `docker:ssawh-postgres-1`,启动/重连及转发失败时自动通过 `docker inspect` 动态解析容器最新内网 IP
+pub const DOCKER_HOST_PREFIX: &str = "docker:";
+
+pub fn docker_target(remote_host: &str) -> Option<&str> {
+    remote_host.strip_prefix(DOCKER_HOST_PREFIX).map(str::trim).filter(|s| !s.is_empty())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum TunnelState {
@@ -42,10 +49,16 @@ pub struct TunnelSnapshot {
     pub total_conns: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// 最近一次转发建连失败的报错(如远端目标端口拒绝连接),成功建立新转发后清空
+    pub last_err: Option<String>,
+    /// 当 `remote_host` 为 `docker:<容器名>` 时,运行时实际解析到的容器内网 IP
+    pub resolved_remote: Option<String>,
 }
 
 struct TunnelSlot {
     state: Mutex<TunnelState>,
+    last_err: Mutex<Option<String>>,
+    resolved_remote: Mutex<Option<String>>,
     active_conns: AtomicU64,
     total_conns: AtomicU64,
     bytes_up: AtomicU64,
@@ -59,6 +72,8 @@ impl TunnelSlot {
         (
             Arc::new(Self {
                 state: Mutex::new(TunnelState::Connecting),
+                last_err: Mutex::new(None),
+                resolved_remote: Mutex::new(None),
                 active_conns: AtomicU64::new(0),
                 total_conns: AtomicU64::new(0),
                 bytes_up: AtomicU64::new(0),
@@ -75,6 +90,22 @@ impl TunnelSlot {
         }
     }
 
+    fn set_last_err(&self, err: Option<String>) {
+        if let Ok(mut g) = self.last_err.lock() {
+            *g = err;
+        }
+    }
+
+    fn set_resolved_remote(&self, ip: Option<String>) {
+        if let Ok(mut g) = self.resolved_remote.lock() {
+            *g = ip;
+        }
+    }
+
+    fn resolved_remote(&self) -> Option<String> {
+        self.resolved_remote.lock().ok().and_then(|g| g.clone())
+    }
+
     fn snapshot(&self) -> TunnelSnapshot {
         TunnelSnapshot {
             state: self.state.lock().map(|g| g.clone()).unwrap_or_default(),
@@ -82,6 +113,8 @@ impl TunnelSlot {
             total_conns: self.total_conns.load(Ordering::Relaxed),
             bytes_up: self.bytes_up.load(Ordering::Relaxed),
             bytes_down: self.bytes_down.load(Ordering::Relaxed),
+            last_err: self.last_err.lock().ok().and_then(|g| g.clone()),
+            resolved_remote: self.resolved_remote(),
         }
     }
 }
@@ -228,8 +261,17 @@ async fn run_local_once(
             .map_err(|e| (is_fatal_ssh_err(&e), e))?,
     );
 
+    let docker_cname = docker_target(&row.remote_host).map(str::to_string);
+    if let Some(cname) = &docker_cname {
+        let ip = resolve_container_ip(&session, cname).await.map_err(|e| (false, e))?;
+        slot.set_resolved_remote(Some(ip.clone()));
+        logs::push(logs::Level::Info, label, format!("本地转发已就绪 {bind_addr} -> 容器 {cname} ({ip}):{}", row.remote_port));
+    } else {
+        slot.set_resolved_remote(None);
+        logs::push(logs::Level::Info, label, format!("本地转发已就绪 {bind_addr} -> {}:{}", row.remote_host, row.remote_port));
+    }
+
     slot.set_state(TunnelState::Running);
-    logs::push(logs::Level::Info, label, format!("本地转发已就绪 {bind_addr} -> {}:{}", row.remote_host, row.remote_port));
 
     let mut check_tick = tokio::time::interval(Duration::from_secs(2));
     check_tick.tick().await;
@@ -254,13 +296,61 @@ async fn run_local_once(
                 let session = session.clone();
                 let slot = slot.clone();
                 let rhost = row.remote_host.clone();
+                let docker_cname = docker_cname.clone();
                 let rport = row.remote_port as u32;
                 let peer_ip = peer.ip().to_string();
                 let peer_port = peer.port() as u32;
+                let lbl = label.to_string();
                 tokio::spawn(async move {
-                    let ch = match session.channel_open_direct_tcpip(&rhost, rport, &peer_ip, peer_port).await {
-                        Ok(c) => c,
-                        Err(_) => return,
+                    let target_ip = if docker_cname.is_some() {
+                        slot.resolved_remote().unwrap_or_else(|| rhost.clone())
+                    } else {
+                        rhost.clone()
+                    };
+                    let ch = match session.channel_open_direct_tcpip(&target_ip, rport, &peer_ip, peer_port).await {
+                        Ok(c) => {
+                            slot.set_last_err(None);
+                            c
+                        }
+                        Err(first_err) => {
+                            // 若目标是动态容器,建连失败时自动重新解析容器最新内网 IP 并重试一次(应对容器重建换 IP)
+                            if let Some(cname) = &docker_cname {
+                                match resolve_container_ip(&session, cname).await {
+                                    Ok(new_ip) if new_ip != target_ip => {
+                                        slot.set_resolved_remote(Some(new_ip.clone()));
+                                        logs::push(logs::Level::Info, &lbl, format!("容器 {cname} 内网 IP 已更新为 {new_ip}，自动切换转发目标"));
+                                        match session.channel_open_direct_tcpip(&new_ip, rport, &peer_ip, peer_port).await {
+                                            Ok(c) => {
+                                                slot.set_last_err(None);
+                                                c
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("容器 {cname} ({new_ip}:{rport}) 无法连接:{e}");
+                                                logs::push(logs::Level::Error, &lbl, msg.clone());
+                                                slot.set_last_err(Some(msg));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        let msg = format!("容器 {cname} ({target_ip}:{rport}) 无法连接:{first_err}");
+                                        logs::push(logs::Level::Error, &lbl, msg.clone());
+                                        slot.set_last_err(Some(msg));
+                                        return;
+                                    }
+                                    Err(re) => {
+                                        logs::push(logs::Level::Error, &lbl, re.clone());
+                                        slot.set_last_err(Some(re));
+                                        return;
+                                    }
+                                }
+                            } else {
+                                let msg = format!("远端目标 {target_ip}:{rport} 无法连接:{first_err}");
+                                logs::push(logs::Level::Error, &lbl, msg.clone());
+                                slot.set_last_err(Some(msg));
+                                return;
+                            }
+                        }
                     };
                     slot.total_conns.fetch_add(1, Ordering::Relaxed);
                     slot.active_conns.fetch_add(1, Ordering::Relaxed);
@@ -270,6 +360,41 @@ async fn run_local_once(
             }
         }
     }
+}
+
+/// 通过当前 SSH 会话动态获取远端 Docker 容器的最新内网 IPv4 地址
+async fn resolve_container_ip(session: &russh::client::Handle<Client>, cname: &str) -> Result<String, String> {
+    let q = format!("'{}'", cname.replace('\'', "'\\''"));
+    let cmd = format!(
+        "export LC_ALL=C; docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {q} 2>/dev/null || sudo -n docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {q} 2>&1"
+    );
+    let fut = async {
+        let mut ch = session.channel_open_session().await.map_err(|e| format!("打开解析通道失败:{e}"))?;
+        ch.exec(true, cmd).await.map_err(|e| format!("解析容器 {cname} 失败:{e}"))?;
+        let mut out = Vec::new();
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. } => out.extend_from_slice(&data),
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        let text = String::from_utf8_lossy(&out);
+        for tok in text.split_whitespace() {
+            if tok.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Ok(tok.to_string());
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Err(format!("容器 {cname} 未运行或没有分配内网 IP"))
+        } else {
+            Err(format!("无法解析容器 {cname} 内网 IP:{trimmed}"))
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .map_err(|_| format!("解析容器 {cname} 内网 IP 超时"))?
 }
 
 /// 远程转发(-R):在远程服务器监听 `remote_host:remote_port`,入站通道转发到本机 `local_host:local_port`。
@@ -316,10 +441,19 @@ async fn run_remote_once(
                 let slot = slot.clone();
                 let lhost = row.local_host.clone();
                 let lport = row.local_port;
+                let lbl = label.to_string();
                 tokio::spawn(async move {
                     let tcp = match TcpStream::connect((lhost.as_str(), lport)).await {
-                        Ok(s) => s,
-                        Err(_) => return,
+                        Ok(s) => {
+                            slot.set_last_err(None);
+                            s
+                        }
+                        Err(e) => {
+                            let msg = format!("本机目标 {lhost}:{lport} 无法连接:{e}");
+                            logs::push(logs::Level::Error, &lbl, msg.clone());
+                            slot.set_last_err(Some(msg));
+                            return;
+                        }
                     };
                     let _ = tcp.set_nodelay(true);
                     slot.total_conns.fetch_add(1, Ordering::Relaxed);
