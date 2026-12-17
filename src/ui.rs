@@ -589,9 +589,9 @@ pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, o
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .pl(px(20.0))
-        .pr(px(14.0))
-        .py(px(11.0))
+        .pl(px(16.0))
+        .pr(px(12.0))
+        .py(px(10.0))
         .border_b_1()
         .border_color(c::line())
         .child(
@@ -620,9 +620,9 @@ pub fn form_head(title: impl Into<SharedString>, sub: impl Into<SharedString>, o
         )
 }
 
-/// 弹窗主体:字段竖排,字段之间 20
+/// 弹窗主体:字段竖排,字段之间 14
 pub fn form_body() -> Div {
-    div().flex().flex_col().gap(px(20.0)).px(px(24.0)).pt(px(20.0)).pb(px(24.0))
+    div().flex().flex_col().gap(px(14.0)).px(px(16.0)).py(px(14.0))
 }
 
 /// 一个字段:标签(可带必填星号、灰字备注、右侧文字链接)→ 控件 → 说明(出错时换成红字)
@@ -1021,7 +1021,7 @@ pub fn form_foot(left: Option<(SharedString, Rgba)>, buttons: impl IntoIterator<
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .px(px(20.0))
+        .px(px(16.0))
         .py(px(10.0))
         .border_t_1()
         .border_color(c::line())

@@ -212,6 +212,7 @@ pub(crate) struct AppsUi {
     // 镜像自动更新输入（0=每天HH:MM, 1=每N小时, 2=每N分钟）
     au_mode_idx: usize,
     au_mode_open: bool,
+    au_tag_policy_open: bool,
     au_val_in: Option<Entity<InputState>>,
 
     // 添加域名输入（含自动申请证书、301/302 重定向与 Basic Auth）
@@ -318,6 +319,8 @@ pub(crate) struct AppsUi {
     create_auto_update: bool,
     create_au_mode_idx: usize,
     create_au_mode_open: bool,
+    create_au_tag_policy_idx: usize,
+    create_au_tag_policy_open: bool,
     create_au_val_in: Option<Entity<InputState>>,
     create_au_prune: bool,
     create_au_zero_downtime: bool,
@@ -1383,6 +1386,8 @@ impl Home {
         a.create_auto_update = false;
         a.create_au_mode_idx = 0;
         a.create_au_mode_open = false;
+        a.create_au_tag_policy_idx = 0;
+        a.create_au_tag_policy_open = false;
         a.create_au_val_in = Some(au_val);
         a.create_au_prune = true;
         a.create_au_zero_downtime = false;
@@ -1618,6 +1623,8 @@ impl Home {
         }
         a.create_auto_update = svc.auto_update.enabled;
         a.create_au_mode_idx = au_mode_idx;
+        a.create_au_tag_policy_idx = apps::tag_policy_idx(&svc.auto_update.tag_policy);
+        a.create_au_tag_policy_open = false;
         a.create_au_prune = svc.auto_update.prune_old;
         a.create_au_zero_downtime = svc.auto_update.zero_downtime;
         a.create_hc_kind = svc.health.kind;
@@ -1814,6 +1821,7 @@ impl Home {
                 zero_downtime: a.create_replicas == 1
                     && a.create_au_zero_downtime
                     && a.create_access_mode != AccessMode::HostPort,
+                tag_policy: apps::tag_policy_from_idx(a.create_au_tag_policy_idx).into(),
             },
             command: cmd_str,
             restart_policy,
@@ -1989,6 +1997,8 @@ impl Home {
         a.create_sync_tz = svc.sync_timezone;
         a.create_auto_update = svc.auto_update.enabled;
         a.create_au_mode_idx = au_mode_idx;
+        a.create_au_tag_policy_idx = apps::tag_policy_idx(&svc.auto_update.tag_policy);
+        a.create_au_tag_policy_open = false;
         a.create_au_prune = svc.auto_update.prune_old;
         a.create_au_zero_downtime = svc.auto_update.zero_downtime;
         a.create_hc_kind = svc.health.kind;
@@ -2453,6 +2463,30 @@ impl Home {
         d.root_run(TAG_APPLY, script, 180);
         self.dock.apps.busy = Some("正在部署应用…");
         self.dock.apps.open_app = Some(spec.id.clone());
+        cx.notify();
+    }
+
+    fn apps_rollback_image(&mut self, spec: AppSpec, svc_name: String, image: String, old_image: String, old_id: String, cx: &mut Context<Self>) {
+        if self.demo {
+            self.dock.notice = Some(("演示数据，不会写入服务器".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        if self.dock.apps.busy.is_some() {
+            return;
+        }
+        let script = match apps::rollback_image_script(&spec, &svc_name, &image, &old_image, &old_id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.dock.notice = Some((e.into(), Instant::now()));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(d) = self.apps_docker() else { return };
+        d.root_run(TAG_APPLY, script, 180);
+        self.dock.apps.busy = Some("正在回退镜像…");
+        self.dock.apps.open_app = Some(spec.id);
         cx.notify();
     }
 
@@ -7891,6 +7925,49 @@ impl Home {
                     })),
                 );
             if au.enabled {
+                let tp_items = vec![
+                    crate::ui::MenuItem::new("仅当前标签（浮动标签）"),
+                    crate::ui::MenuItem::new("补丁更新（Patch: 1.2.x）"),
+                    crate::ui::MenuItem::new("次版本更新（Minor: 1.x.x）"),
+                    crate::ui::MenuItem::new("全部正式版（Major: x.x.x）"),
+                ];
+                let (te1, te2, te3) = (cx.entity(), cx.entity(), cx.entity());
+                let tp_sel = select_sized(
+                    FIELD_H,
+                    "app-au-tag-policy",
+                    IconName::Tag,
+                    tp_items,
+                    apps::tag_policy_idx(&au.tag_policy),
+                    a.au_tag_policy_open,
+                    move |_, cx| {
+                        te1.update(cx, |this, cx| {
+                            this.dock.apps.au_tag_policy_open = !this.dock.apps.au_tag_policy_open;
+                            cx.notify();
+                        });
+                    },
+                    move |i, _, cx| {
+                        te2.update(cx, |this, cx| {
+                            if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
+                                s.auto_update.tag_policy = apps::tag_policy_from_idx(i).into();
+                            }
+                            this.dock.apps.au_tag_policy_open = false;
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        te3.update(cx, |this, cx| {
+                            this.dock.apps.au_tag_policy_open = false;
+                            cx.notify();
+                        });
+                    },
+                    None,
+                );
+                let (tp_preview, tp_warn) = apps::tag_policy_preview(&svc.image, &au.tag_policy);
+                card = card.child(
+                    form_field("标签策略")
+                        .child(tp_sel)
+                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(if tp_warn { c::warn() } else { c::muted() }).child(tp_preview)),
+                );
                 let modes = [
                     crate::ui::MenuItem::new("每天定时"),
                     crate::ui::MenuItem::new("每 N 小时"),
@@ -8524,30 +8601,21 @@ impl Home {
 
         // 1. 镜像自动更新记录（由 otter-helper container update / auto-update 写入 updates.jsonl）
         if !upds.is_empty() {
-            let mut ulist = div()
-                .rounded(px(t::RADIUS_LG))
-                .border_1()
-                .border_color(c::border())
-                .bg(c::sunken().opacity(0.45))
-                .overflow_hidden()
+            let spec_opt = rec.and_then(|r| r.spec.as_ref());
+            let mut urows = div()
+                .id("app-upd-scroll")
+                .max_h(px(320.0))
+                .overflow_y_scroll()
                 .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px(px(14.0))
-                        .h(px(34.0))
-                        .border_b_1()
-                        .border_color(c::line())
-                        .bg(c::drawer().opacity(0.65))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("镜像自动更新记录"))
-                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("最近 {} 次", upds.len()))),
-                );
+                .flex_col();
             for (i, u) in upds.iter().enumerate() {
-                let short_img = u.image.rsplit('/').next().unwrap_or(&u.image);
+                let short_img = if !u.old_image.is_empty() && u.old_image != u.image {
+                    let old_t = u.old_image.rsplit('/').next().unwrap_or(&u.old_image);
+                    let new_t = u.image.rsplit('/').next().unwrap_or(&u.image);
+                    format!("{old_t} → {new_t}")
+                } else {
+                    u.image.rsplit('/').next().unwrap_or(&u.image).to_string()
+                };
                 let time_txt = if u.ts > 0 {
                     crate::logd::fmt_ts_short(u.ts.saturating_mul(1000))
                 } else {
@@ -8560,8 +8628,63 @@ impl Home {
                 } else {
                     String::new()
                 };
-                ulist = ulist.child(
+                let is_tag_rb = !u.old_image.trim().is_empty() && u.old_image.trim() != u.image.trim();
+                let old_clean = u.old_id.trim().trim_start_matches("sha256:");
+                let old_exists = !old_clean.is_empty()
+                    && self.dock.snap.images.iter().any(|im| {
+                        let id = im.id.trim().trim_start_matches("sha256:");
+                        !id.is_empty() && (id.starts_with(old_clean) || old_clean.starts_with(id))
+                    });
+                let can_rb = (old_exists || is_tag_rb) && spec_opt.is_some_and(|sp| sp.services.iter().any(|s| s.name == u.service));
+                let rb_btn: AnyElement = if let (true, Some(sp)) = (can_rb, spec_opt) {
+                    let sp_c = sp.clone();
+                    let svc_c = u.service.clone();
+                    let img_c = u.image.clone();
+                    let oimg_c = u.old_image.clone();
+                    let oid_c = u.old_id.clone();
+                    let tip_txt = if is_tag_rb {
+                        format!("将 {} 回退到旧版本 {}{}", u.service, u.old_image, if old_exists { "（本地镜像秒切）" } else { "（将自动重新拉取）" })
+                    } else {
+                        format!("将 {} 一键回退到旧镜像 {}", u.service, u.old_id)
+                    };
+                    row_btn(("app-img-rb", i), IconName::RotateCw, "回退")
+                        .tooltip(move |_, cx| cx.new(|_| crate::files::Tip(tip_txt.clone())).into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apps_rollback_image(sp_c.clone(), svc_c.clone(), img_c.clone(), oimg_c.clone(), oid_c.clone(), cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    let tip_txt = if u.old_id.trim().is_empty() {
+                        "该记录缺少旧镜像 ID，无法回退".to_string()
+                    } else if !old_exists {
+                        format!("旧镜像 {} 已被清理，无法回退", u.old_id)
+                    } else {
+                        "应用中已不存在该服务，无法回退".to_string()
+                    };
                     div()
+                        .id(("app-img-rb-dis", i))
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .border_1()
+                        .border_color(c::border())
+                        .bg(c::field())
+                        .opacity(0.45)
+                        .cursor_default()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::muted())
+                        .tooltip(move |_, cx| cx.new(|_| crate::files::Tip(tip_txt.clone())).into())
+                        .child(icon(IconName::RotateCw, 11.5, c::muted()))
+                        .child("回退")
+                        .into_any_element()
+                };
+                urows = urows.child(
+                    div()
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(10.0))
                         .when(i > 0, |d| d.border_t_1().border_color(c::line()))
@@ -8618,10 +8741,35 @@ impl Home {
                                 .when(!digest_txt.is_empty(), |d| {
                                     d.child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::secondary()).child(digest_txt))
                                 })
-                                .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(time_txt)),
+                                .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(time_txt))
+                                .child(rb_btn),
                         ),
                 );
             }
+            let ulist = div()
+                .rounded(px(t::RADIUS_LG))
+                .border_1()
+                .border_color(c::border())
+                .bg(c::sunken().opacity(0.45))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(14.0))
+                        .h(px(34.0))
+                        .border_b_1()
+                        .border_color(c::line())
+                        .bg(c::drawer().opacity(0.65))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("镜像自动更新记录"))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("最近 {} 次", upds.len()))),
+                )
+                .child(urows);
             wrap = wrap.child(ulist);
         }
 
@@ -8725,7 +8873,7 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .pb(px(6.0))
+                    .pb(px(10.0))
                     .border_b_1()
                     .border_color(c::line())
                     .child(
@@ -8733,13 +8881,36 @@ impl Home {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(icon(ic, 13.0, c::accent()))
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::accent_soft())
+                                    .child(icon(ic, 13.0, c::accent())),
+                            )
                             .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(title)),
                     )
                     .when_some(badge.filter(|&n| n > 0), |d, n| {
-                        d.child(div().px(px(6.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(format!("{n}")))
+                        d.child(div().px(px(7.0)).py(px(1.5)).rounded_full().bg(c::accent_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(format!("{n}")))
                     })
+            };
+            let sec_card = |ic: IconName, title: &'static str, badge: Option<usize>| {
+                div()
+                    .flex_shrink_0()
+                    .p(px(13.0))
+                    .rounded(px(t::RADIUS_XL))
+                    .bg(c::field())
+                    .border_1()
+                    .border_color(c::border())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(sec_head(ic, title, badge))
             };
 
             let mut scroll_body = div()
@@ -8747,11 +8918,11 @@ impl Home {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(px(20.0))
-                .py(px(16.0))
+                .px(px(14.0))
+                .py(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(20.0));
+                .gap(px(12.0));
 
             let env_lines = a
                 .create_env_raw_in
@@ -9260,7 +9431,7 @@ impl Home {
             }
 
             // ---- 区块 1：基础信息与副本 ----
-            let mut s1 = div().flex().flex_col().gap(px(12.0)).child(sec_head(IconName::Box, "基础信息与副本", None));
+            let mut s1 = sec_card(IconName::Box, "基础信息与副本", None);
             let existing_apps: Vec<(String, String, usize)> = a
                 .snap
                 .apps
@@ -9535,12 +9706,7 @@ impl Home {
                 AccessMode::Domain => Some(a.create_domains.len()),
                 _ => None,
             };
-            let mut s2 = div()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(sec_head(IconName::Globe, "对外访问方式", badge))
-                .child(mode_bar);
+            let mut s2 = sec_card(IconName::Globe, "对外访问方式", badge).child(mode_bar);
 
             match mode {
                 AccessMode::Domain => {
@@ -9571,7 +9737,7 @@ impl Home {
                                 "app-dom-c12", "app-dom-c13", "app-dom-c14", "app-dom-c15",
                             ];
                             let d_cert_sel = select_sized(
-                                FIELD_H,
+                                34.0,
                                 DOM_CERT_IDS[di.min(DOM_CERT_IDS.len() - 1)],
                                 IconName::Shield,
                                 d_cert_items,
@@ -9653,13 +9819,20 @@ impl Home {
                                 None,
                             );
 
+                            let first_route = d.routes.first().map(|r| {
+                                let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { r.target_service.clone() };
+                                format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" })
+                            });
                             let mut dcard = div()
-                                .px(px(12.0))
-                                .py(px(10.0))
-                                .glass(t::RADIUS_MD, GlassStyle::CARD)
+                                .px(px(11.0))
+                                .py(px(8.0))
+                                .rounded(px(t::RADIUS_MD))
+                                .bg(c::sunken())
+                                .border_1()
+                                .border_color(c::line())
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .flex()
@@ -9678,13 +9851,30 @@ impl Home {
                                                 .child(icon(IconName::Globe, 13.0, c::accent()))
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .font_family(MONO)
                                                         .text_size(px(t::TYPE_CONTROL))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(c::text())
-                                                        .truncate()
                                                         .child(d.host.clone()),
-                                                ),
+                                                )
+                                                .when_some(first_route, |el, rt| {
+                                                    el.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(t::RADIUS_XS))
+                                                            .bg(c::field())
+                                                            .border_1()
+                                                            .border_color(c::line())
+                                                            .font_family(MONO)
+                                                            .text_size(px(t::TYPE_MICRO))
+                                                            .text_color(c::muted())
+                                                            .child(rt),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -9692,19 +9882,22 @@ impl Home {
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap(px(5.0))
+                                                .gap(px(4.0))
                                                 .child(row_btn(("app-new-dom-rt", di), IconName::Plus, "反代").on_click(cx.listener(move |this, _, window, cx| {
                                                     this.apps_open_route_modal(RouteModalTarget::CreateDomain(di), window, cx);
                                                 })))
-                                                .child(row_btn(("app-new-dom-rm", di), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
-                                                    if di < this.dock.apps.create_domains.len() {
-                                                        this.dock.apps.create_domains.remove(di);
-                                                        if this.dock.apps.create_dom_cert_open == Some(di) {
-                                                            this.dock.apps.create_dom_cert_open = None;
+                                                .child(super::syspages::tip(
+                                                    super::dockerpages::icon_btn(("app-new-dom-rm", di), IconName::Trash, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
+                                                        if di < this.dock.apps.create_domains.len() {
+                                                            this.dock.apps.create_domains.remove(di);
+                                                            if this.dock.apps.create_dom_cert_open == Some(di) {
+                                                                this.dock.apps.create_dom_cert_open = None;
+                                                            }
+                                                            cx.notify();
                                                         }
-                                                        cx.notify();
-                                                    }
-                                                }))),
+                                                    })),
+                                                    "移除域名",
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -9712,14 +9905,14 @@ impl Home {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(6.0))
                                         .child(div().flex_1().min_w_0().child(d_cert_sel))
                                         .when(d_has_https, |el| {
                                             el.child(
                                                 div()
                                                     .id(("app-new-dom-fhttps", di))
-                                                    .h(px(FIELD_H))
-                                                    .px(px(10.0))
+                                                    .h(px(34.0))
+                                                    .px(px(9.0))
                                                     .rounded(px(t::RADIUS_MD))
                                                     .border_1()
                                                     .border_color(if d.force_https { c::accent().opacity(0.45) } else { c::border() })
@@ -9745,19 +9938,26 @@ impl Home {
                             if d.auto_cert {
                                 dcard = dcard.child(self.apps_domain_item_acme_box(di, d, cx));
                             }
-                            for r in &d.routes {
-                                let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { format!("服务 {}", r.target_service) };
-                                dcard = dcard.child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(t::RADIUS_XS))
-                                        .bg(c::field())
-                                        .font_family(MONO)
-                                        .text_size(px(t::TYPE_MICRO))
-                                        .text_color(c::muted())
-                                        .child(format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" })),
-                                );
+                            if d.routes.len() > 1 {
+                                let mut extra = div().flex().flex_row().flex_wrap().gap(px(4.0));
+                                for r in d.routes.iter().skip(1) {
+                                    let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { r.target_service.clone() };
+                                    let rt_txt = format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" });
+                                    extra = extra.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(t::RADIUS_XS))
+                                            .bg(c::field())
+                                            .border_1()
+                                            .border_color(c::line())
+                                            .font_family(MONO)
+                                            .text_size(px(t::TYPE_MICRO))
+                                            .text_color(c::muted())
+                                            .child(rt_txt),
+                                    );
+                                }
+                                dcard = dcard.child(extra);
                             }
                             dcard
                         })));
@@ -10148,11 +10348,7 @@ impl Home {
 
             if more_open {
                 // ---- 区块 3：环境变量（固定 .env 多行输入框，统一 0600 机密存储） ----
-                let mut s3 = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(sec_head(IconName::FileCog, "环境变量（.env）", Some(env_lines)));
+                let mut s3 = sec_card(IconName::FileCog, "环境变量（.env）", Some(env_lines));
                 if let Some(ta) = &a.create_env_raw_in {
                     s3 = s3.child(
                         div()
@@ -10256,7 +10452,7 @@ impl Home {
                 scroll_body = scroll_body.child(s3);
 
                 // ---- 区块 4：存储挂载 ----
-                let mut s4 = div().flex().flex_col().gap(px(10.0)).child(sec_head(IconName::HardDrive, "存储挂载", Some(a.create_mounts.len())));
+                let mut s4 = sec_card(IconName::HardDrive, "存储挂载", Some(a.create_mounts.len()));
                 if let (Some(si), Some(ti)) = (&a.mnt_src_in, &a.mnt_tgt_in) {
                     s4 = s4
                         .child(
@@ -10401,12 +10597,8 @@ impl Home {
                 }
                 scroll_body = scroll_body.child(s4);
 
-                // ---- 区块 5：运行配置、网络、仓库与运维策略 ----
-                let mut s5 = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(sec_head(IconName::Cpu, "启动命令、网络、策略与资源限制", None));
+                // ---- 区块 5A：启动命令与镜像仓库 ----
+                let mut s5 = sec_card(IconName::Terminal, "启动命令与镜像仓库", None);
 
                 if let Some(cmd_i) = &a.create_cmd_in {
                     let custom_cmd = a.create_cmd_custom;
@@ -10581,12 +10773,12 @@ impl Home {
                 };
                 s5 = s5.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(t::RADIUS_SM))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(t::RADIUS_MD))
                         .border_1()
-                        .border_color(c::border())
-                        .bg(c::bg())
+                        .border_color(c::line())
+                        .bg(c::sunken())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -10599,6 +10791,10 @@ impl Home {
                             })),
                         ),
                 );
+                scroll_body = scroll_body.child(s5);
+
+                // ---- 区块 5B：网络与升级策略 ----
+                let mut s5 = sec_card(IconName::RefreshCw, "网络与升级策略", None);
 
                 // 额外接入 Docker 网络（连接已有数据库/Redis 等）
                 if !a.snap.networks.is_empty() {
@@ -10609,16 +10805,17 @@ impl Home {
                         net_chips = net_chips.child(
                             div()
                                 .id(("app-new-net", ni))
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(t::RADIUS_SM))
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded_full()
                                 .border_1()
-                                .border_color(if selected { c::accent() } else { c::border() })
-                                .bg(if selected { c::accent_soft() } else { c::bg() })
+                                .border_color(if selected { c::accent().opacity(0.55) } else { c::border() })
+                                .bg(if selected { c::accent_soft() } else { c::sunken() })
                                 .cursor_pointer()
                                 .font_family(MONO)
                                 .text_size(px(t::TYPE_CAPTION))
-                                .text_color(if selected { c::text() } else { c::secondary() })
+                                .text_color(if selected { c::accent() } else { c::secondary() })
+                                .hover(|s| if selected { s } else { s.bg(c::field_hover()).text_color(c::text()) })
                                 .child(if selected { format!("✓ {net}") } else { net.clone() })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(pos) = this.dock.apps.create_extra_nets.iter().position(|x| x == &net_name) {
@@ -10635,16 +10832,28 @@ impl Home {
 
                 s5 = s5
                     .child(
-                        form_check("app-new-ipv6", a.create_ipv6, "启用 IPv6 出网", "额外接入 otter-ipv6 双栈网络并自动保障 NAT66，容器内可直接发起 IPv6 请求").on_click(cx.listener(|this, _, _, cx| {
-                            this.dock.apps.create_ipv6 = !this.dock.apps.create_ipv6;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        form_check("app-new-tz", a.create_sync_tz, "同步宿主机时区", "自动挂载 /etc/localtime:ro，容器日志时间与宿主机一致").on_click(cx.listener(|this, _, _, cx| {
-                            this.dock.apps.create_sync_tz = !this.dock.apps.create_sync_tz;
-                            cx.notify();
-                        })),
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(t::RADIUS_MD))
+                            .bg(c::sunken())
+                            .border_1()
+                            .border_color(c::line())
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                form_check("app-new-ipv6", a.create_ipv6, "启用 IPv6 出网", "额外接入 otter-ipv6 双栈网络并自动保障 NAT66，容器内可直接发起 IPv6 请求").on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.create_ipv6 = !this.dock.apps.create_ipv6;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(div().h(px(1.0)).w_full().bg(c::line()))
+                            .child(
+                                form_check("app-new-tz", a.create_sync_tz, "同步宿主机时区", "自动挂载 /etc/localtime:ro，容器日志时间与宿主机一致").on_click(cx.listener(|this, _, _, cx| {
+                                    this.dock.apps.create_sync_tz = !this.dock.apps.create_sync_tz;
+                                    cx.notify();
+                                })),
+                            ),
                     )
                     .child(
                         form_check("app-new-au", a.create_auto_update, "启用镜像自动更新", "由服务器统一每分钟调度器按下方频率独立检查").on_click(cx.listener(|this, _, _, cx| {
@@ -10700,18 +10909,70 @@ impl Home {
                         2 => "每隔多少分钟，例如 30",
                         _ => "每天检查时刻，例如 03:00",
                     };
+                    let tp_items = vec![
+                        MenuItem::new("仅当前标签（浮动标签）"),
+                        MenuItem::new("补丁更新（Patch: 1.2.x）"),
+                        MenuItem::new("次版本更新（Minor: 1.x.x）"),
+                        MenuItem::new("全部正式版（Major: x.x.x）"),
+                    ];
+                    let (tpe1, tpe2, tpe3) = (cx.entity(), cx.entity(), cx.entity());
+                    let tp_sel = select_sized(
+                        FIELD_H,
+                        "app-new-au-tag-policy",
+                        IconName::Tag,
+                        tp_items,
+                        a.create_au_tag_policy_idx.min(3),
+                        a.create_au_tag_policy_open,
+                        move |_, cx| {
+                            tpe1.update(cx, |this, cx| {
+                                this.dock.apps.create_au_tag_policy_open = !this.dock.apps.create_au_tag_policy_open;
+                                cx.notify();
+                            });
+                        },
+                        move |i, _, cx| {
+                            tpe2.update(cx, |this, cx| {
+                                this.dock.apps.create_au_tag_policy_idx = i;
+                                this.dock.apps.create_au_tag_policy_open = false;
+                                cx.notify();
+                            });
+                        },
+                        move |_, cx| {
+                            tpe3.update(cx, |this, cx| {
+                                this.dock.apps.create_au_tag_policy_open = false;
+                                cx.notify();
+                            });
+                        },
+                        None,
+                    );
+                    let cur_img_val = a.create_img_in.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+                    let (tp_preview, tp_warn) = apps::tag_policy_preview(&cur_img_val, apps::tag_policy_from_idx(a.create_au_tag_policy_idx));
+                    let mut au_box = div()
+                        .p(px(12.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::sunken())
+                        .border_1()
+                        .border_color(c::line())
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            form_field("标签策略")
+                                .child(tp_sel)
+                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(if tp_warn { c::warn() } else { c::muted() }).child(tp_preview)),
+                        );
                     if let Some(vi) = &a.create_au_val_in {
-                        s5 = s5.child(form_pair(
+                        au_box = au_box.child(form_pair(
                             form_field("更新频率").child(au_sel),
                             form_field("时间 / 间隔").hint(val_hint).child(text_field(vi).mono(true)),
                         ));
                     }
-                    s5 = s5.child(
+                    au_box = au_box.child(
                         form_check("app-new-au-prune", a.create_au_prune, "更新后自动清理旧镜像", "释放不再被引用的旧版本镜像层").on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_au_prune = !this.dock.apps.create_au_prune;
                             cx.notify();
                         })),
                     );
+                    s5 = s5.child(au_box);
                 }
                 if a.create_replicas == 1 {
                     let create_has_rw = a.create_mounts.iter().any(|m| !m.read_only);
@@ -10748,6 +11009,11 @@ impl Home {
                         }
                     }
                 }
+                scroll_body = scroll_body.child(s5);
+
+                // ---- 区块 5C：健康检查、资源与日志 ----
+                let mut s5 = sec_card(IconName::Activity, "健康检查、资源与日志", None);
+
                 // 健康检查：迁入时仅当镜像确有内置 HEALTHCHECK 才显示「跟随镜像内置」；新建时镜像未拉取，保留「跟随镜像内置（如有）」与「不启用」
                 let is_import = a.create_import.is_some();
                 let has_builtin = a.create_import.as_ref().is_some_and(|imp| imp.builtin_health.is_some());
@@ -10820,12 +11086,12 @@ impl Home {
                 s5 = s5.child(form_field("健康检查方式").child(hc_sel));
                 if a.create_hc_kind == HealthKind::None && (!is_import || has_builtin) {
                     let mut hc_note = div()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(t::RADIUS_SM))
-                        .bg(c::field())
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(t::RADIUS_MD))
+                        .bg(c::sunken())
                         .border_1()
-                        .border_color(c::border())
+                        .border_color(c::line())
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -11457,71 +11723,19 @@ impl Home {
             foot_btns.push(cancel.into_any_element());
             foot_btns.push(ok.into_any_element());
             let foot = div()
-                .px(px(18.0))
-                .py(px(10.0))
+                .bg(c::field())
                 .border_t_1()
                 .border_color(c::border())
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .when_some(status, |d, (msg, col): (SharedString, Rgba)| {
-                            let is_err = col == c::danger();
-                            let copy_txt = msg.to_string();
-                            d.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(t::TYPE_CAPTION))
-                                            .line_height(px(16.0))
-                                            .text_color(col)
-                                            .line_clamp(3)
-                                            .child(msg),
-                                    )
-                                    .when(is_err, |r| {
-                                        r.child(super::syspages::tip(
-                                            super::dockerpages::icon_btn(("app-create-err-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_txt.clone()));
-                                            })),
-                                            "复制完整错误信息",
-                                        ))
-                                    }),
-                            )
-                        }),
-                )
-                .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).children(foot_btns));
-            let drawer_inner = div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .bg(c::bg())
-                .overflow_hidden()
-                .flex()
                 .flex_col()
-                .child(crate::ui::backdrop())
-                .child(head)
-                .child(scroll_body)
                 .when(is_edit_mode && a.create_pull_idx == 0, |d| {
                     let fp = a.force_pull_once;
                     d.child(
                         div()
                             .px(px(18.0))
-                            .py(px(8.0))
-                            .border_t_1()
-                            .border_color(c::border())
-                            .bg(c::sunken())
+                            .py(px(9.0))
+                            .border_b_1()
+                            .border_color(c::line())
                             .child(
                                 form_check(
                                     "app-edit-force-pull",
@@ -11536,6 +11750,63 @@ impl Home {
                             ),
                     )
                 })
+                .child(
+                    div()
+                        .px(px(18.0))
+                        .py(px(11.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .when_some(status, |d, (msg, col): (SharedString, Rgba)| {
+                                    let is_err = col == c::danger();
+                                    let copy_txt = msg.to_string();
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_start()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(t::TYPE_CAPTION))
+                                                    .line_height(px(16.0))
+                                                    .text_color(col)
+                                                    .line_clamp(3)
+                                                    .child(msg),
+                                            )
+                                            .when(is_err, |r| {
+                                                r.child(super::syspages::tip(
+                                                    super::dockerpages::icon_btn(("app-create-err-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| {
+                                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_txt.clone()));
+                                                    })),
+                                                    "复制完整错误信息",
+                                                ))
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).children(foot_btns)),
+                );
+            let drawer_inner = div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(c::bg())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(crate::ui::backdrop())
+                .child(head)
+                .child(scroll_body)
                 .child(foot);
             out.push(
                 crate::ui::drawer(

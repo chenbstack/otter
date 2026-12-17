@@ -229,6 +229,17 @@ impl Home {
                 .overflow_y_scroll()
                 .track_scroll(&self.page_scroll)
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                .when(self.page == Page::Images && !gated, |d| {
+                    d.drag_over::<ExternalPaths>(|s, _, _, _| {
+                        s.bg(c::accent_soft().opacity(0.45))
+                            .border_2()
+                            .border_dashed()
+                            .border_color(c::accent())
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.img_load_open(paths.paths().first().cloned(), window, cx);
+                    }))
+                })
                 .flex()
                 .flex_col();
             if !hide_app_detail_head {

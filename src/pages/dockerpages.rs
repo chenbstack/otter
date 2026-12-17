@@ -42,6 +42,16 @@ pub(crate) struct DockAsk {
     pub(super) list: Vec<String>,
 }
 
+pub(crate) struct ImgLoadModal {
+    path: Option<std::path::PathBuf>,
+    size: u64,
+    probing: bool,
+    probe_seq: u64,
+    detected_tags: Vec<String>,
+    tag_in: Entity<InputState>,
+    err: Option<String>,
+}
+
 pub(crate) struct DockUi {
     /// 当前页读的快照(真实或 demo)
     pub snap: Arc<Snapshot>,
@@ -81,6 +91,11 @@ pub(crate) struct DockUi {
     pub(super) api: super::installui::AppUi,
     pub(super) dbm: super::dbmanage::DbMgr,
     pub(super) notice: Option<(SharedString, Instant)>,
+    /// 正在上传并导入的镜像包: (文件名, fetch/db tag)
+    img_up: Option<(String, String)>,
+    img_up_seq: u64,
+    img_up_queue: Vec<(std::path::PathBuf, Option<String>)>,
+    img_modal: Option<ImgLoadModal>,
     /// 刚点下的容器操作(容器名 → 动词, 点击时刻):后台标记「进行中」前先让按钮转起来
     pub(super) pending: Vec<(String, String, Instant)>,
     polling: bool,
@@ -105,7 +120,7 @@ const PENDING_MAX_SECS: u64 = 60;
 
 impl DockUi {
     pub fn new() -> Self {
-        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), diag: Default::default(), topo: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
+        Self { snap: Arc::new(Snapshot::default()), win_active: false, win_blurred: false, gate_full: Default::default(), dbm_dbg: None, search: None, pull: None, pull_open: false, pull_reg: None, pull_reg_open: false, inst_src: None, inst_src_open: false, inst_accel: false, out: Default::default(), conf: Default::default(), reg: Default::default(), sys: Default::default(), ct: Default::default(), edit: Default::default(), apps: Default::default(), diag: Default::default(), topo: Default::default(), comp: Default::default(), api: Default::default(), dbm: Default::default(), sort: (SortKey::Name, true), ct_menu: None, confirm: None, notice: None, img_up: None, img_up_seq: 0, img_up_queue: Vec::new(), img_modal: None, pending: Vec::new(), polling: false, seen: 0, key: None, mon: None, mon_err: None, proc_by_mem: false, view_w: 1200.0 }
     }
 }
 
@@ -147,7 +162,7 @@ pub(crate) fn table(id: &'static str, header: Div, rows: Vec<Stateful<Div>>) -> 
 /// 表格只是页面或抽屉里的一块、要和其它内容分开时传 true
 /// 吸顶条里的表头:和表格里的表头同列宽同内边距,自带上半截外框(下面接着滚动的表格)
 pub(crate) fn sticky_table_head(header: Div) -> Div {
-    div().px(px(CONTENT_PAD)).child(header.h(px(34.0)).flex().flex_row().items_center().gap(px(12.0)).px(px(16.0)).border_1().border_color(c::dialog_border()).rounded_t(px(t::RADIUS_LG)))
+    div().px(px(CONTENT_PAD)).child(header.h(px(34.0)).flex().flex_row().items_center().gap(px(12.0)).px(px(16.0)).when(c::is_light(), |d| d.bg(c::field())).border_1().border_color(c::dialog_border()).rounded_t(px(t::RADIUS_LG)))
 }
 
 pub(crate) fn table_flow(header: Div, rows: Vec<Stateful<Div>>, bordered: bool) -> Div {
@@ -291,6 +306,9 @@ impl Home {
             self.apps_reset();
             self.diag_reset();
             self.topo_reset();
+            self.dock.img_up = None;
+            self.dock.img_up_queue.clear();
+            self.dock.img_modal = None;
         }
         if self.demo {
             self.dock.snap = Arc::new(docker::demo_snapshot(&self.node().stacks));
@@ -371,6 +389,7 @@ impl Home {
             self.diag_sync(window, cx);
             self.topo_sync(window, cx);
         self.comp_sync(window, cx);
+        self.img_sync(cx);
     }
 
     /// 定时器:后台有新数据、连接状态在变、提示过期时重绘
@@ -843,6 +862,11 @@ impl Home {
                     .into_any_element(),
             );
             v.push(
+                button_busy("dock-load-img", IconName::Upload, "上传镜像", self.dock.img_up.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.img_load_open(None, window, cx)))
+                    .into_any_element(),
+            );
+            v.push(
                 button_busy("dock-prune-images", IconName::Trash, "清理镜像", self.verb_busy("清理镜像"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         // 没被任何容器用到的镜像(和 docker image prune -a 的范围一致)
@@ -1017,6 +1041,9 @@ impl Home {
             v.push(m.into_any_element());
         }
         if let Some(m) = self.lens_delete_dialog(cx) {
+            v.push(m.into_any_element());
+        }
+        if let Some(m) = self.img_load_dialog(cx) {
             v.push(m.into_any_element());
         }
         v.extend(self.lens_menu_view(cx));
@@ -1574,6 +1601,489 @@ impl Home {
 
     // ---- 镜像 ----
 
+    fn is_image_archive(path: &std::path::Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".gz", ".xz", ".bz2", ".zst"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+    }
+
+    pub(crate) fn img_load_open(&mut self, initial: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dock.img_modal.is_none() {
+            let tag_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 myapp:v1.0.0（留空保持包内原标签）"));
+            cx.observe(&tag_in, |_, _, cx| cx.notify()).detach();
+            self.dock.img_modal = Some(ImgLoadModal {
+                path: None,
+                size: 0,
+                probing: false,
+                probe_seq: 0,
+                detected_tags: Vec::new(),
+                tag_in,
+                err: None,
+            });
+        }
+        if let Some(p) = initial {
+            self.img_load_set_file(p, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn img_load_pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Docker 镜像包 (.tar / .tar.gz / .tgz)".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            if let Some(p) = paths.into_iter().next() {
+                let _ = this.update_in(cx, |this, window, cx| this.img_load_set_file(p, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn img_load_set_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !Self::is_image_archive(&path) {
+            if let Some(m) = self.dock.img_modal.as_mut() {
+                m.err = Some("仅支持 Docker 镜像包（.tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst）".into());
+            }
+            cx.notify();
+            return;
+        }
+        let size = std::fs::metadata(&path).map(|x| x.len()).unwrap_or(0);
+        let Some(m) = self.dock.img_modal.as_mut() else { return };
+        m.probe_seq = m.probe_seq.wrapping_add(1);
+        let seq = m.probe_seq;
+        m.path = Some(path.clone());
+        m.size = size;
+        m.probing = true;
+        m.detected_tags.clear();
+        m.err = None;
+        let tag_in = m.tag_in.clone();
+        tag_in.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+
+        let path_bg = path;
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { docker::inspect_image_archive_tags(&path_bg) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(m) = this.dock.img_modal.as_mut() else { return };
+                if m.probe_seq != seq {
+                    return;
+                }
+                m.probing = false;
+                match res {
+                    Ok(tags) => {
+                        if tags.len() == 1 {
+                            let t = tags[0].clone();
+                            m.tag_in.update(cx, |s, cx| s.set_value(&t, window, cx));
+                        }
+                        m.detected_tags = tags;
+                    }
+                    Err(e) => {
+                        m.err = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn img_load_submit(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.dock.img_modal = None;
+            self.dock.notice = Some(("演示数据，未真正上传镜像包".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        let Some(m) = self.dock.img_modal.as_ref() else { return };
+        if m.probing {
+            return;
+        }
+        let Some(path) = m.path.clone() else {
+            if let Some(m) = self.dock.img_modal.as_mut() {
+                m.err = Some("请先选择或拖入镜像包文件".into());
+            }
+            cx.notify();
+            return;
+        };
+        let multi = m.detected_tags.len() > 1;
+        let raw_tag = m.tag_in.read(cx).value().trim().to_string();
+        let retag = if multi || raw_tag.is_empty() {
+            None
+        } else {
+            if !docker::safe_name(&raw_tag) {
+                if let Some(m) = self.dock.img_modal.as_mut() {
+                    m.err = Some("镜像标签只能包含字母、数字和 _ . : / @ - +".into());
+                }
+                cx.notify();
+                return;
+            }
+            if m.detected_tags.first().map(String::as_str) == Some(raw_tag.as_str()) {
+                None
+            } else {
+                Some(raw_tag)
+            }
+        };
+        self.dock.img_modal = None;
+        self.dock.img_up_queue.push((path, retag));
+        if self.dock.img_up.is_none() {
+            self.img_upload_next(cx);
+        } else {
+            let n = self.dock.img_up_queue.len();
+            self.dock.notice = Some((format!("已加入导入队列（还有 {n} 个待导入）").into(), Instant::now()));
+            cx.notify();
+        }
+    }
+
+    fn img_load_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let m = self.dock.img_modal.as_ref()?;
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.dock.img_modal = None;
+            cx.notify();
+        };
+        let head = crate::ui::form_head("上传镜像包", "导入本地 Docker / OCI 镜像归档到当前服务器", cx.listener(move |this, _, _, cx| close(this, cx)));
+
+        let multi = m.detected_tags.len() > 1;
+        let orig_tag = (m.detected_tags.len() == 1).then(|| m.detected_tags[0].clone());
+        let cur_tag = m.tag_in.read(cx).value().trim().to_string();
+        let renamed = orig_tag.as_deref().is_some_and(|o| !cur_tag.is_empty() && cur_tag != o);
+
+        let content: Stateful<Div> = if let Some(path) = &m.path {
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("image.tar").to_string();
+            let sz_txt = crate::tunnel::fmt_bytes(m.size);
+            let status_pill: AnyElement = if m.probing {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::accent())
+                    .child(crate::ui::dot_spinner(("im-probe-spin", 0), c::accent()))
+                    .child("识别标签中…")
+                    .into_any_element()
+            } else if !m.detected_tags.is_empty() {
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(c::online_soft())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::online())
+                    .child(div().size(px(5.0)).rounded_full().bg(c::online()))
+                    .child(if multi { format!("含 {} 个镜像", m.detected_tags.len()) } else { "已识别标签".into() })
+                    .into_any_element()
+            } else {
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(c::idle_soft())
+                    .text_size(px(t::TYPE_MICRO))
+                    .text_color(c::muted())
+                    .child("未含标签")
+                    .into_any_element()
+            };
+
+            let top_row = div()
+                .px(px(14.0))
+                .py(px(12.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .size(px(36.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(t::RADIUS_MD))
+                                .bg(c::accent_soft())
+                                .child(icon(IconName::Package, 17.0, c::accent())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(SharedString::from(fname)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(sz_txt)))
+                                        .child(status_pill),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("img-load-reselect")
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(t::RADIUS_SM))
+                        .cursor_pointer()
+                        .text_size(px(t::TYPE_CAPTION))
+                        .text_color(c::secondary())
+                        .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
+                        .child(icon(IconName::RefreshCw, 11.5, c::muted()))
+                        .child("更换")
+                        .on_click(cx.listener(|this, _, window, cx| this.img_load_pick_file(window, cx))),
+                );
+
+            let bottom_section: Div = if multi {
+                div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .bg(c::sunken().opacity(0.6))
+                    .border_t_1()
+                    .border_color(c::line())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child("包内镜像（将按各自原标签导入）"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(m.detected_tags.iter().map(|t| {
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(t::RADIUS_SM))
+                                    .bg(c::field())
+                                    .border_1()
+                                    .border_color(c::border())
+                                    .font_family(MONO)
+                                    .text_size(px(t::TYPE_MICRO))
+                                    .text_color(c::text())
+                                    .child(SharedString::from(t.clone()))
+                            })),
+                    )
+            } else {
+                let right_meta: AnyElement = if renamed {
+                    let orig_c = orig_tag.clone().unwrap_or_default();
+                    let tag_ent = m.tag_in.clone();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child("导入后自动重打标签"))
+                        .child(
+                            div()
+                                .id("img-load-reset-tag")
+                                .cursor_pointer()
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::muted())
+                                .hover(|s| s.text_color(c::text()))
+                                .child("恢复原标签")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    tag_ent.update(cx, |s, cx| s.set_value(&orig_c, window, cx));
+                                })),
+                        )
+                        .into_any_element()
+                } else if orig_tag.is_some() {
+                    div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("可直接修改，导入后自动重打标签").into_any_element()
+                } else {
+                    div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("留空按原样导入").into_any_element()
+                };
+                div()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .bg(c::sunken().opacity(0.6))
+                    .border_t_1()
+                    .border_color(c::line())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child("镜像标签"))
+                            .child(right_meta),
+                    )
+                    .child(crate::ui::text_field(&m.tag_in).icon(IconName::Tag).mono(true))
+            };
+
+            div()
+                .id("img-load-drop")
+                .rounded(px(t::RADIUS_XL))
+                .border_1()
+                .border_color(c::border())
+                .bg(c::field())
+                .overflow_hidden()
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(c::accent()).bg(c::accent_soft().opacity(0.35)))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    if let Some(p) = paths.paths().first().cloned() {
+                        this.img_load_set_file(p, window, cx);
+                    }
+                }))
+                .flex()
+                .flex_col()
+                .child(top_row)
+                .child(bottom_section)
+        } else {
+            div()
+                .id("img-load-drop")
+                .py(px(34.0))
+                .px(px(20.0))
+                .rounded(px(t::RADIUS_XL))
+                .border_2()
+                .border_dashed()
+                .border_color(c::border_strong())
+                .bg(c::field())
+                .cursor_pointer()
+                .hover(|s| s.bg(c::field_hover()).border_color(c::accent().opacity(0.6)))
+                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(c::accent_soft()).border_color(c::accent()))
+                .on_click(cx.listener(|this, _, window, cx| this.img_load_pick_file(window, cx)))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    if let Some(p) = paths.paths().first().cloned() {
+                        this.img_load_set_file(p, window, cx);
+                    }
+                }))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(t::RADIUS_LG))
+                        .bg(c::accent_soft())
+                        .child(icon(IconName::Upload, 20.0, c::accent())),
+                )
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("拖入镜像包，或点击选择文件"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .children([".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst"].into_iter().map(|ext| {
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(t::RADIUS_XS))
+                                .bg(c::sunken())
+                                .border_1()
+                                .border_color(c::line())
+                                .font_family(MONO)
+                                .text_size(px(t::TYPE_MICRO))
+                                .text_color(c::muted())
+                                .child(ext)
+                        })),
+                )
+        };
+
+        let body = div().p(px(14.0)).flex().flex_col().child(content);
+        let can_submit = m.path.is_some() && !m.probing;
+        let cancel = crate::node_form::ctl_btn("img-load-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let go = crate::ui::pri_btn("img-load-go", "开始上传", can_submit, None).on_click(cx.listener(|this, _, _, cx| this.img_load_submit(cx)));
+        let foot_left = match &m.err {
+            Some(e) => Some((SharedString::from(e.clone()), c::danger())),
+            None => Some((SharedString::from("流式直达 docker load · 不留临时文件"), c::ghost())),
+        };
+        let foot = crate::ui::form_foot(foot_left, [cancel.into_any_element(), go.into_any_element()]);
+        let esc = cx.listener(move |this: &mut Self, e: &KeyDownEvent, _, cx| {
+            if e.keystroke.key == "escape" {
+                close(this, cx);
+                cx.stop_propagation();
+            }
+        });
+        Some(crate::ui::modal("img-load-modal", 480.0, esc, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]))
+    }
+
+    fn img_upload_next(&mut self, cx: &mut Context<Self>) {
+        if self.dock.img_up_queue.is_empty() {
+            return;
+        }
+        let has_dock = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).is_some_and(|t| t.docker.is_some());
+        if !has_dock {
+            self.dock.img_up_queue.clear();
+            self.dock.notice = Some(("当前未连接到服务器 Docker".into(), Instant::now()));
+            cx.notify();
+            return;
+        }
+        let (path, retag) = self.dock.img_up_queue.remove(0);
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("image.tar").to_string();
+        self.dock.img_up_seq = self.dock.img_up_seq.wrapping_add(1);
+        let tag = format!("img:load:{}", self.dock.img_up_seq);
+        if let Some(d) = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) {
+            d.load_image(&tag, path, retag);
+            self.dock.img_up = Some((fname, tag));
+        }
+        cx.notify();
+    }
+
+    fn img_sync(&mut self, cx: &mut Context<Self>) {
+        let Some((fname, tag)) = self.dock.img_up.clone() else { return };
+        let res = self
+            .workspace
+            .active
+            .and_then(|a| self.workspace.tabs.get(a))
+            .and_then(|t| t.docker.as_ref())
+            .and_then(|d| d.db_take(&tag));
+        if let Some(res) = res {
+            self.dock.img_up = None;
+            match res {
+                Ok(loaded) => {
+                    self.dock.notice = Some((format!("已导入镜像：{loaded}").into(), Instant::now()));
+                    if !self.dock.img_up_queue.is_empty() {
+                        self.img_upload_next(cx);
+                    }
+                }
+                Err(e) => {
+                    self.dock.img_up_queue.clear();
+                    self.dock.notice = Some((format!("导入 {fname} 失败：{e}").into(), Instant::now()));
+                }
+            }
+        }
+    }
+
     fn img_header() -> Div {
         div()
             .child(head("镜像").flex_1().min_w_0())
@@ -1646,8 +2156,75 @@ impl Home {
                 );
             }
         }
+        if let Some((fname, tag)) = self.dock.img_up.as_ref() {
+            let prog = self
+                .workspace
+                .active
+                .and_then(|a| self.workspace.tabs.get(a))
+                .and_then(|t| t.docker.as_ref())
+                .and_then(|d| d.fetch_progress(tag));
+            let (done, total) = prog.unwrap_or((0, 0));
+            let loading_stage = total > 0 && done >= total;
+            let pct = if total > 0 { ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32 } else { 0.0 };
+            let queued = self.dock.img_up_queue.len();
+            let title = if loading_stage {
+                format!("上传完成，正在导入镜像：{fname}…")
+            } else {
+                format!("正在上传镜像包：{fname}")
+            };
+            let right_txt = if loading_stage {
+                "docker load 解压中…".to_string()
+            } else if total > 0 {
+                format!("{:.0}% · {} / {}", pct, crate::tunnel::fmt_bytes(done), crate::tunnel::fmt_bytes(total))
+            } else {
+                "准备上传…".to_string()
+            };
+            col = col.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(px(t::RADIUS_LG))
+                    .bg(c::field())
+                    .border_1()
+                    .border_color(c::accent().opacity(0.4))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(crate::ui::dot_spinner(("im-up-spin", 0), c::accent()))
+                                    .child(div().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(SharedString::from(title)))
+                                    .when(queued > 0, |d| d.child(small(format!("队列 +{queued}"), c::muted()))),
+                            )
+                            .child(div().flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child(SharedString::from(right_txt))),
+                    )
+                    .child(
+                        div()
+                            .h(px(4.0))
+                            .w_full()
+                            .rounded_full()
+                            .bg(c::idle_soft())
+                            .overflow_hidden()
+                            .child(div().h_full().rounded_full().bg(if loading_stage { c::online() } else { c::accent() }).w(relative(if loading_stage { 1.0 } else { (pct / 100.0).max(0.02) }))),
+                    ),
+            );
+        }
         if snap.images.is_empty() {
-            return col.child(empty_state(IconName::Package, "还没有镜像", "点右上角「拉取镜像」")).into_any_element();
+            return col.child(empty_state(IconName::Package, "还没有镜像", "点右上角「拉取镜像」「上传镜像」，或直接拖入 .tar / .tar.gz 镜像包")).into_any_element();
         }
         let header = Self::img_header();
         let mut rows = Vec::new();
@@ -1701,7 +2278,21 @@ impl Home {
                     .child(act),
             );
         }
-        col.child(table_flow(header, rows, true)).into_any_element()
+        col.child(table_flow(header, rows, true))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(t::TYPE_CAPTION))
+                    .text_color(c::ghost())
+                    .child(icon(IconName::Upload, 12.0, c::ghost()))
+                    .child("支持直接拖拽 .tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst 镜像包到本页导入"),
+            )
+            .into_any_element()
     }
 
     // ---- 存储卷 ----

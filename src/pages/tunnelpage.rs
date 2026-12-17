@@ -973,10 +973,10 @@ impl Home {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(20.0))
+            .p(px(14.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .w_full()

@@ -192,6 +192,8 @@ pub struct AppAutoUpdate {
     pub prune_old: bool,
     /// 单副本（replicas == 1 且未绑定宿主机端口）时先启动新副本，待健康/就绪后再切流量并停旧副本
     pub zero_downtime: bool,
+    /// 标签追踪策略：`"exact"`（仅当前标签/浮动标签）、`"patch"`（补丁 1.2.x）、`"minor"`（次版本 1.x.x）、`"major"`（全部正式版 x.x.x）
+    pub tag_policy: String,
 }
 
 impl Default for AppAutoUpdate {
@@ -201,8 +203,91 @@ impl Default for AppAutoUpdate {
             schedule: crate::crontasks::UpdateSchedule::default(),
             prune_old: true,
             zero_downtime: false,
+            tag_policy: "exact".into(),
         }
     }
+}
+
+pub fn tag_policy_idx(p: &str) -> usize {
+    match p.trim().to_ascii_lowercase().as_str() {
+        "patch" => 1,
+        "minor" => 2,
+        "major" => 3,
+        _ => 0,
+    }
+}
+
+pub fn tag_policy_from_idx(idx: usize) -> &'static str {
+    match idx {
+        1 => "patch",
+        2 => "minor",
+        3 => "major",
+        _ => "exact",
+    }
+}
+
+pub fn tag_policy_label(p: &str) -> &'static str {
+    match p.trim().to_ascii_lowercase().as_str() {
+        "patch" => "补丁更新（Patch: 1.2.x）",
+        "minor" => "次版本更新（Minor: 1.x.x）",
+        "major" => "全部正式版（Major: x.x.x）",
+        _ => "仅当前标签（浮动标签）",
+    }
+}
+
+/// 根据当前填写的镜像名与标签策略生成实时预览说明，返回 `(提示文案, 是否警告)`
+pub fn tag_policy_preview(image: &str, policy: &str) -> (String, bool) {
+    let base = image.trim().split('@').next().unwrap_or("").trim();
+    let tag = match (base.rfind('/'), base.rfind(':')) {
+        (Some(sl), Some(cl)) if cl > sl => &base[cl + 1..],
+        (None, Some(cl)) => &base[cl + 1..],
+        _ => "latest",
+    };
+    let pol = policy.trim().to_ascii_lowercase();
+    if pol == "exact" || pol.is_empty() {
+        return (format!("当前标签 :{tag} → 仅在远端同名标签镜像 digest 变化时触发更新"), false);
+    }
+    let (prefix, rest) = if let Some(r) = tag.strip_prefix('v') {
+        ("v", r)
+    } else if let Some(r) = tag.strip_prefix('V') {
+        ("V", r)
+    } else {
+        ("", tag)
+    };
+    let mut parts = rest.splitn(2, |c: char| !c.is_ascii_digit() && c != '.');
+    let nums = parts.next().unwrap_or("");
+    let suffix = &rest[nums.len()..];
+    let segs: Vec<&str> = nums.split('.').filter(|s| !s.is_empty()).collect();
+    let ok_ver = (segs.len() == 2 || segs.len() == 3)
+        && segs.iter().all(|s| s.chars().all(|c| c.is_ascii_digit()))
+        && (suffix.is_empty() || matches!(suffix.as_bytes()[0], b'-' | b'_' | b'.'));
+    if !ok_ver {
+        return (format!("当前标签 :{tag} 不是版本号格式（如 v1.2.3 / 1.2.3-alpine），将自动退回「仅当前标签」检查"), true);
+    }
+    let pattern = match pol.as_str() {
+        "patch" => {
+            if segs.len() == 3 {
+                format!("{prefix}{}.{}.x{suffix}", segs[0], segs[1])
+            } else {
+                format!("{prefix}{}.x{suffix}", segs[0])
+            }
+        }
+        "minor" => {
+            if segs.len() == 3 {
+                format!("{prefix}{}.x.x{suffix}", segs[0])
+            } else {
+                format!("{prefix}{}.x{suffix}", segs[0])
+            }
+        }
+        _ => {
+            if segs.len() == 3 {
+                format!("{prefix}x.x.x{suffix}")
+            } else {
+                format!("{prefix}x.x{suffix}")
+            }
+        }
+    };
+    (format!("当前标签 :{tag} → 自动追踪 {pattern} 正式版（锁定同后缀，忽略 alpha/beta/rc，升级后同步回写配置）"), false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -694,6 +779,7 @@ impl AppSpec {
                         "schedule": s.auto_update.schedule.to_json_value(),
                         "prune_old": s.auto_update.prune_old,
                         "zero_downtime": s.auto_update.zero_downtime,
+                        "tag_policy": if s.auto_update.tag_policy.trim().is_empty() { "exact" } else { s.auto_update.tag_policy.trim() },
                     },
                     "command": s.command.trim(),
                     "restart_policy": if s.restart_policy.trim().is_empty() { "unless-stopped" } else { s.restart_policy.trim() },
@@ -823,6 +909,7 @@ impl AppSpec {
                     schedule: crate::crontasks::UpdateSchedule::parse_from_item(au),
                     prune_old: au.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(true),
                     zero_downtime: au.get("zero_downtime").and_then(|x| x.as_bool()).unwrap_or(false),
+                    tag_policy: au.get("tag_policy").and_then(|x| x.as_str()).unwrap_or("exact").trim().to_string(),
                 }).unwrap_or_default();
                 let extra_networks: Vec<String> = sv
                     .get("extra_networks")
@@ -880,6 +967,7 @@ pub struct AppUpdateEvent {
     pub ts: i64,
     pub service: String,
     pub container: String,
+    pub old_image: String,
     pub image: String,
     pub old_id: String,
     pub new_id: String,
@@ -966,9 +1054,9 @@ impl AppPlan {
                         touched = true;
                     }
                     if os.auto_update != ns.auto_update {
-                        if os.auto_update.enabled != ns.auto_update.enabled || os.auto_update.schedule != ns.auto_update.schedule || os.auto_update.prune_old != ns.auto_update.prune_old {
+                        if os.auto_update.enabled != ns.auto_update.enabled || os.auto_update.schedule != ns.auto_update.schedule || os.auto_update.prune_old != ns.auto_update.prune_old || os.auto_update.tag_policy != ns.auto_update.tag_policy {
                             let desc = if ns.auto_update.enabled {
-                                format!("开启（{}）", ns.auto_update.schedule.describe())
+                                format!("开启（{} · {}）", ns.auto_update.schedule.describe(), tag_policy_label(&ns.auto_update.tag_policy))
                             } else {
                                 "关闭".into()
                             };
@@ -1680,6 +1768,7 @@ fn render_auto_update_sync(spec: &AppSpec) -> String {
                     "prune_old": svc.auto_update.prune_old,
                     "cascade": false,
                     "start_first": start_first,
+                    "tag_policy": if svc.auto_update.tag_policy.trim().is_empty() { "exact" } else { svc.auto_update.tag_policy.trim() },
                 }),
             );
         }
@@ -1978,6 +2067,7 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
                         let ts = v.get("ts").and_then(Value::as_i64).unwrap_or(0);
                         let service = v.get("service").and_then(Value::as_str).unwrap_or("").trim().to_string();
                         let container = v.get("container").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let old_image = v.get("old_image").and_then(Value::as_str).unwrap_or("").trim().to_string();
                         let image = v.get("image").and_then(Value::as_str).unwrap_or("").trim().to_string();
                         let old_id = v.get("old_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
                         let new_id = v.get("new_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1987,6 +2077,7 @@ pub fn parse_load_output(out: &str) -> AppsSnapshot {
                                 ts,
                                 service,
                                 container,
+                                old_image,
                                 image,
                                 old_id,
                                 new_id,
@@ -2359,6 +2450,153 @@ cp -f '{dir}/app.json' '{dir}/revisions/{rev:04}-app.json'
         rev = spec.revision,
         ensure_edge_net = srvdata::ensure_edge_net_script(),
     ))
+}
+
+/// 将应用内某个服务的镜像一键回退到旧镜像（支持浮动标签本地 ID 回退，以及版本号标签回退并同步回写 app.json）
+pub fn rollback_image_script(spec: &AppSpec, svc_name: &str, image: &str, old_image: &str, target_old_id: &str) -> Result<String, String> {
+    let mut spec_run = spec.clone();
+    let svc_idx = spec_run
+        .services
+        .iter()
+        .position(|s| s.name == svc_name)
+        .ok_or_else(|| format!("应用中未找到服务 {svc_name}"))?;
+    let is_tag_rb = !old_image.trim().is_empty() && old_image.trim() != image.trim();
+    let target_img = if is_tag_rb {
+        old_image.trim().to_string()
+    } else if !image.trim().is_empty() {
+        image.trim().to_string()
+    } else {
+        spec_run.services[svc_idx].image.trim().to_string()
+    };
+    if target_img.is_empty() {
+        return Err("镜像名不能为空".into());
+    }
+    let old_id = target_old_id.trim().trim_start_matches("sha256:");
+    if !is_tag_rb && (old_id.len() < 6 || !old_id.chars().all(|c| c.is_ascii_hexdigit())) {
+        return Err("无效的历史镜像 ID".into());
+    }
+    let prev_img = spec_run.services[svc_idx].image.clone();
+    if is_tag_rb {
+        spec_run.services[svc_idx].image = target_img.clone();
+    }
+    let svc = &spec_run.services[svc_idx];
+    let cname = format!("otter-app-{}-{}-1", spec_run.id, svc.name);
+    let upd_file = format!("{}/{}/updates.jsonl", srvdata::APPS, spec_run.id);
+    let prepare_img = if is_tag_rb {
+        if old_id.len() >= 6 && old_id.chars().all(|c| c.is_ascii_hexdigit()) {
+            format!(
+                "if docker image inspect {old_q} >/dev/null 2>&1; then\n  docker tag {old_q} {img_q}\nelif ! docker image inspect {img_q} >/dev/null 2>&1; then\n  docker pull {img_q}\nfi\n",
+                old_q = quote(old_id),
+                img_q = quote(&target_img),
+            )
+        } else {
+            format!("if ! docker image inspect {img_q} >/dev/null 2>&1; then\n  docker pull {img_q}\nfi\n", img_q = quote(&target_img))
+        }
+    } else {
+        format!(
+            "if ! docker image inspect {old_q} >/dev/null 2>&1; then\n  echo \"目标镜像 {old_id} 已被清理，无法回退\" >&2\n  exit 1\nfi\ndocker tag {old_q} {img_q}\n",
+            old_q = quote(old_id),
+            img_q = quote(&target_img),
+        )
+    };
+    let mut script = format!(
+        r#"set -euo pipefail
+{lock}
+_cur_id=$(docker image inspect -f '{{{{.Id}}}}' {prev_q} 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)
+{prepare_img}_new_id=$(docker image inspect -f '{{{{.Id}}}}' {img_q} 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)
+_ot_upd_files=""
+_ot_upd_cleanup() {{ for _f in $_ot_upd_files; do rm -f "$_f" 2>/dev/null || true; done; }}
+trap _ot_upd_cleanup EXIT
+_ot_upd_mark() {{
+  mkdir -p /var/lib/otter/updating 2>/dev/null || return 0
+  _uf="/var/lib/otter/updating/$1.json"
+  printf '{{"container":"%s","stage":"%s","pid":%s,"ts":%s}}\n' "$1" "$2" "$$" "$(date +%s)" > "$_uf" 2>/dev/null || true
+  case " $_ot_upd_files " in *" $_uf "*) ;; *) _ot_upd_files="$_ot_upd_files $_uf" ;; esac
+}}
+"#,
+        lock = srvdata::lock_or_fail(),
+        prev_q = quote(&prev_img),
+        img_q = quote(&target_img),
+    );
+    if svc.effective_zero_downtime() {
+        let tmp_name = format!("{cname}-new");
+        let start_new = render_run_replica_opts(&spec_run, svc, 1, &tmp_name, false);
+        let start_fresh = render_run_replica(&spec_run, svc, 1);
+        let edge_connect = if spec_run.service_needs_edge(&svc.name) {
+            format!(
+                "  docker network connect --alias {} {} {}\n",
+                quote(&svc.edge_alias(&spec_run.id)),
+                quote(srvdata::EDGE_NET),
+                quote(&tmp_name),
+            )
+        } else {
+            String::new()
+        };
+        script += &format!(
+            r#"if docker inspect {cname_q} >/dev/null 2>&1; then
+  _ot_upd_mark {cname_q} starting
+  docker rm -f {tmp_q} >/dev/null 2>&1 || true
+{start_new}
+  _zd_ok=0
+  for _i in $(seq 1 60); do
+    _st=$(docker inspect -f '{{{{.State.Status}}}}' {tmp_q} 2>/dev/null || echo dead)
+    if [ "$_st" = "exited" ] || [ "$_st" = "dead" ]; then break; fi
+    _hl=$(docker inspect -f '{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}' {tmp_q} 2>/dev/null || echo none)
+    if [ "$_st" = "running" ] && {{ [ "$_hl" = "healthy" ] || {{ [ "$_hl" = "none" ] && [ "$_i" -ge 3 ]; }}; }}; then
+      _zd_ok=1
+      break
+    fi
+    if [ "$_hl" = "unhealthy" ]; then break; fi
+    sleep 1
+  done
+  if [ "$_zd_ok" != "1" ]; then
+    docker rm -f {tmp_q} >/dev/null 2>&1 || true
+    echo "服务 {svc_name} 回退副本未通过就绪检查，已中止切流并保留原副本运行" >&2
+    exit 1
+  fi
+  _ot_upd_mark {cname_q} switching
+{edge_connect}  docker stop -t 30 {cname_q} >/dev/null 2>&1 || true
+  docker rm -f {cname_q} >/dev/null 2>&1 || true
+  docker rename {tmp_q} {cname_q}
+else
+{start_fresh}
+fi
+"#,
+            cname_q = quote(&cname),
+            tmp_q = quote(&tmp_name),
+            svc_name = svc.name,
+        );
+    } else {
+        script += &format!(
+            "for cid in $(docker ps -aq --filter 'label=otter.managed=app' --filter 'label=otter.app={id}' --filter 'label=otter.service={svc_name}'); do docker rm -f \"$cid\" >/dev/null 2>&1 || true; done\n",
+            id = spec_run.id,
+            svc_name = svc.name,
+        );
+        for idx in 1..=svc.replicas.max(1) {
+            script += &render_run_replica(&spec_run, svc, idx);
+            script.push('\n');
+        }
+    }
+    if is_tag_rb {
+        let dir = format!("{}/{}", srvdata::APPS, spec_run.id);
+        let mut json_txt = spec_run.to_json();
+        if !json_txt.ends_with('\n') {
+            json_txt.push('\n');
+        }
+        script += &format!(
+            "cat >'{dir}/app.json.tmp' <<'OTTER_APP_RB_EOF'\n{json_txt}OTTER_APP_RB_EOF\nchmod 640 '{dir}/app.json.tmp' && mv -f '{dir}/app.json.tmp' '{dir}/app.json'\n",
+        );
+    }
+    let zd_mode = if svc.effective_zero_downtime() { "zero_downtime" } else { "recreate" };
+    script += &format!(
+        "mkdir -p \"$(dirname {uf})\" 2>/dev/null || true\nprintf '{{\"ts\":%s,\"service\":\"%s\",\"container\":\"%s\",\"old_image\":\"%s\",\"image\":\"%s\",\"old_id\":\"%s\",\"new_id\":\"%s\",\"mode\":\"%s\"}}\\n' \"$(date +%s)\" {svc_q} {cn_q} {prev_q} {img_q} \"$_cur_id\" \"$_new_id\" {zd_mode} >> {uf} 2>/dev/null || true\n",
+        uf = quote(&upd_file),
+        svc_q = quote(&svc.name),
+        cn_q = quote(&cname),
+        prev_q = quote(&prev_img),
+        img_q = quote(&target_img),
+    );
+    Ok(script)
 }
 
 /// 仅原子更新 `app.json` 元数据（如应用名称、各服务日志归档配置），不触碰容器、证书或 OpenResty，耗时约 50ms。
@@ -3460,6 +3698,7 @@ pub fn parse_import_candidates(raw: &str) -> Vec<ImportCandidate> {
                         schedule: crate::crontasks::UpdateSchedule::parse_from_item(item),
                         prune_old: item.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(true),
                         zero_downtime: false,
+                        tag_policy: item.get("tag_policy").and_then(|x| x.as_str()).unwrap_or("exact").trim().to_string(),
                     },
                 );
             }
@@ -3650,6 +3889,7 @@ pub fn import_migrate_helper_request(plan: &ImportPlan, edge: &EdgeStatus) -> Re
                 "schedule": svc.auto_update.schedule.to_json_value(),
                 "prune_old": svc.auto_update.prune_old,
                 "zero_downtime": svc.effective_zero_downtime(),
+                "tag_policy": if svc.auto_update.tag_policy.trim().is_empty() { "exact" } else { svc.auto_update.tag_policy.trim() },
             },
             "health": {
                 "kind": svc.health.kind.as_str(),
@@ -4030,6 +4270,7 @@ mod tests {
             schedule: crate::crontasks::UpdateSchedule::EveryHours(6),
             prune_old: true,
             zero_downtime: false,
+            tag_policy: "patch".into(),
         };
         spec.services[0].env.push(AppEnv { key: "APP_ENV".into(), value: "prod".into(), secret: false, has_saved: false });
         spec.services[0].env.push(AppEnv { key: "DB_PASS".into(), value: "s3cret".into(), secret: true, has_saved: false });

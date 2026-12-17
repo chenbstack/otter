@@ -404,6 +404,7 @@ impl Home {
 fn section(ic: IconName, title: &'static str, sub: &'static str) -> Div {
     div()
         .rounded(px(t::RADIUS_XL))
+        .when(c::is_light(), |d| d.bg(c::field()))
         .border_1()
         .border_color(c::dialog_border())
         .p(px(14.0))

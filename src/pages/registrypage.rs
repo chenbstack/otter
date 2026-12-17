@@ -217,6 +217,7 @@ impl Home {
                     div()
                         .flex_shrink_0()
                         .rounded(px(t::RADIUS_XL))
+                        .when(c::is_light(), |d| d.bg(c::field()))
                         .border_1()
                         .border_color(c::dialog_border())
                         .p(px(14.0))

@@ -664,6 +664,8 @@ enum Cmd {
     Fetch { tag: String, remote: String, local: std::path::PathBuf },
     /// 上传本地文件到服务器的备份目录(`gzip`:边读边压缩)
     Put { tag: String, local: std::path::PathBuf, ctr: String, name: String, gzip: bool },
+    /// 流式上传本地 Docker 镜像包并直接 `docker load` 导入(`retag` 非空时导入后自动 `docker tag`)
+    LoadImage { tag: String, local: std::path::PathBuf, retag: Option<String> },
     /// 容器里的文件操作:界面是 SFTP 那套文件管理,命令在这里换成 docker exec / docker cp
     CtFs { name: String, sh: Arc<crate::sftp::Shared>, cmd: crate::sftp::Cmd },
 }
@@ -1012,6 +1014,11 @@ impl Docker {
     /// 上传本地文件到数据库容器 `ctr` 的备份目录,命名为 `name`;进度同下载(`fetch_progress`),结果用 `db_take`
     pub fn put(&self, tag: &str, local: std::path::PathBuf, ctr: &str, name: &str, gzip: bool) {
         let _ = self.cmd.send(Cmd::Put { tag: tag.to_string(), local, ctr: ctr.to_string(), name: name.to_string(), gzip });
+    }
+
+    /// 流式上传本地 Docker 镜像包(.tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst)并导入;进度用 `fetch_progress`,结果用 `db_take`
+    pub fn load_image(&self, tag: &str, local: std::path::PathBuf, retag: Option<String>) {
+        let _ = self.cmd.send(Cmd::LoadImage { tag: tag.to_string(), local, retag });
     }
 
     pub fn db_take(&self, tag: &str) -> Option<Result<String, String>> {
@@ -1676,6 +1683,250 @@ async fn put_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, c
     } else {
         let m = String::from_utf8_lossy(&err).trim().lines().last().unwrap_or("上传中断,请重试").to_string();
         crate::logs::push(crate::logs::Level::Warn, "数据库", format!("上传备份 {name} 失败:{m}"));
+        Err(m)
+    }
+}
+
+/// 本地快速读取 Docker/OCI 镜像包中的 `manifest.json` 或 `index.json`，提取原 `repo:tag` 列表。
+/// 支持未压缩 `.tar` 与 `.tar.gz`/`.tgz`；其余压缩格式(.xz/.bz2/.zst)返回空列表交由用户手填或按原样导入。
+pub fn inspect_image_archive_tags(path: &std::path::Path) -> Result<Vec<String>, String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("打开文件失败:{e}"))?;
+    let mut magic = [0u8; 6];
+    let mn = f.read(&mut magic).map_err(|e| format!("读取文件失败:{e}"))?;
+    let m = &magic[..mn];
+    let is_gz = m.len() >= 2 && m[0] == 0x1f && m[1] == 0x8b;
+    let is_xz = m.len() >= 6 && m == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+    let is_bz2 = m.len() >= 3 && &m[..3] == b"BZh";
+    let is_zst = m.len() >= 4 && m[..4] == [0x28, 0xb5, 0x2f, 0xfd];
+    if is_xz || is_bz2 || is_zst {
+        return Ok(Vec::new());
+    }
+    let f2 = std::fs::File::open(path).map_err(|e| format!("打开文件失败:{e}"))?;
+    if is_gz {
+        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f2));
+        scan_tar_manifest_tags(&mut gz, false)
+    } else {
+        let mut br = std::io::BufReader::new(f2);
+        scan_tar_manifest_tags(&mut br, true)
+    }
+}
+
+fn scan_tar_manifest_tags<R: std::io::Read>(r: &mut R, _uncompressed: bool) -> Result<Vec<String>, String> {
+    let mut hdr = [0u8; 512];
+    let mut index_tags: Vec<String> = Vec::new();
+    let mut discard = [0u8; 64 * 1024];
+    for _ in 0..4096 {
+        let mut got = 0;
+        while got < 512 {
+            match r.read(&mut hdr[got..]) {
+                Ok(0) => return Ok(index_tags),
+                Ok(n) => got += n,
+                Err(e) => return Err(format!("解析镜像包失败:{e}")),
+            }
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&hdr[..name_end]).trim().to_string();
+        let clean = name.trim_start_matches("./");
+        let size_end = hdr[124..136].iter().position(|&b| b == 0 || b == b' ').unwrap_or(12);
+        let size_str = std::str::from_utf8(&hdr[124..124 + size_end]).unwrap_or("").trim();
+        let size = u64::from_str_radix(size_str, 8).unwrap_or(0);
+        let padded = (size + 511) & !511;
+
+        if (clean == "manifest.json" || clean == "index.json") && size > 0 && size <= 4 * 1024 * 1024 {
+            let mut body = vec![0u8; size as usize];
+            r.read_exact(&mut body).map_err(|e| format!("读取 {clean} 失败:{e}"))?;
+            let rem = (padded - size) as usize;
+            if rem > 0 {
+                let _ = r.read_exact(&mut discard[..rem]);
+            }
+            if clean == "manifest.json"
+                && let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice::<serde_json::Value>(&body)
+            {
+                let mut tags = Vec::new();
+                for item in arr {
+                    if let Some(rt) = item.get("RepoTags").and_then(|v| v.as_array()) {
+                        for t in rt {
+                            if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "<none>:<none>") {
+                                tags.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                return Ok(tags);
+            }
+            if clean == "index.json"
+                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
+                && let Some(ms) = v.get("manifests").and_then(|x| x.as_array())
+            {
+                for m in ms {
+                    if let Some(s) = m
+                        .get("annotations")
+                        .and_then(|a| a.get("org.opencontainers.image.ref.name").or_else(|| a.get("io.containerd.image.name")))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        index_tags.push(s.to_string());
+                    }
+                }
+            }
+        } else {
+            let mut left = padded;
+            while left > 0 {
+                let step = left.min(discard.len() as u64) as usize;
+                match r.read(&mut discard[..step]) {
+                    Ok(0) => return Ok(index_tags),
+                    Ok(n) => left -= n as u64,
+                    Err(e) => return Err(format!("解析镜像包失败:{e}")),
+                }
+            }
+        }
+    }
+    Ok(index_tags)
+}
+
+/// 流式上传本地 Docker 镜像包并直接通过 stdin 喂给 `docker load`,不在服务器留临时文件。
+/// 未压缩的 .tar 边读边用 gzip 快速压缩节省带宽;已压缩(.gz/.xz/.bz2)原样透传;.zst 优先走 zstd -dc | docker load。
+async fn load_image_file(r: &Runner, sh: &Shared, tag: &str, local: &std::path::Path, retag: Option<&str>) -> Result<String, String> {
+    use std::io::Read as _;
+    use tokio::io::AsyncReadExt as _;
+    let fname = local.file_name().and_then(|s| s.to_str()).unwrap_or("image.tar").to_string();
+    let meta = std::fs::metadata(local).map_err(|e| format!("读取本地文件失败:{e}"))?;
+    if !meta.is_file() {
+        return Err("请选择镜像压缩包文件,不支持目录".into());
+    }
+    let size = meta.len();
+    if size == 0 {
+        return Err("镜像包为空文件".into());
+    }
+    let mut magic = [0u8; 6];
+    let mn = std::fs::File::open(local)
+        .and_then(|mut f| f.read(&mut magic))
+        .map_err(|e| format!("读取本地文件失败:{e}"))?;
+    let m = &magic[..mn];
+    let is_gz = m.len() >= 2 && m[0] == 0x1f && m[1] == 0x8b;
+    let is_xz = m.len() >= 6 && m == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+    let is_bz2 = m.len() >= 3 && &m[..3] == b"BZh";
+    let is_zst = m.len() >= 4 && m[..4] == [0x28, 0xb5, 0x2f, 0xfd];
+    let compress_gz = !(is_gz || is_xz || is_bz2 || is_zst);
+
+    let mut f = tokio::fs::File::open(local).await.map_err(|e| format!("读取本地文件失败:{e}"))?;
+    sh.fetch.lock().unwrap().insert(tag.to_string(), (0, size));
+    sh.bump();
+
+    let script = if is_zst {
+        "export LC_ALL=C; if command -v zstd >/dev/null 2>&1; then zstd -dc | docker load; else docker load; fi"
+    } else {
+        "export LC_ALL=C; docker load"
+    };
+    let q = shell_quote(script);
+    let (cmd, first): (String, Option<zeroize::Zeroizing<String>>) = match r.sudo {
+        Sudo::No => (format!("sh -c {q}"), None),
+        Sudo::Passwordless => (format!("if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q}; fi"), None),
+        Sudo::WithPassword => {
+            let pw = r.password.as_deref().map(String::as_str).unwrap_or("");
+            (format!("if [ \"$(id -u)\" = 0 ]; then read -r _pw; sh -c {q}; else sudo -k; sudo -S -p '' sh -c {q}; fi"), Some(zeroize::Zeroizing::new(format!("{pw}\n"))))
+        }
+    };
+    crate::logs::push(crate::logs::Level::Info, "Docker", format!("上传并导入镜像 {fname} ({size} 字节)"));
+    let mut ch = r.session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
+    ch.exec(true, cmd).await.map_err(|e| format!("执行失败:{e}"))?;
+    if let Some(p) = &first {
+        ch.data(p.as_bytes()).await.map_err(|e| format!("写入失败:{e}"))?;
+    }
+    let mut enc = compress_gz.then(|| flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut buf = vec![0u8; 256 * 1024];
+    let (mut done, mut last) = (0u64, Instant::now());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut code = None;
+    loop {
+        let n = f.read(&mut buf).await.map_err(|e| format!("读取本地文件失败:{e}"))?;
+        if n == 0 {
+            break;
+        }
+        done += n as u64;
+        let chunk: Vec<u8> = match enc.as_mut() {
+            Some(e) => {
+                use std::io::Write as _;
+                e.write_all(&buf[..n]).map_err(|e| format!("压缩失败:{e}"))?;
+                std::mem::take(e.get_mut())
+            }
+            None => buf[..n].to_vec(),
+        };
+        if !chunk.is_empty() {
+            match tokio::time::timeout(Duration::from_secs(60), ch.data(&chunk[..])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => return Err("服务器 60 秒没有接收数据,上传已中止(可能磁盘已满或网络中断)".into()),
+            }
+        }
+        if last.elapsed() >= Duration::from_millis(150) {
+            last = Instant::now();
+            sh.fetch.lock().unwrap().insert(tag.to_string(), (done, size));
+            sh.bump();
+        }
+    }
+    if let Some(e) = enc {
+        let tail = e.finish().map_err(|e| format!("压缩失败:{e}"))?;
+        if !tail.is_empty() {
+            let _ = ch.data(&tail[..]).await;
+        }
+    }
+    sh.fetch.lock().unwrap().insert(tag.to_string(), (size, size));
+    sh.bump();
+    let _ = ch.eof().await;
+    let wait = async {
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(600), wait).await.map_err(|_| "等待 Docker 导入镜像超时".to_string())?;
+    let stdout = String::from_utf8_lossy(&out);
+    let stderr = String::from_utf8_lossy(&err);
+    if code == Some(0) {
+        let loaded: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                l.strip_prefix("Loaded image:").or_else(|| l.strip_prefix("Loaded image ID:")).map(str::trim)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut summary = if loaded.is_empty() { fname.clone() } else { loaded.join("、") };
+        if let Some(new_tag) = retag.map(str::trim).filter(|s| !s.is_empty() && safe_name(s))
+            && loaded.len() == 1
+            && loaded[0] != new_tag
+        {
+            let args = vec!["tag".to_string(), loaded[0].to_string(), new_tag.to_string()];
+            match r.docker(&args, Duration::from_secs(30)).await {
+                Ok(o) if o.code == 0 => {
+                    summary = new_tag.to_string();
+                }
+                Ok(o) => {
+                    return Err(format!("镜像已导入({}),但重打标签 {new_tag} 失败:{}", loaded[0], last_line(&o)));
+                }
+                Err(e) => {
+                    return Err(format!("镜像已导入({}),但重打标签 {new_tag} 失败:{e}", loaded[0]));
+                }
+            }
+        }
+        crate::logs::push(crate::logs::Level::Info, "Docker", format!("导入镜像完成:{summary}"));
+        let _ = refresh_ps(r, sh, true).await;
+        Ok(summary)
+    } else {
+        let raw = if !stderr.trim().is_empty() { stderr.as_ref() } else { stdout.as_ref() };
+        let m = raw.trim().lines().last().unwrap_or("docker load 执行失败,请确认文件是有效的镜像包").to_string();
+        crate::logs::push(crate::logs::Level::Warn, "Docker", format!("导入镜像 {fname} 失败:{m}"));
         Err(m)
     }
 }
@@ -2935,6 +3186,17 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                             sh2.db.lock().unwrap().insert(tag, res);
                             sh2.bump();
                         });
+                        continue;
+                    }
+                    Cmd::LoadImage { tag, local, retag } => {
+                        let (r, sh2) = (runner.clone(), sh.clone());
+                        tokio::spawn(async move {
+                            let res = load_image_file(&r, &sh2, &tag, &local, retag.as_deref()).await;
+                            sh2.fetch.lock().unwrap().remove(&tag);
+                            sh2.db.lock().unwrap().insert(tag, res);
+                            sh2.bump();
+                        });
+                        pol.last_df = None;
                         continue;
                     }
                     Cmd::CtFs { name, sh: fsh, cmd } => {

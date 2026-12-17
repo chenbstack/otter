@@ -32,31 +32,29 @@ pub(crate) enum ConfirmKind {
 
 /// 删除确认框宽度(比表单弹窗窄:内容少,居中排版)
 pub(crate) const CONFIRM_W: f32 = 400.0;
-/// 确认框面板宽度(标题行左对齐、文件名等详情要一行放下,比提示框宽一点)
-const CONFIRM_PANEL_W: f32 = 460.0;
+/// 确认框面板宽度
+const CONFIRM_PANEL_W: f32 = 430.0;
 
-
-/// 危险色的确认按钮(撑满剩余宽度,和取消按钮等宽)
+/// 危险色/强调色的确认按钮(简洁文字,不堆砌重复图标)
 pub(crate) fn danger_btn(id: &'static str, label: &'static str, kind: ConfirmKind) -> Stateful<Div> {
     let wait = kind == ConfirmKind::DangerWait;
-    let (bg, ic) = if kind != ConfirmKind::Action { (c::danger(), IconName::Trash) } else { (c::accent(), IconName::Check) };
+    let bg = if kind != ConfirmKind::Action { c::danger() } else { c::accent() };
     div()
         .id(id)
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .h(px(32.0))
-        .px(px(16.0))
+        .px(px(15.0))
         .rounded(px(t::RADIUS_MD))
         .bg(bg)
         .text_color(c::on_accent())
         .text_size(px(t::TYPE_CONTROL))
         .font_weight(FontWeight::SEMIBOLD)
         .when(wait, |d| d.opacity(0.4))
-        .when(!wait, |d| d.cursor_pointer().hover(|s| s.opacity(0.88)))
-        .child(icon(ic, 13.0, c::on_accent()))
+        .when(!wait, |d| d.cursor_pointer().hover(|s| s.opacity(0.9)))
         .child(label)
 }
 
@@ -85,8 +83,8 @@ impl Home {
         )
     }
 
-    /// 确认框的内容(节点、分组、密钥、Docker、数据库共用),版式和备份弹窗、连接信息弹窗一致:
-    /// 左对齐标题行(对象图标块 + 标题 + 副标题;危险操作标题带对象名、副标题红字「此操作无法撤销」)→ 后果清单(一条一个描边小框)→ 额外内容 → 右对齐的取消 / 确认按钮。没有单独的对象卡片。
+    /// 确认框的内容(节点、分组、密钥、Docker、数据库共用),与全局弹窗统一三段式布局:
+    /// 顶栏(图标 + 去重标题/对象名 + 关闭按钮) → 内容区(单卡片后果说明 + 额外控件) → 底栏(「此操作无法撤销」提示 + 取消/确认按钮)。
     pub(crate) fn confirm_parts(
         &self,
         spec: Confirm,
@@ -95,15 +93,31 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let danger = spec.kind != ConfirmKind::Action;
-        let title: SharedString = if danger { format!("{} · {}", spec.title, spec.name).into() } else { spec.title.into() };
-        // 副标题:危险操作是红字「此操作无法撤销」+ 详情;普通操作只有详情(没有就写对象名)
-        let detail: SharedString = if !spec.detail.is_empty() { spec.detail } else if danger { "".into() } else { spec.name };
+        let name_str = spec.name.trim();
+        let title: SharedString = if !name_str.is_empty() && !spec.title.contains(name_str) {
+            format!("{} · {}", spec.title, name_str).into()
+        } else {
+            spec.title.into()
+        };
+        let sub: SharedString = if !spec.detail.is_empty() {
+            spec.detail
+        } else if !name_str.is_empty() && spec.title.contains(name_str) {
+            "".into()
+        } else {
+            "".into()
+        };
+
         let head = div()
-            .mb(px(6.0))
+            .flex_shrink_0()
+            .pl(px(16.0))
+            .pr(px(12.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(c::line())
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(spec.tile)
             .child(
                 div()
@@ -111,39 +125,105 @@ impl Home {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).text_color(c::text()).child(title))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .text_size(px(t::TYPE_CAPTION))
-                            .children(danger.then(|| div().flex_none().text_color(c::danger()).child("此操作无法撤销")))
-                            .children((!detail.is_empty()).then(|| div().min_w_0().truncate().text_color(c::ghost()).child(if danger { format!("· {detail}") } else { detail.to_string() }))),
-                    ),
+                    .gap(px(2.0))
+                    .child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(title))
+                    .when(!sub.is_empty(), |d| {
+                        d.child(div().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(sub))
+                    }),
+            )
+            .child(
+                div()
+                    .id("confirm-close")
+                    .size(px(26.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(t::RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c::hover()))
+                    .child(icon(IconName::X, 13.5, c::muted()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cancel_fn(this);
+                        cx.notify();
+                    })),
             );
-        let rows = div().w_full().flex().flex_col().gap(px(6.0)).children(spec.points.into_iter().map(|(ic, color, text)| {
-            div()
-                .min_h(px(40.0))
-                .px(px(12.0))
-                .py(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .rounded(px(t::RADIUS_MD))
+
+        let multi = spec.points.len() > 1;
+        let points_card = (!spec.points.is_empty()).then(|| {
+            let mut card = div()
+                .w_full()
+                .rounded(px(t::RADIUS_LG))
                 .bg(c::field())
                 .border_1()
-                .border_color(c::field_border())
-                .child(icon(ic, 14.0, color))
-                .child(div().flex_1().min_w_0().line_height(relative(1.5)).text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(text))
-        }));
+                .border_color(c::border())
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+            for (i, (ic, color, text)) in spec.points.into_iter().enumerate() {
+                let lead: AnyElement = if multi {
+                    div().pt(px(2.0)).flex_shrink_0().child(icon(ic, 13.0, color)).into_any_element()
+                } else {
+                    div().mt(px(6.5)).size(px(6.0)).flex_shrink_0().rounded_full().bg(color).into_any_element()
+                };
+                card = card.child(
+                    div()
+                        .px(px(13.0))
+                        .py(px(10.0))
+                        .when(i > 0, |d| d.border_t_1().border_color(c::line()))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(9.0))
+                        .child(lead)
+                        .child(div().flex_1().min_w_0().line_height(relative(1.55)).text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(text)),
+                );
+            }
+            card
+        });
+
+        let body = div()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .children(points_card)
+            .children(spec.extra);
+
         let cancel = crate::node_form::ctl_btn(spec.ids[0], None, "取消", 32.0).on_click(cx.listener(move |this, _, _, cx| {
             cancel_fn(this);
             cx.notify();
         }));
         let ok = danger_btn(spec.ids[1], spec.ok_label, spec.kind).on_click(cx.listener(move |this, _, _, cx| ok_fn(this, cx)));
-        let buttons = div().w_full().flex().flex_row().justify_end().gap(px(10.0)).child(cancel).child(ok);
-        vec![div().flex().flex_col().gap(px(14.0)).px(px(20.0)).pt(px(20.0)).pb(px(18.0)).child(head).child(rows).children(spec.extra).child(buttons).into_any_element()]
+        let foot = div()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(10.0))
+            .bg(c::field())
+            .border_t_1()
+            .border_color(c::line())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(danger, |d| {
+                        d.flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(t::TYPE_MICRO))
+                            .text_color(c::danger())
+                            .child(div().size(px(5.0)).rounded_full().bg(c::danger()))
+                            .child("此操作无法撤销")
+                    }),
+            )
+            .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(cancel).child(ok));
+
+        vec![head.into_any_element(), body.into_any_element(), foot.into_any_element()]
     }
 }

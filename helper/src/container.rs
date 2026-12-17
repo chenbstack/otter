@@ -571,6 +571,10 @@ pub trait DockerApi {
     fn list_networks(&self) -> R<Vec<String>>;
     /// 调用 `GET /distribution/{name}/json` 返回远端 manifest digest 及平台列表中的 digest
     fn distribution_digests(&self, image_ref: &ImageRef) -> R<Vec<String>>;
+    /// 调用 Registry V2 `GET /v2/<repo>/tags/list` 列出远端标签（供 SemVer 标签策略使用）
+    fn list_tags(&self, _image_ref: &ImageRef) -> R<Vec<String>> {
+        Ok(Vec::new())
+    }
     fn pull_image(&self, image: &str) -> R<()>;
     fn stop_container(&self, id: &str, timeout_secs: u64) -> R<()>;
     fn rename_container(&self, id: &str, new_name: &str) -> R<()>;
@@ -650,6 +654,10 @@ fn query_mirror_digest(mirror: &str, repo: &str, tag: &str) -> Option<String> {
 }
 
 fn fetch_bearer_token(http: &Http, www_auth: &str) -> Option<String> {
+    fetch_bearer_token_with_auth(http, www_auth, None)
+}
+
+fn fetch_bearer_token_with_auth(http: &Http, www_auth: &str, basic_auth: Option<&str>) -> Option<String> {
     let rest = www_auth.strip_prefix("Bearer ").or_else(|| www_auth.strip_prefix("bearer "))?;
     let mut realm = None;
     let mut service = None;
@@ -673,12 +681,91 @@ fn fetch_bearer_token(http: &Http, www_auth: &str) -> Option<String> {
     if let Some(sc) = scope {
         url.push_str(&format!("{sep}scope={}", pct(&sc)));
     }
-    let r = http.get_once(&url, &[]).ok()?;
+    let hdrs: Vec<(&str, &str)> = match basic_auth {
+        Some(b) => vec![("Authorization", b)],
+        None => Vec::new(),
+    };
+    let r = http.get_once(&url, &hdrs).ok()?;
     if r.status != 200 {
         return None;
     }
     let j = r.json();
     j.get("token").or_else(|| j.get("access_token")).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn basic_auth_from_registry(registry: &str) -> Option<String> {
+    let raw_b64 = read_registry_auth(registry)?;
+    let bytes = b64::decode(&raw_b64).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let user = v.get("username").and_then(|x| x.as_str()).unwrap_or("");
+    let pass = v.get("password").and_then(|x| x.as_str()).unwrap_or("");
+    if user.is_empty() && pass.is_empty() {
+        return None;
+    }
+    Some(format!("Basic {}", b64::std(format!("{user}:{pass}").as_bytes())))
+}
+
+fn parse_next_link(base: &str, link: &str) -> Option<String> {
+    for part in link.split(',') {
+        if !part.contains("rel=\"next\"") && !part.contains("rel=next") {
+            continue;
+        }
+        let s = part.find('<')? + 1;
+        let e = part[s..].find('>')? + s;
+        let href = part[s..e].trim();
+        if href.starts_with("http://") || href.starts_with("https://") {
+            return Some(href.to_string());
+        }
+        let b = base.trim_end_matches('/');
+        if href.starts_with('/') {
+            return Some(format!("{b}{href}"));
+        }
+        return Some(format!("{b}/{href}"));
+    }
+    None
+}
+
+fn query_registry_tags(base: &str, repo: &str, basic_auth: Option<&str>) -> Option<Vec<String>> {
+    let http = Http::short(10);
+    let mut url = format!("{}/v2/{repo}/tags/list?n=1000", base.trim_end_matches('/'));
+    let mut bearer: Option<String> = None;
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        let auth_hdr = bearer.as_deref().map(|t| format!("Bearer {t}"));
+        let hdrs: Vec<(&str, &str)> = match auth_hdr.as_deref() {
+            Some(a) => vec![("Authorization", a)],
+            None => Vec::new(),
+        };
+        let mut r = http.get_once(&url, &hdrs).ok()?;
+        if r.status == 401 {
+            let www = r.header("www-authenticate")?.to_string();
+            if www.to_ascii_lowercase().starts_with("basic ") {
+                let b = basic_auth?;
+                r = http.get_once(&url, &[("Authorization", b)]).ok()?;
+            } else {
+                let tok = fetch_bearer_token_with_auth(&http, &www, basic_auth)?;
+                let a = format!("Bearer {tok}");
+                r = http.get_once(&url, &[("Authorization", &a)]).ok()?;
+                bearer = Some(tok);
+            }
+        }
+        if r.status != 200 {
+            return None;
+        }
+        let j = r.json();
+        if let Some(arr) = j.get("tags").and_then(|v| v.as_array()) {
+            for t in arr {
+                if let Some(s) = t.as_str() {
+                    all.push(s.to_string());
+                }
+            }
+        }
+        match r.header("link").and_then(|l| parse_next_link(base, l)) {
+            Some(next) => url = next,
+            None => break,
+        }
+    }
+    Some(all)
 }
 
 impl DockerApi for RealDocker {
@@ -762,6 +849,33 @@ impl DockerApi for RealDocker {
             digests.push(d.to_string());
         }
         Ok(digests)
+    }
+
+    fn list_tags(&self, image_ref: &ImageRef) -> R<Vec<String>> {
+        let basic = basic_auth_from_registry(&image_ref.registry);
+        if is_docker_hub(&image_ref.registry) {
+            for mirror in self.registry_mirrors() {
+                if let Some(tags) = query_registry_tags(&mirror, &image_ref.repo, None)
+                    && !tags.is_empty()
+                {
+                    return Ok(tags);
+                }
+            }
+            if let Some(tags) = query_registry_tags("https://registry-1.docker.io", &image_ref.repo, basic.as_deref()) {
+                return Ok(tags);
+            }
+            return Err(net(format!("查询 Docker Hub 镜像 {} 标签列表失败", image_ref.repo)));
+        }
+        let host = image_ref.registry.trim_end_matches('/');
+        let https = format!("https://{host}");
+        if let Some(tags) = query_registry_tags(&https, &image_ref.repo, basic.as_deref()) {
+            return Ok(tags);
+        }
+        let http = format!("http://{host}");
+        if let Some(tags) = query_registry_tags(&http, &image_ref.repo, basic.as_deref()) {
+            return Ok(tags);
+        }
+        Err(net(format!("查询仓库 {} 镜像 {} 标签列表失败", image_ref.registry, image_ref.repo)))
     }
 
     fn pull_image(&self, image: &str) -> R<()> {
@@ -1366,10 +1480,13 @@ impl Drop for UpdateStatusGuard {
     }
 }
 
-/// 容器更新成功后，若属于 Otter 应用（带 `otter.app` 标签），往 `/opt/otter/apps/<app_id>/updates.jsonl` 追加一条自动更新记录
+/// 容器更新成功后，若属于 Otter 应用（带 `otter.app` 标签）：
+/// 1. 往 `/opt/otter/apps/<app_id>/updates.jsonl` 追加一条自动更新记录（含旧/新镜像名与 ID）
+/// 2. 若镜像标签发生变化（如 SemVer 自动升级 `1.2.3 -> 1.2.4`），原子同步回写 `app.json` 对应服务的 `image` 字段
 fn record_app_update_event(
     old_ct: &Value,
     container_name: &str,
+    old_image: &str,
     image: &str,
     old_img_id: &str,
     new_img_id: &str,
@@ -1394,6 +1511,7 @@ fn record_app_update_event(
         "ts": now(),
         "service": svc_name,
         "container": container_name,
+        "old_image": old_image,
         "image": image,
         "old_id": short_id(old_img_id),
         "new_id": short_id(new_img_id),
@@ -1411,6 +1529,30 @@ fn record_app_update_event(
     let mut out = lines.join("\n");
     out.push('\n');
     let _ = std::fs::write(&path, out);
+
+    // 版本号标签升级时同步更新 app.json，避免下次在面板保存时退回旧版本
+    if !old_image.is_empty() && old_image != image {
+        let app_json = app_dir.join("app.json");
+        if let Ok(raw) = std::fs::read_to_string(&app_json)
+            && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+            && let Some(svcs) = doc.get_mut("services").and_then(Value::as_array_mut)
+        {
+            let mut changed = false;
+            for sv in svcs {
+                if sv.get("name").and_then(Value::as_str) == Some(svc_name) {
+                    sv["image"] = Value::String(image.to_string());
+                    changed = true;
+                }
+            }
+            if changed && let Ok(mut txt) = serde_json::to_string_pretty(&doc) {
+                txt.push('\n');
+                let tmp = app_dir.join("app.json.tmp");
+                if std::fs::write(&tmp, txt).is_ok() {
+                    let _ = std::fs::rename(&tmp, &app_json);
+                }
+            }
+        }
+    }
 }
 
 pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutcome> {
@@ -1522,7 +1664,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
             if let Some(cp) = &opts.cache_path {
                 refresh_cache_after_update(cp, &orig_name, &new_root_id, &target_image, &new_img);
             }
-            record_app_update_event(&old_ct, &orig_name, &target_image, &old_img_id, &new_img_id, true);
+            record_app_update_event(&old_ct, &orig_name, &current_image, &target_image, &old_img_id, &new_img_id, true);
             return Ok(UpdateOutcome::Updated {
                 old_id: short_id(&old_id),
                 new_id: short_id(&new_root_id),
@@ -1618,7 +1760,7 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
             if let Some(cp) = &opts.cache_path {
                 refresh_cache_after_update(cp, &orig_name, &new_root_id, &target_image, &new_img);
             }
-            record_app_update_event(&old_ct, &orig_name, &target_image, &old_img_id, &new_img_id, false);
+            record_app_update_event(&old_ct, &orig_name, &current_image, &target_image, &old_img_id, &new_img_id, false);
             Ok(UpdateOutcome::Updated {
                 old_id: short_id(&old_id),
                 new_id: short_id(&new_root_id),
@@ -1697,6 +1839,165 @@ impl Default for AutoSchedule {
     }
 }
 
+/// 镜像标签追踪策略:浮动标签用 Exact,版本号标签用 Patch/Minor/Major
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TagPolicy {
+    /// 仅追踪当前标签(检查远端 digest 是否变化,适合 :latest / :stable)
+    #[default]
+    Exact,
+    /// 仅补丁升级(如 1.2.3-alpine → 1.2.x-alpine,不跨 minor)
+    Patch,
+    /// 次版本升级(如 1.2.3-alpine → 1.x.x-alpine,不跨 major)
+    Minor,
+    /// 全部正式版(如 1.2.3-alpine → x.x.x-alpine,自动忽略 alpha/beta/rc)
+    Major,
+}
+
+impl TagPolicy {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "patch" => Self::Patch,
+            "minor" => Self::Minor,
+            "major" => Self::Major,
+            _ => Self::Exact,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemverTag {
+    pub prefix: String,
+    pub major: u64,
+    pub minor: u64,
+    pub patch: Option<u64>,
+    pub suffix: String,
+}
+
+fn is_prerelease_suffix(suffix: &str) -> bool {
+    let low = suffix.to_ascii_lowercase();
+    for kw in ["alpha", "beta", "rc", "dev", "nightly", "snapshot", "canary", "preview", "pre"] {
+        if let Some(pos) = low.find(kw) {
+            let before_ok = pos == 0 || !low.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after_idx = pos + kw.len();
+            let after_ok = after_idx >= low.len() || !low.as_bytes()[after_idx].is_ascii_alphabetic();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 解析版本号标签(如 `v1.2.3`, `1.2.3-alpine`, `16.2-bookworm`, `2.14.0`)
+pub fn parse_semver_tag(tag: &str) -> Option<SemverTag> {
+    let t = tag.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (prefix, rest) = if let Some(r) = t.strip_prefix('v') {
+        ("v", r)
+    } else if let Some(r) = t.strip_prefix('V') {
+        ("V", r)
+    } else {
+        ("", t)
+    };
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    // 读 major
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let major: u64 = rest[..i].parse().ok()?;
+    if i >= bytes.len() || bytes[i] != b'.' {
+        return None;
+    }
+    i += 1;
+    // 读 minor
+    let m_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == m_start {
+        return None;
+    }
+    let minor: u64 = rest[m_start..i].parse().ok()?;
+    // 可选读 patch
+    let mut patch = None;
+    if i < bytes.len() && bytes[i] == b'.' {
+        let p_start = i + 1;
+        let mut j = p_start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > p_start {
+            patch = Some(rest[p_start..j].parse().ok()?);
+            i = j;
+        }
+    }
+    let suffix = &rest[i..];
+    // 后缀若非空必须以 `-` 或 `_` 或 `.` 开头(防止把 `1.2abc` 误认成版本号)
+    if !suffix.is_empty() && !matches!(suffix.as_bytes()[0], b'-' | b'_' | b'.') {
+        return None;
+    }
+    Some(SemverTag { prefix: prefix.to_string(), major, minor, patch, suffix: suffix.to_string() })
+}
+
+/// 按策略从远端候选 tag 中选出比 `current_tag` 更新的最高版本号(严格锁定同前缀 + 同变体后缀 + 同段数)
+pub fn pick_newer_tag(current_tag: &str, policy: TagPolicy, candidates: &[String]) -> Option<String> {
+    if policy == TagPolicy::Exact {
+        return None;
+    }
+    let cur = parse_semver_tag(current_tag)?;
+    let cur_tuple = (cur.major, cur.minor, cur.patch.unwrap_or(0));
+    let mut best: Option<((u64, u64, u64), String)> = None;
+    for raw in candidates {
+        let Some(cand) = parse_semver_tag(raw) else { continue };
+        if cand.prefix != cur.prefix || cand.suffix != cur.suffix || cand.patch.is_some() != cur.patch.is_some() {
+            continue;
+        }
+        if !is_prerelease_suffix(&cur.suffix) && is_prerelease_suffix(&cand.suffix) {
+            continue;
+        }
+        let allowed = match policy {
+            TagPolicy::Exact => false,
+            TagPolicy::Patch => {
+                if cur.patch.is_some() {
+                    cand.major == cur.major && cand.minor == cur.minor
+                } else {
+                    cand.major == cur.major
+                }
+            }
+            TagPolicy::Minor => cand.major == cur.major,
+            TagPolicy::Major => true,
+        };
+        if !allowed {
+            continue;
+        }
+        let tup = (cand.major, cand.minor, cand.patch.unwrap_or(0));
+        if tup <= cur_tuple {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| tup > *b) {
+            best = Some((tup, raw.clone()));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn replace_image_tag(image: &str, new_tag: &str) -> String {
+    let base = image.split('@').next().unwrap_or(image);
+    let last_slash = base.rfind('/');
+    let last_colon = base.rfind(':');
+    match (last_slash, last_colon) {
+        (Some(sl), Some(cl)) if cl > sl => format!("{}:{new_tag}", &base[..cl]),
+        (None, Some(cl)) => format!("{}:{new_tag}", &base[..cl]),
+        _ => format!("{base}:{new_tag}"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoItem {
     pub name: String,
@@ -1704,6 +2005,7 @@ pub struct AutoItem {
     pub prune_old: bool,
     pub cascade: bool,
     pub start_first: bool,
+    pub tag_policy: TagPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -1883,6 +2185,7 @@ pub fn parse_auto_config(text: &str) -> R<AutoConfig> {
                     prune_old: cfg.get("prune_old").and_then(|x| x.as_bool()).unwrap_or(false),
                     cascade: cfg.get("cascade").and_then(|x| x.as_bool()).unwrap_or(true),
                     start_first: cfg.get("start_first").and_then(|x| x.as_bool()).unwrap_or(false),
+                    tag_policy: cfg.get("tag_policy").and_then(|x| x.as_str()).map(TagPolicy::from_str).unwrap_or(TagPolicy::Exact),
                 });
             }
         }
@@ -1976,32 +2279,64 @@ fn run_auto_update_at(api: &(dyn DockerApi + Sync), config_path: &Path, cache_pa
         }
         state_dirty = true;
 
-        // 先做不拉取镜像层的远端 digest 检查,避免高频调度消耗 Docker Hub pull 限额
-        let chk = match prechecked.remove(&item.name) {
-            Some(s) => s,
-            None => check_one(api, &item.name).1,
-        };
-        match chk {
-            CheckStatus::Latest { image, .. } => {
-                println!("LATEST {} {image}", item.name);
-                lat += 1;
-                continue;
+        // 若配置了版本号标签策略(Patch/Minor/Major)且当前镜像是合法 SemVer 标签，优先通过远端 tags/list 寻找更高版本标签
+        let mut target_new_image: Option<String> = None;
+        let mut semver_checked = false;
+        if item.tag_policy != TagPolicy::Exact
+            && let Ok(ct) = api.inspect_container(&item.name)
+            && let Some(cur_img) = ct.get("Config").and_then(|v| v.get("Image")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(img_ref) = parse_image_ref(cur_img)
+            && let Some(cur_tag) = img_ref.tag.as_deref()
+            && parse_semver_tag(cur_tag).is_some()
+        {
+            semver_checked = true;
+            match api.list_tags(&img_ref) {
+                Ok(tags) => {
+                    if let Some(next_tag) = pick_newer_tag(cur_tag, item.tag_policy, &tags) {
+                        target_new_image = Some(replace_image_tag(cur_img, &next_tag));
+                    } else {
+                        println!("LATEST {} {cur_img}", item.name);
+                        lat += 1;
+                        continue;
+                    }
+                }
+                Err((_, reason)) => {
+                    println!("FAIL {} 查询版本标签失败: {reason}", item.name);
+                    fl += 1;
+                    continue;
+                }
             }
-            CheckStatus::Skip { reason } => {
-                println!("SKIP {} {reason}", item.name);
-                skp += 1;
-                continue;
-            }
-            CheckStatus::Fail { reason } => {
-                println!("FAIL {} 检查失败: {reason}", item.name);
-                fl += 1;
-                continue;
-            }
-            CheckStatus::Update { .. } => {}
         }
 
-        // 宿主机有可读 compose 文件优先走原生 docker compose
-        if let Ok(ct) = api.inspect_container(&item.name)
+        if !semver_checked {
+            // 先做不拉取镜像层的远端 digest 检查,避免高频调度消耗 Docker Hub pull 限额
+            let chk = match prechecked.remove(&item.name) {
+                Some(s) => s,
+                None => check_one(api, &item.name).1,
+            };
+            match chk {
+                CheckStatus::Latest { image, .. } => {
+                    println!("LATEST {} {image}", item.name);
+                    lat += 1;
+                    continue;
+                }
+                CheckStatus::Skip { reason } => {
+                    println!("SKIP {} {reason}", item.name);
+                    skp += 1;
+                    continue;
+                }
+                CheckStatus::Fail { reason } => {
+                    println!("FAIL {} 检查失败: {reason}", item.name);
+                    fl += 1;
+                    continue;
+                }
+                CheckStatus::Update { .. } => {}
+            }
+        }
+
+        // 宿主机有可读 compose 文件优先走原生 docker compose(仅同标签更新;版本号跨标签升级走 update_container)
+        if target_new_image.is_none()
+            && let Ok(ct) = api.inspect_container(&item.name)
             && let Some((proj, dir, files, svc)) = readable_compose(&ct)
         {
             match api.compose_up_service(&proj, &dir, &files, &svc) {
@@ -2019,7 +2354,7 @@ fn run_auto_update_at(api: &(dyn DockerApi + Sync), config_path: &Path, cache_pa
 
         let opts = UpdateOpts {
             target: item.name.clone(),
-            new_image: None,
+            new_image: target_new_image,
             stop_timeout: 30,
             health_timeout,
             no_pull: false,
@@ -3766,5 +4101,37 @@ mod tests {
         assert_eq!(cfg.items.len(), 1);
         assert!(cfg.items[0].start_first);
         let _ = (mock_fail, mock_fail2, mock_unhealthy);
+    }
+
+    #[test]
+    fn semver_tag_policy_picking() {
+        assert!(parse_semver_tag("latest").is_none());
+        assert!(parse_semver_tag("main").is_none());
+        let p = parse_semver_tag("v1.2.3-alpine").unwrap();
+        assert_eq!(p.prefix, "v");
+        assert_eq!((p.major, p.minor, p.patch), (1, 2, Some(3)));
+        assert_eq!(p.suffix, "-alpine");
+
+        let cands: Vec<String> = [
+            "v1.2.3-alpine",
+            "v1.2.4",           // 无 -alpine 后缀,必须跳过
+            "v1.2.5-bookworm",  // 不同后缀,必须跳过
+            "v1.2.6-alpine-rc1",// 预发布版,必须跳过
+            "v1.2.7-alpine",
+            "v1.3.0-alpine",
+            "v1.4.2-alpine",
+            "v2.0.0-alpine",
+            "2.1.0-alpine",     // 无 v 前缀,必须跳过
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        assert_eq!(pick_newer_tag("v1.2.3-alpine", TagPolicy::Exact, &cands), None);
+        assert_eq!(pick_newer_tag("v1.2.3-alpine", TagPolicy::Patch, &cands).as_deref(), Some("v1.2.7-alpine"));
+        assert_eq!(pick_newer_tag("v1.2.3-alpine", TagPolicy::Minor, &cands).as_deref(), Some("v1.4.2-alpine"));
+        assert_eq!(pick_newer_tag("v1.2.3-alpine", TagPolicy::Major, &cands).as_deref(), Some("v2.0.0-alpine"));
+        assert_eq!(replace_image_tag("ghcr.io/foo/bar:v1.2.3-alpine", "v1.2.7-alpine"), "ghcr.io/foo/bar:v1.2.7-alpine");
+        assert_eq!(replace_image_tag("localhost:5000/app:1.0.0", "1.0.1"), "localhost:5000/app:1.0.1");
     }
 }

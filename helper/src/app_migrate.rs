@@ -47,6 +47,7 @@ struct ServicePlan {
     auto_update_schedule: Value,
     auto_update_prune_old: bool,
     auto_update_zero_downtime: bool,
+    auto_update_tag_policy: String,
     health_kind: String,
     health_target: String,
     health_port: u16,
@@ -359,6 +360,11 @@ fn parse_plan(raw: &str) -> R<MigratePlan> {
             .and_then(|x| x.get("zero_downtime"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        auto_update_tag_policy: au
+            .and_then(|x| x.get("tag_policy"))
+            .and_then(Value::as_str)
+            .unwrap_or("exact")
+            .to_string(),
         health_kind: health
             .and_then(|h| h.get("kind"))
             .and_then(Value::as_str)
@@ -851,6 +857,7 @@ fn sync_auto_update_json(plan: &MigratePlan) -> R {
                     "prune_old": svc.auto_update_prune_old,
                     "cascade": false,
                     "start_first": svc.auto_update_zero_downtime,
+                    "tag_policy": svc.auto_update_tag_policy,
                 }),
             );
         }
