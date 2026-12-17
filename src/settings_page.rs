@@ -169,6 +169,7 @@ impl Home {
         let cur = theme::current_id();
         div().flex().flex_row().flex_wrap().gap(px(10.0)).children(theme::THEMES.iter().enumerate().map(|(i, th)| {
             let active = th.id == cur;
+            let pal = th.palette();
             let rgb8 = |v: theme::Rgb| rgb(((v.0 as u32) << 16) | ((v.1 as u32) << 8) | v.2 as u32);
             let id = th.id;
             div()
@@ -194,8 +195,8 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(3.0))
-                        .child(div().flex().flex_row().gap(px(4.0)).children([2usize, 3, 4, 1].map(|k| div().w(px(22.0)).h(px(5.0)).rounded(px(2.0)).bg(rgb8(th.ansi[k])))))
-                        .child(div().flex().flex_row().gap(px(4.0)).children([5usize, 6, 10, 12].map(|k| div().w(px(22.0)).h(px(5.0)).rounded(px(2.0)).bg(rgb8(th.ansi[k]))))),
+                        .child(div().flex().flex_row().gap(px(4.0)).children([2usize, 3, 4, 1].map(|k| div().w(px(22.0)).h(px(5.0)).rounded(px(2.0)).bg(rgb8(pal.ansi[k])))))
+                        .child(div().flex().flex_row().gap(px(4.0)).children([5usize, 6, 10, 12].map(|k| div().w(px(22.0)).h(px(5.0)).rounded(px(2.0)).bg(rgb8(pal.ansi[k]))))),
                 )
                 .child(
                     div()
@@ -381,6 +382,7 @@ impl Home {
                     this.save_pref(crate::prefs::KEY_APPEARANCE, &val.to_string());
                     let ap = window.appearance();
                     crate::ui::apply_appearance(val, Some(ap), Some(window), cx);
+                    this.apply_term_prefs(cx);
                     cx.notify();
                 }))
         };

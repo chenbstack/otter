@@ -2,7 +2,7 @@
 
 [中文](README.md) · English · [Website](https://chenbstack.github.io/otter/?lang=en)
 
-A native SSH client: terminal, files (SFTP) and server management (Docker, databases, websites, app store) in one window, with nothing installed on the server. Built in Rust on [GPUI](https://www.gpui.rs) and [russh](https://github.com/Eugeny/russh).
+A native SSH client: terminal, files (SFTP), SSH tunnels, and server management (Docker, app store, databases, websites, firewall) in one window, with light & dark themes and nothing to install on your servers. Built in Rust on [GPUI](https://www.gpui.rs) and [russh](https://github.com/Eugeny/russh).
 
 ## Screenshots
 
@@ -10,29 +10,32 @@ A native SSH client: terminal, files (SFTP) and server management (Docker, datab
   <tr>
     <td width="50%" valign="top">
       <img src="assets/screenshots/stacks.png" alt="Stacks"><br>
-      <b>Stacks</b><br>Live CPU, memory, network and disk for Compose stacks and containers; start, stop, restart, delete, and edit and deploy compose files.
+      <b>Stacks & Containers</b><br>Live CPU, memory, network and disk curves for Compose stacks and containers; one-click lifecycle actions, streaming image archive upload, and SemVer auto-updates.
     </td>
     <td width="50%" valign="top">
       <img src="assets/screenshots/store.png" alt="App store"><br>
-      <b>App store</b><br>One-click install of PostgreSQL, MySQL, Redis, OpenResty and more; installed apps are checked for upgrades silently.
+      <b>App Store</b><br>30+ curated self-hosted apps with real icons, popularity sorting, and category filters — one-click install, diff-checked upgrades, and rollback.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/screenshots/storage.png" alt="Storage & space lens"><br>
-      <b>Storage & space lens</b><br>Disk and mount usage; a treemap shows which directories take the space. Click to expand, double-click to zoom.
+      <img src="assets/screenshots/tunnels.png" alt="SSH Tunnels"><br>
+      <b>SSH Port Forwarding Tunnels</b><br>Single-port local (-L) and remote (-R) forwarding with automatic local port conflict avoidance and <code>docker:&lt;container&gt;</code> dynamic container IP resolution.
     </td>
+    <td width="50%" valign="top">
+      <img src="assets/screenshots/light.png" alt="Light Theme"><br>
+      <b>Light & Dark Themes</b><br>Dark, Light, and System appearance modes; all 9 built-in terminal themes carry paired dark & light palettes that switch automatically.
+    </td>
+  </tr>
+  <tr>
     <td width="50%" valign="top">
       <img src="assets/screenshots/files.png" alt="Files (SFTP)"><br>
-      <b>Files (SFTP)</b><br>Browse, preview and drag-and-drop upload; optional dual panes for local vs. server, and files inside containers.
+      <b>Files (SFTP)</b><br>Browse, preview and drag-and-drop upload; optional dual panes for local vs. server, plus browsing and editing files inside containers.
     </td>
-  </tr>
-  <tr>
     <td width="50%" valign="top">
       <img src="assets/screenshots/takeover.png" alt="Agent takeover approval"><br>
-      <b>Agent takeover approval</b><br>An AI agent must ask before taking over a terminal: allow once, for 24 hours or always, and stop it any time.
+      <b>Agent Takeover Approval</b><br>An AI agent must ask before taking over a terminal or server panel: allow once, for 24 hours, or always, and stop it any time with one click.
     </td>
-    <td width="50%"></td>
   </tr>
 </table>
 
@@ -40,21 +43,23 @@ A native SSH client: terminal, files (SFTP) and server management (Docker, datab
 
 - **Native and small**: a Rust app drawing straight on the GPU, with no Electron or browser engine bundled. The macOS download is about 21 MB.
 - **Fast**: launches in about 0.25 s (MacBook Pro, Apple M5 Pro), and long scrolling lists stay smooth.
-- **Nothing installed on servers**: everything goes over SSH. No agent, daemon or web panel on the server, and no extra management port exposed.
+- **Light & dark themes**: dark, light, and follow-system appearance modes, with all 9 terminal themes automatically adapting their dark/light palettes.
+- **Nothing installed on servers**: everything goes over SSH. No web panel on the server, and no extra management port exposed.
 - **Safe by default**: passwords and key passphrases are encrypted on disk, with the master key in the system keychain. An agent can never take over a terminal without your approval.
 
 ## Features
 
-- **Nodes & groups**: organize servers, search, import from CSV or `~/.ssh/config`.
-- **SSH terminal**: password, private key or SSH agent auth.
-- **Files (SFTP)**: browse, preview, drag-and-drop upload, create folders, delete; also inside containers.
-- **Docker**: stacks, containers, images, volumes and registries; start, stop, restart, delete, edit and deploy compose files, delete stacks.
-- **App store**: one-click install of PostgreSQL, MySQL, MariaDB, Redis, OpenResty and more, with one install / upgrade / uninstall flow. The catalog refreshes daily from the repository, and installed apps are checked for upgrades silently.
-- **Databases**: manage databases and users, view and change common parameters and config files, copy connection info in one click.
-- **Websites**: manage OpenResty sites (reverse proxy, static, redirect), HTTPS certificates (issue and renew), performance and security settings.
-- **Server ops**: processes, services, cron jobs, storage (space lens).
+- **Nodes & groups**: organize servers, search, sort, import from CSV or `~/.ssh/config`.
+- **SSH terminal**: password, private key or SSH agent auth; multi-tab, GPU-rendered, with 9 adaptive dark/light themes (Tokyo, One, Dracula, Catppuccin, Gruvbox, Nord, Monokai, GitHub, Solarized).
+- **SSH tunnels**: single-port local (`-L`) and remote (`-R`) forwarding, automatic local port conflict avoidance, `docker:<container>` dynamic internal IP resolution (seamlessly follows container recreates), and deep integration with databases, containers, firewall, and websites.
+- **Files (SFTP)**: browse, preview, drag-and-drop upload, create folders, delete; dual-pane mode and container filesystem access.
+- **Docker & app deployments**: stacks, containers, images, volumes, registries; streaming local Docker image archive upload with automatic tag detection and retagging, SemVer auto-update policies, and one-click deploy history rollback.
+- **App store**: one-click install of 30+ apps including PostgreSQL, MySQL, Redis, n8n, Open WebUI, Grafana, MinIO, Vaultwarden and more — real icons, popularity sorting, categories, daily catalog sync, and silent update checks.
+- **Databases**: manage PostgreSQL, MySQL, MariaDB, and Redis databases and users, edit parameters and configs, copy connection strings, and open direct SSH tunnels in one click.
+- **Websites**: manage OpenResty sites (reverse proxy, static, redirect), automated HTTPS certificate issuance & renewal, performance and security settings; coexists with 1Panel and BT Panel.
+- **Server ops**: overview metrics, diagnostics, topology, processes, services, firewall, cron jobs, storage (space lens).
 - **Auto update**: checks GitHub Releases and updates in place from the header.
-- **Agent interface**: let an AI agent read your nodes and, with your approval, take over a terminal session.
+- **Agent interface**: CLI and MCP interfaces allowing AI agents to inspect nodes and, with your approval, safely take over terminal sessions or server panels.
 
 ## Install
 

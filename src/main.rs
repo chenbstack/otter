@@ -349,7 +349,49 @@ impl Home {
         };
         let bstores = store.as_ref().and_then(|s| s.list_backup_stores().ok()).unwrap_or_default();
         let mut tunnels = pages::tunnelpage::TunnelUi::default();
-        tunnels.list = store.as_ref().and_then(|s| s.list_tunnels().ok()).unwrap_or_default();
+        tunnels.list = match &store {
+            Some(s) => s.list_tunnels().unwrap_or_default(),
+            None if demo => {
+                let first_id = groups.first().and_then(|g| g.nodes.first()).map(|n| n.id).unwrap_or(NodeId(1));
+                let second_id = groups.first().and_then(|g| g.nodes.get(1)).map(|n| n.id).unwrap_or(first_id);
+                vec![
+                    store::TunnelRow {
+                        id: 1,
+                        name: "PostgreSQL (app-postgres-1)".into(),
+                        node_id: first_id,
+                        kind: store::TunnelKind::Local,
+                        local_host: "127.0.0.1".into(),
+                        local_port: 5433,
+                        remote_host: "docker:app-postgres-1".into(),
+                        remote_port: 5432,
+                        auto_reconnect: true,
+                    },
+                    store::TunnelRow {
+                        id: 2,
+                        name: "Redis Cache".into(),
+                        node_id: first_id,
+                        kind: store::TunnelKind::Local,
+                        local_host: "127.0.0.1".into(),
+                        local_port: 16379,
+                        remote_host: "127.0.0.1".into(),
+                        remote_port: 6379,
+                        auto_reconnect: true,
+                    },
+                    store::TunnelRow {
+                        id: 3,
+                        name: "Webhook 本地联调".into(),
+                        node_id: second_id,
+                        kind: store::TunnelKind::Remote,
+                        local_host: "127.0.0.1".into(),
+                        local_port: 3000,
+                        remote_host: "127.0.0.1".into(),
+                        remote_port: 18080,
+                        auto_reconnect: true,
+                    },
+                ]
+            }
+            None => vec![],
+        };
         let node_sort = store.as_ref().and_then(|s| s.get_setting("node_sort")).map_or(nodes::NodeSort::Manual, |v| nodes::NodeSort::from_key(&v));
         Self {
             store,
@@ -609,11 +651,17 @@ fn main() {
                 let mut h = Home::new(demo);
                 // 按已恢复的外观偏好初始化深色/亮色主题,并监听 macOS 系统外观变化
                 let sys_ap = window.appearance();
-                ui::apply_appearance(prefs::appearance(), Some(sys_ap), Some(window), cx);
-                cx.observe_window_appearance(window, |_, window, cx| {
+                let ap_mode = match std::env::var("OTTER_APPEARANCE").ok().as_deref() {
+                    Some("dark") => 0,
+                    Some("light") => 1,
+                    _ => prefs::appearance(),
+                };
+                ui::apply_appearance(ap_mode, Some(sys_ap), Some(window), cx);
+                cx.observe_window_appearance(window, |this: &mut Home, window, cx| {
                     if prefs::appearance() == 2 {
                         let ap = window.appearance();
                         ui::apply_appearance(2, Some(ap), Some(window), cx);
+                        this.apply_term_prefs(cx);
                         cx.notify();
                     }
                 })
@@ -731,7 +779,7 @@ fn main() {
                 }
                 if let Some(k) = nview {
                     h.activate(0);
-                    h.set_nodes_view(nodes::NodesView::ALL[k.min(4)], cx);
+                    h.set_nodes_view(nodes::NodesView::ALL[k.min(nodes::NodesView::ALL.len() - 1)], cx);
                     if let Some(i) = std::env::var("OTTER_SETTINGS_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
                         h.settings.tab = settings_page::SettingsTab::ALL[i.min(3)];
                     }
