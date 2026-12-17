@@ -5,6 +5,7 @@ use super::super::*;
 use crate::dbinst::{DbInstance, DbKind};
 use crate::dbparams as dp;
 use crate::docker::Action;
+use crate::i18n::{is_en, tr};
 use std::time::Instant;
 use gpui_kit::component::input::{Editor, EditorState, InputState};
 
@@ -72,7 +73,7 @@ impl Home {
             if let Some((k, c0, f)) = d {
                 self.dbm_conf_open(k, c0, f, window, cx);
                 if let Some(d) = self.dock.dbm.conf.as_mut() {
-                    d.saved = Some("已挂载到主机:配置在堆栈目录的 conf/ 下,重建容器不会丢");
+                    d.saved = Some(tr("已挂载到主机:配置在堆栈目录的 conf/ 下,重建容器不会丢", "Mounted to host: config is in conf/ under the stack directory and persists across rebuilds"));
                 }
             }
         }
@@ -119,54 +120,54 @@ impl Home {
             let n = name.clone();
             if ct.running() {
                 let (kind, cont) = (inst.kind, name.clone());
-                acts = acts.child(button("dbm-conf-open", IconName::FileText, "配置修改").on_click(cx.listener(move |this, _, window, cx| this.dbm_conf_open(kind, cont.clone(), 0, window, cx))));
-                acts = acts.child(button_busy("dbm-restart", IconName::RotateCw, "重启", busy).on_click(cx.listener({
+                acts = acts.child(button("dbm-conf-open", IconName::FileText, tr("配置修改", "Edit Config")).on_click(cx.listener(move |this, _, window, cx| this.dbm_conf_open(kind, cont.clone(), 0, window, cx))));
+                acts = acts.child(button_busy("dbm-restart", IconName::RotateCw, tr("重启", "Restart"), busy).on_click(cx.listener({
                     let n = n.clone();
                     move |this, _, _, cx| this.dock_act(Action::Restart(n.clone()), cx)
                 })));
-                acts = acts.child(button("dbm-stop", IconName::Square, "停止").on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Stop(n.clone()), cx))));
+                acts = acts.child(button("dbm-stop", IconName::Square, tr("停止", "Stop")).on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Stop(n.clone()), cx))));
             } else {
-                acts = acts.child(button_busy("dbm-start", IconName::Play, "启动", busy).on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n.clone()), cx))));
+                acts = acts.child(button_busy("dbm-start", IconName::Play, tr("启动", "Start"), busy).on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n.clone()), cx))));
             }
         }
         let body = div()
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(kv("状态", format!("{}  {}", if ct.running() { "运行中" } else { "已停止" }, ct.status)))
-            .child(kv("镜像", ct.image.clone()))
-            .child(kv("容器名", ct.name.clone()))
+            .child(kv(tr("状态", "Status"), format!("{}  {}", if ct.running() { tr("运行中", "Running") } else { tr("已停止", "Stopped") }, ct.status)))
+            .child(kv(tr("镜像", "Image"), ct.image.clone()))
+            .child(kv(tr("容器名", "Container"), ct.name.clone()))
             .children(ct.project.clone().map(|p| kv("Compose", p)))
-            .children(ro.then(|| div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("面板管理的实例只读")));
-        card("运行", "", (!ro).then(|| acts.into_any_element()), body)
+            .children(ro.then(|| div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("面板管理的实例只读", "Panel-managed instances are read-only"))));
+        card(tr("运行", "Runtime"), "", (!ro).then(|| acts.into_any_element()), body)
     }
 
     fn dbm_data_card(&mut self, inst: &DbInstance, _cx: &mut Context<Self>) -> Div {
         let ct = &inst.container;
         let list: Vec<Div> = ct.mounts.iter().map(|m| div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::secondary()).child(m.clone())).collect();
         let body = if list.is_empty() {
-            div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("没有挂载").into_any_element()
+            div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("没有挂载", "No mounts")).into_any_element()
         } else {
             div().flex().flex_col().gap(px(6.0)).children(list).into_any_element()
         };
-        card("数据与存储", "容器里的数据放在这些位置", None, body)
+        card(tr("数据与存储", "Data & Storage"), tr("容器里的数据放在这些位置", "Where container data is stored"), None, body)
     }
 
     fn dbm_params_card(&mut self, inst: &DbInstance, cx: &mut Context<Self>) -> Div {
         let kind = inst.kind;
         if !dp::supported(kind) {
-            return card("常用参数", "", None, div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("MariaDB 没有运行期持久化参数的语法,暂不提供参数表;请改配置文件。"));
+            return card(tr("常用参数", "Common Parameters"), "", None, div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("MariaDB 没有运行期持久化参数的语法,暂不提供参数表;请改配置文件。", "MariaDB does not support persisting parameters at runtime. Please edit the config file instead.")));
         }
         let m = &self.dock.dbm;
-        let sub = "改完点保存;「需重启」的参数要重启容器才生效。留空 = 恢复默认";
+        let sub = tr("改完点保存;「需重启」的参数要重启容器才生效。留空 = 恢复默认", "Click Save after editing; parameters marked Restart require a container restart. Leave blank to reset to default.");
         let cur = match &m.params {
-            None => return card("常用参数", sub, None, super::dockerpages::loading("正在读取…")),
+            None => return card(tr("常用参数", "Common Parameters"), sub, None, super::dockerpages::loading(tr("正在读取…", "Loading…"))),
             Some(Err(e)) => {
-                let retry = button("dbm-p-retry", IconName::RefreshCw, "重试").on_click(cx.listener(|this, _, _, cx| {
+                let retry = button("dbm-p-retry", IconName::RefreshCw, tr("重试", "Retry")).on_click(cx.listener(|this, _, _, cx| {
                     this.dock.dbm.params = None;
                     cx.notify();
                 }));
-                return card("常用参数", sub, None, div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e.clone())).child(retry));
+                return card(tr("常用参数", "Common Parameters"), sub, None, div().flex().flex_col().gap(px(8.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e.clone())).child(retry));
             }
             Some(Ok(v)) => v.clone(),
         };
@@ -199,9 +200,9 @@ impl Home {
             // 设置列表的一行:左边名称(+ 需重启)、说明、参数名 · 默认值,右边输入框
             let mut head = div().flex().flex_row().items_center().gap(px(8.0)).child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(p.label));
             if pending {
-                head = head.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child("待重启生效"));
+                head = head.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child(tr("待重启生效", "Pending restart")));
             } else if p.restart {
-                head = head.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child("需重启"));
+                head = head.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child(tr("需重启", "Restart required")));
             }
             let row = div()
                 .flex()
@@ -219,7 +220,7 @@ impl Home {
                         .gap(px(3.0))
                         .child(head)
                         .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(p.desc))
-                        .child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(format!("{} · 默认 {}", p.name, p.default))),
+                        .child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(if is_en() { format!("{} · default {}", p.name, p.default) } else { format!("{} · 默认 {}", p.name, p.default) })),
                 )
                 .child(crate::ui::text_field(pin).bar().w(px(crate::ui::SET_FIELD_W)).flex_shrink_0().mono(true).error(bad).changed(changed));
             items.push(row);
@@ -232,7 +233,7 @@ impl Home {
         let rows = div().flex().flex_row().flex_wrap().gap_x(px(32.0)).child(left).child(right);
         let n = changes.len();
         let cont = inst.container.name.clone();
-        let mut save = button_busy("dbm-p-save", IconName::Save, "保存", busy);
+        let mut save = button_busy("dbm-p-save", IconName::Save, tr("保存", "Save"), busy);
         if n == 0 || busy || !errs.is_empty() {
             save = save.opacity(0.5);
         } else {
@@ -246,8 +247,8 @@ impl Home {
                 Err(e) => div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e).into_any_element(),
             })
         };
-        let foot = div().flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().children(note)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n == 0 { "没有改动".to_string() } else { format!("{n} 项待保存") })).child(save);
-        card("常用参数", sub, None, div().flex().flex_col().gap(px(4.0)).child(rows).child(div().pt(px(10.0)).border_t_1().border_color(c::border()).child(foot)))
+        let foot = div().flex().flex_row().items_center().gap(px(10.0)).child(div().flex_1().min_w_0().children(note)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n == 0 { tr("没有改动", "No changes").to_string() } else if is_en() { format!("{n} unsaved") } else { format!("{n} 项待保存") })).child(save);
+        card(tr("常用参数", "Common Parameters"), sub, None, div().flex().flex_col().gap(px(4.0)).child(rows).child(div().pt(px(10.0)).border_t_1().border_color(c::border()).child(foot)))
     }
 
     fn dbm_params_apply(&mut self, cont: &str, kind: DbKind, changes: Vec<dp::Change>, cx: &mut Context<Self>) {
@@ -260,7 +261,7 @@ impl Home {
             }
         };
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的执行".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的执行", "Demo data: action will not be executed").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -291,7 +292,7 @@ impl Home {
         let mut d = ConfDlg { file, ed, loading: true, busy: false, err: None, saved: None, mounted: true, fill: None, kind, cont: cont.clone(), mount_ask: false, mounting: false, reopen: false };
         if self.demo {
             d.loading = false;
-            d.fill = Some("# 演示数据\n".into());
+            d.fill = Some(tr("# 演示数据\n", "# Demo data\n").into());
         } else {
             match crate::dbconf::read_script(kind, &cont, file) {
                 Ok(script) => {
@@ -328,7 +329,7 @@ impl Home {
                     }
                 }
             }
-            Ok(_) => self.dock.notice = Some(("演示数据,不会真的执行".into(), Instant::now())),
+            Ok(_) => self.dock.notice = Some((tr("演示数据,不会真的执行", "Demo data: action will not be executed").into(), Instant::now())),
             Err(e) => d.err = Some(e),
         }
         cx.notify();
@@ -345,7 +346,7 @@ impl Home {
         match crate::dbconf::write_script(kind, &cont, file, &text) {
             Ok(script) => {
                 if self.demo {
-                    self.dock.notice = Some(("演示数据,不会真的执行".into(), Instant::now()));
+                    self.dock.notice = Some((tr("演示数据,不会真的执行", "Demo data: action will not be executed").into(), Instant::now()));
                 } else if let Some(dk) = self.dbm_docker() {
                     let tag = format!("dbm:cwrite:{cont}");
                     dk.host_run(&tag, script, 120);
@@ -381,7 +382,7 @@ impl Home {
             .border_b_1()
             .border_color(c::border())
             .child(icon(IconName::FileText, 16.0, c::secondary()))
-            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(format!("配置修改 · {}", files[file.min(files.len() - 1)].name)));
+            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(format!("{} · {}", tr("配置修改", "Edit Config"), files[file.min(files.len() - 1)].name)));
         if files.len() > 1 {
             for (i, f) in files.iter().enumerate() {
                 let (name, cont) = (f.name, cont.clone());
@@ -407,29 +408,29 @@ impl Home {
             .child(super::syspages::tip(super::dockerpages::icon_btn(("dbm-conf-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.dbm.conf = None;
                 cx.notify();
-            })), "关闭"));
+            })), tr("关闭", "Close")));
         let mut body = div().flex_1().min_h_0().flex().flex_col();
         if !d.mounted {
             let can_mount = matches!(d.kind, DbKind::Mysql | DbKind::Mariadb);
             let (ask, mounting) = (d.mount_ask, d.mounting);
             let msg = if mounting {
-                "正在修改 compose 并重建容器…"
+                tr("正在修改 compose 并重建容器…", "Updating compose and rebuilding container…")
             } else if ask {
-                "会在 compose 里加一行 ./conf:/etc/mysql/conf.d,把现有配置拷到堆栈目录的 conf/ 下,再重建容器:数据不丢,会重启一次。"
+                tr("会在 compose 里加一行 ./conf:/etc/mysql/conf.d,把现有配置拷到堆栈目录的 conf/ 下,再重建容器:数据不丢,会重启一次。", "Adds ./conf:/etc/mysql/conf.d to compose, copies existing config to conf/ in the stack directory, and rebuilds the container: data is preserved, container restarts once.")
             } else {
-                "这个文件在容器自己的文件系统里,容器重新创建(升级镜像、重建)后会丢失。"
+                tr("这个文件在容器自己的文件系统里,容器重新创建(升级镜像、重建)后会丢失。", "This file lives inside the container filesystem and will be lost when the container is recreated (e.g. image upgrade or rebuild).")
             };
             let mut row = div().flex_shrink_0().m(px(12.0)).p(px(10.0)).flex().flex_row().items_center().gap(px(8.0)).rounded(px(t::RADIUS_MD)).bg(c::warn_soft()).child(icon(IconName::TriangleAlert, 14.0, c::warn())).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(msg));
             if can_mount && !mounting {
                 row = row.child(
-                    button(if ask { "dbm-mount-go" } else { "dbm-mount-ask" }, IconName::FolderOpen, if ask { "确认挂载" } else { "把配置挂载到主机" }).on_click(cx.listener(move |this, _, _, cx| {
+                    button(if ask { "dbm-mount-go" } else { "dbm-mount-ask" }, IconName::FolderOpen, if ask { tr("确认挂载", "Confirm Mount") } else { tr("把配置挂载到主机", "Mount Config to Host") }).on_click(cx.listener(move |this, _, _, cx| {
                         if ask { this.dbm_conf_mount(cx) } else if let Some(d) = this.dock.dbm.conf.as_mut() { d.mount_ask = true; cx.notify() }
                     })),
                 );
             }
             body = body.child(row);
         }
-        body = body.child(div().flex_1().min_h_0().overflow_hidden().child(if loading { super::dockerpages::loading("正在读取…").into_any_element() } else { Editor::new(&d.ed).appearance(false).h_full().into_any_element() }));
+        body = body.child(div().flex_1().min_h_0().overflow_hidden().child(if loading { super::dockerpages::loading(tr("正在读取…", "Loading…")).into_any_element() } else { Editor::new(&d.ed).appearance(false).h_full().into_any_element() }));
         let note: Option<(String, Rgba)> = d.err.clone().map(|e| (e, c::danger())).or(d.saved.map(|s| (s.to_string(), c::online())));
         let (text, color) = note.unwrap_or_default();
         let can = !busy && !loading && d.err.as_deref().map_or(true, |_| true);
@@ -447,9 +448,9 @@ impl Home {
             .when(can, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
             .when(!can, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
             .when(busy, |d| d.child(crate::ui::dot_spinner(("dbm-conf-spin", 0), c::muted())))
-            .child(if busy { "保存中…" } else { "保存" })
+            .child(if busy { tr("保存中…", "Saving…") } else { tr("保存", "Save") })
             .on_click(cx.listener(|this, _, _, cx| this.dbm_conf_save(cx)));
-        let cancel = crate::node_form::ctl_btn("dbm-conf-cancel", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let cancel = crate::node_form::ctl_btn("dbm-conf-cancel", None, tr("关闭", "Close"), 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.dock.dbm.conf = None;
             cx.notify();
         }));

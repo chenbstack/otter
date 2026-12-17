@@ -3,265 +3,411 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Otter — 一个 SSH 连接,管好所有服务器</title>
-<meta name="description" content="Otter 是 macOS / Windows 原生客户端，经 SSH 管理多台服务器的终端、文件、SSH 隧道、Docker、应用商店、数据库和网站。支持亮暗双主题，服务器上不装任何东西。">
+<title>Otter — 一个 SSH 连接，管好所有服务器</title>
+<meta name="description" content="Otter 是基于 Rust 与 GPUI 打造的原生桌面 SSH 客户端：终端、文件、SSH 隧道、服务拓扑、Docker、应用商店、数据库与网站管理集于一窗，支持亮暗双主题，服务器上无需安装任何组件。">
 <link rel="icon" href="img/favicon.png">
-<link rel="stylesheet" href="style.css?v=26">
+<script>
+(() => {
+  const saved = localStorage.getItem('otter_site_theme');
+  const theme = saved || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  document.documentElement.setAttribute('data-theme', theme);
+})();
+</script>
+<link rel="stylesheet" href="style.css?v=33">
 </head>
 <body>
-<div class="bg"><i></i><i></i><i></i></div><div id="spot"></div>
-<div id="world"><div class="gs" id="gs"><video class="flatimg" src="vid/stacks.mp4?v=4" poster="img/stacks.webp?v=2" autoplay muted loop playsinline></video><img class="flatimg" src="img/store.webp?v=2" alt=""><img class="flatimg" src="img/storage.webp" alt=""><img class="flatimg" src="img/files.webp?v=4" alt=""><video class="flatimg" src="vid/term.mp4?v=2" poster="img/term.webp" autoplay muted loop playsinline></video><video class="flatimg" src="vid/ovw.mp4?v=1" poster="img/ovw.webp" autoplay muted loop playsinline></video><img class="flatimg wd" src="img/dbs.webp" alt=""><img class="flatimg wd" src="img/web.webp" alt=""><div class="tilt" id="tilt3">
-<div class="sc3 on"><img class="l3 bs" src="img/stacks-base.webp" alt="" style="--z:0;--d:0ms">
-<img class="l3" src="img/stacks-top.webp" alt="" style="left:0.000%;top:0.000%;width:100.000%;height:5.424%;--z:40;--d:45ms">
-<img class="l3" src="img/stacks-lab.webp" alt="" style="left:1.000%;top:7.006%;width:13.286%;height:2.712%;--z:120;--d:90ms">
-<img class="l3" src="img/stacks-m0.webp" alt="" style="left:0.857%;top:10.734%;width:13.000%;height:3.616%;--z:90;--d:135ms">
-<img class="l3" src="img/stacks-m1.webp" alt="" style="left:0.857%;top:14.689%;width:13.000%;height:4.068%;--z:150;--d:180ms">
-<img class="l3" src="img/stacks-m2.webp" alt="" style="left:0.857%;top:18.870%;width:13.000%;height:4.068%;--z:240;--d:225ms">
-<img class="l3" src="img/stacks-m3.webp" alt="" style="left:0.857%;top:23.051%;width:13.000%;height:4.068%;--z:60;--d:270ms">
-<img class="l3" src="img/stacks-m4.webp" alt="" style="left:0.857%;top:27.232%;width:13.000%;height:4.068%;--z:60;--d:315ms">
-<img class="l3" src="img/stacks-m5.webp" alt="" style="left:0.857%;top:31.412%;width:13.000%;height:4.068%;--z:300;--d:360ms">
-<img class="l3" src="img/stacks-m6.webp" alt="" style="left:0.857%;top:35.593%;width:13.000%;height:4.068%;--z:190;--d:405ms">
-<img class="l3" src="img/stacks-m7.webp" alt="" style="left:0.857%;top:39.774%;width:13.000%;height:4.068%;--z:60;--d:450ms">
-<img class="l3" src="img/stacks-m8.webp" alt="" style="left:0.857%;top:43.955%;width:13.000%;height:4.068%;--z:120;--d:495ms">
-<img class="l3" src="img/stacks-ttl.webp" alt="" style="left:16.143%;top:7.910%;width:17.429%;height:6.102%;--z:190;--d:540ms">
-<img class="l3" src="img/stacks-btn.webp" alt="" style="left:91.714%;top:8.588%;width:7.000%;height:4.068%;--z:60;--d:585ms">
-<img class="l3" src="img/stacks-tab.webp" alt="" style="left:16.286%;top:15.141%;width:38.000%;height:4.294%;--z:190;--d:630ms">
-<img class="l3" src="img/stacks-p0.webp" alt="" style="left:16.286%;top:19.887%;width:82.143%;height:6.328%;--z:90;--d:675ms">
-<img class="l3" src="img/stacks-c0.webp" alt="" style="left:17.286%;top:27.119%;width:26.071%;height:20.791%;--z:60;--d:720ms">
-<img class="l3" src="img/stacks-c1.webp" alt="" style="left:44.286%;top:27.119%;width:26.071%;height:20.791%;--z:60;--d:765ms">
-<img class="l3" src="img/stacks-c2.webp" alt="" style="left:71.286%;top:27.119%;width:26.071%;height:20.791%;--z:150;--d:810ms">
-<img class="l3" src="img/stacks-c3.webp" alt="" style="left:17.286%;top:49.379%;width:27.429%;height:20.904%;--z:150;--d:855ms">
-<img class="l3" src="img/stacks-p1.webp" alt="" style="left:16.286%;top:73.672%;width:82.143%;height:5.424%;--z:60;--d:900ms">
-<img class="l3" src="img/stacks-d0.webp" alt="" style="left:17.286%;top:80.565%;width:26.071%;height:19.435%;--z:90;--d:945ms">
-<img class="l3" src="img/stacks-d1.webp" alt="" style="left:44.286%;top:80.565%;width:26.071%;height:19.435%;--z:60;--d:990ms">
-<img class="l3" src="img/stacks-d2.webp" alt="" style="left:71.286%;top:80.565%;width:26.071%;height:19.435%;--z:190;--d:1035ms">
-</div>
-<div class="sc3"><img class="l3 bs" src="img/store-base.webp" alt="" style="--z:0;--d:0ms">
-<img class="l3" src="img/store-top.webp" alt="" style="left:0.000%;top:0.000%;width:100.000%;height:5.424%;--z:40;--d:45ms">
-<img class="l3" src="img/store-lab.webp" alt="" style="left:1.000%;top:7.006%;width:13.286%;height:2.712%;--z:150;--d:90ms">
-<img class="l3" src="img/store-m0.webp" alt="" style="left:0.857%;top:10.734%;width:13.000%;height:3.616%;--z:60;--d:135ms">
-<img class="l3" src="img/store-m1.webp" alt="" style="left:0.857%;top:14.689%;width:13.000%;height:4.068%;--z:300;--d:180ms">
-<img class="l3" src="img/store-m2.webp" alt="" style="left:0.857%;top:18.870%;width:13.000%;height:4.068%;--z:190;--d:225ms">
-<img class="l3" src="img/store-m3.webp" alt="" style="left:0.857%;top:23.051%;width:13.000%;height:4.068%;--z:60;--d:270ms">
-<img class="l3" src="img/store-m4.webp" alt="" style="left:0.857%;top:27.232%;width:13.000%;height:4.068%;--z:90;--d:315ms">
-<img class="l3" src="img/store-m5.webp" alt="" style="left:0.857%;top:31.412%;width:13.000%;height:4.068%;--z:240;--d:360ms">
-<img class="l3" src="img/store-m6.webp" alt="" style="left:0.857%;top:35.593%;width:13.000%;height:4.068%;--z:240;--d:405ms">
-<img class="l3" src="img/store-m7.webp" alt="" style="left:0.857%;top:39.774%;width:13.000%;height:4.068%;--z:190;--d:450ms">
-<img class="l3" src="img/store-m8.webp" alt="" style="left:0.857%;top:43.955%;width:13.000%;height:4.068%;--z:60;--d:495ms">
-<img class="l3" src="img/store-ttl.webp" alt="" style="left:16.143%;top:7.910%;width:23.857%;height:6.102%;--z:190;--d:540ms">
-<img class="l3" src="img/store-sea.webp" alt="" style="left:16.143%;top:15.367%;width:82.429%;height:4.068%;--z:190;--d:585ms">
-<img class="l3" src="img/store-tab.webp" alt="" style="left:16.143%;top:20.904%;width:21.000%;height:3.729%;--z:150;--d:630ms">
-<img class="l3" src="img/store-a0.webp" alt="" style="left:16.286%;top:26.215%;width:26.714%;height:17.175%;--z:60;--d:675ms">
-<img class="l3" src="img/store-a1.webp" alt="" style="left:44.000%;top:26.215%;width:26.714%;height:17.175%;--z:90;--d:720ms">
-<img class="l3" src="img/store-a2.webp" alt="" style="left:71.714%;top:26.215%;width:26.714%;height:17.175%;--z:60;--d:765ms">
-<img class="l3" src="img/store-a3.webp" alt="" style="left:16.286%;top:44.972%;width:26.714%;height:17.175%;--z:190;--d:810ms">
-<img class="l3" src="img/store-a4.webp" alt="" style="left:44.000%;top:44.972%;width:26.714%;height:17.175%;--z:300;--d:855ms">
-<img class="l3" src="img/store-a5.webp" alt="" style="left:71.714%;top:44.972%;width:26.714%;height:17.175%;--z:90;--d:900ms">
-<img class="l3" src="img/store-a6.webp" alt="" style="left:16.286%;top:63.729%;width:26.714%;height:17.062%;--z:120;--d:945ms">
-<img class="l3" src="img/store-a7.webp" alt="" style="left:44.000%;top:63.729%;width:26.714%;height:17.062%;--z:150;--d:990ms">
-</div>
-<div class="sc3"><img class="l3 bs" src="img/storage-base.webp" alt="" style="--z:0;--d:0ms">
-<img class="l3" src="img/storage-top.webp" alt="" style="left:0.000%;top:0.000%;width:100.000%;height:5.424%;--z:40;--d:45ms">
-<img class="l3" src="img/storage-lab.webp" alt="" style="left:1.000%;top:7.006%;width:13.286%;height:2.712%;--z:90;--d:90ms">
-<img class="l3" src="img/storage-m0.webp" alt="" style="left:0.857%;top:10.734%;width:13.000%;height:3.616%;--z:190;--d:135ms">
-<img class="l3" src="img/storage-m1.webp" alt="" style="left:0.857%;top:14.689%;width:13.000%;height:4.068%;--z:60;--d:180ms">
-<img class="l3" src="img/storage-m2.webp" alt="" style="left:0.857%;top:18.870%;width:13.000%;height:4.068%;--z:190;--d:225ms">
-<img class="l3" src="img/storage-m3.webp" alt="" style="left:0.857%;top:23.051%;width:13.000%;height:4.068%;--z:120;--d:270ms">
-<img class="l3" src="img/storage-m4.webp" alt="" style="left:0.857%;top:27.232%;width:13.000%;height:4.068%;--z:190;--d:315ms">
-<img class="l3" src="img/storage-m5.webp" alt="" style="left:0.857%;top:31.412%;width:13.000%;height:4.068%;--z:300;--d:360ms">
-<img class="l3" src="img/storage-m6.webp" alt="" style="left:0.857%;top:35.593%;width:13.000%;height:4.068%;--z:240;--d:405ms">
-<img class="l3" src="img/storage-m7.webp" alt="" style="left:0.857%;top:39.774%;width:13.000%;height:4.068%;--z:90;--d:450ms">
-<img class="l3" src="img/storage-m8.webp" alt="" style="left:0.857%;top:43.955%;width:13.000%;height:4.068%;--z:60;--d:495ms">
-<img class="l3" src="img/storage-ttl.webp" alt="" style="left:16.143%;top:7.910%;width:24.571%;height:6.102%;--z:190;--d:540ms">
-<img class="l3" src="img/storage-tbl.webp" alt="" style="left:16.286%;top:15.593%;width:82.143%;height:19.209%;--z:190;--d:585ms">
-<img class="l3" src="img/storage-lh.webp" alt="" style="left:16.286%;top:36.610%;width:82.143%;height:4.068%;--z:240;--d:630ms">
-<img class="l3" src="img/storage-t0.webp" alt="" style="left:16.857%;top:41.130%;width:40.000%;height:56.723%;--z:90;--d:675ms">
-<img class="l3" src="img/storage-t1.webp" alt="" style="left:57.143%;top:41.130%;width:25.143%;height:33.220%;--z:120;--d:720ms">
-<img class="l3" src="img/storage-t2.webp" alt="" style="left:57.143%;top:74.802%;width:25.143%;height:23.051%;--z:60;--d:765ms">
-<img class="l3" src="img/storage-t3.webp" alt="" style="left:82.571%;top:41.130%;width:15.714%;height:23.729%;--z:190;--d:810ms">
-<img class="l3" src="img/storage-t4.webp" alt="" style="left:82.571%;top:65.311%;width:7.857%;height:23.503%;--z:240;--d:855ms">
-<img class="l3" src="img/storage-t5.webp" alt="" style="left:90.571%;top:65.311%;width:7.714%;height:23.503%;--z:60;--d:900ms">
-<img class="l3" src="img/storage-t6.webp" alt="" style="left:82.571%;top:89.266%;width:13.143%;height:8.588%;--z:190;--d:945ms">
-</div>
-<div class="sc3"><img class="l3 bs" src="img/files-base.webp?v=4" alt="" style="--z:0;--d:0ms">
-<img class="l3" src="img/files-top.webp?v=4" alt="" style="left:0.000%;top:0.000%;width:100.000%;height:5.424%;--z:40;--d:45ms">
-<img class="l3" src="img/files-hdr.webp?v=4" alt="" style="left:0.000%;top:5.650%;width:100.000%;height:5.650%;--z:60;--d:90ms">
-<img class="l3" src="img/files-ln.webp?v=4" alt="" style="left:0.429%;top:11.977%;width:49.286%;height:4.294%;--z:190;--d:135ms">
-<img class="l3" src="img/files-rn.webp?v=4" alt="" style="left:50.429%;top:11.977%;width:49.286%;height:4.294%;--z:90;--d:180ms">
-<img class="l3" src="img/files-lr.webp?v=4" alt="" style="left:0.429%;top:16.949%;width:49.286%;height:39.548%;--z:150;--d:225ms">
-<img class="l3" src="img/files-rr.webp?v=4" alt="" style="left:50.429%;top:16.949%;width:49.286%;height:39.548%;--z:240;--d:270ms">
-<img class="l3" src="img/files-sb.webp?v=4" alt="" style="left:0.000%;top:96.723%;width:100.000%;height:3.277%;--z:190;--d:315ms">
-</div>
-</div><div class="sc3"><img class="l3 bs" src="img/term-base.webp" alt="" style="--z:0;--d:0ms">
-<img class="l3" src="img/term-top.webp" alt="" style="left:0.000%;top:0.000%;width:100.000%;height:5.424%;--z:40;--d:45ms">
-<img class="l3" src="img/term-b0.webp" alt="" style="left:0.286%;top:6.328%;width:49.714%;height:3.390%;--z:150;--d:90ms">
-<img class="l3" src="img/term-b1.webp" alt="" style="left:0.286%;top:9.944%;width:49.714%;height:12.203%;--z:300;--d:135ms">
-<img class="l3" src="img/term-b2.webp" alt="" style="left:0.286%;top:22.260%;width:49.714%;height:5.085%;--z:190;--d:180ms">
-<img class="l3" src="img/term-b3.webp" alt="" style="left:0.286%;top:27.458%;width:49.714%;height:7.006%;--z:300;--d:225ms">
-<img class="l3" src="img/term-b4.webp" alt="" style="left:0.286%;top:34.576%;width:49.714%;height:6.893%;--z:300;--d:270ms">
-<img class="l3" src="img/term-b5.webp" alt="" style="left:0.286%;top:41.582%;width:49.714%;height:8.701%;--z:150;--d:315ms">
-<img class="l3" src="img/term-b6.webp" alt="" style="left:0.286%;top:50.395%;width:49.714%;height:10.395%;--z:150;--d:360ms">
-<img class="l3" src="img/term-b7.webp" alt="" style="left:0.286%;top:60.904%;width:49.714%;height:5.989%;--z:190;--d:405ms">
-</div>
-<div class="sc3"><img class="l3 bs" src="img/ovw-base.webp" alt="" style="--z:0;--d:0ms">
-<img class="l3" src="img/ovw-top.webp" alt="" style="left:0.000%;top:0.000%;width:100.000%;height:5.424%;--z:40;--d:45ms">
-<img class="l3" src="img/ovw-lab.webp" alt="" style="left:1.000%;top:7.006%;width:13.286%;height:2.712%;--z:300;--d:90ms">
-<img class="l3" src="img/ovw-m0.webp" alt="" style="left:0.857%;top:10.734%;width:13.000%;height:3.616%;--z:190;--d:135ms">
-<img class="l3" src="img/ovw-m1.webp" alt="" style="left:0.857%;top:14.689%;width:13.000%;height:4.068%;--z:90;--d:180ms">
-<img class="l3" src="img/ovw-m2.webp" alt="" style="left:0.857%;top:18.870%;width:13.000%;height:4.068%;--z:90;--d:225ms">
-<img class="l3" src="img/ovw-m3.webp" alt="" style="left:0.857%;top:23.051%;width:13.000%;height:4.068%;--z:300;--d:270ms">
-<img class="l3" src="img/ovw-m4.webp" alt="" style="left:0.857%;top:27.232%;width:13.000%;height:4.068%;--z:190;--d:315ms">
-<img class="l3" src="img/ovw-m5.webp" alt="" style="left:0.857%;top:31.412%;width:13.000%;height:4.068%;--z:150;--d:360ms">
-<img class="l3" src="img/ovw-m6.webp" alt="" style="left:0.857%;top:35.593%;width:13.000%;height:4.068%;--z:240;--d:405ms">
-<img class="l3" src="img/ovw-m7.webp" alt="" style="left:0.857%;top:39.774%;width:13.000%;height:4.068%;--z:190;--d:450ms">
-<img class="l3" src="img/ovw-m8.webp" alt="" style="left:0.857%;top:43.955%;width:13.000%;height:4.068%;--z:300;--d:495ms">
-<img class="l3" src="img/ovw-ttl.webp" alt="" style="left:16.143%;top:7.910%;width:13.857%;height:6.102%;--z:90;--d:540ms">
-<img class="l3" src="img/ovw-bdg.webp" alt="" style="left:16.143%;top:15.367%;width:33.857%;height:2.938%;--z:60;--d:585ms">
-<img class="l3" src="img/ovw-cpu.webp" alt="" style="left:16.143%;top:19.887%;width:82.429%;height:35.480%;--z:150;--d:630ms">
-<img class="l3" src="img/ovw-mem.webp" alt="" style="left:16.143%;top:57.062%;width:25.071%;height:25.763%;--z:120;--d:675ms">
-<img class="l3" src="img/ovw-net.webp" alt="" style="left:16.143%;top:83.277%;width:25.071%;height:14.124%;--z:90;--d:720ms">
-<img class="l3" src="img/ovw-prc.webp" alt="" style="left:41.857%;top:57.062%;width:56.714%;height:40.339%;--z:60;--d:765ms">
-</div>
-<div class="sc3 wide">
-<img class="l3" src="img/dbs-0.webp" alt="" style="left:0.000%;top:14.000%;width:50.000%;height:62.613%;--z:40;--d:0ms;z-index:1">
-<img class="l3" src="img/dbs-1.webp" alt="" style="left:25.000%;top:0.000%;width:50.000%;height:62.613%;--z:40;--d:80ms;z-index:1">
-<img class="l3" src="img/dbs-2.webp" alt="" style="left:50.000%;top:14.000%;width:50.000%;height:62.613%;--z:110;--d:160ms;z-index:2">
-</div>
-<div class="sc3 wide">
-<img class="l3" src="img/web-0.webp" alt="" style="left:0.000%;top:14.000%;width:50.000%;height:62.613%;--z:40;--d:0ms;z-index:1">
-<img class="l3" src="img/web-1.webp" alt="" style="left:25.000%;top:0.000%;width:50.000%;height:62.613%;--z:40;--d:80ms;z-index:1">
-<img class="l3" src="img/web-2.webp" alt="" style="left:50.000%;top:14.000%;width:50.000%;height:62.613%;--z:110;--d:160ms;z-index:2">
-</div>
-</div></div>
-<div id="bgdata"><div class="l"></div><div class="r"></div></div>
-<div id="dots"></div>
-<div id="hud"><div><i></i>SSH · <b>0</b> bytes on server</div><div>SCROLL <b id="hp">000</b>%</div><canvas id="hc" width="192" height="44"></canvas></div>
-<nav>
-  <a class="logo" href="#top"><img src="img/favicon.png" alt="">Otter</a>
-  <a class="l" href="#features" data-en="Features">功能</a>
-  <a class="l" href="#zero" data-en="Agentless">零安装</a>
-  <a class="l" href="#download" data-en="Download">下载</a>
-  <a class="l" href="#faq">FAQ</a>
-  <a class="l" href="https://github.com/chenbstack/otter" target="_blank">GitHub</a>
-  <button class="lang" id="lang">EN</button>
-  <a class="btn p" href="#download" data-en="Download">下载</a>
-</nav>
+<div class="ambient" aria-hidden="true"></div>
 
-<section class="hero" id="top">
-  <img class="ic" src="img/logo.png" alt="Otter">
-  <h1 id="h1" data-en='<span class="w" style="animation-delay:.1s">One SSH,</span> <span class="w g" style="animation-delay:.25s">every server</span><span class="w" style="animation-delay:.4s"> under control</span>'><span class="w" style="animation-delay:.1s">一个 SSH 连接,</span><br><span class="w g" style="animation-delay:.3s">管好所有服务器</span></h1>
-  <p class="sub rv" data-en="A native desktop client. Terminal, files, SSH tunnels, Docker, databases and websites in one app — with light &amp; dark themes and nothing to install on your servers.">原生桌面客户端。终端、文件、SSH 隧道、Docker、数据库、网站，一个应用全搞定 —— 支持亮暗双主题，服务器上不装任何东西。</p>
-  <div class="cta rv">
-    <a class="btn p" id="heroDl" href="#download" data-en="Download for free">免费下载</a>
-    <a class="btn" href="https://github.com/chenbstack/otter" target="_blank">★ GitHub</a>
+<header class="nav">
+  <div class="nav-in">
+    <a class="brand" href="#top">
+      <img src="img/favicon.png" alt="Otter">
+      <span>Otter</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#showcase" data-en="Features">功能</a>
+      <a href="#themes" data-en="Themes">主题</a>
+      <a href="#zero" data-en="Agentless">零安装</a>
+      <a href="#agent" data-en="AI Agent">AI 接管</a>
+      <a href="#download" data-en="Download">下载</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <div class="nav-acts">
+      <button class="icon-btn" id="themeBtn" aria-label="Toggle theme" title="切换深色 / 亮色">
+        <svg class="ic-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <svg class="ic-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      </button>
+      <button class="pill-btn" id="langBtn">EN</button>
+      <a class="icon-btn" href="https://github.com/chenbstack/otter" target="_blank" rel="noopener" aria-label="GitHub">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.94c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.06.79 2.14v3.17c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+      </a>
+      <a class="btn primary sm" href="#download" data-en="Download">下载</a>
+    </div>
   </div>
-  <div class="hint rv" id="hint" data-en="macOS · Windows">macOS · Windows</div>
-  <div class="stage3d" id="st3"></div>
-  <img class="shot mob" src="img/stacks.webp?v=2" alt="Otter">
-</section>
+</header>
 
+<main>
+  <!-- HERO -->
+  <section class="hero" id="top">
+    <div class="container">
+      <div class="hero-badge rv">
+        <span class="dot"></span>
+        <span id="verBadge" data-en="Rust + GPUI Native · Zero bytes installed on servers">Rust + GPUI 原生客户端 · 服务器零安装</span>
+      </div>
+      <h1 class="hero-title rv" data-en='One SSH,<br><span class="grad">every server under control</span>'>一个 SSH 连接，<br><span class="grad">管好所有服务器</span></h1>
+      <p class="hero-sub rv" data-en="Terminal, SFTP files, SSH tunnels, live service topology, Docker, app store, databases and websites — unified in one fast native desktop app with light &amp; dark themes.">终端、文件、SSH 隧道、实时服务拓扑、Docker、应用商店、数据库与网站 —— 全部收进一个原生桌面应用，支持亮暗双主题，服务器上无需安装 Web 面板。</p>
+      <div class="hero-cta rv">
+        <a class="btn primary lg" id="heroDl" href="#download" data-en="Download Otter">免费下载 Otter</a>
+        <a class="btn ghost lg" href="https://github.com/chenbstack/otter" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.94c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.06.79 2.14v3.17c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          <span data-en="Star on GitHub">GitHub 开源仓库</span>
+        </a>
+      </div>
+      <div class="hero-hint rv" id="osHint" data-en="macOS (Apple Silicon) · Windows · Linux">macOS (Apple 芯片) · Windows · Linux</div>
 
-<section class="feat" id="features">
-  <div class="tx"><small>DOCKER</small><h3 data-en='Every stack, <span class="g">live</span>'>每个堆栈，<span class="g">实时看得见</span></h3><p data-en="CPU, memory and traffic curves for every service. Streaming local image archive uploads, SemVer auto-updates, and one-click rollback.">CPU、内存、流量曲线逐个服务展开。支持流式上传本地镜像包、SemVer 版本号自动更新与部署历史一键回退。</p><div class="chips"><span data-en="Compose">Compose</span><span data-en="Image upload">镜像包上传</span><span data-en="SemVer auto-update">SemVer 自动更新</span></div></div>
-  <div class="slot"></div>
-  <img class="shot mi" src="img/stacks.webp?v=2" alt="" loading="lazy">
-</section>
-<section class="feat r">
-  <div class="tx"><small>应用商店</small><h3 data-en='30+ curated apps, <span class="g">one click away</span>'>30+ 精选应用，<span class="g">一键装好</span></h3><p data-en="Install PostgreSQL, Redis, n8n, Open WebUI, Grafana and more with real icons, popularity sorting, category filters, diff-checked upgrades, and rollback.">内置 PostgreSQL、Redis、n8n、Open WebUI、Grafana 等 30+ 精选应用，真实图标与热度排序，升级前看差异、随时回滚。</p><div class="chips"><span data-en="30+ apps">30+ 应用</span><span data-en="Daily catalog">目录每天更新</span><span data-en="Rollback">随时回滚</span></div></div>
-  <div class="slot"></div>
-  <img class="shot mi" src="img/store.webp?v=2" alt="" loading="lazy">
-</section>
-<section class="feat">
-  <div class="tx"><small>存储</small><h3 data-en='Where did the disk go? <span class="g">See at a glance</span>'>磁盘去哪了,<span class="g">一眼看清</span></h3><p data-en="Space Lens maps usage by folder, container and volume, so cleanup is a decision, not a guess.">空间透镜按目录、容器、数据卷展开占用,清理不再靠猜。</p><div class="chips"><span data-en="Space Lens">空间透镜</span><span data-en="Mounts">挂载点</span><span data-en="inode">inode</span></div></div>
-  <div class="slot"></div>
-  <img class="shot mi" src="img/storage.webp" alt="" loading="lazy">
-</section>
-<section class="feat r">
-  <div class="tx"><small>文件</small><h3 data-en='Local to remote, <span class="g">just drag</span>'>本地到远程,<span class="g">拖过去就行</span></h3><p data-en="Dual-pane file manager over SFTP. Drag to transfer, edit in place, with progress and resume.">基于 SFTP 的双栏文件管理,拖拽传输、原地编辑,带进度和续传。</p><div class="chips"><span data-en="Dual pane">双栏</span><span data-en="Drag & drop">拖拽</span><span data-en="Resume">续传</span></div></div>
-  <div class="slot"></div>
-  <img class="shot mi" src="img/files.webp?v=4" alt="" loading="lazy">
-</section>
-<section class="feat">
-  <div class="tx"><small>终端</small><h3 data-en='A native terminal, <span class="g">fast as local</span>'>原生终端，<span class="g">快得像本地</span></h3><p data-en="Multi-tab, GPU-rendered, with 9 adaptive dark/light themes wired to your SSH keys and system keychain. Connect and you are in a real shell.">多标签、GPU 渲染，内置 9 套随外观自动切换的亮暗双模式配色，与 SSH 密钥和系统钥匙串无缝配合。</p><div class="chips"><span data-en="9 dual themes">9 套亮暗配色</span><span data-en="GPU rendered">GPU 渲染</span><span data-en="Keychain">钥匙串</span></div></div>
-  <div class="slot"></div>
-  <img class="shot mi" src="img/term.webp" alt="" loading="lazy">
-</section>
-<section class="feat r">
-  <div class="tx"><small>概览</small><h3 data-en='Server health, <span class="g">on one screen</span>'>服务器状态,<span class="g">一屏看完</span></h3><p data-en="Per-core CPU, memory, disk, network and top processes, live — with no probe installed on the server.">CPU 逐核、内存、磁盘、网络和进程排行实时刷新,不用在服务器上装任何探针。</p><div class="chips"><span data-en="Per-core CPU">逐核 CPU</span><span data-en="Top processes">进程排行</span><span data-en="No probe">零探针</span></div><div class="lvw"><span>CPU</span><b id="lcpu">32%</b><canvas id="lc" width="240" height="64"></canvas><em>● LIVE</em></div></div>
-  <div class="slot"></div>
-  <img class="shot mi" src="img/ovw.webp" alt="" loading="lazy">
-</section>
-<section class="feat wide">
-  <div class="slot"></div>
-  <div class="hs"><div class="hs-track"><figure style="--fx:50%;--fy:58%"><div class="vp"><img src="img/h-d_list.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="Databases">数据库列表</b><span data-en="PostgreSQL, MySQL and Redis containers are found automatically — databases, users, sizes and connections at a glance.">PostgreSQL、MySQL、Redis 容器自动识别,库、用户、大小、连接数一目了然。</span></figcaption></figure><figure style="--fx:50%;--fy:58%"><div class="vp"><img src="img/h-d_conn.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="Connection info in one click">一键查看连接信息</b><span data-en="Host, port, user and password, one click to copy. Shown only here, never kept after closing.">主机、端口、用户名、密码一键复制;密码只在这里显示,关闭后不保留。</span></figcaption></figure><figure style="--fx:88%;--fy:40%"><div class="vp"><img src="img/h-d_new.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="New databases and users">新建数据库和用户</b><span data-en="Name the database and user, auto-generate a password, optionally save it in a directory on the server itself.">填库名、用户名,密码可自动生成,并可选存到服务器自己的目录里。</span></figcaption></figure><figure style="--fx:50%;--fy:50%"><div class="vp"><img src="img/h-d_user.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="Users and passwords">用户与密码</b><span data-en="See which databases each user owns and change passwords any time — no more shelling into the container.">查看每个用户拥有的库,随时改密码,不用再登录到容器里敲命令。</span></figcaption></figure></div><div class="hs-side"><div class="tx"><small>数据库</small><h3 data-en='MySQL, PostgreSQL, Redis, <span class="g">ready to go</span>'>MySQL、PostgreSQL、Redis,<span class="g">开箱即用</span></h3><p data-en="Browse, create databases and users, change passwords, see connection details in one click. Secrets stay on the server.">浏览、建库、建用户、改密码,一键查看连接信息。密码存在服务器自己的目录里。</p><div class="chips"><span data-en="Databases">数据库列表</span><span data-en="Connection info">连接信息</span><span data-en="New database">新建数据库</span></div></div><div class="hs-cap"><b></b><span></span></div><div class="hs-nav"><div class="hs-bars"></div><button class="hs-p" aria-label="prev"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button><button class="hs-n" aria-label="next"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button></div></div></div>
-</section>
-<section class="feat wide">
-  <div class="slot"></div>
-  <div class="hs"><div class="hs-track"><figure style="--fx:45%;--fy:50%"><div class="vp"><img src="img/h-w_sites.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="Sites and reverse proxy">站点与反向代理</b><span data-en="Static sites, reverse proxies and redirects, with HTTPS status and certificate days left in the list.">静态站、反向代理、跳转,HTTPS 状态和证书剩余天数都在列表里。</span></figcaption></figure><figure style="--fx:40%;--fy:50%"><div class="vp"><img src="img/h-w_certs.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="Auto-renewed certificates">证书自动续期</b><span data-en="Let's Encrypt issuance and renewal run by themselves, handled well before expiry.">Let's Encrypt 证书签发、续期全自动,到期前自己处理好。</span></figcaption></figure><figure style="--fx:50%;--fy:40%"><div class="vp"><img src="img/h-w_set.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="OpenResty settings">OpenResty 设置</b><span data-en="Data directory, DNS and certificate accounts in one place. Certificates owned by 1Panel/BT stay read-only.">数据目录、DNS 账号、证书账号集中配置,1Panel/宝塔的证书只读不碰。</span></figcaption></figure><figure style="--fx:50%;--fy:50%"><div class="vp"><img src="img/h-w_site.webp?v=2" alt="" loading="lazy" draggable="false"></div><figcaption><b data-en="Site details">站点详情</b><span data-en="Per-site domains, upstreams, certificates and config — changes apply immediately.">逐站点看域名、上游、证书和配置,改完即生效。</span></figcaption></figure></div><div class="hs-side"><div class="tx"><small>网站</small><h3 data-en='Sites, certificates, reverse proxy, <span class="g">in one place</span>'>站点、证书、反向代理,<span class="g">一处管理</span></h3><p data-en="OpenResty sites with auto-renewed Let's Encrypt certificates. Coexists with 1Panel and BT Panel: sites editable, certificates read-only.">OpenResty 站点和 Let's Encrypt 证书自动续期。和 1Panel、宝塔共存:站点可改,证书只读。</p><div class="chips"><span data-en="Sites">站点</span><span data-en="Certificates">证书</span><span data-en="Settings">设置</span></div></div><div class="hs-cap"><b></b><span></span></div><div class="hs-nav"><div class="hs-bars"></div><button class="hs-p" aria-label="prev"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button><button class="hs-n" aria-label="next"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg></button></div></div></div>
-</section>
-<section id="stats">
-  <h2 class="rv" data-en='Everything you do on a server, <span class="g">in one place</span>'>服务器上要做的事,<span class="g">一处搞定</span></h2>
-  <p class="lead rv" data-en="Rust + GPU rendering. Native, fast, and light — no Electron, no web panel.">Rust + GPU 渲染,原生、快、轻 —— 没有 Electron,也没有 Web 面板。</p>
-  <div class="stats rv">
-    <div class="stat"><b data-n="21" data-s=" MB">0</b><span data-en="App size">安装包体积</span></div>
-    <div class="stat"><b data-n="0.25" data-d="2" data-s=" s">0</b><span data-en="Cold start">冷启动</span></div>
-    <div class="stat"><b data-n="0">0</b><span data-en="Bytes installed on servers">服务器上安装的东西</span></div>
-    <div class="stat"><b data-n="1">0</b><span data-en="SSH connection is all you need">条 SSH 连接就够了</span></div>
+      <!-- 首屏实时拓扑视频舞台 -->
+      <div class="hero-stage rv">
+        <div class="stage-glow" aria-hidden="true"></div>
+        <div class="window-frame">
+          <video class="hero-video" src="vid/topo.mp4?v=2" poster="img/topo.webp?v=2" autoplay muted loop playsinline preload="auto"></video>
+        </div>
+        <div class="stage-caption">
+          <span class="live-pill"><i></i>LIVE</span>
+          <span data-en="Live Architecture Topology · 4-lane auto-layout · Fiber density reflects real-time traffic">实时服务拓扑 · 4 泳道自动布局 · 光纤光束密度即真实实时流量</span>
+        </div>
+      </div>
+
+      <!-- 4 格核心硬核指标 -->
+      <div class="metrics rv">
+        <div class="metric">
+          <strong data-n="21" data-s=" MB">21 MB</strong>
+          <span data-en="Native macOS bundle">原生安装包体积</span>
+        </div>
+        <div class="metric">
+          <strong data-n="0.25" data-d="2" data-s=" s">0.25 s</strong>
+          <span data-en="Cold start time">冷启动耗时</span>
+        </div>
+        <div class="metric">
+          <strong data-n="0" data-s=" B">0 B</strong>
+          <span data-en="Web panels installed on server">服务端 Web 面板</span>
+        </div>
+        <div class="metric">
+          <strong data-n="1">1</strong>
+          <span data-en="SSH connection for everything">条 SSH 连接全搞定</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 交互式功能 Showcase -->
+  <section class="sec" id="showcase">
+    <div class="container">
+      <div class="sec-head rv">
+        <span class="eyebrow" data-en="EVERYTHING IN ONE WINDOW">一窗尽揽</span>
+        <h2 data-en='Everything you do on a server, <span class="grad">made visual</span>'>服务器上的日常，<span class="grad">全部可视化</span></h2>
+        <p data-en="Switch seamlessly between Docker stacks, 30+ app store templates, SSH tunnels, dual-pane SFTP files, and GPU-rendered terminals.">在 Docker 堆栈、30+ 精选应用商店、SSH 隧道、双栏文件与原生终端之间秒级切换，流畅如本地应用。</p>
+      </div>
+
+      <div class="tabs-wrap rv" id="showcaseTabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab on" data-tab="stacks" role="tab" aria-selected="true">
+            <span class="tab-t" data-en="Docker &amp; Stacks">堆栈与容器</span>
+          </button>
+          <button class="tab" data-tab="store" role="tab" aria-selected="false">
+            <span class="tab-t" data-en="App Store">应用商店</span>
+          </button>
+          <button class="tab" data-tab="tunnels" role="tab" aria-selected="false">
+            <span class="tab-t" data-en="SSH Tunnels">SSH 隧道</span>
+          </button>
+          <button class="tab" data-tab="files" role="tab" aria-selected="false">
+            <span class="tab-t" data-en="Files (SFTP)">双栏文件</span>
+          </button>
+          <button class="tab" data-tab="term" role="tab" aria-selected="false">
+            <span class="tab-t" data-en="Terminal &amp; Metrics">终端与监控</span>
+          </button>
+        </div>
+
+        <div class="tab-stage">
+          <div class="tab-panel on" data-panel="stacks">
+            <div class="window-frame">
+              <img src="img/stacks.webp?v=3" alt="Stacks" width="1800" height="1138" decoding="async">
+            </div>
+            <div class="panel-meta">
+              <h3 data-en="Live Compose stacks, streaming image upload &amp; SemVer auto-updates">实时堆栈监控、流式上传镜像包与 SemVer 自动更新</h3>
+              <p data-en="Per-service CPU, memory, network and disk curves. Drag-and-drop local Docker archives straight into docker load with tag detection, enable SemVer auto-updates, and roll back deploy history in one click.">逐服务实时展示 CPU、内存、网络与磁盘曲线；支持拖入本地镜像包流式直达 docker load 并自动识别重打标签，支持 SemVer 版本号自动更新与部署历史一键回退。</p>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="store">
+            <div class="window-frame">
+              <img src="img/store.webp?v=3" alt="App Store" width="1800" height="1138" decoding="async">
+            </div>
+            <div class="panel-meta">
+              <h3 data-en="30+ curated self-hosted apps with real icons &amp; popularity sorting">30+ 精选自托管应用，真实图标与热度排序</h3>
+              <p data-en="One-click deployment for PostgreSQL, Redis, n8n, Open WebUI, Grafana, MinIO, Vaultwarden and more. Daily catalog sync, category filters, diff-checked upgrades and safe rollback.">一键安装 PostgreSQL、Redis、n8n、Open WebUI、Grafana、MinIO、Vaultwarden 等常用应用；每日自动同步目录，按分类与热度筛选，升级前先看变更差异。</p>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="tunnels">
+            <div class="window-frame">
+              <img src="img/tunnels.webp?v=2" alt="SSH Tunnels" width="1800" height="1138" decoding="async">
+            </div>
+            <div class="panel-meta">
+              <h3 data-en="Single-port SSH tunnels with dynamic container IP resolution">精确单端口 SSH 转发，支持容器内网动态直连</h3>
+              <p data-en="Local (-L) and remote (-R) forwarding with automatic local port conflict avoidance. Target docker:&lt;container&gt; to connect directly to unexposed database containers — even after container recreates.">支持本地（-L）与远程（-R）转发，自动避开本机占用端口；支持 <code>docker:&lt;容器名&gt;</code> 动态解析容器最新内网 IP，容器重建换 IP 自动无缝跟随。</p>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="files">
+            <div class="window-frame">
+              <img src="img/files.webp?v=5" alt="SFTP Files" width="1800" height="1138" decoding="async">
+            </div>
+            <div class="panel-meta">
+              <h3 data-en="Dual-pane SFTP file manager — including container filesystems">双栏 SFTP 文件管理，直达容器内部目录</h3>
+              <p data-en="Compare local and remote folders side by side, drag to transfer with progress and resume, edit configs in place, or inspect files directly inside running Docker containers.">本地与服务器双栏对照，拖拽传输支持进度与续传，原地预览编辑配置文件，甚至无需 docker cp 即可直接浏览和编辑运行中容器内的文件。</p>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="term">
+            <div class="window-frame">
+              <img src="img/term.webp?v=3" alt="Terminal" width="1800" height="1138" decoding="async">
+            </div>
+            <div class="panel-meta">
+              <h3 data-en="GPU-rendered terminal with 9 adaptive dark/light palettes">GPU 渲染原生终端，9 套亮暗自适应配色</h3>
+              <p data-en="Multi-tab native shell powered by russh and system keychain auth. Every built-in terminal theme automatically switches between tuned dark and light palettes as your appearance changes.">多标签极速响应，无缝衔接 SSH 密钥、Agent 与系统钥匙串；内置 9 套终端主题全部配备深/亮双色板，随界面外观自动联动。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 亮暗双主题可拖动对比 -->
+  <section class="sec" id="themes">
+    <div class="container">
+      <div class="sec-head rv">
+        <span class="eyebrow" data-en="ADAPTIVE APPEARANCE">亮暗双主题</span>
+        <h2 data-en='Crafted for <span class="grad">day and night</span>'>日夜皆宜，<span class="grad">每一处像素都克制打磨</span></h2>
+        <p data-en="Switch between Dark, Light, and Follow System. Drag the slider below to compare, and enjoy 9 paired dark/light terminal themes that switch automatically.">原生支持深色、亮色与跟随系统外观。左右拖动下方滑块对比亮暗界面，9 套内置终端配色随界面自动切换对应色板。</p>
+      </div>
+
+      <div class="compare-wrap rv" id="compare">
+        <div class="compare-box">
+          <img class="cmp-img cmp-base" src="img/light.webp?v=2" alt="Light theme" width="1800" height="1138" draggable="false">
+          <div class="cmp-clip" id="cmpClip">
+            <img class="cmp-img cmp-top" src="img/store.webp?v=3" alt="Dark theme" width="1800" height="1138" draggable="false">
+          </div>
+          <div class="cmp-label left" data-en="Dark">深色</div>
+          <div class="cmp-label right" data-en="Light">亮色</div>
+          <div class="cmp-handle" id="cmpHandle" role="slider" aria-label="Compare dark and light themes" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+            <span class="cmp-knob">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18-6-6 6-6"/><path d="m15 6 6 6-6 6"/></svg>
+            </span>
+          </div>
+        </div>
+        <div class="palette-strip">
+          <span class="ps-title" data-en="9 dual-mode terminal themes:">9 套亮暗双模式终端配色：</span>
+          <div class="ps-chips">
+            <span><i></i>Tokyo</span>
+            <span><i></i>One</span>
+            <span><i></i>Dracula</span>
+            <span><i></i>Catppuccin</span>
+            <span><i></i>Gruvbox</span>
+            <span><i></i>Nord</span>
+            <span><i></i>Monokai</span>
+            <span><i></i>GitHub</span>
+            <span><i></i>Solarized</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Bento 特性网格 -->
+  <section class="sec" id="more">
+    <div class="container">
+      <div class="sec-head rv">
+        <span class="eyebrow" data-en="BUILT FOR REAL OPS">深入日常运维</span>
+        <h2 data-en='All the details <span class="grad">you actually need</span>'>真正用得上的细节，<span class="grad">一应俱全</span></h2>
+      </div>
+
+      <div class="bento">
+        <article class="bcard span-2 rv">
+          <div class="bcard-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg></div>
+          <h3 data-en="Deep SSH Tunnel Integration">深度联动的 SSH 隧道</h3>
+          <p data-en="Launch local or remote tunnels directly from database connection cards, container ports, firewall rules, or website reverse proxies — no public DB ports needed.">在数据库连接信息、容器端口、防火墙与网站反代弹窗内一键建隧道，告别公网裸奔数据库端口，本地联调与 Webhook 调试同样一步到位。</p>
+        </article>
+
+        <article class="bcard rv">
+          <div class="bcard-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div>
+          <h3 data-en="Databases">数据库管理</h3>
+          <p data-en="PostgreSQL, MySQL, MariaDB and Redis — browse databases, manage users &amp; grants, tune configs, copy connection strings or open direct tunnels.">PostgreSQL、MySQL、MariaDB 与 Redis：建库授权、改参数、一键复制连接串与隧道直连。</p>
+        </article>
+
+        <article class="bcard rv">
+          <div class="bcard-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></div>
+          <h3 data-en="Websites &amp; TLS">网站与证书</h3>
+          <p data-en="OpenResty sites, reverse proxies and automated Let's Encrypt issuance &amp; renewal. Coexists cleanly with 1Panel and BT Panel.">OpenResty 站点、反向代理与 Let's Encrypt 证书自动续期，与 1Panel / 宝塔和平共存。</p>
+        </article>
+
+        <article class="bcard rv">
+          <div class="bcard-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg></div>
+          <h3 data-en="Space Lens">空间透镜</h3>
+          <p data-en="Interactive disk treemap across mounts, folders, Docker images and volumes — find what ate your disk in seconds.">交互式磁盘色块图，跨挂载点、目录、镜像与数据卷一眼定位磁盘大户。</p>
+        </article>
+
+        <article class="bcard rv">
+          <div class="bcard-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></div>
+          <h3 data-en="System Keychain">系统钥匙串加密</h3>
+          <p data-en="Passwords and private key passphrases stay encrypted with your OS keychain as the master key, never synced to third-party clouds.">密码与私钥口令以系统钥匙串为主密钥加密保存，绝不落明文、绝不上传第三方云。</p>
+        </article>
+
+        <article class="bcard span-2 rv">
+          <div class="bcard-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg></div>
+          <h3 data-en="Full Server Operations">全套日常运维面板</h3>
+          <p data-en="Real-time per-core CPU &amp; memory overview, one-click diagnostics, processes, systemd services, firewall rules and cron jobs — all over plain SSH.">逐核 CPU / 内存 / 网络概览、一键健康巡检、进程管理、systemd 服务、防火墙规则与计划任务，全部通过标准 SSH 完成。</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- 服务器零安装 -->
+  <section class="sec" id="zero">
+    <div class="container">
+      <div class="split-2 rv">
+        <div class="split-tx">
+          <span class="eyebrow" data-en="AGENTLESS ARCHITECTURE">零侵入架构</span>
+          <h2 data-en='Nothing to install <span class="grad">on your servers</span>'>服务器上<span class="grad">不装 Web 面板</span></h2>
+          <p data-en="No extra web port to expose, no bulky panel daemon eating memory. Otter speaks standard SSH and works with the Docker, systemd, cron and OpenResty already on your machine.">不额外开放公网管理端口，不跑臃肿的 Web 面板后台。Otter 只说标准 SSH，直接复用服务器上原生的 Docker、systemd、cron 与 OpenResty。</p>
+          <ul class="check-list">
+            <li data-en="Zero exposed management ports — SSH is your only surface">零额外暴露端口，SSH 即唯一入口</li>
+            <li data-en="Coexists peacefully with 1Panel, BT Panel, and hand-crafted Compose">与 1Panel、宝塔及手写 Compose 和平共存</li>
+            <li data-en="Periodic tasks stay native in server cron &amp; systemd">定时备份、证书续期与镜像更新全交给原生 cron / systemd</li>
+          </ul>
+        </div>
+        <div class="term-card">
+          <div class="term-bar"><i></i><i></i><i></i><span>ssh · prod-1</span></div>
+          <pre id="termAnim"></pre>
+        </div>
+      </div>
+
+      <div class="marq rv" aria-label="App Store Ecosystem">
+        <div class="marq-track" id="mq"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- AI Agent 安全接管 -->
+  <section class="sec" id="agent">
+    <div class="container">
+      <div class="sec-head rv">
+        <span class="eyebrow" data-en="HUMAN-IN-THE-LOOP AI">AI AGENT 协同</span>
+        <h2 data-en='Let AI operate, <span class="grad">while you stay in charge</span>'>让 AI 帮你运维，<span class="grad">但始终由你把关</span></h2>
+        <p data-en="Built-in CLI and MCP server let Claude Code, Cursor or any agent inspect nodes and — only after your explicit approval — take over a terminal or server panel.">内置 CLI 与标准 MCP 接口，可接入 Claude Code 等 AI Agent。任何接管操作必须先经你弹窗确认，全程可视化提示，随时一键收回控制权。</p>
+      </div>
+
+      <div class="agent-grid rv">
+        <div class="window-frame">
+          <img src="img/takeover.webp?v=2" alt="Agent Takeover Approval" width="1800" height="1138" loading="lazy" decoding="async">
+        </div>
+        <div class="agent-side">
+          <div class="mini-card">
+            <h4 data-en="Explicit Approval">明确授权边界</h4>
+            <p data-en="Allow once, for 24 hours, or always — revoke any granted agent from the Trust page in one click.">支持仅允许一次、24 小时或总是允许，已授权的 Agent 可在「信任」页随时一键撤销。</p>
+          </div>
+          <div class="mini-card">
+            <h4 data-en="Ready for MCP &amp; CLI">原生 MCP 与命令行</h4>
+            <pre class="code-snip"><code>claude mcp add otter -- otter mcp
+otter takeover --reason "排查磁盘" --agent claude
+otter run "df -h"</code></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 下载区 -->
+  <section class="sec" id="download">
+    <div class="container">
+      <div class="sec-head rv">
+        <span class="eyebrow" data-en="OPEN SOURCE · AGPL-3.0">免费开源</span>
+        <h2 data-en='Download <span class="grad">Otter</span>'>下载 <span class="grad">Otter</span></h2>
+        <p id="verLine" data-en="Free and open source on GitHub.">免费、开源，支持应用内自动检查更新。</p>
+      </div>
+
+      <div class="dl-grid rv">
+        <div class="dl-card">
+          <div class="dl-os"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg></div>
+          <h3>macOS</h3>
+          <p data-en="Apple Silicon · .dmg (~21 MB)">Apple 芯片 · .dmg（约 21 MB）</p>
+          <a class="btn primary" id="dlMac" href="https://github.com/chenbstack/otter/releases" data-en="Download .dmg">下载 .dmg</a>
+        </div>
+
+        <div class="dl-card">
+          <div class="dl-os"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M0 3.449 9.75 2.1v9.451H0m10.949-9.602L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.9-1.801"/></svg></div>
+          <h3>Windows</h3>
+          <p data-en="x86_64 · User installer (.exe)">x86_64 · 免管理员安装包（.exe）</p>
+          <a class="btn primary" id="dlWin" href="https://github.com/chenbstack/otter/releases" data-en="Download .exe">下载 .exe</a>
+        </div>
+
+        <div class="dl-card">
+          <div class="dl-os"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg></div>
+          <h3>Linux</h3>
+          <p data-en="x86_64 · .tar.gz (GUI + CLI)">x86_64 · .tar.gz（含 GUI 与 CLI）</p>
+          <a class="btn ghost" id="dlLin" href="https://github.com/chenbstack/otter/releases" data-en="View Releases">查看 Releases</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FAQ -->
+  <section class="sec" id="faq">
+    <div class="container narrow">
+      <div class="sec-head rv">
+        <span class="eyebrow">FAQ</span>
+        <h2 data-en="Frequently asked questions">常见问题</h2>
+      </div>
+      <div class="faq rv">
+        <details>
+          <summary data-en="Do I need to install a web panel on my servers?">服务器上需要装 Web 面板吗？</summary>
+          <p data-en="No. Otter communicates purely over SSH and never exposes any extra management port on your servers.">不需要。Otter 全程基于标准 SSH 通信，不安装 Web 面板，也不对外暴露任何额外管理端口。</p>
+        </details>
+        <details>
+          <summary data-en="Can I connect to a database container without exposing a host port?">数据库容器没映射宿主机端口，能直接连吗？</summary>
+          <p data-en="Yes. Otter's SSH tunnels support docker:&lt;container&gt; targets, automatically resolving the container's internal IP over SSH and following IP changes after restarts or recreates.">可以。Otter 的 SSH 隧道支持 <code>docker:&lt;容器名&gt;</code> 目标，通过 SSH 动态解析容器最新内网 IP 直连，容器升级重建换 IP 时也会自动热切换。</p>
+        </details>
+        <details>
+          <summary data-en="Where are my passwords and SSH keys stored?">密码和 SSH 密钥存在哪里？</summary>
+          <p data-en="Encrypted locally with your system keychain (macOS Keychain / Windows Credential Manager) as the master key. Nothing is ever uploaded to any cloud.">本地加密存储，主密钥由系统钥匙串保管，绝不上传到任何第三方服务器。</p>
+        </details>
+        <details>
+          <summary data-en="Does it coexist with 1Panel or BT Panel?">能和 1Panel、宝塔共存吗？</summary>
+          <p data-en="Yes. OpenResty site configs can be edited cleanly while panel-managed certificates and panel data stay read-only.">可以。OpenResty 站点配置可正常管理，原面板管理的证书与数据保持只读不干扰。</p>
+        </details>
+        <details>
+          <summary data-en="macOS says Otter is damaged when opening for the first time?">macOS 首次打开提示“已损坏”怎么办？</summary>
+          <p data-en="Otter is currently unsigned with Apple notarization. After dragging it to Applications, run xattr -cr /Applications/Otter.app once in Terminal and open again.">应用目前尚未经过 Apple 公证，并非真的损坏。拖入「应用程序」后在终端执行一次 <code>xattr -cr /Applications/Otter.app</code> 即可正常打开。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container foot-in">
+    <div class="foot-l">
+      <img src="img/favicon.png" alt="Otter">
+      <span>Otter</span>
+      <em>© 2026 · AGPL-3.0</em>
+    </div>
+    <div class="foot-r">
+      <a href="https://github.com/chenbstack/otter" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/chenbstack/otter/releases" target="_blank" rel="noopener">Releases</a>
+      <a href="https://github.com/chenbstack/otter/issues" target="_blank" rel="noopener">Issues</a>
+    </div>
   </div>
-</section>
-<section>
-  <h2 class="rv" data-en='And <span class="g">much more</span>'>还有<span class="g">更多</span></h2>
-  <div class="bento">
-    <div class="card w2 rv"><div class="e"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3L4 7l4 4"/><path d="M4 7h16"/><path d="M16 21l4-4-4-4"/><path d="M20 17H4"/></svg></div><h4 data-en="SSH Tunnels &amp; Container Direct">SSH 隧道与容器直连</h4><p data-en="Local (-L) &amp; remote (-R) single-port forwarding with automatic port conflict avoidance and dynamic docker:&lt;container&gt; IP resolution — connect to unexposed databases in one click.">精确单端口本地（-L）/ 远程（-R）转发，自动避开本机占用端口；支持 <code>docker:&lt;容器名&gt;</code> 动态解析容器内网 IP，未映射宿主机端口的数据库也能一键直连。</p></div>
-    <div class="card w2 rv"><div class="e"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></div><h4 data-en="Light &amp; Dark Themes">亮暗双主题</h4><p data-en="Dark, Light, and System appearance modes. All 9 terminal themes (Tokyo, One, Dracula, Catppuccin, Gruvbox, Nord, Monokai, GitHub, Solarized) adapt their palettes automatically.">深色、亮色与跟随系统外观随时切换；9 套内置终端配色全部支持亮暗双色板，随外观自动联动。</p></div>
-    <div class="card rv"><div class="e"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg></div><h4 data-en="Databases">数据库</h4><p data-en="MySQL, PostgreSQL, Redis — browse, query, back up, and one-click SSH tunnel.">MySQL、PostgreSQL、Redis，浏览、备份与一键隧道直连。</p></div>
-    <div class="card rv"><div class="e"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></div><h4 data-en="Websites">网站</h4><p data-en="OpenResty sites, auto-renewed HTTPS certificates, reverse proxies.">OpenResty 站点、HTTPS 证书自动续期、反向代理。</p></div>
-    <div class="card rv"><div class="e"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></div><h4 data-en="Keychain secrets">钥匙串保管</h4><p data-en="Passwords and keys live in the system keychain, never in plain files.">密码和密钥存系统钥匙串，不落明文文件。</p></div>
-    <div class="card rv"><div class="e"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></div><h4 data-en="Server operations">服务器运维</h4><p data-en="Services, cron, firewall, diagnostics, topology — all in a native GUI.">服务、计划任务、防火墙、巡检与拓扑，日常运维都有界面。</p></div>
-  </div>
-  <div class="rv" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:20px;max-width:1080px;margin:36px auto 0">
-    <img class="shot" src="img/tunnels.webp" alt="SSH 隧道" loading="lazy">
-    <img class="shot" src="img/light.webp" alt="亮色主题" loading="lazy">
-  </div>
-</section>
-
-<section id="zero">
-  <h2 class="rv" data-en='Nothing to install <span class="g">on your servers</span>'>服务器上<span class="g">什么都不用装</span></h2>
-  <p class="lead rv" data-en="No agent, no daemon, no web panel. Otter speaks plain SSH — periodic jobs stay with cron and systemd on the server itself.">没有 agent、没有守护进程、没有 Web 面板。Otter 只说 SSH;周期任务交给服务器自己的 cron 和 systemd。</p>
-  <div class="term rv"><div class="bar"><i></i><i></i><i></i></div><pre id="term"></pre></div>
-  <div class="marq rv"><div id="mq"></div></div>
-</section>
-
-<section>
-  <h2 class="rv" data-en='Agent-safe <span class="g">by design</span>'>让 AI 接管,<span class="g">但由你把关</span></h2>
-  <p class="lead rv" data-en="When an AI agent operates your server through Otter, every risky command needs your confirmation first.">AI Agent 通过 Otter 操作服务器时,每一条有风险的命令都要先经过你确认。</p>
-  <div class="stage rv" style="margin-top:50px"><img class="shot" src="img/takeover.webp" alt="" loading="lazy" style="max-width:820px;margin:auto"></div>
-</section>
-
-<section id="download">
-  <h2 class="rv" data-en='Get <span class="g">Otter</span>'>下载 <span class="g">Otter</span></h2>
-  <p class="lead rv" id="ver" data-en="Free and open source.">免费、开源。</p>
-  <div class="dl">
-    <div class="card rv"><div class="os"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg></div><h4>macOS</h4><p data-en="Apple Silicon · .dmg">Apple 芯片 · .dmg</p><a class="btn p" id="dlMac" href="https://github.com/chenbstack/otter/releases" data-en="Download">下载</a></div>
-    <div class="card rv"><div class="os"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M0 3.449L9.75 2.1v9.451H0m10.949-9.602L24 0v11.4H10.949M0 12.6h9.75v9.451L0 20.699M10.949 12.6H24V24l-12.9-1.801"/></svg></div><h4>Windows</h4><p data-en="x86_64 · installer">x86_64 · 安装包</p><a class="btn p" id="dlWin" href="https://github.com/chenbstack/otter/releases" data-en="Download">下载</a></div>
-  </div>
-</section>
-
-<section id="faq">
-  <h2 class="rv">FAQ</h2>
-  <div class="faq">
-    <details class="rv"><summary data-en="Do I need to install anything on my servers?">服务器上需要装东西吗?</summary><p data-en="No. Otter only uses SSH and the tools already on your server.">不需要。Otter 只用 SSH 和服务器上已有的工具。</p></details>
-    <details class="rv"><summary data-en="Is it free?">免费吗?</summary><p data-en="Yes, and the source is on GitHub.">免费,源码在 GitHub 上。</p></details>
-    <details class="rv"><summary data-en="Where are my passwords stored?">密码存在哪?</summary><p data-en="In the system keychain (macOS Keychain), never uploaded anywhere.">存在系统钥匙串,不会上传到任何地方。</p></details>
-    <details class="rv"><summary data-en="Does it work with 1Panel or BT Panel?">能和 1Panel、宝塔共存吗?</summary><p data-en="Yes. Site configs can be edited; certificates and panel data are read-only.">可以。站点配置可以改,证书和面板自身数据只读。</p></details>
-    <details class="rv"><summary data-en="Can I connect to a database container without exposing a host port?">数据库容器没映射宿主机端口，能直接连吗？</summary><p data-en="Yes. Otter's SSH tunnels support docker:&lt;container&gt; targets, automatically resolving the container's internal IP over SSH and following IP changes after restarts or recreates.">可以。Otter 的 SSH 隧道支持 <code>docker:&lt;容器名&gt;</code> 目标，通过 SSH 动态解析容器内网 IP 直连，容器重建换 IP 时也会自动跟随。</p></details>
-  </div>
-</section>
-
-<footer>
-  <div><a href="https://github.com/chenbstack/otter" target="_blank">GitHub</a><a href="https://github.com/chenbstack/otter/releases" target="_blank">Releases</a><a href="https://github.com/chenbstack/otter/issues" target="_blank">Issues</a></div>
-  <p style="margin-top:14px">© 2026 Otter</p>
 </footer>
-<script src="main.js?v=21"></script>
+
+<script src="main.js?v=31"></script>
 </body>
 </html>

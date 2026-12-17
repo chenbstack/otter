@@ -6,6 +6,7 @@ use gpui_kit::component::input::InputState;
 use super::super::*;
 use crate::appstore::{self, App as AppDef, Record};
 use crate::appupdate::{self, Status};
+use crate::i18n::{is_en, tr};
 
 pub(crate) struct Upgrade {
     app: AppDef,
@@ -88,7 +89,7 @@ impl Home {
             return;
         }
         if self.dock.api.st.q.is_none() {
-            let q = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用…"));
+            let q = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索应用…", "Search apps…")));
             cx.observe(&q, |_, _, cx| cx.notify()).detach();
             self.dock.api.st.q = Some(q);
             // 截图用:OTTER_STORE_DETAIL=<应用 id> 直接打开详情抽屉
@@ -145,7 +146,7 @@ impl Home {
                         up.rec = Some((rec, compose));
                         up.compose_only = compose_only;
                     }
-                    None => up.err = Some("这个实例没有 Otter 的安装记录或 compose 文件,不能升级".into()),
+                    None => up.err = Some(tr("这个实例没有 Otter 的安装记录或 compose 文件,不能升级", "This instance has no Otter install record or compose file and cannot be upgraded.").into()),
                 }
             }
         }
@@ -272,7 +273,7 @@ impl Home {
     fn store_upgrade_open(&mut self, container: &str, app_id: &str, project: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(app) = appstore::current().apps.iter().find(|a| a.id == app_id).cloned() else { return };
         let dir = appstore::stack_dir(&app, project);
-        let ver = cx.new(|cx| InputState::new(window, cx).placeholder("目标版本"));
+        let ver = cx.new(|cx| InputState::new(window, cx).placeholder(tr("目标版本", "Target version")));
         cx.observe(&ver, |_, _, cx| cx.notify()).detach();
         if let Some(d) = self.api_docker() {
             d.host_run(T_REC, appstore::read_record_script(&dir), 30);
@@ -318,7 +319,7 @@ impl Home {
             let new_compose = appstore::replace_compose_image_tag(&old, &target).unwrap();
             let script = appstore::upgrade_compose_image_script(&dir, &container, &new_compose, &app.name, &target);
             self.dock.api.st.up = None;
-            self.api_job_raw(&app, &container, String::new(), format!("升级 {}", app.name), script, Vec::new(), false, cx);
+            self.api_job_raw(&app, &container, String::new(), if is_en() { format!("Upgrade {}", app.name) } else { format!("升级 {}", app.name) }, script, Vec::new(), false, cx);
             return;
         }
         let err = (if repull { Ok(()) } else { appstore::check_upgrade(&app, &rec.version, &target) }).err().or_else(|| appstore::render(&app, &rec.values_for(&app, &target)).err());
@@ -335,13 +336,13 @@ impl Home {
         let script = appstore::upgrade_script(&app, &plan, &rec2);
         let _ = dir;
         self.dock.api.st.up = None;
-        self.api_job_raw(&app, &plan.container, String::new(), format!("升级 {}", app.name), script, Vec::new(), false, cx);
+        self.api_job_raw(&app, &plan.container, String::new(), if is_en() { format!("Upgrade {}", app.name) } else { format!("升级 {}", app.name) }, script, Vec::new(), false, cx);
     }
 
     fn store_uninstall_go(&mut self, cx: &mut Context<Self>) {
         let Some(u) = self.dock.api.st.un.as_ref() else { return };
         if u.delete && u.confirm.read(cx).value().trim() != u.container {
-            self.dock.api.st.un.as_mut().unwrap().err = Some("名称不一致".into());
+            self.dock.api.st.un.as_mut().unwrap().err = Some(tr("名称不一致", "Name does not match").into());
             cx.notify();
             return;
         }
@@ -349,7 +350,7 @@ impl Home {
         match appstore::uninstall_script(&dir, &container, delete) {
             Ok(script) => {
                 self.dock.api.st.un = None;
-                self.api_job_raw(&app, &container, String::new(), format!("卸载 {}", app.name), script, Vec::new(), true, cx);
+                self.api_job_raw(&app, &container, String::new(), if is_en() { format!("Uninstall {}", app.name) } else { format!("卸载 {}", app.name) }, script, Vec::new(), true, cx);
             }
             Err(e) => {
                 self.dock.api.st.un.as_mut().unwrap().err = Some(e);
@@ -376,20 +377,20 @@ impl Home {
         let upgradable = |ct: &crate::docker::Container| matches!(self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.as_ref()), Some(Status::NewTag(_) | Status::NewImage));
         let up_n = installed.iter().filter(|(_, ct)| upgradable(ct)).count();
         let supported_all = cat.apps.iter().filter(|a| a.supports(&arch)).count();
-        let mut chips: Vec<(String, String)> = vec![("".into(), format!("全部 {supported_all}"))];
+        let mut chips: Vec<(String, String)> = vec![("".into(), format!("{} {supported_all}", tr("全部", "All")))];
         chips.push((
             "@installed".into(),
             if installed.is_empty() {
-                "已安装".into()
+                tr("已安装", "Installed").into()
             } else if up_n > 0 {
-                format!("已安装 {} · {up_n} 可升级", installed.len())
+                if is_en() { format!("Installed {} · {up_n} updatable", installed.len()) } else { format!("已安装 {} · {up_n} 可升级", installed.len()) }
             } else {
-                format!("已安装 {}", installed.len())
+                format!("{} {}", tr("已安装", "Installed"), installed.len())
             },
         ));
         for c_item in &cat.categories {
             let cnt = cat.apps.iter().filter(|a| a.supports(&arch) && a.category == c_item.id).count();
-            chips.push((c_item.id.clone(), format!("{} {cnt}", c_item.name)));
+            chips.push((c_item.id.clone(), format!("{} {cnt}", appstore::category_name(&c_item.id, &c_item.name))));
         }
         let cur = u.cat.min(chips.len() - 1);
         let sel = chips[cur].0.clone();
@@ -426,7 +427,7 @@ impl Home {
                 .cursor_pointer()
                 .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
                 .child(icon(IconName::RefreshCw, 12.0, c::muted()))
-                .child("检查更新")
+                .child(tr("检查更新", "Check Updates"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dock.api.st.upd.clear();
                     this.dock.api.st.checked_at = Some(std::time::Instant::now());
@@ -451,8 +452,8 @@ impl Home {
                             .items_center()
                             .gap(px(10.0))
                             .text_size(px(t::TYPE_CAPTION))
-                            .child(div().flex().items_center().gap(px(5.0)).child(div().size(px(6.0)).rounded_full().bg(c::online())).child(div().text_color(c::secondary()).child(SharedString::from(format!("运行中 {running_n}")))))
-                            .when(stopped_n > 0, |d| d.child(div().flex().items_center().gap(px(5.0)).child(div().size(px(6.0)).rounded_full().bg(c::ghost())).child(div().text_color(c::muted()).child(SharedString::from(format!("已停止 {stopped_n}")))))),
+                            .child(div().flex().items_center().gap(px(5.0)).child(div().size(px(6.0)).rounded_full().bg(c::online())).child(div().text_color(c::secondary()).child(SharedString::from(format!("{} {running_n}", tr("运行中", "Running"))))))
+                            .when(stopped_n > 0, |d| d.child(div().flex().items_center().gap(px(5.0)).child(div().size(px(6.0)).rounded_full().bg(c::ghost())).child(div().text_color(c::muted()).child(SharedString::from(format!("{} {stopped_n}", tr("已停止", "Stopped"))))))),
                     )
                     .child(recheck_btn)
                 })
@@ -489,15 +490,15 @@ impl Home {
                 .border_1()
                 .border_color(c::border())
                 .child(div().px(px(5.0)).flex().items_center().child(icon(IconName::ArrowUpDown, 11.0, c::ghost())))
-                .child(sort_btn("st-sort-pop", "热度", StoreSort::Popular))
-                .child(sort_btn("st-sort-def", "默认", StoreSort::Default))
-                .child(sort_btn("st-sort-name", "名称", StoreSort::Name));
+                .child(sort_btn("st-sort-pop", tr("热度", "Popular"), StoreSort::Popular))
+                .child(sort_btn("st-sort-def", tr("默认", "Default"), StoreSort::Default))
+                .child(sort_btn("st-sort-name", tr("名称", "Name"), StoreSort::Name));
             let refresh_tip = if remote_busy {
-                "正在同步目录…"
+                tr("正在同步目录…", "Syncing catalog…")
             } else if u.remote == 3 {
-                "目录同步失败,点击重试"
+                tr("目录同步失败,点击重试", "Catalog sync failed, click to retry")
             } else {
-                "刷新商店目录"
+                tr("刷新商店目录", "Refresh app catalog")
             };
             let refresh_btn = super::syspages::tip(
                 div()
@@ -541,14 +542,14 @@ impl Home {
             ordered.sort_by_key(|(_, ct)| !upgradable(ct));
             let mut inst_cards = Vec::new();
             for (app, ct) in ordered {
-                if !q.is_empty() && !format!("{} {} {} {}", ct.name, app.name, app.id, app.summary).to_lowercase().contains(&q) {
+                if !q.is_empty() && !format!("{} {} {} {} {}", ct.name, app.name, app.id, app.summary, appstore::app_intro(app)).to_lowercase().contains(&q) {
                     continue;
                 }
                 let k = inst_cards.len();
                 inst_cards.push(self.store_instance_card(app, ct, k, cx));
             }
             let body: AnyElement = if inst_cards.is_empty() {
-                let msg = if installed.is_empty() { "还没有用商店安装的应用" } else { "没有匹配的实例" };
+                let msg = if installed.is_empty() { tr("还没有用商店安装的应用", "No apps installed from the store yet") } else { tr("没有匹配的实例", "No matching instances") };
                 div().py(px(40.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(msg).into_any_element()
             } else {
                 let mut rows = Vec::new();
@@ -606,7 +607,7 @@ impl Home {
             rows.push(row);
         }
         let list = if total == 0 {
-            div().py(px(40.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("没有匹配的应用").into_any_element()
+            div().py(px(40.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("没有匹配的应用", "No matching apps")).into_any_element()
         } else {
             div().flex_shrink_0().flex().flex_col().gap(px(10.0)).children(rows).into_any_element()
         };
@@ -622,8 +623,11 @@ impl Home {
         let status = self.dock.api.st.upd.get(&ct.name).and_then(|u| u.status.clone());
         let upgradable = matches!(status, Some(Status::NewTag(_) | Status::NewImage));
         let job = self.dock.api.job_of(&ct.name);
-        let (up_busy, un_busy) = (job.is_some_and(|t| t.starts_with("升级")), job.is_some_and(|t| t.starts_with("卸载")));
-        let (st_text, st_color) = if ct.running() { ("运行中", c::online()) } else { ("已停止", c::ghost()) };
+        let (up_busy, un_busy) = (
+            job.is_some_and(|t| t.starts_with("升级") || t.starts_with("Upgrade")),
+            job.is_some_and(|t| t.starts_with("卸载") || t.starts_with("Uninstall")),
+        );
+        let (st_text, st_color) = if ct.running() { (tr("运行中", "Running"), c::online()) } else { (tr("已停止", "Stopped"), c::ghost()) };
         let mapped_ports: Vec<String> = ct.ports.iter().filter(|p| p.contains("->")).filter_map(|p| p.split("->").next()).map(|s| s.trim_start_matches("0.0.0.0:").trim_start_matches("[::]:").to_string()).collect();
         let port_text = match mapped_ports.len() {
             0 => String::new(),
@@ -652,7 +656,7 @@ impl Home {
 
         let ver_part = match &status {
             Some(Status::NewTag(nv)) => format!("{ver} → {nv}"),
-            Some(Status::NewImage) => format!("{ver} → 新镜像"),
+            Some(Status::NewImage) => format!("{ver} → {}", tr("新镜像", "New image")),
             _ => ver.clone(),
         };
         let mut sub_parts = vec![name.clone(), ver_part];
@@ -660,10 +664,11 @@ impl Home {
             sub_parts.push(port_text);
         }
         let sub_text = sub_parts.join(" · ");
-        let intro_text = if !app.description.trim().is_empty() { app.description.clone() } else { app.summary.clone() };
+        let intro_text = appstore::app_intro(app);
 
         let (_, tint) = store_app_icon_tint(app);
-        let feat_block = (!app.features.is_empty()).then(|| {
+        let features = appstore::app_features(app);
+        let feat_block = (!features.is_empty()).then(|| {
             div()
                 .pt(px(8.0))
                 .border_t_1()
@@ -671,7 +676,7 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .children(app.features.iter().take(2).map(|f| {
+                .children(features.into_iter().take(2).map(|f| {
                     div()
                         .flex()
                         .flex_row()
@@ -679,7 +684,7 @@ impl Home {
                         .gap(px(6.0))
                         .min_w_0()
                         .child(icon(IconName::Check, 11.0, tint.opacity(0.85)))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(f.clone())))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(f)))
                 }))
         });
 
@@ -697,7 +702,7 @@ impl Home {
             .when(!upgradable, |d| d.border_1().border_color(c::field_border()).text_color(c::secondary()).hover(|s| s.bg(c::field_hover()).text_color(c::text())))
             .gap(px(5.0))
             .when(up_busy, |d| d.child(crate::ui::dot_spinner(("st-up-spin", k), if upgradable { c::on_accent() } else { c::muted() })))
-            .child(if upgradable { "升级" } else { "换版本" })
+            .child(if upgradable { tr("升级", "Upgrade") } else { tr("换版本", "Version") })
             .when(!(up_busy || un_busy), |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -722,7 +727,7 @@ impl Home {
                 .hover(|s| s.bg(c::danger().opacity(0.10)))
                 .gap(px(5.0))
                 .when(un_busy, |d| d.child(crate::ui::dot_spinner(("st-un-spin", k), c::danger())))
-                .child("卸载")
+                .child(tr("卸载", "Uninstall"))
                 .when(!(up_busy || un_busy), |d| {
                     d.on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -821,7 +826,7 @@ impl Home {
             && n == 0
             && self.dock.sys.web.state().is_some_and(|w| w.layout.is_some() || w.container.is_some());
         let id = a.id.clone();
-        let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| c.name.clone()).unwrap_or_else(|| a.category.clone());
+        let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| appstore::category_name(&c.id, &c.name).to_string()).unwrap_or_else(|| a.category.clone());
         let rec_ver = store_app_recommended_ver(a);
         let def_ports = store_app_default_ports(a);
 
@@ -839,7 +844,7 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::online())
                     .child(div().size(px(4.5)).rounded_full().bg(if running_n > 0 { c::online() } else { c::ghost() }))
-                    .child(SharedString::from(if n == 1 { "已安装".into() } else { format!("已安装 {n}") })),
+                    .child(SharedString::from(if n == 1 { tr("已安装", "Installed").into() } else if is_en() { format!("Installed {n}") } else { format!("已安装 {n}") })),
             )
         } else if web_taken {
             Some(
@@ -853,7 +858,7 @@ impl Home {
                     .bg(c::online().opacity(0.14))
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::online())
-                    .child("已接管"),
+                    .child(tr("已接管", "Managed")),
             )
         } else {
             None
@@ -863,7 +868,7 @@ impl Home {
         let star_badge = store_star_badge(a.stars);
 
         // 优先展示更丰满的详细介绍(description),为空时回退 summary
-        let intro_text = if !a.description.trim().is_empty() { a.description.clone() } else { a.summary.clone() };
+        let intro_text = appstore::app_intro(a);
 
         // 标题下方的紧凑元数据行:分类 · 版本 · 默认端口
         let mut meta_parts: Vec<String> = vec![cname];
@@ -890,7 +895,8 @@ impl Home {
 
         // 前两条核心特性作为卡片亮点(无特性时为空)
         let (_, tint) = store_app_icon_tint(a);
-        let feat_block = (!a.features.is_empty()).then(|| {
+        let features = appstore::app_features(a);
+        let feat_block = (!features.is_empty()).then(|| {
             div()
                 .pt(px(8.0))
                 .border_t_1()
@@ -898,7 +904,7 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .children(a.features.iter().take(2).map(|f| {
+                .children(features.into_iter().take(2).map(|f| {
                     div()
                         .flex()
                         .flex_row()
@@ -906,7 +912,7 @@ impl Home {
                         .gap(px(6.0))
                         .min_w_0()
                         .child(icon(IconName::Check, 11.0, tint.opacity(0.85)))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(f.clone())))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(SharedString::from(f)))
                 }))
         });
 
@@ -983,7 +989,7 @@ impl Home {
         let id = self.dock.api.st.detail.clone()?;
         let cat = appstore::current();
         let a = cat.apps.iter().find(|a| a.id == id)?.clone();
-        let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| c.name.clone()).unwrap_or_else(|| a.category.clone());
+        let cname = cat.categories.iter().find(|c| c.id == a.category).map(|c| appstore::category_name(&c.id, &c.name).to_string()).unwrap_or_else(|| a.category.clone());
         let (_, tint) = store_app_icon_tint(&a);
         let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.dock.api.st.detail = None;
@@ -1019,13 +1025,13 @@ impl Home {
                     .child(icon(IconName::Package, 13.0, c::ghost()))
                     .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(repo_full))),
             )
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("st-d-x", 0), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| close(this, cx))), "关闭"));
+            .child(super::syspages::tip(super::dockerpages::icon_btn(("st-d-x", 0), IconName::X, c::muted()).on_click(cx.listener(move |this, _, _, cx| close(this, cx))), tr("关闭", "Close")));
 
         // Hero 区域:大 Logo + 应用名/分类/热度 + 完整简介 + 轻量外链按钮
-        let intro = if !a.description.trim().is_empty() { a.description.clone() } else { a.summary.clone() };
+        let intro = appstore::app_intro(&a);
         let links: Vec<(&'static str, &'static str, IconName, String)> = [
-            ("st-d-web", "官方网站", IconName::Globe, a.website.clone()),
-            ("st-d-repo", "开源仓库", IconName::ExternalLink, a.repo.clone()),
+            ("st-d-web", tr("官方网站", "Website"), IconName::Globe, a.website.clone()),
+            ("st-d-repo", tr("开源仓库", "Repository"), IconName::ExternalLink, a.repo.clone()),
         ]
         .into_iter()
         .filter_map(|(i, l, ic, u)| u.map(|u| (i, l, ic, u)))
@@ -1098,17 +1104,21 @@ impl Home {
         // 横向紧凑指标条(3 列竖线分隔,取代原来 4 个独立灰框)
         let ver_count = appstore::fallback_versions(&a).map(|l| l.len()).unwrap_or(0);
         let rec_ver = store_app_recommended_ver(&a).unwrap_or_else(|| "latest".into());
-        let ver_sub = if ver_count > 1 { format!("{ver_count} 个版本可选") } else { "固定标签".into() };
+        let ver_sub = if ver_count > 1 {
+            if is_en() { format!("{ver_count} versions") } else { format!("{ver_count} 个版本可选") }
+        } else {
+            tr("固定标签", "Fixed tag").into()
+        };
         let def_ports = store_app_default_ports(&a);
         let (port_val, port_sub) = if def_ports.is_empty() {
-            ("无".into(), "无需端口映射".into())
+            (tr("无", "None").into(), tr("无需端口映射", "No port mapping").into())
         } else {
             let vals = def_ports.iter().map(|(_, p)| p.to_string()).collect::<Vec<_>>().join(" · ");
             let subs = def_ports.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(" / ");
             (vals, subs)
         };
-        let arch_val = if a.arch.is_empty() { "全架构".into() } else { a.arch.join(" / ") };
-        let arch_sub = if a.limits { "支持 CPU/内存限制" } else { "容器化部署" }.to_string();
+        let arch_val = if a.arch.is_empty() { tr("全架构", "All arch").into() } else { a.arch.join(" / ") };
+        let arch_sub = if a.limits { tr("支持 CPU/内存限制", "CPU & memory limits") } else { tr("容器化部署", "Containerized") }.to_string();
 
         let metric_col = |label: &'static str, val: String, sub: String, left_border: bool| {
             div()
@@ -1133,9 +1143,9 @@ impl Home {
             .flex()
             .flex_row()
             .items_stretch()
-            .child(metric_col("推荐版本", rec_ver, ver_sub, false))
-            .child(metric_col("默认端口", port_val, port_sub, true))
-            .child(metric_col("支持架构", arch_val, arch_sub, true));
+            .child(metric_col(tr("推荐版本", "Recommended"), rec_ver, ver_sub, false))
+            .child(metric_col(tr("默认端口", "Default Ports"), port_val, port_sub, true))
+            .child(metric_col(tr("支持架构", "Architectures"), arch_val, arch_sub, true));
 
         let section_head = |title: &'static str| {
             div()
@@ -1161,7 +1171,7 @@ impl Home {
                 let store_managed = ct.app.as_deref() == Some(a.id.as_str());
                 let ver_text = match &st {
                     Some(Status::NewTag(nv)) => format!("{ver} → {nv}"),
-                    Some(Status::NewImage) => format!("{ver} → 新镜像"),
+                    Some(Status::NewImage) => format!("{ver} → {}", tr("新镜像", "New image")),
                     _ => ver,
                 };
                 let un_btn = (store_managed || a.id != "openresty").then(|| {
@@ -1176,7 +1186,7 @@ impl Home {
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(c::danger())
                         .hover(|s| s.bg(c::danger().opacity(0.10)))
-                        .child("卸载")
+                        .child(tr("卸载", "Uninstall"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.dock.api.st.detail = None;
                             this.store_uninstall_open(&proj3, &aid3, &proj3.clone(), window, cx);
@@ -1224,7 +1234,7 @@ impl Home {
                                         .text_size(px(t::TYPE_MICRO))
                                         .when(is_up, |d| d.bg(c::accent()).text_color(c::on_accent()).font_weight(FontWeight::SEMIBOLD))
                                         .when(!is_up, |d| d.border_1().border_color(c::field_border()).text_color(c::secondary()).hover(|s| s.bg(c::field_hover())))
-                                        .child(if is_up { "升级" } else { "换版本" })
+                                        .child(if is_up { tr("升级", "Upgrade") } else { tr("换版本", "Version") })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.dock.api.st.detail = None;
                                             this.store_upgrade_open(&cn, &aid2, &proj, window, cx);
@@ -1234,19 +1244,20 @@ impl Home {
                         ),
                 );
             }
-            body = body.child(div().flex().flex_col().gap(px(8.0)).child(section_head("当前服务器已安装")).children(inst_rows));
+            body = body.child(div().flex().flex_col().gap(px(8.0)).child(section_head(tr("当前服务器已安装", "Installed on this server"))).children(inst_rows));
         }
 
         // 无框透气核心特性清单
-        if !a.features.is_empty() {
+        let detail_features = appstore::app_features(&a);
+        if !detail_features.is_empty() {
             body = body.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(section_head("核心特性"))
+                    .child(section_head(tr("核心特性", "Highlights")))
                     .child(
-                        div().flex().flex_col().gap(px(9.0)).children(a.features.iter().map(|f| {
+                        div().flex().flex_col().gap(px(9.0)).children(detail_features.into_iter().map(|f| {
                             div()
                                 .flex()
                                 .flex_row()
@@ -1266,7 +1277,7 @@ impl Home {
                                         .bg(tint.opacity(0.14))
                                         .child(icon(IconName::Check, 11.0, tint)),
                                 )
-                                .child(div().flex_1().min_w_0().line_height(px(20.0)).child(SharedString::from(f.clone())))
+                                .child(div().flex_1().min_w_0().line_height(px(20.0)).child(SharedString::from(f)))
                         })),
                     ),
             );
@@ -1275,17 +1286,17 @@ impl Home {
         // 部署须知 + 默认安全特性标签
         let mut hints: Vec<&'static str> = Vec::new();
         if a.params.iter().any(|p| p.generate && p.secret) {
-            hints.push("自动生成随机强密码");
+            hints.push(tr("自动生成随机强密码", "Auto-generated strong password"));
         }
         if a.params.iter().any(|p| p.id == "public" && p.default.as_bool() == Some(false)) {
-            hints.push("默认仅绑定 127.0.0.1");
+            hints.push(tr("默认仅绑定 127.0.0.1", "Bound to 127.0.0.1 by default"));
         }
         if a.compose.contains("restart: unless-stopped") {
-            hints.push("随系统自动重启");
+            hints.push(tr("随系统自动重启", "Auto-restart on boot"));
         }
-        let notes = a.post.as_ref().map(|p| p.notes.trim()).filter(|s| !s.is_empty());
+        let notes = appstore::app_post_notes(&a);
         if notes.is_some() || !hints.is_empty() {
-            let mut sec = div().flex().flex_col().gap(px(8.0)).child(section_head("部署说明"));
+            let mut sec = div().flex().flex_col().gap(px(8.0)).child(section_head(tr("部署说明", "Deployment Notes")));
             if let Some(n_txt) = notes {
                 sec = sec.child(
                     div()
@@ -1298,7 +1309,7 @@ impl Home {
                         .text_size(px(t::TYPE_CAPTION))
                         .line_height(px(19.0))
                         .text_color(c::secondary())
-                        .child(SharedString::from(n_txt.to_string())),
+                        .child(SharedString::from(n_txt)),
                 );
             }
             if !hints.is_empty() {
@@ -1322,11 +1333,11 @@ impl Home {
 
         let aid = a.id.clone();
         let foot_status = if n > 0 {
-            format!("当前服务器已运行/安装 {n} 个实例")
+            if is_en() { format!("{n} instance(s) installed on this server") } else { format!("当前服务器已运行/安装 {n} 个实例") }
         } else if web_taken {
-            "当前服务器已由「网站」页接管".into()
+            tr("当前服务器已由「网站」页接管", "Managed by the Websites page on this server").into()
         } else {
-            "单容器 Docker Compose 部署 · 一键回滚".into()
+            tr("单容器 Docker Compose 部署 · 一键回滚", "Single-container Docker Compose · One-click rollback").into()
         };
         let foot = div()
             .h(px(58.0))
@@ -1354,7 +1365,7 @@ impl Home {
                     .text_color(c::on_accent())
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
-                    .child(if openresty_ready { "前往网站" } else if n == 0 { "立即安装" } else { "再装一个" })
+                    .child(if openresty_ready { tr("前往网站", "Open Websites") } else if n == 0 { tr("立即安装", "Install") } else { tr("再装一个", "Install Another") })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.dock.api.st.detail = None;
                         if openresty_ready {
@@ -1387,13 +1398,13 @@ impl Home {
             let cur_ver = u.rec.as_ref().map(|(r, _)| r.version.clone()).unwrap_or_default();
             let is_repull = !cur_ver.is_empty() && target_now == cur_ver && u.repull;
             let action_label = if is_repull {
-                "重新拉取"
+                tr("重新拉取", "Re-pull Image")
             } else if u.suggest.is_some() {
-                "立即升级"
+                tr("立即升级", "Upgrade Now")
             } else {
-                "确认更换"
+                tr("确认更换", "Switch Version")
             };
-            let title_prefix = if u.suggest.is_some() { "升级" } else { "更换版本" };
+            let title_prefix = if u.suggest.is_some() { tr("升级", "Upgrade") } else { tr("更换版本", "Switch Version") };
 
             let head = div()
                 .flex_shrink_0()
@@ -1421,7 +1432,7 @@ impl Home {
                         this.dock.api.st.up = None;
                         cx.notify();
                     })),
-                    "关闭",
+                    tr("关闭", "Close"),
                 ));
 
             let body: AnyElement = match (&u.rec, &u.err) {
@@ -1447,7 +1458,7 @@ impl Home {
                     .items_center()
                     .gap(px(10.0))
                     .child(crate::ui::dot_spinner(("st-up-rec-load", 0), c::muted()))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在读取服务器上的实例配置…"))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("正在读取服务器上的实例配置…", "Reading instance config from server…")))
                     .into_any_element(),
                 (Some((rec, old)), _) => {
                     let target = target_now.clone();
@@ -1470,7 +1481,7 @@ impl Home {
 
                     // 版本流向对照卡
                     let same_ver = !target.is_empty() && target == rec.version;
-                    let target_display = if target.is_empty() { "请选择版本".to_string() } else { target.clone() };
+                    let target_display = if target.is_empty() { tr("请选择版本", "Select a version").to_string() } else { target.clone() };
                     let ver_banner = div()
                         .px(px(14.0))
                         .py(px(12.0))
@@ -1489,7 +1500,7 @@ impl Home {
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
-                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("当前版本"))
+                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("当前版本", "Current Version")))
                                 .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(SharedString::from(rec.version.clone()))),
                         )
                         .child(
@@ -1511,7 +1522,7 @@ impl Home {
                                 .flex_col()
                                 .items_end()
                                 .gap(px(3.0))
-                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if same_ver { "重新拉取同标签" } else { "目标版本" }))
+                                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if same_ver { tr("重新拉取同标签", "Re-pull Same Tag") } else { tr("目标版本", "Target Version") }))
                                 .child(
                                     div()
                                         .truncate()
@@ -1526,11 +1537,11 @@ impl Home {
                     let list = self.dock.api.tags_of(&u.app.id);
                     let mut items: Vec<crate::ui::MenuItem> = match &list {
                         Some(l) => l.iter().map(|v| crate::ui::MenuItem::new(v.clone())).collect(),
-                        None => vec![crate::ui::MenuItem::new("正在获取版本列表…")],
+                        None => vec![crate::ui::MenuItem::new(tr("正在获取版本列表…", "Fetching versions…"))],
                     };
                     let n = list.as_ref().map_or(0, |l| l.len());
                     if list.is_some() {
-                        items.push(crate::ui::MenuItem::new("自定义版本号…"));
+                        items.push(crate::ui::MenuItem::new(tr("自定义版本号…", "Custom version…")));
                     }
                     let sel = if u.custom { n } else { list.as_ref().and_then(|l| l.iter().position(|v| *v == target)).unwrap_or(n) };
                     let (e1, e2, e3, ver_in) = (cx.entity(), cx.entity(), cx.entity(), u.ver.clone());
@@ -1576,9 +1587,9 @@ impl Home {
                     // Diff 预览块
                     let diff_block: AnyElement = if diff.is_empty() {
                         let msg = if same_ver {
-                            "版本号未变，将重新拉取该标签最新镜像并重建容器"
+                            tr("版本号未变，将重新拉取该标签最新镜像并重建容器", "Version unchanged; will re-pull the latest image for this tag and recreate the container.")
                         } else {
-                            "compose.yml 配置无差异"
+                            tr("compose.yml 配置无差异", "No changes to compose.yml")
                         };
                         div()
                             .px(px(12.0))
@@ -1620,7 +1631,7 @@ impl Home {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("compose.yml 变更预览"))
+                                    .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("compose.yml 变更预览", "compose.yml diff preview")))
                                     .child(
                                         div()
                                             .flex()
@@ -1643,8 +1654,8 @@ impl Home {
                         .flex_col()
                         .gap(px(16.0))
                         .child(ver_banner)
-                        .child(crate::ui::form_field("选择目标版本").child(ver_select))
-                        .children(u.custom.then(|| crate::ui::form_field("自定义版本号").required().child(crate::ui::text_field(&u.ver).mono(true))))
+                        .child(crate::ui::form_field(tr("选择目标版本", "Target Version")).child(ver_select))
+                        .children(u.custom.then(|| crate::ui::form_field(tr("自定义版本号", "Custom Version")).required().child(crate::ui::text_field(&u.ver).mono(true))))
                         .children(check_warn.map(|w| {
                             div()
                                 .px(px(12.0))
@@ -1662,7 +1673,7 @@ impl Home {
                 }
             };
 
-            let cancel = crate::node_form::ctl_btn("st-up-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("st-up-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.api.st.up = None;
                 cx.notify();
             }));
@@ -1682,7 +1693,7 @@ impl Home {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("自动备份 compose.yml.bak，启动失败自动回滚"))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("自动备份 compose.yml.bak，启动失败自动回滚", "Backs up compose.yml.bak and rolls back automatically on failure")))
                 .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(cancel).child(go));
             let body = div().id("st-up-body").flex_1().min_h_0().overflow_y_scroll().child(body);
             let _ = &u.project;
@@ -1702,17 +1713,21 @@ impl Home {
                 this.dock.api.st.un = None;
                 cx.notify();
             };
-            let head = crate::ui::form_head(format!("卸载 {}({})", u.app.name, name), "会停止并删除容器。默认保留数据卷和堆栈目录,以后可以原样装回来", cx.listener(move |this, _, _, cx| close(this, cx)));
+            let head = crate::ui::form_head(
+                if is_en() { format!("Uninstall {} ({name})", u.app.name) } else { format!("卸载 {}({})", u.app.name, name) },
+                tr("会停止并删除容器。默认保留数据卷和堆栈目录,以后可以原样装回来", "Stops and removes the container. Volumes and stack files are kept by default so you can reinstall later."),
+                cx.listener(move |this, _, _, cx| close(this, cx)),
+            );
             let body = crate::ui::form_body()
-                .child(crate::ui::form_check("st-un-del", delete, "同时删除数据", "数据卷和堆栈目录一起删掉,不能恢复").on_click(cx.listener(|this, _, _, cx| {
+                .child(crate::ui::form_check("st-un-del", delete, tr("同时删除数据", "Also delete data"), tr("数据卷和堆栈目录一起删掉,不能恢复", "Permanently removes volumes and the stack directory.")).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(u) = this.dock.api.st.un.as_mut() {
                         u.delete = !u.delete;
                     }
                     cx.notify();
                 })))
-                .children(delete.then(|| crate::ui::form_field(format!("输入 {name} 确认")).required().child(crate::ui::text_field(&u.confirm).mono(true))));
-            let cancel = crate::node_form::ctl_btn("st-un-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
-            let go = crate::confirm::danger_btn("st-un-go", "卸载", crate::confirm::ConfirmKind::Danger).on_click(cx.listener(|this, _, _, cx| this.store_uninstall_go(cx)));
+                .children(delete.then(|| crate::ui::form_field(if is_en() { format!("Type {name} to confirm") } else { format!("输入 {name} 确认") }).required().child(crate::ui::text_field(&u.confirm).mono(true))));
+            let cancel = crate::node_form::ctl_btn("st-un-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+            let go = crate::confirm::danger_btn("st-un-go", tr("卸载", "Uninstall"), crate::confirm::ConfirmKind::Danger).on_click(cx.listener(|this, _, _, cx| this.store_uninstall_go(cx)));
             let foot = crate::ui::form_foot(u.err.clone().map(|e| (SharedString::from(e), c::danger())), [cancel.into_any_element(), go.into_any_element()]);
             let esc = cx.listener(move |this: &mut Self, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
@@ -1788,7 +1803,7 @@ fn store_update_icon_badge(id: (&'static str, usize)) -> Stateful<Div> {
             .border_1()
             .border_color(c::accent().opacity(0.35))
             .child(icon(IconName::ArrowUp, 11.0, c::accent())),
-        "有新版本可升级",
+        tr("有新版本可升级", "Update available"),
     )
 }
 
@@ -1890,8 +1905,7 @@ fn store_app_default_ports(a: &AppDef) -> Vec<(String, i64)> {
         .filter(|p| p.ty == appstore::PType::Port)
         .filter_map(|p| {
             let port = p.default.as_i64().or_else(|| p.default.as_str().and_then(|s| s.parse().ok()))?;
-            let short_label = p.label.replace("宿主机", "").replace("端口", "").trim().to_string();
-            Some((if short_label.is_empty() { "默认".into() } else { short_label }, port))
+            Some((appstore::port_label(&p.label), port))
         })
         .collect()
 }
@@ -1902,9 +1916,11 @@ fn store_app_matches_query(a: &AppDef, q: &str) -> bool {
         || a.id.to_lowercase().contains(q)
         || a.summary.to_lowercase().contains(q)
         || a.description.to_lowercase().contains(q)
+        || appstore::app_intro(a).to_lowercase().contains(q)
         || store_app_image_full(a).to_lowercase().contains(q)
     {
         return true;
     }
     a.features.iter().any(|f| f.to_lowercase().contains(q))
+        || appstore::app_features(a).iter().any(|f| f.to_lowercase().contains(q))
 }

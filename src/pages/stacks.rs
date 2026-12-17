@@ -1,6 +1,7 @@
 //! 节点菜单、堆栈页、汇总与容器卡片。
 
 use super::super::*;
+use crate::i18n::tr;
 
 pub(crate) fn menu_count(node: &Node, snap: &crate::docker::Snapshot, page: Page) -> Option<usize> {
     match page {
@@ -59,26 +60,26 @@ pub(crate) fn aggregate<'a>(svcs: impl Iterator<Item = &'a Service>) -> Agg {
 
 pub(crate) fn status_of(up: usize, total: usize) -> (&'static str, Rgba, Rgba) {
     if up == total {
-        ("运行中", c::online(), c::online_soft())
+        (tr("运行中", "Running"), c::online(), c::online_soft())
     } else if up == 0 {
-        ("已停止", c::muted(), c::idle_soft())
+        (tr("已停止", "Stopped"), c::muted(), c::idle_soft())
     } else {
-        ("部分运行", c::warn(), c::warn_soft())
+        (tr("部分运行", "Partial"), c::warn(), c::warn_soft())
     }
 }
 
 impl Home {
     pub(crate) fn menu(&self, cx: &mut Context<Self>) -> Div {
         let node = self.node();
-        const GROUPS: &[(&str, &[Page])] = &[
-            ("总览", &[Page::Overview, Page::Diagnose, Page::Apps, Page::Topology]),
-            ("运行时", &[Page::Containers, Page::Websites, Page::Database]),
-            ("主机", &[Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron]),
-            ("工具", &[Page::Store, Page::Tunnels, Page::Toolbox]),
+        let groups: [(&'static str, &[Page]); 4] = [
+            (tr("总览", "Overview"), &[Page::Overview, Page::Diagnose, Page::Apps, Page::Topology]),
+            (tr("运行时", "Runtime"), &[Page::Containers, Page::Websites, Page::Database]),
+            (tr("主机", "Host"), &[Page::Processes, Page::Services, Page::Firewall, Page::Storage, Page::Cron]),
+            (tr("工具", "Tools"), &[Page::Store, Page::Tunnels, Page::Toolbox]),
         ];
         let mut list = div().id("menu-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.0));
         let mut idx = 0usize;
-        for (gi, (title, pages)) in GROUPS.iter().enumerate() {
+        for (gi, (title, pages)) in groups.iter().enumerate() {
             list = list.child(
                 div()
                     .px(px(10.0))
@@ -181,7 +182,7 @@ impl Home {
         } else if self.page != Page::Stacks {
             self.docker_page(cx)
         } else if self.node().stacks.is_empty() {
-            empty_state(IconName::Layers, "还没有堆栈", "这个节点上没有发现 Compose 项目").into_any_element()
+            empty_state(IconName::Layers, tr("还没有堆栈", "No stacks yet"), tr("这个节点上没有发现 Compose 项目", "No Compose projects found on this node")).into_any_element()
         } else {
             // 页头和页签是列表的第 0 项,跟着一起滚;其余项下标减一
             let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
@@ -405,11 +406,11 @@ impl Home {
             .collect();
         let up = s.running();
         let total = s.services.len();
-        let (label, fg, bg) = if total == 0 { ("未启动", c::muted(), c::idle_soft()) } else { status_of(up, total) };
+        let (label, fg, bg) = if total == 0 { (tr("未启动", "Not started"), c::muted(), c::idle_soft()) } else { status_of(up, total) };
         let agg = aggregate(s.services.iter());
         let hide = self.hide_charts;
         let image = if total == 0 {
-            "没有容器:启动失败或还没启动,可以编辑 compose 后重新部署".to_string()
+            tr("没有容器:启动失败或还没启动,可以编辑 compose 后重新部署", "No containers: failed to start or not started yet. Edit compose and redeploy.").to_string()
         } else if total > 1 {
             let first = &s.services[0];
             format!("{} +{}", first.image, total - 1)
@@ -457,7 +458,7 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::BOLD).child(s.name.clone()))
+                            .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::BOLD).child(if s.name == "独立容器" { tr("独立容器", "Standalone").to_string() } else { s.name.clone() }))
                             .child(pips),
                     )
                     .child(
@@ -470,18 +471,18 @@ impl Home {
                     ),
             )
             .child(metric_col("CPU", format!("{:.1}%", agg.cpu), &agg.cpu_s, c::cpu(), hide))
-            .child(metric_col("内存", mock::fmt_mem(agg.mem_mb), &agg.mem_s, c::mem(), hide))
+            .child(metric_col(tr("内存", "Memory"), mock::fmt_mem(agg.mem_mb), &agg.mem_s, c::mem(), hide))
             .child(div().w(px(92.0)).flex().justify_end().child(pill(label, fg, bg)))
             .children((s.name != "独立容器" && importable.len() == 1).then(|| {
                 let cname = importable[0].clone();
-                super::syspages::tip(super::dockerpages::icon_btn(("stack-import", ix), IconName::Layers, c::accent()), "迁入应用").on_click(cx.listener(move |this, _, _, cx| {
+                super::syspages::tip(super::dockerpages::icon_btn(("stack-import", ix), IconName::Layers, c::accent()), tr("迁入应用", "Migrate to App")).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.apps_open_import_for(Some(cname.clone()), cx);
                 }))
             }))
             .children((s.name != "独立容器").then(|| {
                 let name = s.name.clone();
-                super::syspages::tip(super::dockerpages::icon_btn(("stack-edit", ix), IconName::Pencil, c::muted()), "编辑 compose 文件").on_click(cx.listener(move |this, _, window, cx| {
+                super::syspages::tip(super::dockerpages::icon_btn(("stack-edit", ix), IconName::Pencil, c::muted()), tr("编辑 compose 文件", "Edit compose file")).on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.comp_open(&name, window, cx);
                 }))
@@ -490,13 +491,13 @@ impl Home {
                 let name = s.name.clone();
                 let list: Vec<String> = s.services.iter().map(|x| x.name.clone()).collect();
                 let idle = list.is_empty();
-                super::syspages::tip(super::dockerpages::icon_btn(("stack-del", ix), IconName::Trash, c::danger().opacity(0.85)), "删除堆栈").on_click(cx.listener(move |this, _, _, cx| {
+                super::syspages::tip(super::dockerpages::icon_btn(("stack-del", ix), IconName::Trash, c::danger().opacity(0.85)), tr("删除堆栈", "Delete stack")).on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     if idle {
-                        this.ask(super::dockerpages::DockAsk { title: "删除堆栈", tile: IconName::Layers, name: name.clone(), detail: "没有容器的 Compose 堆栈", body: "把这个堆栈的目录(compose 文件和 .env)挪到服务器的 /opt/otter/trash,需要时可以从那里找回", label: "删除堆栈", action: crate::docker::Action::DropStack(name.clone()), list: Vec::new() }, cx);
+                        this.ask(super::dockerpages::DockAsk { title: tr("删除堆栈", "Delete Stack"), tile: IconName::Layers, name: name.clone(), detail: tr("没有容器的 Compose 堆栈", "Empty Compose stack"), body: tr("把这个堆栈的目录(compose 文件和 .env)挪到服务器的 /opt/otter/trash,需要时可以从那里找回", "Move this stack directory (compose file and .env) to /opt/otter/trash on the server so it can be recovered if needed."), label: tr("删除堆栈", "Delete Stack"), action: crate::docker::Action::DropStack(name.clone()), list: Vec::new() }, cx);
                         return;
                     }
-                    this.ask(super::dockerpages::DockAsk { title: "删除堆栈", tile: IconName::Layers, name: name.clone(), detail: "Compose 堆栈", body: "停止并删除堆栈里的所有容器和网络。数据卷和 compose 文件会保留,以后可以重新部署", label: "删除堆栈", action: crate::docker::Action::ComposeDown(name.clone()), list: list.clone() }, cx);
+                    this.ask(super::dockerpages::DockAsk { title: tr("删除堆栈", "Delete Stack"), tile: IconName::Layers, name: name.clone(), detail: tr("Compose 堆栈", "Compose stack"), body: tr("停止并删除堆栈里的所有容器和网络。数据卷和 compose 文件会保留,以后可以重新部署", "Stop and remove all containers and networks in this stack. Volumes and compose files are kept for future redeployment."), label: tr("删除堆栈", "Delete Stack"), action: crate::docker::Action::ComposeDown(name.clone()), list: list.clone() }, cx);
                 }))
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -554,7 +555,7 @@ impl Home {
                     let (st, sv) = (s.name.clone(), svc.name.clone());
                     let on_remove = cx.listener(move |this, _, _, cx| {
                         if let Some((n, _, false)) = this.ct_lookup(&st, &sv) {
-                            this.ask(super::dockerpages::DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: crate::docker::Action::Remove(n), list: Vec::new() }, cx);
+                            this.ask(super::dockerpages::DockAsk { title: tr("删除容器", "Delete Container"), tile: IconName::Box, name: n.clone(), detail: tr("Docker 容器", "Docker container"), body: tr("强制删除,容器内未保存到存储卷的数据会丢失", "Force remove. Data inside the container not saved to a volume will be lost."), label: tr("删除容器", "Delete Container"), action: crate::docker::Action::Remove(n), list: Vec::new() }, cx);
                         }
                     });
                     let on_import: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>> =
@@ -712,9 +713,9 @@ pub(crate) fn service_card(
                 ),
         )
         .child(if up {
-            pill("运行中", c::online(), c::online_soft())
+            pill(tr("运行中", "Running"), c::online(), c::online_soft())
         } else {
-            pill("已停止", c::muted(), c::idle_soft())
+            pill(tr("已停止", "Stopped"), c::muted(), c::idle_soft())
         });
 
     // 端口能放几个:只显示真正映射到宿主机的端口(含 `->`),过滤镜像自带未映射的 EXPOSE 端口
@@ -784,16 +785,16 @@ pub(crate) fn service_card(
         .border_t_1()
         .border_color(c::border())
         .child(ports)
-        .child(action(0, IconName::SquareTerminal, c::muted(), "终端", "").on_click(on_term))
-        .child(action(1, IconName::ScrollText, c::muted(), "日志", "").on_click(on_logs))
-        .child(action(6, IconName::FolderOpen, c::muted(), "文件", "").on_click(on_files))
+        .child(action(0, IconName::SquareTerminal, c::muted(), tr("终端", "Terminal"), "").on_click(on_term))
+        .child(action(1, IconName::ScrollText, c::muted(), tr("日志", "Logs"), "").on_click(on_logs))
+        .child(action(6, IconName::FolderOpen, c::muted(), tr("文件", "Files"), "").on_click(on_files))
         .when_some(on_import, |d, cb| {
-            d.child(action(7, IconName::Layers, c::accent(), "迁入应用", "").on_click(move |ev, w, cx| cb(ev, w, cx)))
+            d.child(action(7, IconName::Layers, c::accent(), tr("迁入应用", "Migrate to App"), "").on_click(move |ev, w, cx| cb(ev, w, cx)))
         })
         .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(c::border()))
-        .child(action(3, if up { IconName::Square } else { IconName::Play }, c::muted(), if up { "停止" } else { "启动" }, if up { "停止" } else { "启动" }).on_click(on_toggle))
-        .child(action(4, IconName::RefreshCw, c::muted(), "重启", "重启").on_click(on_restart))
-        .child(action(5, IconName::Trash, c::danger().opacity(0.85), "删除", "删除").on_click(on_remove));
+        .child(action(3, if up { IconName::Square } else { IconName::Play }, c::muted(), if up { tr("停止", "Stop") } else { tr("启动", "Start") }, if up { tr("停止", "Stop") } else { tr("启动", "Start") }).on_click(on_toggle))
+        .child(action(4, IconName::RefreshCw, c::muted(), tr("重启", "Restart"), tr("重启", "Restart")).on_click(on_restart))
+        .child(action(5, IconName::Trash, c::danger().opacity(0.85), tr("删除", "Delete"), tr("删除", "Delete")).on_click(on_remove));
 
     div()
         .flex_1()
@@ -815,9 +816,9 @@ pub(crate) fn service_card(
                 .flex_row()
                 .gap(px(12.0))
                 .child(metric("CPU", &svc.cpu, &svc.cpu_s, c::cpu()))
-                .child(metric("内存", &svc.mem, &svc.mem_s, c::mem()))
-                .child(metric("网络", &svc.net, &svc.net_s, c::net()))
-                .child(metric("磁盘", &svc.disk, &svc.disk_s, c::disk())),
+                .child(metric(tr("内存", "Memory"), &svc.mem, &svc.mem_s, c::mem()))
+                .child(metric(tr("网络", "Network"), &svc.net, &svc.net_s, c::net()))
+                .child(metric(tr("磁盘", "Disk"), &svc.disk, &svc.disk_s, c::disk())),
         )
         .child(actions)
 }

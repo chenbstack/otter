@@ -76,7 +76,7 @@ impl Home {
             let tab = &self.workspace.tabs[ix];
             let on = active == Some(ix);
             let (title, kind_icon): (String, IconName) = match tab.node() {
-                None => ("节点".into(), IconName::LayoutGrid),
+                None => (crate::i18n::tr("节点", "Nodes").into(), IconName::LayoutGrid),
                 Some(id) => {
                     let (g, n) = self.locate(id);
                     let node = &self.groups[g].nodes[n];
@@ -145,7 +145,10 @@ impl Home {
                 .when(taken, |d| d.border_color(c::accent().opacity(0.55)).bg(c::accent().opacity(0.08)))
                 .when(dim, |d| d.opacity(0.4))
                 .when(asking, |d| d.border_color(c::warn()).bg(c::warn().opacity(0.14)))
-                .when_some(taken_by, |d, name| d.tooltip(move |_, cx| cx.new(|_| crate::files::Tip(format!("{name} 正在接管"))).into()))
+                .when_some(taken_by, |d, name| {
+                    let tip = if crate::i18n::is_en() { format!("{name} is taking over") } else { format!("{name} 正在接管") };
+                    d.tooltip(move |_, cx| cx.new(|_| crate::files::Tip(tip.clone())).into())
+                })
                 .child(icon(kind_icon, 14.0, icon_color))
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 // 正在执行任务:一小段亮光沿标签边框绕圈,带渐隐的尾巴;后台标签也看得见
@@ -281,11 +284,25 @@ impl Home {
             State::Available(u) => (
                 IconName::Download,
                 c::accent(),
-                if u.asset.is_some() { format!("发现新版本 {},点击更新", u.version) } else { format!("发现新版本 {},点击前往下载", u.version) },
+                if u.asset.is_some() {
+                    if crate::i18n::is_en() { format!("New version {} available, click to update", u.version) } else { format!("发现新版本 {},点击更新", u.version) }
+                } else {
+                    if crate::i18n::is_en() { format!("New version {} available, click to download", u.version) } else { format!("发现新版本 {},点击前往下载", u.version) }
+                },
                 true,
             ),
-            State::Downloading(u) => (IconName::LoaderCircle, c::muted(), format!("正在下载 {}…", u.version), false),
-            State::Failed(u, e) => (IconName::Download, c::warn(), format!("更新到 {} 失败:{e}。点击重试", u.version), true),
+            State::Downloading(u) => (
+                IconName::LoaderCircle,
+                c::muted(),
+                if crate::i18n::is_en() { format!("Downloading {}…", u.version) } else { format!("正在下载 {}…", u.version) },
+                false,
+            ),
+            State::Failed(u, e) => (
+                IconName::Download,
+                c::warn(),
+                if crate::i18n::is_en() { format!("Failed to update to {}: {e}. Click to retry", u.version) } else { format!("更新到 {} 失败:{e}。点击重试", u.version) },
+                true,
+            ),
         };
         let downloading = matches!(self.update, State::Downloading(_));
         Some(
@@ -332,7 +349,11 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .when(on, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
                 .when(!on, |d| d.rounded(px(t::RADIUS_MD)).border_1().border_color(gpui_kit::transparent_black()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-                .child(m.label())
+                .child(match m {
+                    NodeMode::Terminal => crate::i18n::tr("终端", "Terminal"),
+                    NodeMode::Files => "SFTP",
+                    NodeMode::Containers => crate::i18n::tr("服务器", "Server"),
+                })
                 .on_click(cx.listener(move |this, _, window, cx| this.set_mode(m, window, cx)))
         });
         Some(div().flex_shrink_0().h(px(TAB_H)).flex().flex_row().items_center().gap(px(4.0)).children(items))
@@ -375,13 +396,13 @@ impl Home {
             .border_1()
             .border_color(c::border())
             .occlude()
-            .child(item("tab-dup", IconName::Copy, "复制标签", is_node).when(is_node, |d| {
+            .child(item("tab-dup", IconName::Copy, crate::i18n::tr("复制标签", "Duplicate Tab"), is_node).when(is_node, |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| {
                     this.tab_menu = None;
                     this.duplicate_tab(ix, window, cx);
                 }))
             }))
-            .child(item("tab-close-menu", IconName::X, "关闭标签", true).on_click(cx.listener(move |this, _, _, cx| {
+            .child(item("tab-close-menu", IconName::X, crate::i18n::tr("关闭标签", "Close Tab"), true).on_click(cx.listener(move |this, _, _, cx| {
                 this.tab_menu = None;
                 this.request_close_tab(ix, cx);
             })));

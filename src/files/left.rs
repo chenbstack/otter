@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::DROPDOWN_COMPACT_W;
+use crate::i18n::{is_en, tr};
 
 /// 左栏的服务器来源状态
 #[derive(Default)]
@@ -145,9 +146,9 @@ impl Home {
         if let Some(s) = self.left_ready() {
             let n = paths.len();
             s.upload(paths, &dir);
-            self.files.notice = Some(format!("开始上传 {n} 项 → {dir}").into());
+            self.files.notice = Some(if is_en() { format!("Uploading {n} item(s) → {dir}") } else { format!("开始上传 {n} 项 → {dir}") }.into());
         } else {
-            self.files.notice = Some("还没连上服务器".into());
+            self.files.notice = Some(tr("还没连上服务器", "Not connected to server").into());
         }
         cx.notify();
     }
@@ -161,9 +162,9 @@ impl Home {
             (Some(l), Some(r)) => {
                 let (src, dst, from) = if to_left { (r, l, join(&fs.path, &it.name)) } else { (l, r, join(&fs.left.path, &it.name)) };
                 dst.relay_from(src, &from, it.is_dir, &dir);
-                format!("开始传输 {} → {dir}", it.name)
+                if is_en() { format!("Transferring {} → {dir}", it.name) } else { format!("开始传输 {} → {dir}", it.name) }
             }
-            _ => "两台服务器都连上后才能互传".to_string(),
+            _ => tr("两台服务器都连上后才能互传", "Both servers must be connected to transfer").to_string(),
         };
         self.files.notice = Some(msg.into());
         cx.notify();
@@ -174,7 +175,7 @@ impl Home {
         let q = q.trim().to_lowercase();
         let mut v = Vec::new();
         if q.is_empty() || "本地".contains(&q) || "local".contains(&q) {
-            v.push((None, "本地".to_string(), IconName::Laptop));
+            v.push((None, tr("本地", "Local").to_string(), IconName::Laptop));
         }
         for (id, n, host) in self.node_rows() {
             if q.is_empty() || n.to_lowercase().contains(&q) || host.to_lowercase().contains(&q) {
@@ -201,7 +202,7 @@ impl Home {
         let cur = l.node.and_then(|id| nodes.iter().find(|n| n.0 == id));
         let (ic, name) = match cur {
             Some(n) => (IconName::Server, n.1.clone()),
-            None => (IconName::Laptop, "本地".to_string()),
+            None => (IconName::Laptop, tr("本地", "Local").to_string()),
         };
         let open = l.menu;
         let query = l.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default();
@@ -230,12 +231,12 @@ impl Home {
                     .child(icon(ic, 13.0, c::accent()))
                     .child(div().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child(name))
                     .child(icon(IconName::ChevronDown, 11.0, c::muted()))
-                    .tooltip(|_, cx| cx.new(|_| Tip("切换左栏来源".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr("切换左栏来源", "Switch left pane source").into())).into())
                     .on_click(cx.listener(|this, _, window, cx| {
                         let l = &mut this.files.left;
                         l.menu = !l.menu;
                         if l.menu {
-                            let st = cx.new(|cx| InputState::new(window, cx).placeholder("搜索服务器"));
+                            let st = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索服务器", "Search servers")));
                             cx.observe(&st, |_, _, cx| cx.notify()).detach();
                             // 回车选中第一个匹配项
                             cx.subscribe_in(&st, window, |this, st, ev: &InputEvent, _, cx| {
@@ -285,7 +286,7 @@ impl Home {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .when(rows.is_empty(), |d| d.child(div().h(px(30.0)).px(px(9.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("没有匹配的服务器")))
+                            .when(rows.is_empty(), |d| d.child(div().h(px(30.0)).px(px(9.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("没有匹配的服务器", "No matching servers"))))
                             .children(rows.into_iter().enumerate().map(|(i, (id, label, ic))| {
                                 div()
                                     .id(("left-src-row", i))
@@ -419,7 +420,7 @@ impl Home {
         };
 
         let body: AnyElement = match s.status() {
-            SftpStatus::Connecting => centered(IconName::LoaderCircle, c::accent(), format!("正在连接 {name}"), "稍候…".into()).into_any_element(),
+            SftpStatus::Connecting => centered(IconName::LoaderCircle, c::accent(), if is_en() { format!("Connecting to {name}") } else { format!("正在连接 {name}") }, tr("稍候…", "Please wait…").into()).into_any_element(),
             SftpStatus::HostPrompt(p) => div()
                 .flex_1()
                 .px(px(20.0))
@@ -439,17 +440,17 @@ impl Home {
                     }),
                 ))
                 .into_any_element(),
-            SftpStatus::Failed(e) => centered(IconName::TriangleAlert, c::warn(), format!("无法连接 {name}"), e)
+            SftpStatus::Failed(e) => centered(IconName::TriangleAlert, c::warn(), if is_en() { format!("Cannot connect to {name}") } else { format!("无法连接 {name}") }, e)
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .gap(px(8.0))
-                        .child(action("s-retry", "重试").on_click(cx.listener(|this, _, _, cx| {
+                        .child(action("s-retry", tr("重试", "Retry")).on_click(cx.listener(|this, _, _, cx| {
                             let n = this.files.left.node;
                             this.set_left_source(n, false, cx);
                         })))
-                        .child(action("s-local", "切回本地").on_click(cx.listener(|this, _, _, cx| this.set_left_source(None, true, cx)))),
+                        .child(action("s-local", tr("切回本地", "Back to Local")).on_click(cx.listener(|this, _, _, cx| this.set_left_source(None, true, cx)))),
                 )
                 .into_any_element(),
             SftpStatus::Ready => {
@@ -468,9 +469,9 @@ impl Home {
                     .border_color(c::border())
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::ghost())
-                    .child(div().flex_1().min_w_0().child("名称"))
-                    .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child("大小"))
-                    .child(div().w(px(118.0)).flex_shrink_0().child("修改时间"));
+                    .child(div().flex_1().min_w_0().child(tr("名称", "Name")))
+                    .child(div().w(px(76.0)).flex_shrink_0().flex().justify_end().child(tr("大小", "Size")))
+                    .child(div().w(px(118.0)).flex_shrink_0().child(tr("修改时间", "Modified")));
                 let mut rows = div().id("left-srv-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().px(px(8.0)).py(px(4.0));
                 // 不在根目录时第一行是「..」返回上级
                 if ready && path != "/" && d.as_ref().is_some_and(|d| d.error.is_none()) {
@@ -482,12 +483,12 @@ impl Home {
                     })));
                 }
                 if let Some(err) = d.as_ref().and_then(|d| d.error.clone()) {
-                    rows = rows.child(centered(IconName::TriangleAlert, c::warn(), "读取目录失败".into(), err));
+                    rows = rows.child(centered(IconName::TriangleAlert, c::warn(), tr("读取目录失败", "Failed to read directory").into(), err));
                 } else if entries.is_empty() {
                     rows = if d.as_ref().is_none_or(|d| d.loading) {
-                        rows.child(centered(IconName::LoaderCircle, c::accent(), "正在读取".into(), String::new()))
+                        rows.child(centered(IconName::LoaderCircle, c::accent(), tr("正在读取", "Loading...").into(), String::new()))
                     } else {
-                        rows.child(super::super::empty_state(IconName::FolderOpen, "空文件夹", "或没有访问权限"))
+                        rows.child(super::super::empty_state(IconName::FolderOpen, tr("空文件夹", "Empty folder"), tr("或没有访问权限", "Or no access permission")))
                     };
                 }
                 for (i, e) in entries.into_iter().enumerate() {
@@ -585,7 +586,7 @@ impl Home {
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::muted())
                         .child(icon(IconName::LoaderCircle, 12.0, c::accent()))
-                        .child(format!("传输中 {} 项 · {pct:.0}%", running.len()))
+                        .child(if is_en() { format!("Transferring {} item(s) · {pct:.0}%", running.len()) } else { format!("传输中 {} 项 · {pct:.0}%", running.len()) })
                 });
                 div().flex_1().min_h_0().flex().flex_col().child(thead).child(rows).children(status).into_any_element()
             }

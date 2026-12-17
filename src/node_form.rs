@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Home, MONO, c, icon, t};
+use crate::i18n::{is_en, tr};
 use crate::ui::{Glass as _, GlassHover as _, GlassStyle, MenuItem, MenuSide, dropdown_menu};
 use crate::mock::{Node, NodeId};
 
@@ -65,7 +66,7 @@ impl NodeForm {
         };
         let form = Self {
             editing: None,
-            name: input("例如 prod-web-01", "", window, cx),
+            name: input(tr("例如 prod-web-01", "e.g. prod-web-01"), "", window, cx),
             host: input("203.0.113.10", "", window, cx),
             port: input("22", "22", window, cx),
             user: input("root", "root", window, cx),
@@ -74,7 +75,7 @@ impl NodeForm {
             passphrase: cx.new(|cx| InputState::new(window, cx).placeholder("").masked(true)),
             note: input("", "", window, cx),
             tags: input("web, db", "", window, cx),
-            knock_ports: input("如 24813, 39104, 52671", "", window, cx),
+            knock_ports: input(tr("如 24813, 39104, 52671", "e.g. 24813, 39104, 52671"), "", window, cx),
             use_key: false,
             key_path_mode: false,
             key_id: None,
@@ -110,9 +111,9 @@ impl NodeForm {
             if t.is_empty() {
                 continue;
             }
-            let p: u16 = t.parse().map_err(|_| format!("敲门端口「{t}」无效，请填写 1–65535 的端口号"))?;
+            let p: u16 = t.parse().map_err(|_| if is_en() { format!("Invalid knock port \"{t}\" — enter a port between 1 and 65535") } else { format!("敲门端口「{t}」无效，请填写 1–65535 的端口号") })?;
             if p == 0 {
-                return Err("敲门端口号不能为 0".into());
+                return Err(tr("敲门端口号不能为 0", "Knock port cannot be 0").into());
             }
             out.push(p);
         }
@@ -138,9 +139,9 @@ impl Home {
 
     fn open_slot(&self, row: &AuthRow, id: NodeId, slot: &str) -> Result<Option<Zeroizing<String>>, String> {
         let Some((nonce, ct)) = row.secret(slot) else { return Ok(None) };
-        let vault = self.vault.as_ref().ok_or("主密钥未就绪")?;
+        let vault = self.vault.as_ref().ok_or_else(|| tr("主密钥未就绪", "Master key not ready"))?;
         let plain = vault.open_secret(nonce, ct, &aad(id, slot))?;
-        String::from_utf8(plain.to_vec()).map(|s| Some(Zeroizing::new(s))).map_err(|_| "已保存的内容不是有效文本".to_string())
+        String::from_utf8(plain.to_vec()).map(|s| Some(Zeroizing::new(s))).map_err(|_| tr("已保存的内容不是有效文本", "Saved content is not valid UTF-8 text").to_string())
     }
 
     /// 连接用:节点地址 + 解密后的认证信息。读取失败不会 panic,错误放进 `auth_error` 在连接页显示。
@@ -154,7 +155,7 @@ impl Home {
         let row = match row {
             Ok(r) => r,
             Err(e) => {
-                conn.auth_error = Some(format!("读取认证信息失败:{e}"));
+                conn.auth_error = Some(if is_en() { format!("Failed to load credentials: {e}") } else { format!("读取认证信息失败:{e}") });
                 return conn;
             }
         };
@@ -188,9 +189,9 @@ impl Home {
     /// 把节点里保存的密码换成新的(其余认证信息不动)。用户在终端里输入了新密码并选择保存时用。
     pub(crate) fn save_node_password(&mut self, id: NodeId, pw: &str) -> Result<(), String> {
         self.ensure_vault()?;
-        let store = self.store.as_mut().ok_or("本地库不可用")?;
+        let store = self.store.as_mut().ok_or_else(|| tr("本地库不可用", "Local database unavailable"))?;
         let mut row = store.load_auth(id)?;
-        let (n, c) = self.vault.as_ref().ok_or("主密钥未就绪")?.seal(pw.as_bytes(), &aad(id, SLOT_PASSWORD))?;
+        let (n, c) = self.vault.as_ref().ok_or_else(|| tr("主密钥未就绪", "Master key not ready"))?.seal(pw.as_bytes(), &aad(id, SLOT_PASSWORD))?;
         row.secrets.retain(|(slot, _, _)| slot != SLOT_PASSWORD);
         row.secrets.push((SLOT_PASSWORD.to_string(), n, c));
         store.save_auth(id, &row)
@@ -214,9 +215,9 @@ impl Home {
 
     /// 从弹窗读出要保存的认证信息并加密。`existing` 是编辑时库里已有的(私钥路径没变就沿用旧密文)。
     fn build_auth(&self, id: NodeId, existing: Option<&AuthRow>, cx: &App) -> Result<AuthRow, String> {
-        let f = self.form.as_ref().ok_or("弹窗已关闭")?;
+        let f = self.form.as_ref().ok_or_else(|| tr("弹窗已关闭", "Dialog closed"))?;
         let seal = |slot: &str, plain: &[u8]| -> Result<(String, Vec<u8>, Vec<u8>), String> {
-            let (n, c) = self.vault.as_ref().ok_or("主密钥未就绪")?.seal(plain, &aad(id, slot))?;
+            let (n, c) = self.vault.as_ref().ok_or_else(|| tr("主密钥未就绪", "Master key not ready"))?.seal(plain, &aad(id, slot))?;
             Ok((slot.to_string(), n, c))
         };
         let mut row = AuthRow { use_agent: f.use_agent, ..Default::default() };
@@ -234,10 +235,10 @@ impl Home {
             match same {
                 Some((n, c)) => row.secrets.push((SLOT_KEY.into(), n, c)),
                 None => {
-                    let pem = std::fs::read_to_string(crate::terminal::ssh::expand(&path)).map_err(|e| format!("读取私钥 {path} 失败:{e}"))?;
+                    let pem = std::fs::read_to_string(crate::terminal::ssh::expand(&path)).map_err(|e| if is_en() { format!("Failed to read private key {path}: {e}") } else { format!("读取私钥 {path} 失败:{e}") })?;
                     match russh::keys::decode_secret_key(&pem, None) {
                         Ok(_) | Err(russh::keys::Error::KeyIsEncrypted) => {}
-                        Err(e) => return Err(format!("{path} 不是有效的私钥:{e}")),
+                        Err(e) => return Err(if is_en() { format!("{path} is not a valid private key: {e}") } else { format!("{path} 不是有效的私钥:{e}") }),
                     }
                     row.secrets.push(seal(SLOT_KEY, pem.as_bytes())?);
                 }
@@ -313,13 +314,20 @@ impl Home {
                     }
                     if let Some(e) = err {
                         f.auth_locked = true;
-                        f.test = TestState::Err(format!("无法读取已保存的密码/私钥:{e}。保存时不会改动它们").into());
+                        f.test = TestState::Err(
+                            if is_en() {
+                                format!("Unable to read saved password/key: {e}. They will be left untouched when saving.")
+                            } else {
+                                format!("无法读取已保存的密码/私钥:{e}。保存时不会改动它们")
+                            }
+                            .into(),
+                        );
                     }
                     f.existing_auth = Some(row);
                 }
                 Err(e) => {
                     f.auth_locked = true;
-                    f.test = TestState::Err(format!("读取认证信息失败:{e}").into());
+                    f.test = TestState::Err(if is_en() { format!("Failed to load credentials: {e}") } else { format!("读取认证信息失败:{e}") }.into());
                 }
             }
         }
@@ -428,7 +436,7 @@ impl Home {
                     let new = crate::store::NewNode { group_id: self.groups[g].id, name: &name, user: &user, host: &host, port, note: &note, tags: &tags };
                     if let Err(e) = store.update_node(id, &new) {
                         crate::logs::push(crate::logs::Level::Error, "本地库", &format!("保存节点失败: {e}"));
-                        self.form_error(format!("保存失败:{e}"), cx);
+                        self.form_error(if is_en() { format!("Save failed: {e}") } else { format!("保存失败:{e}") }, cx);
                         return;
                     }
                 }
@@ -441,7 +449,7 @@ impl Home {
                         Ok(id) => id,
                         Err(e) => {
                             crate::logs::push(crate::logs::Level::Error, "本地库", &format!("保存节点失败: {e}"));
-                            self.form_error(format!("保存失败:{e}"), cx);
+                            self.form_error(if is_en() { format!("Save failed: {e}") } else { format!("保存失败:{e}") }, cx);
                             return;
                         }
                     }
@@ -470,7 +478,7 @@ impl Home {
                     self.groups[g].nodes.push(Node { id, name: name.clone(), user_host: user_host.clone(), note: note.clone(), tags: tags.clone(), stacks: vec![], os: crate::osinfo::OsKind::Unknown, created_at: crate::store::now_secs(), last_connected: 0 });
                     self.form.as_mut().map(|f| f.editing = Some(id));
                 }
-                self.form_error(format!("节点已保存,但认证信息没存上:{e}"), cx);
+                self.form_error(if is_en() { format!("Node saved, but credentials failed to save: {e}") } else { format!("节点已保存,但认证信息没存上:{e}") }, cx);
                 return;
             }
         }
@@ -512,7 +520,7 @@ impl Home {
         let Some(f) = &self.form else { return };
         let host = NodeForm::val(&f.host, cx);
         if host.is_empty() {
-            self.form_error("请先填写主机地址".into(), cx);
+            self.form_error(tr("请先填写主机地址", "Please enter a host address first").into(), cx);
             return;
         }
         let user = NodeForm::val(&f.user, cx);
@@ -527,13 +535,13 @@ impl Home {
         } else if !key_path_mode {
             match key_id {
                 Some(kid) => self.ensure_vault().and_then(|_| self.load_key_auth(kid)).map(Some),
-                None => Err("请选择一把私钥".to_string()),
+                None => Err(tr("请选择一把私钥", "Please select a private key").to_string()),
             }
         } else if path.is_empty() {
-            Err("请填写私钥路径".to_string())
+            Err(tr("请填写私钥路径", "Please enter a private key path").to_string())
         } else {
             std::fs::read_to_string(crate::terminal::ssh::expand(&path))
-                .map_err(|e| format!("读取私钥 {path} 失败:{e}"))
+                .map_err(|e| if is_en() { format!("Failed to read private key {path}: {e}") } else { format!("读取私钥 {path} 失败:{e}") })
                 .map(|pem| Some(KeyAuth { pem: Zeroizing::new(pem), passphrase: (!pass.is_empty()).then(|| Zeroizing::new(pass.clone())), label: path.clone() }))
         };
         let key = match key {
@@ -547,7 +555,7 @@ impl Home {
         if auth.key.is_none() && !auth.agent && auth.password.is_none() {
             // 没有可用的登录方式:只能验证到网络和主机密钥这一步,密码连接时再问
             if let Some(f) = &mut self.form {
-                f.test = TestState::Err("还没有配置登录方式:连接时会让你输入密码".into());
+                f.test = TestState::Err(tr("还没有配置登录方式:连接时会让你输入密码", "No auth method configured — you'll be prompted for a password when connecting").into());
             }
             cx.notify();
             return;
@@ -578,10 +586,10 @@ impl Home {
                         Ok(())
                     }
                     Ok(Err(e)) => Err(io.failure().filter(|m| !e.contains(m.as_str())).map(|m| format!("{e}({m})")).unwrap_or(e)),
-                    Err(_) => Err("连接超时".to_string()),
+                    Err(_) => Err(tr("连接超时", "Connection timed out").to_string()),
                 }
             });
-            let res = job.await.unwrap_or_else(|e| Err(format!("内部错误:{e}")));
+            let res = job.await.unwrap_or_else(|e| Err(if is_en() { format!("Internal error: {e}") } else { format!("内部错误:{e}") }));
             let ms = started.elapsed().as_millis() as u32;
             let _ = this.update(cx, |this, cx| {
                 if let Some(f) = &mut this.form {
@@ -609,7 +617,7 @@ impl Home {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择私钥".into()),
+            prompt: Some(tr("选择私钥", "Select Private Key").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -688,9 +696,9 @@ impl Home {
         );
 
         let mut body = crate::ui::form_body()
-            .child(form_field("名称").required().err(name_err.then_some("填一个名字,方便在列表里认出它")).child(text_field(&f.name).error(name_err)))
-            .child(form_field("地址").required().hint("IP 或域名").err(host_err.then_some("填服务器的 IP 或域名")).child(text_field(&f.host).error(host_err).mono(true)))
-            .child(form_pair(form_field("用户名").child(text_field(&f.user).mono(true)), form_field("SSH 端口").child(text_field(&f.port).mono(true))));
+            .child(form_field(tr("名称", "Name")).required().err(name_err.then_some(tr("填一个名字,方便在列表里认出它", "Enter a name to identify this node"))).child(text_field(&f.name).error(name_err)))
+            .child(form_field(tr("地址", "Address")).required().hint(tr("IP 或域名", "IP or hostname")).err(host_err.then_some(tr("填服务器的 IP 或域名", "Enter the server's IP or hostname"))).child(text_field(&f.host).error(host_err).mono(true)))
+            .child(form_pair(form_field(tr("用户名", "Username")).child(text_field(&f.user).mono(true)), form_field(tr("SSH 端口", "SSH Port")).child(text_field(&f.port).mono(true))));
 
         // ---- 认证 ----
         let eye = div()
@@ -709,28 +717,28 @@ impl Home {
         // 密码标签行右侧「+ 私钥、SSH Agent、端口敲门」,点开下拉
         let mut remaining: Vec<&'static str> = vec![];
         if !f.use_key {
-            remaining.push("私钥");
+            remaining.push(tr("私钥", "Private Key"));
         }
         if !f.use_agent {
             remaining.push("SSH Agent");
         }
         if !f.use_knock {
-            remaining.push("端口敲门");
+            remaining.push(tr("端口敲门", "Port Knocking"));
         }
         let add_link = (!remaining.is_empty()).then(|| {
             let menu = f.add_menu.then(|| {
                 let mut items = vec![];
                 let mut kinds: Vec<u8> = vec![];
                 if !f.use_key {
-                    items.push(MenuItem::new("私钥").sub("从钥匙串里选一把密钥").icon(IconName::KeyRound));
+                    items.push(MenuItem::new(tr("私钥", "Private Key")).sub(tr("从钥匙串里选一把密钥", "Pick a key from your keychain")).icon(IconName::KeyRound));
                     kinds.push(0);
                 }
                 if !f.use_agent {
-                    items.push(MenuItem::new("SSH Agent").sub("使用本机 ssh-agent 中的密钥").icon(IconName::FingerprintPattern));
+                    items.push(MenuItem::new("SSH Agent").sub(tr("使用本机 ssh-agent 中的密钥", "Use keys from local ssh-agent")).icon(IconName::FingerprintPattern));
                     kinds.push(1);
                 }
                 if !f.use_knock {
-                    items.push(MenuItem::new("端口敲门").sub("连接前自动按顺序发送 UDP 敲门包").icon(IconName::Shield));
+                    items.push(MenuItem::new(tr("端口敲门", "Port Knocking")).sub(tr("连接前自动按顺序发送 UDP 敲门包", "Send a sequence of UDP knock packets before connecting")).icon(IconName::Shield));
                     kinds.push(2);
                 }
                 let (t1, t2) = (cx.entity(), cx.entity());
@@ -773,7 +781,7 @@ impl Home {
                 .flex()
                 .flex_row()
                 .justify_end()
-                .child(form_link("add-auth", Some(IconName::Plus), remaining.join("、")).on_click(cx.listener(|this, _, _, cx| {
+                .child(form_link("add-auth", Some(IconName::Plus), remaining.join(tr("、", ", "))).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(f) = &mut this.form {
                         f.add_menu = true;
                         cx.notify();
@@ -781,7 +789,7 @@ impl Home {
                 })))
                 .children(menu)
         });
-        let mut pwd = form_field("密码").note("可不填").hint("用密钥或 Agent 登录时可以不填").child(text_field(&f.password).suffix(eye));
+        let mut pwd = form_field(tr("密码", "Password")).note(tr("可不填", "Optional")).hint(tr("用密钥或 Agent 登录时可以不填", "Leave blank when signing in with a key or SSH Agent")).child(text_field(&f.password).suffix(eye));
         if let Some(a) = add_link {
             pwd = pwd.action(a);
         }
@@ -790,7 +798,7 @@ impl Home {
             // 只从钥匙串里选;钥匙串为空时给一个提示项,选它什么也不做
             let mut items: Vec<MenuItem> = self.keys.iter().map(|k| MenuItem::new(k.name.clone()).sub(k.algo.trim_start_matches("ssh-").to_string()).icon(IconName::KeyRound)).collect();
             if items.is_empty() {
-                items.push(MenuItem::new("钥匙串里还没有密钥").sub("先到节点页的「钥匙串」导入或生成").icon(IconName::KeyRound));
+                items.push(MenuItem::new(tr("钥匙串里还没有密钥", "No keys in keychain")).sub(tr("先到节点页的「钥匙串」导入或生成", "Import or generate a key in Keychain first")).icon(IconName::KeyRound));
             }
             let n_keys = self.keys.len();
             let ids: Vec<i64> = self.keys.iter().map(|k| k.id).collect();
@@ -823,13 +831,13 @@ impl Home {
                 move |_, cx| k3.update(cx, |h, cx| h.close_menus(cx)),
                 Some(rm.into_any_element()),
             );
-            body = body.child(form_field("私钥").hint("钥匙串里的密钥;右侧 × 不再用私钥").child(sel_el));
+            body = body.child(form_field(tr("私钥", "Private Key")).hint(tr("钥匙串里的密钥;右侧 × 不再用私钥", "Key from your keychain; click × to remove")).child(sel_el));
         } else if f.use_key {
             body = body.child(
-                form_field("私钥文件").child(
+                form_field(tr("私钥文件", "Private Key File")).child(
                     text_field(&f.key_path)
                         .mono(true)
-                        .suffix(ctl_btn("browse-key", Some(IconName::FolderOpen), "浏览", 28.0).on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))))
+                        .suffix(ctl_btn("browse-key", Some(IconName::FolderOpen), tr("浏览", "Browse"), 28.0).on_click(cx.listener(|this, _, window, cx| this.browse_key(window, cx))))
                         .suffix(x_btn("rm-key").on_click(cx.listener(|this, _, _, cx| {
                             if let Some(f) = &mut this.form {
                                 f.use_key = false;
@@ -838,10 +846,10 @@ impl Home {
                         }))),
                 ),
             );
-            body = body.child(form_field("私钥口令").note("可不填").child(text_field(&f.passphrase)));
+            body = body.child(form_field(tr("私钥口令", "Passphrase")).note(tr("可不填", "Optional")).child(text_field(&f.passphrase)));
         }
         if f.use_agent {
-            body = body.child(form_field("SSH Agent").child(field_static("使用本机 ssh-agent 中的密钥", false).child(x_btn("rm-agent").on_click(cx.listener(|this, _, _, cx| {
+            body = body.child(form_field("SSH Agent").child(field_static(tr("使用本机 ssh-agent 中的密钥", "Use keys from local ssh-agent"), false).child(x_btn("rm-agent").on_click(cx.listener(|this, _, _, cx| {
                 if let Some(f) = &mut this.form {
                     f.use_agent = false;
                     cx.notify();
@@ -850,8 +858,8 @@ impl Home {
         }
         if f.use_knock {
             body = body.child(
-                form_field("端口敲门")
-                    .hint("UDP 端口顺序，逗号或空格分隔；右侧 × 关闭敲门")
+                form_field(tr("端口敲门", "Port Knocking"))
+                    .hint(tr("UDP 端口顺序，逗号或空格分隔；右侧 × 关闭敲门", "UDP port sequence, comma- or space-separated; click × to disable"))
                     .child(
                         text_field(&f.knock_ports)
                             .mono(true)
@@ -866,22 +874,26 @@ impl Home {
             );
         }
         body = body
-            .child(form_pair(form_field("分组").child(group_select), form_field("标签").note("可不填").hint("多个用逗号隔开").child(text_field(&f.tags))))
-            .child(form_field("备注").note("可不填").child(text_field(&f.note)));
+            .child(form_pair(form_field(tr("分组", "Group")).child(group_select), form_field(tr("标签", "Tags")).note(tr("可不填", "Optional")).hint(tr("多个用逗号隔开", "Separate multiple tags with commas")).child(text_field(&f.tags))))
+            .child(form_field(tr("备注", "Note")).note(tr("可不填", "Optional")).child(text_field(&f.note)));
 
         let test_result = match &f.test {
             TestState::Idle => None,
-            TestState::Running => Some((c::muted(), "正在连接…".to_string())),
-            TestState::Ok(ms) => Some((c::online(), format!("连接成功 · {ms}ms"))),
+            TestState::Running => Some((c::muted(), tr("正在连接…", "Connecting...").to_string())),
+            TestState::Ok(ms) => Some((c::online(), if is_en() { format!("Connected · {ms}ms") } else { format!("连接成功 · {ms}ms") })),
             TestState::Err(e) => Some((c::danger(), e.to_string())),
         };
         let can_submit = !NodeForm::val(&f.name, cx).is_empty() && !NodeForm::val(&f.host, cx).is_empty();
         let editing = f.editing.is_some();
-        let test_btn = ctl_btn("test-conn", Some(IconName::Zap), "测试连接", 34.0).on_click(cx.listener(|this, _, _, cx| this.test_connection(cx)));
-        let cancel = ctl_btn("cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.close_form(cx)));
-        let submit = crate::ui::pri_btn("submit", if editing { "保存" } else { "添加节点" }, can_submit, None).on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx)));
+        let test_btn = ctl_btn("test-conn", Some(IconName::Zap), tr("测试连接", "Test Connection"), 34.0).on_click(cx.listener(|this, _, _, cx| this.test_connection(cx)));
+        let cancel = ctl_btn("cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| this.close_form(cx)));
+        let submit = crate::ui::pri_btn("submit", if editing { tr("保存", "Save") } else { tr("添加节点", "Add Node") }, can_submit, None).on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx)));
         let footer = crate::ui::form_foot(test_result.map(|(color, text)| (SharedString::from(text), color)), [test_btn.into_any_element(), cancel.into_any_element(), submit.into_any_element()]);
-        let header = crate::ui::form_head(if editing { "编辑节点" } else { "添加节点" }, "通过 SSH 连接一台服务器,服务器上不用装任何东西", cx.listener(|this, _, _, cx| this.close_form(cx)));
+        let header = crate::ui::form_head(
+            if editing { tr("编辑节点", "Edit Node") } else { tr("添加节点", "Add Node") },
+            tr("通过 SSH 连接一台服务器,服务器上不用装任何东西", "Connect to any server over SSH — no server-side installation required"),
+            cx.listener(|this, _, _, cx| this.close_form(cx)),
+        );
 
         Some(crate::ui::modal(
             "node-dialog",
@@ -929,7 +941,7 @@ impl Render for PortsTip {
                 div()
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::ghost())
-                    .child(format!("全部端口 · {}", self.0.len())),
+                    .child(if is_en() { format!("All Ports · {}", self.0.len()) } else { format!("全部端口 · {}", self.0.len()) }),
             )
             .children(self.0.iter().map(|p| {
                 div()

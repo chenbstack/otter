@@ -9,6 +9,7 @@ use super::super::*;
 use super::dockerpages::DockAsk;
 use crate::ctfiles::CtKind;
 use crate::docker::Action;
+use crate::i18n::{is_en, tr};
 use crate::sysops::{self, Job, Kind};
 
 #[derive(Default)]
@@ -192,7 +193,7 @@ impl Home {
                 self.dock.comp.path = path;
                 self.dock.comp.dir = dir;
             }
-            _ => self.dock.comp.phase = Phase::Err("找不到这个堆栈的容器".into()),
+            _ => self.dock.comp.phase = Phase::Err(tr("找不到这个堆栈的容器", "No container found for this stack").into()),
         }
         // 丢掉上次没取走的结果
         if let Some(d) = self.comp_docker() {
@@ -332,8 +333,8 @@ impl Home {
                         self.dock.comp.envs = envs.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect();
                         let mut list = files.split(',').map(str::trim).filter(|f| !f.is_empty());
                         match list.next() {
-                            None => self.dock.comp.phase = Phase::Err("这个堆栈的容器没有记录 compose 文件的位置,可能不是用 docker compose 启动的".into()),
-                            Some(first) if !first.starts_with('/') => self.dock.comp.phase = Phase::Err(format!("compose 文件路径不是绝对路径:{first}")),
+                            None => self.dock.comp.phase = Phase::Err(tr("这个堆栈的容器没有记录 compose 文件的位置,可能不是用 docker compose 启动的", "This stack's containers have no recorded compose file path; it may not have been started with docker compose").into()),
+                            Some(first) if !first.starts_with('/') => self.dock.comp.phase = Phase::Err(if is_en() { format!("Compose file path is not absolute: {first}") } else { format!("compose 文件路径不是绝对路径:{first}") }),
                             Some(first) => {
                                 self.dock.comp.path = first.to_string();
                                 self.dock.comp.dir = if dir.is_empty() { first.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default() } else { dir.to_string() };
@@ -384,7 +385,11 @@ impl Home {
 
     fn comp_not_found(&mut self) {
         let path = self.dock.comp.path.clone();
-        self.dock.comp.phase = Phase::Err(format!("读不到 compose 文件:{path}\n它可能是管理这个堆栈的容器(Dockge、Arcane 等)里的路径,服务器上没有这个文件,也没有找到对应的挂载目录。"));
+        self.dock.comp.phase = Phase::Err(if is_en() {
+            format!("Cannot read compose file: {path}\nIt may be a path inside a manager container (Dockge, Arcane, etc.) that does not exist on the host, and no matching mount was found.")
+        } else {
+            format!("读不到 compose 文件:{path}\n它可能是管理这个堆栈的容器(Dockge、Arcane 等)里的路径,服务器上没有这个文件,也没有找到对应的挂载目录。")
+        });
     }
 
     /// 路径换算的结果:换算出了不同的宿主机路径就改读它,并进入只读模式
@@ -442,7 +447,7 @@ impl Home {
         if self.dock.comp.mapped.is_none() {
             return false;
         }
-        self.dock.notice = Some(("这个堆栈由容器里的管理器管理,这里只读;请在管理器里修改".into(), std::time::Instant::now()));
+        self.dock.notice = Some((tr("这个堆栈由容器里的管理器管理,这里只读;请在管理器里修改", "This stack is managed by a containerized manager and is read-only here; edit it in the manager instead").into(), std::time::Instant::now()));
         cx.notify();
         true
     }
@@ -453,7 +458,7 @@ impl Home {
         }
         let mut text = self.tab_text(tab, cx);
         if tab == Tab::Compose && text.trim().is_empty() {
-            self.dock.notice = Some(("compose 文件不能是空的".into(), std::time::Instant::now()));
+            self.dock.notice = Some((tr("compose 文件不能是空的", "Compose file cannot be empty").into(), std::time::Instant::now()));
             cx.notify();
             return;
         }
@@ -469,7 +474,7 @@ impl Home {
             c.orig = text.clone();
             (c.path.clone(), c.root)
         };
-        let job = Job { label: "保存".into(), target: path.clone(), script: write_script(&path), root, input: Some(text), reload: None, guard: None, secs: 0, calm: false };
+        let job = Job { label: tr("保存", "Save").into(), target: path.clone(), script: write_script(&path), root, input: Some(text), reload: None, guard: None, secs: 0, calm: false };
         self.dock_act(Action::Sys(job), cx);
     }
 
@@ -491,12 +496,12 @@ impl Home {
         let action = Action::ComposeUp { project: stack.clone(), dir: self.dock.comp.dir.clone(), files: std::iter::once(self.dock.comp.path.clone()).chain(self.dock.comp.others.clone()).collect(), envs: self.dock.comp.envs.clone(), pull: self.dock.comp.pull };
         self.ask(
             DockAsk {
-                title: "应用到堆栈",
+                title: tr("应用到堆栈", "Apply to Stack"),
                 tile: IconName::Layers,
                 name: stack,
                 detail: "Docker Compose",
-                body: "按 compose 文件和 env 重新创建有变化的服务,这些服务会短暂重启;没有变化的服务不受影响",
-                label: "应用",
+                body: tr("按 compose 文件和 env 重新创建有变化的服务,这些服务会短暂重启;没有变化的服务不受影响", "Recreates changed services based on the compose and .env files; unchanged services are unaffected"),
+                label: tr("应用", "Apply"),
                 action,
                 list: Vec::new(),
             },
@@ -513,7 +518,7 @@ impl Home {
         let ready = matches!(phase, Phase::Ready);
         let dirty = self.comp_dirty(cx);
         let w = (f32::from(window.viewport_size().width) * 0.62).clamp(520.0, 820.0);
-        let sub = if path.is_empty() { "正在读取…".to_string() } else { path.clone() };
+        let sub = if path.is_empty() { tr("正在读取…", "Loading…").to_string() } else { path.clone() };
         let info = div()
             .flex_shrink_0()
             .flex()
@@ -521,8 +526,8 @@ impl Home {
             .gap(px(12.0))
             .mx(px(16.0))
             .mt(px(14.0))
-            .child(field_col("堆栈名称", Some(190.0), crate::ui::field_static(stack.clone(), false)))
-            .child(field_col("文件路径", None, crate::ui::field_static(sub, true)));
+            .child(field_col(tr("堆栈名称", "Stack Name"), Some(190.0), crate::ui::field_static(stack.clone(), false)))
+            .child(field_col(tr("文件路径", "File Path"), None, crate::ui::field_static(sub, true)));
         let head = div()
             .h(px(52.0))
             .flex_shrink_0()
@@ -534,19 +539,23 @@ impl Home {
             .border_b_1()
             .border_color(c::border())
             .child(icon(IconName::Layers, 16.0, c::secondary()))
-            .child(div().flex_shrink_0().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(format!("编辑 {stack}")))
+            .child(div().flex_shrink_0().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(if is_en() { format!("Edit {stack}") } else { format!("编辑 {stack}") }))
             .child(div().w(px(4.0)))
             .child(super::syspages::chip(("comp-tab", 0), "Compose", tab == Tab::Compose).on_click(cx.listener(|this, _, window, cx| this.comp_tab(Tab::Compose, window, cx))))
             .child(super::syspages::chip(("comp-tab", 1), ".env", tab == Tab::Env).on_click(cx.listener(|this, _, window, cx| this.comp_tab(Tab::Env, window, cx))))
             .child(div().flex_1())
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("comp-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.comp_close(cx))), "关闭"));
+            .child(super::syspages::tip(super::dockerpages::icon_btn(("comp-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.comp_close(cx))), tr("关闭", "Close")));
         let hint = if ready && tab == Tab::Compose {
             match (&c.mapped, managed_hint(&c.path, c.others.len())) {
-                (Some(orig), h) => Some(format!("这个堆栈由容器里的管理器管理,标签里记的路径是 {orig}(在那个容器里),这里显示的是它在服务器上对应的文件,只读。请在管理器里修改{}", h.map(|h| format!("\n{h}")).unwrap_or_default())),
+                (Some(orig), h) => Some(if is_en() {
+                    format!("This stack is managed by a containerized manager (label path: {orig}). Showing the mapped host file as read-only; edit it in the manager.{}", h.map(|h| format!("\n{h}")).unwrap_or_default())
+                } else {
+                    format!("这个堆栈由容器里的管理器管理,标签里记的路径是 {orig}(在那个容器里),这里显示的是它在服务器上对应的文件,只读。请在管理器里修改{}", h.map(|h| format!("\n{h}")).unwrap_or_default())
+                }),
                 (None, h) => h,
             }
         } else if ready && c.env_missing {
-            Some("这个 env 文件还不存在,保存时会创建".to_string())
+            Some(tr("这个 env 文件还不存在,保存时会创建", "This .env file does not exist yet and will be created on save").to_string())
         } else {
             None
         };
@@ -567,7 +576,7 @@ impl Home {
                 .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(h))
         });
         let body: AnyElement = match phase {
-            Phase::Loading => crate::ui::loading("正在读取…").into_any_element(),
+            Phase::Loading => crate::ui::loading(tr("正在读取…", "Loading…")).into_any_element(),
             Phase::Err(e) => div()
                 .flex_1()
                 .px(px(32.0))
@@ -611,7 +620,7 @@ impl Home {
                     .when(!on, |d| d.border_color(c::field_border()))
                     .children(on.then(|| icon(IconName::Check, 12.0, c::on_accent()))),
             )
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("强制拉取镜像"))
+            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("强制拉取镜像", "Force pull images")))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dock.comp.pull = !this.dock.comp.pull;
                 cx.notify();
@@ -627,7 +636,7 @@ impl Home {
             .font_weight(FontWeight::SEMIBOLD)
             .when(ready && dirty, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
             .when(!(ready && dirty), |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()))
-            .child("保存")
+            .child(tr("保存", "Save"))
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.comp_dirty(cx) {
                     this.comp_save(cx);
@@ -635,7 +644,8 @@ impl Home {
             }));
         let status = applying.then(|| {
             let secs = c.applying_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            let what = if c.pull { "正在拉取最新镜像并重新创建服务" } else { "正在重新创建有变化的服务" };
+            let what = if c.pull { tr("正在拉取最新镜像并重新创建服务", "Pulling latest images and recreating services") } else { tr("正在重新创建有变化的服务", "Recreating changed services") };
+            let msg = if is_en() { format!("{what}… {secs}s elapsed") } else { format!("{what}… 已用 {secs} 秒") };
             div()
                 .flex_shrink_0()
                 .flex()
@@ -645,7 +655,7 @@ impl Home {
                 .px(px(16.0))
                 .pb(px(12.0))
                 .child(crate::ui::dot_spinner_scaled(("comp-applying", 0), c::accent(), 1.2))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("{what}… 已用 {secs} 秒")))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(msg))
         });
         let foot = div()
             .flex_shrink_0()
@@ -661,7 +671,7 @@ impl Home {
             .child(div().flex_1())
             .child(save)
             .child(
-                crate::node_form::ctl_btn("comp-redeploy", None, if applying { "应用中…" } else { "应用" }, 34.0)
+                crate::node_form::ctl_btn("comp-redeploy", None, if applying { tr("应用中…", "Applying…") } else { tr("应用", "Apply") }, 34.0)
                     .when(applying, |d| d.opacity(0.6))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.dock.comp.applying {
@@ -704,12 +714,16 @@ fn managed_hint(path: &str, extra: usize) -> Option<String> {
     let low = path.to_lowercase();
     let mut v: Vec<String> = Vec::new();
     if low.contains("/1panel/") && low.contains("/apps/") {
-        v.push("这是 1Panel 应用商店装的应用,1Panel 升级或修改参数时会重新生成这个文件,你的改动可能被覆盖".into());
+        v.push(tr("这是 1Panel 应用商店装的应用,1Panel 升级或修改参数时会重新生成这个文件,你的改动可能被覆盖", "Installed via 1Panel App Store; 1Panel regenerates this file on upgrades or config changes and may overwrite your edits").into());
     } else if low.contains("portainer") || low.contains("/data/compose/") {
-        v.push("这个堆栈可能由 Portainer 管理,它会用自己保存的内容覆盖这个文件".into());
+        v.push(tr("这个堆栈可能由 Portainer 管理,它会用自己保存的内容覆盖这个文件", "This stack may be managed by Portainer, which can overwrite this file with its own copy").into());
     }
     if extra > 0 {
-        v.push(format!("这个堆栈由 {} 个 compose 文件组成,这里只编辑第一个;应用时会带上全部文件", extra + 1));
+        v.push(if is_en() {
+            format!("This stack consists of {} compose files. Only the first is edited here; all files are included when applying.", extra + 1)
+        } else {
+            format!("这个堆栈由 {} 个 compose 文件组成,这里只编辑第一个;应用时会带上全部文件", extra + 1)
+        });
     }
     (!v.is_empty()).then(|| v.join("\n"))
 }
@@ -747,9 +761,9 @@ impl Home {
     pub(crate) fn create_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let c = &mut self.dock.comp.create;
         if c.name.is_none() {
-            let n = cx.new(|cx| InputState::new(window, cx).placeholder("小写字母、数字、- 和 _,如 myapp"));
+            let n = cx.new(|cx| InputState::new(window, cx).placeholder(tr("小写字母、数字、- 和 _,如 myapp", "Lowercase letters, digits, - and _, e.g. myapp")));
             cx.observe(&n, |_, _, cx| cx.notify()).detach();
-            let p = cx.new(|cx| InputState::new(window, cx).placeholder("堆栈文件所在的目录"));
+            let p = cx.new(|cx| InputState::new(window, cx).placeholder(tr("堆栈文件所在的目录", "Directory for stack files")));
             cx.observe(&p, |_, _, cx| cx.notify()).detach();
             let e = cx.new(|cx| EditorState::new(window, cx).language("yaml").line_number(true));
             cx.observe(&e, |_, _, cx| cx.notify()).detach();
@@ -815,13 +829,14 @@ impl Home {
         self.create_clear_marks(cx);
         match issue {
             ComposeIssue::Line(n) => {
-                mark(&ce, n.saturating_sub(1), "docker compose 在这里报了语法问题", cx);
+                mark(&ce, n.saturating_sub(1), tr("docker compose 在这里报了语法问题", "docker compose reported a syntax error here"), cx);
                 self.dock.comp.create.tab = Tab::Compose;
             }
             ComposeIssue::Var(name) => {
                 let uses: Vec<usize> = ce.read(cx).value().lines().enumerate().filter(|(_, l)| l.contains(&format!("${{{name}")) || l.contains(&format!("${name}"))).map(|(i, _)| i).collect();
                 for i in uses {
-                    mark(&ce, i, &format!("变量 {name} 没有值,到 .env 里填上"), cx);
+                    let msg = if is_en() { format!("Variable {name} has no value; set it in .env") } else { format!("变量 {name} 没有值,到 .env 里填上") };
+                    mark(&ce, i, &msg, cx);
                 }
                 let mut env = ee.read(cx).value().to_string();
                 let has = env.lines().any(|l| l.trim_start().strip_prefix(name.as_str()).is_some_and(|r| r.trim_start().starts_with('=')));
@@ -833,7 +848,7 @@ impl Home {
                     ee.update(cx, |s, cx| s.set_value(&env, window, cx));
                 }
                 let line = env.lines().position(|l| l.trim_start().strip_prefix(name.as_str()).is_some_and(|r| r.trim_start().starts_with('='))).unwrap_or(0);
-                mark(&ee, line, "在这里填上这个变量的值", cx);
+                mark(&ee, line, tr("在这里填上这个变量的值", "Enter the value for this variable here"), cx);
                 self.dock.comp.create.tab = Tab::Env;
             }
         }
@@ -871,13 +886,13 @@ impl Home {
         let mut text = e.read(cx).value().to_string();
         let mut env = c.env_editor.clone().map(|v| v.read(cx).value().to_string()).unwrap_or_default();
         let err = if !crate::docker::valid_project(&name) {
-            Some("堆栈名只能用小写字母、数字、- 和 _,并以字母或数字开头")
+            Some(tr("堆栈名只能用小写字母、数字、- 和 _,并以字母或数字开头", "Stack name must start with a letter or digit and contain only lowercase letters, digits, - and _"))
         } else if !dir.starts_with('/') || dir.chars().any(|c| c.is_control()) {
-            Some("存储地址要是以 / 开头的绝对路径")
+            Some(tr("存储地址要是以 / 开头的绝对路径", "Storage path must be an absolute path starting with /"))
         } else if text.trim().is_empty() {
-            Some("compose 内容不能是空的")
+            Some(tr("compose 内容不能是空的", "Compose content cannot be empty"))
         } else if self.node().stacks.iter().any(|s| s.name == name) {
-            Some("已经有同名的堆栈")
+            Some(tr("已经有同名的堆栈", "A stack with this name already exists"))
         } else {
             None
         };
@@ -924,8 +939,8 @@ impl Home {
             .border_b_1()
             .border_color(c::border())
             .child(icon(IconName::Layers, 16.0, c::secondary()))
-            .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child("创建堆栈"))
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("create-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.create_close(cx))), "关闭"));
+            .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(tr("创建堆栈", "Create Stack")))
+            .child(super::syspages::tip(super::dockerpages::icon_btn(("create-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.create_close(cx))), tr("关闭", "Close")));
         let input = |i: Option<Entity<InputState>>, mono: bool| i.map(|i| crate::ui::text_field(&i).mono(mono).into_any_element()).unwrap_or_else(|| div().into_any_element());
         let tab = c.tab;
         let tabs = div()
@@ -956,11 +971,17 @@ impl Home {
             .flex()
             .flex_row()
             .gap(px(12.0))
-            .child(field_col("堆栈名称", Some(190.0), input(c.name.clone(), false)))
-            .child(field_col("存储地址", None, input(c.path.clone(), true)));
+            .child(field_col(tr("堆栈名称", "Stack Name"), Some(190.0), input(c.name.clone(), false)))
+            .child(field_col(tr("存储地址", "Storage Path"), None, input(c.path.clone(), true)));
         let top = div().flex_shrink_0().flex().flex_col().gap(px(12.0)).px(px(16.0)).pt(px(16.0)).pb(px(12.0)).child(row).child(tabs);
         let body = div().flex_1().min_h_0().flex().flex_col().child(top).child(editor);
-        let hint = if name.is_empty() { String::new() } else { format!("将创建 {}/docker-compose.yml 并启动", dir.trim_end_matches('/')) };
+        let hint = if name.is_empty() {
+            String::new()
+        } else if is_en() {
+            format!("Will create {}/docker-compose.yml and start", dir.trim_end_matches('/'))
+        } else {
+            format!("将创建 {}/docker-compose.yml 并启动", dir.trim_end_matches('/'))
+        };
         let create = div()
             .id("create-ok")
             .h(px(34.0))
@@ -977,7 +998,7 @@ impl Home {
             .when(creating, |d| d.opacity(0.6))
             .gap(px(8.0))
             .when(creating, |d| d.child(crate::ui::dot_spinner(("create-ok-spin", 0), c::on_accent())))
-            .child(if creating { "创建中" } else { "创建" })
+            .child(if creating { tr("创建中", "Creating") } else { tr("创建", "Create") })
             .on_click(cx.listener(|this, _, _, cx| this.create_submit(cx)));
         let foot = div()
             .flex_shrink_0()

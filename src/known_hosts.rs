@@ -2,6 +2,7 @@
 
 use russh::keys::{HashAlg, PublicKey};
 
+use crate::i18n::tr;
 use crate::terminal::ssh::known_hosts_file;
 
 pub struct KnownHost {
@@ -27,9 +28,9 @@ fn parse_line(line: &str) -> Option<KnownHost> {
     let pat = it.next()?;
     let algo = it.next()?;
     let b64 = it.next()?;
-    let fingerprint = PublicKey::from_openssh(&format!("{algo} {b64}")).map(|k| k.fingerprint(HashAlg::Sha256).to_string()).unwrap_or_else(|_| "无法解析".into());
+    let fingerprint = PublicKey::from_openssh(&format!("{algo} {b64}")).map(|k| k.fingerprint(HashAlg::Sha256).to_string()).unwrap_or_else(|_| tr("无法解析", "Unable to parse").into());
     let host = if pat.starts_with("|1|") {
-        "已哈希".to_string()
+        tr("已哈希", "Hashed").to_string()
     } else if let Some(rest) = pat.strip_prefix('[') {
         match rest.split_once("]:") {
             Some((h, p)) => format!("{h}:{p}"),

@@ -11,6 +11,7 @@ use super::logpane::{drawer_close, drawer_head, drawer_note as ct_note_view, dra
 use crate::crontasks::{self, UpdateCfg, UpdateItem};
 use crate::ctfiles::{self, CtKind};
 use crate::files::Target;
+use crate::i18n::{is_en, tr};
 use crate::sysops::quote;
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -104,7 +105,7 @@ impl Home {
     /// 批量检查当前节点所有容器的远端镜像更新(不拉取镜像层,结果持久化到服务器 check-cache.json)
     pub(crate) fn ct_check_all(&mut self, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的检查远端镜像".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的检查远端镜像", "Demo data: remote image check is not executed").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -113,9 +114,10 @@ impl Home {
         }
         let Some(d) = self.ct_docker() else { return };
         let cmd = format!(
-            "if [ -x {h} ]; then {h} container check --all --cache {cache}; else echo 'ERR 未安装 otter-helper,请重新进入容器页自动推送' >&2; exit 1; fi",
+            "if [ -x {h} ]; then {h} container check --all --cache {cache}; else echo 'ERR {msg}' >&2; exit 1; fi",
             h = crate::srvdata::HELPER,
-            cache = crate::srvdata::DOCKER_CHECK_CACHE
+            cache = crate::srvdata::DOCKER_CHECK_CACHE,
+            msg = tr("未安装 otter-helper,请重新进入容器页自动推送", "otter-helper is not installed; re-enter the Containers page to push it automatically"),
         );
         d.root_run("ct:upd:check", cmd, 90);
         self.dock.ct.checking = Some("all".into());
@@ -131,7 +133,7 @@ impl Home {
     fn ct_check_one_inner(&mut self, name: &str, quiet: bool, cx: &mut Context<Self>) {
         if self.demo {
             if !quiet {
-                self.dock.notice = Some(("演示数据,不会真的检查远端镜像".into(), Instant::now()));
+                self.dock.notice = Some((tr("演示数据,不会真的检查远端镜像", "Demo data: remote image check is not executed").into(), Instant::now()));
                 cx.notify();
             }
             return;
@@ -141,10 +143,11 @@ impl Home {
         }
         let Some(d) = self.ct_docker() else { return };
         let cmd = format!(
-            "if [ -x {h} ]; then {h} container check {n} --cache {cache}; else echo 'ERR 未安装 otter-helper' >&2; exit 1; fi",
+            "if [ -x {h} ]; then {h} container check {n} --cache {cache}; else echo 'ERR {msg}' >&2; exit 1; fi",
             h = crate::srvdata::HELPER,
             n = quote(name),
-            cache = crate::srvdata::DOCKER_CHECK_CACHE
+            cache = crate::srvdata::DOCKER_CHECK_CACHE,
+            msg = tr("未安装 otter-helper", "otter-helper is not installed"),
         );
         d.root_run("ct:upd:check", cmd, 45);
         self.dock.ct.checking = Some(name.to_string());
@@ -180,7 +183,7 @@ impl Home {
 
     fn ct_save_upd_cfg(&mut self, cfg: UpdateCfg, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会写入服务器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会写入服务器", "Demo data: changes are not written to the server").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -227,11 +230,11 @@ impl Home {
                             let n_upd = self.dock.ct.checks.values().filter(|v| matches!(v.info, CheckInfo::Update { .. })).count();
                             let n_fail = self.dock.ct.checks.values().filter(|v| matches!(v.info, CheckInfo::Fail(_))).count();
                             let msg = match (n_upd, n_fail) {
-                                (u, 0) if u > 0 => format!("发现 {u} 个容器有新版本"),
-                                (0, 0) => "所有可检查的容器均已是最新".into(),
-                                (u, f) if u > 0 => format!("发现 {u} 个新版本,{f} 个检查失败"),
-                                (0, f) => format!("检查完成,{f} 个容器查询远端失败(点容器详情查看原因)"),
-                                _ => "检查完成".into(),
+                                (u, 0) if u > 0 => if is_en() { format!("Found {u} container(s) with updates") } else { format!("发现 {u} 个容器有新版本") },
+                                (0, 0) => tr("所有可检查的容器均已是最新", "All checkable containers are up to date").into(),
+                                (u, f) if u > 0 => if is_en() { format!("Found {u} update(s), {f} failed to check") } else { format!("发现 {u} 个新版本,{f} 个检查失败") },
+                                (0, f) => if is_en() { format!("Check complete: {f} container(s) failed to query registry (click details for reason)") } else { format!("检查完成,{f} 个容器查询远端失败(点容器详情查看原因)") },
+                                _ => tr("检查完成", "Check complete").into(),
                             };
                             self.dock.notice = Some((msg.into(), Instant::now()));
                         }
@@ -243,7 +246,8 @@ impl Home {
                 }
                 Err(e) => {
                     if !quiet {
-                        self.dock.notice = Some((format!("检查更新失败:{e}").into(), Instant::now()));
+                        let msg = if is_en() { format!("Update check failed: {e}") } else { format!("检查更新失败:{e}") };
+                        self.dock.notice = Some((msg.into(), Instant::now()));
                     }
                 }
             }
@@ -268,10 +272,11 @@ impl Home {
             match res {
                 Ok(_) => {
                     self.ct_load_upd_cfg();
-                    self.dock.notice = Some(("自动更新设置已保存".into(), Instant::now()));
+                    self.dock.notice = Some((tr("自动更新设置已保存", "Auto-update settings saved").into(), Instant::now()));
                 }
                 Err(e) => {
-                    self.dock.notice = Some((format!("保存自动更新设置失败:{e}").into(), Instant::now()));
+                    let msg = if is_en() { format!("Failed to save auto-update settings: {e}") } else { format!("保存自动更新设置失败:{e}") };
+                    self.dock.notice = Some((msg.into(), Instant::now()));
                     self.ct_load_upd_cfg();
                 }
             }
@@ -426,11 +431,11 @@ impl Home {
         // 抽屉头:容器名,下面一行小字 状态 · 镜像
         let ct = self.dock.snap.containers.iter().find(|x| x.name == name);
         let (state, state_color) = match ct.map(|x| x.state.as_str()) {
-            Some("running") => ("运行中", c::online()),
-            Some("exited") | Some("created") => ("已停止", c::muted()),
-            Some("paused") => ("已暂停", c::warn()),
-            Some("restarting") => ("重启中", c::warn()),
-            Some("dead") => ("异常", c::danger()),
+            Some("running") => (tr("运行中", "Running"), c::online()),
+            Some("exited") | Some("created") => (tr("已停止", "Stopped"), c::muted()),
+            Some("paused") => (tr("已暂停", "Paused"), c::warn()),
+            Some("restarting") => (tr("重启中", "Restarting"), c::warn()),
+            Some("dead") => (tr("异常", "Dead"), c::danger()),
             _ => ("", c::muted()),
         };
         let image = ct.map(|x| x.image.clone()).unwrap_or_default();
@@ -446,20 +451,20 @@ impl Home {
         let n_edit = name.clone();
         let is_ro = ct.is_some_and(|x| x.panel.is_some());
         let mut tabs = vec![
-            crate::ui::page_tab(("ct-tab", 0usize), "概览", None, tab == CtTab::Overview).on_click(cx.listener(|this, _, _, cx| {
+            crate::ui::page_tab(("ct-tab", 0usize), tr("概览", "Overview"), None, tab == CtTab::Overview).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.ct.tab = CtTab::Overview;
                 cx.notify();
             })).into_any_element(),
-            crate::ui::page_tab(("ct-tab", 1usize), "日志", None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
+            crate::ui::page_tab(("ct-tab", 1usize), tr("日志", "Logs"), None, tab == CtTab::Logs).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.ct.tab = CtTab::Logs;
                 cx.notify();
             })).into_any_element(),
-            crate::ui::page_tab(("ct-tab", 2usize), "文件", None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
+            crate::ui::page_tab(("ct-tab", 2usize), tr("文件", "Files"), None, tab == CtTab::Files).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Files, window, cx);
                 }
             })).into_any_element(),
-            crate::ui::page_tab(("ct-tab", 3usize), "终端", None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
+            crate::ui::page_tab(("ct-tab", 3usize), tr("终端", "Terminal"), None, tab == CtTab::Term).on_click(cx.listener(|this, _, window, cx| {
                 if let Some((n, up)) = this.dock.ct.open.clone() {
                     this.ct_open(n, up, CtTab::Term, window, cx);
                 }
@@ -467,7 +472,7 @@ impl Home {
         ];
         if !is_ro {
             tabs.push(
-                crate::ui::form_link("ct-drawer-edit", Some(IconName::Pencil), "编辑")
+                crate::ui::form_link("ct-drawer-edit", Some(IconName::Pencil), tr("编辑", "Edit"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.ct_edit_open(n_edit.clone(), super::ctedit::CtEditTab::Image, window, cx);
                     }))
@@ -478,7 +483,7 @@ impl Home {
         let header = drawer_head(IconName::Container, name.clone(), sub, tabs, close);
         let body = match tab {
             CtTab::Overview => self.ct_overview(&name, cx),
-            CtTab::Logs => self.log_pane("ct-log", &self.dock.ct.logs, |h| &mut h.dock.ct.logs, "容器没有输出任何内容", cx),
+            CtTab::Logs => self.log_pane("ct-log", &self.dock.ct.logs, |h| &mut h.dock.ct.logs, tr("容器没有输出任何内容", "Container has no log output"), cx),
             CtTab::Files => self.files_embedded(window, cx, w),
             CtTab::Term => self.ct_term(cx),
         };
@@ -521,12 +526,12 @@ impl Home {
 
         // 1. 核心指标（状态 / CPU / 内存 / 重启）
         let (st_label, st_col) = match ct.map(|x| x.state.as_str()) {
-            Some("running") => ("运行中", c::online()),
-            Some("exited") | Some("created") => ("已停止", c::muted()),
-            Some("paused") => ("已暂停", c::warn()),
-            Some("restarting") => ("重启中", c::warn()),
-            Some("dead") => ("异常", c::danger()),
-            _ => ("未知", c::muted()),
+            Some("running") => (tr("运行中", "Running"), c::online()),
+            Some("exited") | Some("created") => (tr("已停止", "Stopped"), c::muted()),
+            Some("paused") => (tr("已暂停", "Paused"), c::warn()),
+            Some("restarting") => (tr("重启中", "Restarting"), c::warn()),
+            Some("dead") => (tr("异常", "Dead"), c::danger()),
+            _ => (tr("未知", "Unknown"), c::muted()),
         };
         let cpu_txt = if up {
             st.map(|s| format!("{:.1}%", s.cpu)).unwrap_or_else(|| "—".into())
@@ -539,7 +544,13 @@ impl Home {
             "—".into()
         };
         let restart_txt = probe
-            .map(|p| if p.oom_killed { format!("{} 次 (OOM)", p.restarts) } else { format!("{} 次", p.restarts) })
+            .map(|p| if p.oom_killed {
+                if is_en() { format!("{} (OOM)", p.restarts) } else { format!("{} 次 (OOM)", p.restarts) }
+            } else if is_en() {
+                format!("{}", p.restarts)
+            } else {
+                format!("{} 次", p.restarts)
+            })
             .unwrap_or_else(|| "—".into());
         let restart_col = if probe.is_some_and(|p| p.oom_killed || p.restarts > 0) { c::warn() } else { c::text() };
 
@@ -569,46 +580,46 @@ impl Home {
             .flex()
             .flex_row()
             .gap(px(8.0))
-            .child(stat_card("状态", st_label.into(), st_col, Some(st_col)))
+            .child(stat_card(tr("状态", "Status"), st_label.into(), st_col, Some(st_col)))
             .child(stat_card("CPU", cpu_txt, c::text(), None))
-            .child(stat_card("内存", mem_txt, c::text(), None))
-            .child(stat_card("重启次数", restart_txt, restart_col, None));
+            .child(stat_card(tr("内存", "Memory"), mem_txt, c::text(), None))
+            .child(stat_card(tr("重启次数", "Restarts"), restart_txt, restart_col, None));
 
         // 2. 快捷操作条
         let mut actions = div().flex().flex_row().flex_wrap().items_center().gap(px(8.0));
         if ro_panel.is_none() {
             let n_pow = name.to_string();
             let pow_btn = if up {
-                button_busy("ct-ov-stop", IconName::Square, "停止", busy == Some("停止"))
+                button_busy("ct-ov-stop", IconName::Square, tr("停止", "Stop"), busy == Some("停止"))
                     .on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Stop(n_pow.clone()), cx)))
             } else {
-                button_busy("ct-ov-start", IconName::Play, "启动", busy == Some("启动"))
+                button_busy("ct-ov-start", IconName::Play, tr("启动", "Start"), busy == Some("启动"))
                     .on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Start(n_pow.clone()), cx)))
             };
             actions = actions.child(pow_btn);
             if up {
                 let n_re = name.to_string();
                 actions = actions.child(
-                    button_busy("ct-ov-restart", IconName::RotateCw, "重启", busy == Some("重启"))
+                    button_busy("ct-ov-restart", IconName::RotateCw, tr("重启", "Restart"), busy == Some("重启"))
                         .on_click(cx.listener(move |this, _, _, cx| this.dock_act(Action::Restart(n_re.clone()), cx))),
                 );
             }
         }
         let n_log = name.to_string();
         actions = actions.child(
-            button("ct-ov-logs", IconName::ScrollText, "查看日志")
+            button("ct-ov-logs", IconName::ScrollText, tr("查看日志", "Logs"))
                 .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_log.clone(), up, CtTab::Logs, window, cx))),
         );
         if up {
             let n_term = name.to_string();
             actions = actions.child(
-                button("ct-ov-term", IconName::SquareTerminal, "终端")
+                button("ct-ov-term", IconName::SquareTerminal, tr("终端", "Terminal"))
                     .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_term.clone(), up, CtTab::Term, window, cx))),
             );
         }
         let n_files = name.to_string();
         actions = actions.child(
-            button("ct-ov-files", IconName::FolderOpen, "文件")
+            button("ct-ov-files", IconName::FolderOpen, tr("文件", "Files"))
                 .on_click(cx.listener(move |this, _, window, cx| this.ct_open(n_files.clone(), up, CtTab::Files, window, cx))),
         );
         let import_banner = ct.is_some_and(super::dockerpages::can_import_container).then(|| {
@@ -656,18 +667,18 @@ impl Home {
                                         .text_size(px(t::TYPE_CONTROL))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c::text())
-                                        .child("迁入到 Otter 应用"),
+                                        .child(tr("迁入到 Otter 应用", "Import to Otter Apps")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(t::TYPE_MICRO))
                                         .text_color(c::muted())
-                                        .child("自动继承镜像、环境变量、外部网络与关联域名证书，旧容器仅停止不删除、失败自动回滚"),
+                                        .child(tr("自动继承镜像、环境变量、外部网络与关联域名证书，旧容器仅停止不删除、失败自动回滚", "Inherits image, env vars, external networks, and linked domain certs. Old container is stopped (not deleted) with automatic rollback on failure.")),
                                 ),
                         ),
                 )
                 .child(
-                    button("ct-ov-import", IconName::ArrowUpRight, "迁入应用").on_click(cx.listener(move |this, _, _, cx| {
+                    button("ct-ov-import", IconName::ArrowUpRight, tr("迁入应用", "Import App")).on_click(cx.listener(move |this, _, _, cx| {
                         this.ct_close(cx);
                         this.apps_open_import_for(Some(n_imp.clone()), cx);
                     })),
@@ -687,7 +698,7 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::muted())
                     .child(icon(IconName::Lock, 11.0, c::muted()))
-                    .child(format!("由 {p} 管理（只读）")),
+                    .child(if is_en() { format!("Managed by {p} (read-only)") } else { format!("由 {p} 管理（只读）") }),
             );
         }
 
@@ -744,16 +755,16 @@ impl Home {
             .flex()
             .flex_col();
         if let Some(ct) = ct {
-            info_card = info_card.child(kv_row("镜像", ct.image.clone(), true));
+            info_card = info_card.child(kv_row(tr("镜像", "Image"), ct.image.clone(), true));
             if !ct.status.is_empty() {
-                info_card = info_card.child(kv_row("运行状态", ct.status.clone(), false));
+                info_card = info_card.child(kv_row(tr("运行状态", "Status"), ct.status.clone(), false));
             }
             if let Some(proj) = &ct.project {
                 let svc_txt = ct.service.as_deref().map(|s| format!("{proj} / {s}")).unwrap_or_else(|| proj.clone());
-                info_card = info_card.child(kv_row("所属堆栈", svc_txt, false));
+                info_card = info_card.child(kv_row(tr("所属堆栈", "Stack"), svc_txt, false));
             }
             if let Some(tn) = topo_node {
-                info_card = info_card.child(kv_row("架构分层", format!("{} ({})", tn.lane.label(), tn.lane.sub_en()), false));
+                info_card = info_card.child(kv_row(tr("架构分层", "Layer"), format!("{} ({})", tn.lane.label(), tn.lane.sub_en()), false));
             }
             if !ct.id.is_empty() {
                 let short_id: String = ct.id.chars().take(12).collect();
@@ -765,7 +776,7 @@ impl Home {
                         .justify_between()
                         .gap(px(12.0))
                         .py(px(6.0))
-                        .child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("容器 ID"))
+                        .child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("容器 ID", "Container ID")))
                         .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(short_id)),
                 );
             }
@@ -773,7 +784,7 @@ impl Home {
 
         // 4. 多副本切换（同服务有多个副本时）
         let multi_reps = topo_node.filter(|tn| tn.replicas.len() > 1).map(|tn| {
-            let mut col = div().flex().flex_col().gap(px(6.0)).child(sec_head("同服务副本", Some(tn.replicas.len())));
+            let mut col = div().flex().flex_col().gap(px(6.0)).child(sec_head(tr("同服务副本", "Replicas"), Some(tn.replicas.len())));
             for (i, rep) in tn.replicas.iter().enumerate() {
                 let active = rep.name == name;
                 let rn = rep.name.clone();
@@ -815,7 +826,7 @@ impl Home {
         let render_dep_group = |title: &'static str, items: Vec<(&crate::topo::LaidEdge, Option<&crate::topo::TopoNode>)>, outgoing: bool| {
             let mut sec = div().flex().flex_col().gap(px(6.0)).child(sec_head(title, Some(items.len())));
             if items.is_empty() {
-                sec = sec.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if outgoing { "无下游依赖" } else { "无上游调用方" }));
+                sec = sec.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if outgoing { tr("无下游依赖", "No downstream dependencies") } else { tr("无上游调用方", "No upstream callers") }));
                 return sec;
             }
             for (i, (le, other)) in items.into_iter().enumerate() {
@@ -830,8 +841,8 @@ impl Home {
                 };
                 let arrow = if outgoing { IconName::ArrowRight } else { IconName::ArrowLeft };
                 let kind_tag = match le.edge.kind {
-                    TopoEdgeKind::Declared => "实线",
-                    TopoEdgeKind::Inferred => "推断",
+                    TopoEdgeKind::Declared => tr("实线", "Declared"),
+                    TopoEdgeKind::Inferred => tr("推断", "Inferred"),
                 };
                 sec = sec.child(
                     div()
@@ -874,8 +885,8 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .child(render_dep_group("上游来源", upstream, false))
-                .child(render_dep_group("下游依赖", downstream, true))
+                .child(render_dep_group(tr("上游来源", "Upstream"), upstream, false))
+                .child(render_dep_group(tr("下游依赖", "Downstream"), downstream, true))
         });
 
         // 6. 端口映射 / 域名 / 所属网络 / 持久化挂载
@@ -945,7 +956,7 @@ impl Home {
             .child(metrics)
             .child(actions)
             .children(import_banner)
-            .child(div().flex().flex_col().gap(px(6.0)).child(sec_head("基本信息", None)).child(info_card))
+            .child(div().flex().flex_col().gap(px(6.0)).child(sec_head(tr("基本信息", "Basic Info"), None)).child(info_card))
             .children(multi_reps)
             .children(topo_section)
             .when(!domains.is_empty(), |d| {
@@ -954,7 +965,7 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(sec_head("绑定域名", Some(domains.len())))
+                        .child(sec_head(tr("绑定域名", "Domains"), Some(domains.len())))
                         .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(domains.into_iter().map(|dom| {
                             div()
                                 .px(px(8.0))
@@ -978,7 +989,7 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(sec_head("端口", Some(ports.len())))
+                        .child(sec_head(tr("端口", "Ports"), Some(ports.len())))
                         .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(ports.into_iter().map(chip))),
                 )
             })
@@ -988,7 +999,7 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(sec_head("所属网络", Some(networks.len())))
+                        .child(sec_head(tr("所属网络", "Networks"), Some(networks.len())))
                         .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(networks.into_iter().map(chip))),
                 )
             })
@@ -998,7 +1009,7 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(sec_head("持久化挂载", Some(mounts.len())))
+                        .child(sec_head(tr("持久化挂载", "Volumes & Mounts"), Some(mounts.len())))
                         .child(
                             div()
                                 .px(px(12.0))
@@ -1029,17 +1040,17 @@ impl Home {
         use crate::terminal::ssh::Status;
         let running = self.dock.ct.open.as_ref().is_some_and(|o| o.1);
         if !running {
-            return ct_note_view(IconName::SquareTerminal, "容器没有运行", "先启动容器,再打开终端");
+            return ct_note_view(IconName::SquareTerminal, tr("容器没有运行", "Container not running"), tr("先启动容器,再打开终端", "Start the container before opening a terminal"));
         }
         let Some((_, t)) = self.dock.ct.term.as_ref() else {
-            return ct_note_view(IconName::SquareTerminal, "暂时不能打开终端", "Docker 还没有就绪,稍后再点「终端」重试");
+            return ct_note_view(IconName::SquareTerminal, tr("暂时不能打开终端", "Cannot open terminal right now"), tr("Docker 还没有就绪,稍后再点「终端」重试", "Docker is not ready yet; click Terminal again later"));
         };
         let status = t.handle.status();
         if !t.handle.ever_connected() && status != Status::Waiting {
             return match status {
-                Status::Closed(Some(e)) => ct_note_view(IconName::SquareTerminal, "终端连接失败", e),
-                Status::Closed(None) => ct_note_view(IconName::SquareTerminal, "终端已关闭", "点上方的「终端」重新打开"),
-                _ => ct_note_view(IconName::SquareTerminal, "正在连接…", "新开一条 SSH 连接并进入容器"),
+                Status::Closed(Some(e)) => ct_note_view(IconName::SquareTerminal, tr("终端连接失败", "Terminal connection failed"), e),
+                Status::Closed(None) => ct_note_view(IconName::SquareTerminal, tr("终端已关闭", "Terminal closed"), tr("点上方的「终端」重新打开", "Click Terminal above to reconnect")),
+                _ => ct_note_view(IconName::SquareTerminal, tr("正在连接…", "Connecting…"), tr("新开一条 SSH 连接并进入容器", "Opening a new SSH session into the container")),
             };
         }
         div().flex_1().min_h_0().flex().flex_col().bg(c::drawer()).child(self.term_canvas(t, false, cx)).into_any_element()

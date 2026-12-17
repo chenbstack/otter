@@ -2,6 +2,7 @@
 //! 「主机」视图在 `nodes.rs`;这里是侧栏外壳和其余三个视图。
 
 use super::*;
+use crate::i18n::{is_en, tr};
 use crate::nodes::NodesView;
 
 impl Home {
@@ -231,7 +232,7 @@ impl Home {
                             crate::pages::dockerpages::icon_btn(("kh-del", i), IconName::Trash, c::danger())
                                 .opacity(0.0)
                                 .group_hover(format!("kh-{i}"), |s| s.opacity(1.0))
-                                .tooltip(|_, cx| cx.new(|_| crate::files::Tip("删除记录".into())).into())
+                                .tooltip(|_, cx| cx.new(|_| crate::files::Tip(tr("删除记录", "Delete record").into())).into())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(h) = this.known_hosts.get(i) {
                                         if crate::known_hosts::remove(h) {
@@ -245,7 +246,14 @@ impl Home {
                     )
             })
             .collect();
-        let hosts = Self::list_block(div().child(head("主机").w(px(220.0)).flex_shrink_0()).child(head("算法").w(px(120.0)).flex_shrink_0()).child(head("指纹").flex_1()).child(div().w(px(40.0)).flex_shrink_0()), host_rows);
+        let hosts = Self::list_block(
+            div()
+                .child(head(tr("主机", "Host")).w(px(220.0)).flex_shrink_0())
+                .child(head(tr("算法", "Algorithm")).w(px(120.0)).flex_shrink_0())
+                .child(head(tr("指纹", "Fingerprint")).flex_1())
+                .child(div().w(px(40.0)).flex_shrink_0()),
+            host_rows,
+        );
         let grant_rows: Vec<Stateful<Div>> = self
             .grants
             .iter()
@@ -277,14 +285,25 @@ impl Home {
                     .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(g.parent_exe.clone()))
                     .child(div().w(px(130.0)).flex_shrink_0().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(if g.expires_at > 0 {
                         let left = (g.expires_at - crate::store::now_secs()).max(0);
-                        format!("剩余 {} 小时 {} 分", left / 3600, left % 3600 / 60)
+                        if is_en() {
+                            format!("{}h {}m left", left / 3600, left % 3600 / 60)
+                        } else {
+                            format!("剩余 {} 小时 {} 分", left / 3600, left % 3600 / 60)
+                        }
                     } else {
                         when
                     }))
-                    .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child(button("grant-revoke", IconName::Trash, "撤销").id(("grant-revoke", i)).on_click(cx.listener(move |this, _, window, cx| this.revoke_grant(i, window, cx)))))
+                    .child(div().w(px(84.0)).flex_shrink_0().flex().justify_end().child(button("grant-revoke", IconName::Trash, tr("撤销", "Revoke")).id(("grant-revoke", i)).on_click(cx.listener(move |this, _, window, cx| this.revoke_grant(i, window, cx)))))
             })
             .collect();
-        let grants = Self::list_block(div().child(head("Agent").w(px(220.0)).flex_shrink_0()).child(head("调用程序").flex_1()).child(head("有效期 / 授权时间").w(px(130.0)).flex_shrink_0()).child(div().w(px(84.0)).flex_shrink_0()), grant_rows);
+        let grants = Self::list_block(
+            div()
+                .child(head("Agent").w(px(220.0)).flex_shrink_0())
+                .child(head(tr("调用程序", "Caller")).flex_1())
+                .child(head(tr("有效期 / 授权时间", "Expires / Granted")).w(px(130.0)).flex_shrink_0())
+                .child(div().w(px(84.0)).flex_shrink_0()),
+            grant_rows,
+        );
         let body = div()
             .id("trust-scroll")
             .flex_1()
@@ -294,11 +313,27 @@ impl Home {
             .flex_col()
             .gap(px(6.0))
             .pb(px(CONTENT_PAD))
-            .child(Self::section_title("Agent 授权", self.grants.len()))
-            .child(if self.grants.is_empty() { Self::section_empty("没有长期授权,Agent 每次接管都会先询问你").into_any_element() } else { grants.into_any_element() })
-            .child(Self::section_title("已知主机", self.known_hosts.len()))
-            .child(if self.known_hosts.is_empty() { Self::section_empty("还没有已知主机,首次连接并确认指纹后会记录在这里").into_any_element() } else { hosts.into_any_element() });
-        Self::side_view("信任", "已信任的服务器指纹,以及被你「总是允许」接管的 Agent。服务器重装后指纹会变,可删除旧记录再重新连接", None, body.into_any_element())
+            .child(Self::section_title(tr("Agent 授权", "Agent Grants"), self.grants.len()))
+            .child(if self.grants.is_empty() {
+                Self::section_empty(tr("没有长期授权,Agent 每次接管都会先询问你", "No standing grants — agents will ask before every takeover")).into_any_element()
+            } else {
+                grants.into_any_element()
+            })
+            .child(Self::section_title(tr("已知主机", "Known Hosts"), self.known_hosts.len()))
+            .child(if self.known_hosts.is_empty() {
+                Self::section_empty(tr("还没有已知主机,首次连接并确认指纹后会记录在这里", "No known hosts yet — fingerprints are saved here on first connection")).into_any_element()
+            } else {
+                hosts.into_any_element()
+            });
+        Self::side_view(
+            tr("信任", "Trust"),
+            tr(
+                "已信任的服务器指纹,以及被你「总是允许」接管的 Agent。服务器重装后指纹会变,可删除旧记录再重新连接",
+                "Trusted server fingerprints and agents you've set to Always Allow. If a server is reinstalled, delete its old record and reconnect.",
+            ),
+            None,
+            body.into_any_element(),
+        )
     }
 
     // ---- 日志 ----
@@ -310,16 +345,16 @@ impl Home {
         }
         let spec = crate::confirm::Confirm {
             ids: ["lc-cancel", "lc-ok"],
-            title: "清空日志",
+            title: tr("清空日志", "Clear Logs"),
             tile: Self::icon_tile(IconName::ScrollText, c::danger(), c::danger().opacity(0.18)).into_any_element(),
-            name: "全部日志".into(),
-            detail: format!("{} 条", crate::logs::len()).into(),
+            name: tr("全部日志", "All Logs").into(),
+            detail: if is_en() { format!("{} entries", crate::logs::len()) } else { format!("{} 条", crate::logs::len()) }.into(),
             points: vec![
-                (IconName::ScrollText, c::danger(), "连接、认证、主机密钥记录一并清除".into()),
-                (IconName::ShieldCheck, c::danger(), "包括 Agent 的授权、接管和 sudo 审计记录".into()),
-                (IconName::Trash, c::danger(), "已保存到本地库的也会删除,无法恢复".into()),
+                (IconName::ScrollText, c::danger(), tr("连接、认证、主机密钥记录一并清除", "Connection, authentication, and host key records will be cleared").into()),
+                (IconName::ShieldCheck, c::danger(), tr("包括 Agent 的授权、接管和 sudo 审计记录", "Includes agent authorization, takeover, and sudo audit records").into()),
+                (IconName::Trash, c::danger(), tr("已保存到本地库的也会删除,无法恢复", "Records saved in the local database will also be permanently deleted").into()),
             ],
-            ok_label: "清空日志",
+            ok_label: tr("清空日志", "Clear Logs"),
             kind: crate::confirm::ConfirmKind::Danger,
             extra: None,
         };
@@ -333,22 +368,22 @@ impl Home {
     fn logs_page(&self, cx: &mut Context<Self>) -> Div {
         let verbose = self.logs_verbose;
         let entries: Vec<_> = crate::logs::snapshot().into_iter().filter(|e| verbose || e.level != crate::logs::Level::Debug).collect();
-        let clear = button("logs-clear", IconName::Trash, "清空").on_click(cx.listener(|this, _, _, cx| {
+        let clear = button("logs-clear", IconName::Trash, tr("清空", "Clear")).on_click(cx.listener(|this, _, _, cx| {
             this.logs_clear_ask = true;
             cx.notify();
         }));
-        let toggle = button("logs-verbose", if verbose { IconName::EyeOff } else { IconName::Eye }, if verbose { "隐藏详情" } else { "显示详情" }).on_click(cx.listener(|this, _, _, cx| {
+        let toggle = button("logs-verbose", if verbose { IconName::EyeOff } else { IconName::Eye }, if verbose { tr("隐藏详情", "Hide Details") } else { tr("显示详情", "Show Details") }).on_click(cx.listener(|this, _, _, cx| {
             this.logs_verbose = !this.logs_verbose;
             cx.notify();
         }));
         // 文件日志:在访达里选中它(含每条 ssh 命令的记录,排查问题先看它)
-        let file = button("logs-file", IconName::FolderOpen, "日志文件").on_click(|_, _, _| {
+        let file = button("logs-file", IconName::FolderOpen, tr("日志文件", "Log File")).on_click(|_, _, _| {
             let p = crate::logs::file_path();
             let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
         });
         let actions = div().id("logs-actions").flex().flex_row().gap(px(8.0)).child(file).child(toggle).child(clear);
         let body = if entries.is_empty() {
-            empty_state(IconName::ScrollText, "暂无日志", "连接、认证、主机密钥等事件会记录在这里,保留 30 天").into_any_element()
+            empty_state(IconName::ScrollText, tr("暂无日志", "No Logs"), tr("连接、认证、主机密钥等事件会记录在这里,保留 30 天", "Connection, authentication, and host key events are recorded here for 30 days")).into_any_element()
         } else {
             use crate::pages::dockerpages::{head, row};
             let rows: Vec<_> = entries
@@ -369,9 +404,13 @@ impl Home {
                         .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(e.msg))
                 })
                 .collect();
-            let header = div().child(div().w(px(14.0)).flex_shrink_0()).child(head("时间").w(px(88.0)).flex_shrink_0()).child(head("主机").w(px(200.0)).flex_shrink_0()).child(head("事件").flex_1());
+            let header = div()
+                .child(div().w(px(14.0)).flex_shrink_0())
+                .child(head(tr("时间", "Time")).w(px(88.0)).flex_shrink_0())
+                .child(head(tr("主机", "Host")).w(px(200.0)).flex_shrink_0())
+                .child(head(tr("事件", "Event")).flex_1());
             Self::list_table("logs-scroll", header, rows).into_any_element()
         };
-        Self::side_view("日志", "每次连接一条汇总,分步细节点「显示详情」;最新的在上面", Some(actions), body)
+        Self::side_view(tr("日志", "Logs"), tr("每次连接一条汇总,分步细节点「显示详情」;最新的在上面", "One summary per connection — click Show Details for step-by-step logs; newest first"), Some(actions), body)
     }
 }

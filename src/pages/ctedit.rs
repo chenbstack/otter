@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::super::*;
 use super::ctpanel::CheckInfo;
 use crate::crontasks::{UpdateItem, UpdateSchedule};
+use crate::i18n::{is_en, tr};
 use crate::sysops::quote;
 
 const DLG_W: f32 = 800.0;
@@ -42,13 +43,13 @@ impl CtEditTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Image => "镜像与更新",
-            Self::General => "常规",
-            Self::Ports => "端口映射",
-            Self::Env => "环境变量",
-            Self::Mounts => "存储挂载",
-            Self::Network => "网络",
-            Self::Resources => "资源与标签",
+            Self::Image => tr("镜像与更新", "Image & Updates"),
+            Self::General => tr("常规", "General"),
+            Self::Ports => tr("端口映射", "Ports"),
+            Self::Env => tr("环境变量", "Environment"),
+            Self::Mounts => tr("存储挂载", "Mounts"),
+            Self::Network => tr("网络", "Network"),
+            Self::Resources => tr("资源与标签", "Resources & Labels"),
         }
     }
 
@@ -147,11 +148,15 @@ enum AutoSchedKind {
 }
 
 impl AutoSchedKind {
-    const OPTS: [(Self, &'static str); 3] = [
-        (Self::Daily, "每天"),
-        (Self::Hours, "每 N 小时"),
-        (Self::Minutes, "每 N 分钟"),
-    ];
+    const ALL: [Self; 3] = [Self::Daily, Self::Hours, Self::Minutes];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Daily => tr("每天", "Daily"),
+            Self::Hours => tr("每 N 小时", "Every N hours"),
+            Self::Minutes => tr("每 N 分钟", "Every N minutes"),
+        }
+    }
 
     fn from_sched(s: UpdateSchedule) -> (Self, String) {
         match s {
@@ -180,8 +185,8 @@ impl AutoSchedKind {
     fn suffix(self) -> Option<&'static str> {
         match self {
             Self::Daily => None,
-            Self::Hours => Some("小时"),
-            Self::Minutes => Some("分钟"),
+            Self::Hours => Some(tr("小时", "hr")),
+            Self::Minutes => Some(tr("分钟", "min")),
         }
     }
 }
@@ -242,25 +247,35 @@ enum DiffKind {
     Recreate(Vec<&'static str>),
 }
 
-const RESTART_OPTS: [(&str, &str); 4] = [
-    ("no", "不自动重启 (no)"),
-    ("unless-stopped", "除非手动停止 (unless-stopped)"),
-    ("always", "总是重启 (always)"),
-    ("on-failure", "失败时重启 (on-failure)"),
-];
+const RESTART_KEYS: [&str; 4] = ["no", "unless-stopped", "always", "on-failure"];
 
-const NET_MODES: [(&str, &str); 4] = [
-    ("bridge", "桥接网络 (bridge)"),
-    ("host", "宿主机网络 (host)"),
-    ("none", "禁用网络 (none)"),
-    ("custom", "自定义网络 / 共享容器网络"),
-];
+fn restart_opt_label(k: &str) -> &'static str {
+    match k {
+        "no" => tr("不自动重启 (no)", "No auto-restart (no)"),
+        "unless-stopped" => tr("除非手动停止 (unless-stopped)", "Unless stopped (unless-stopped)"),
+        "always" => tr("总是重启 (always)", "Always (always)"),
+        "on-failure" => tr("失败时重启 (on-failure)", "On failure (on-failure)"),
+        _ => "",
+    }
+}
+
+const NET_MODE_KEYS: [&str; 4] = ["bridge", "host", "none", "custom"];
+
+fn net_mode_label(k: &str) -> &'static str {
+    match k {
+        "bridge" => tr("桥接网络 (bridge)", "Bridge (bridge)"),
+        "host" => tr("宿主机网络 (host)", "Host (host)"),
+        "none" => tr("禁用网络 (none)", "None (none)"),
+        "custom" => tr("自定义网络 / 共享容器网络", "Custom / Shared container network"),
+        _ => "",
+    }
+}
 
 impl Home {
     /// 打开独立居中的「新建容器」弹窗（可选预填镜像名）
     pub(crate) fn ct_create_open(&mut self, preset_image: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的创建容器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的创建容器", "Demo data: container creation is not executed").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -310,7 +325,7 @@ impl Home {
     /// 打开独立居中的「复制容器」弹窗（读取源容器配置预填，以新建模式创建）
     pub(crate) fn ct_clone_open(&mut self, source_name: String, _window: &mut Window, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的复制容器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的复制容器", "Demo data: container cloning is not executed").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -326,9 +341,10 @@ impl Home {
         self.ct_load_upd_cfg();
         if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             let cmd = format!(
-                "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR 未安装 otter-helper,请重新进入容器页自动推送' >&2; exit 1; fi",
+                "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR {msg}' >&2; exit 1; fi",
                 h = crate::srvdata::HELPER,
                 name = quote(&source_name),
+                msg = tr("未安装 otter-helper,请重新进入容器页自动推送", "otter-helper is not installed; re-enter the Containers page to push it automatically"),
             );
             d.root_run("ct:edit:inspect", cmd, 20);
         }
@@ -338,7 +354,7 @@ impl Home {
     /// 打开独立居中的「编辑容器」弹窗
     pub(crate) fn ct_edit_open(&mut self, name: String, tab: CtEditTab, _window: &mut Window, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的读取或编辑容器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的读取或编辑容器", "Demo data: container inspection and editing are not executed").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -352,9 +368,10 @@ impl Home {
         self.ct_load_upd_cfg();
         if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             let cmd = format!(
-                "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR 未安装 otter-helper,请重新进入容器页自动推送' >&2; exit 1; fi",
+                "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR {msg}' >&2; exit 1; fi",
                 h = crate::srvdata::HELPER,
                 name = quote(&name),
+                msg = tr("未安装 otter-helper,请重新进入容器页自动推送", "otter-helper is not installed; re-enter the Containers page to push it automatically"),
             );
             d.root_run("ct:edit:inspect", cmd, 20);
         }
@@ -446,14 +463,18 @@ impl Home {
                         .unwrap_or_else(|| self.dock.edit.open.clone().unwrap_or_default());
                     let notice = if last.starts_with("OK created") {
                         if last.contains("started=1") {
-                            format!("容器 {target_name} 已创建并启动")
+                            if is_en() { format!("Container {target_name} created and started") } else { format!("容器 {target_name} 已创建并启动") }
+                        } else if is_en() {
+                            format!("Container {target_name} created")
                         } else {
                             format!("容器 {target_name} 已创建")
                         }
                     } else if last.starts_with("OK hot-updated") {
-                        format!("{target_name} 已热更新（不停机）")
+                        if is_en() { format!("{target_name} hot-updated (no downtime)") } else { format!("{target_name} 已热更新（不停机）") }
                     } else if last.starts_with("OK noop") {
-                        format!("{target_name} 配置无变化")
+                        if is_en() { format!("{target_name} unchanged") } else { format!("{target_name} 配置无变化") }
+                    } else if is_en() {
+                        format!("{target_name} updated and recreated")
                     } else {
                         format!("{target_name} 已更新并重建")
                     };
@@ -474,13 +495,13 @@ impl Home {
     }
 
     fn ct_edit_populate(&mut self, orig: EditOrig, window: &mut Window, cx: &mut Context<Self>) {
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 my-app"));
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 my-app", "e.g. my-app")));
         name_in.update(cx, |s, cx| s.set_value(&orig.name, window, cx));
 
-        let image_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 nginx:alpine"));
+        let image_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 nginx:alpine", "e.g. nginx:alpine")));
         image_in.update(cx, |s, cx| s.set_value(&orig.image, window, cx));
 
-        let retry_in = cx.new(|cx| InputState::new(window, cx).placeholder("0 表示不限次"));
+        let retry_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("0 表示不限次", "0 for unlimited")));
         if orig.restart_max_retry > 0 {
             retry_in.update(cx, |s, cx| s.set_value(&orig.restart_max_retry.to_string(), window, cx));
         }
@@ -491,9 +512,9 @@ impl Home {
             .map(|p| {
                 let hip = cx.new(|cx| InputState::new(window, cx).placeholder("0.0.0.0"));
                 hip.update(cx, |s, cx| s.set_value(&p.host_ip, window, cx));
-                let hp = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机端口"));
+                let hp = cx.new(|cx| InputState::new(window, cx).placeholder(tr("宿主机端口", "Host port")));
                 hp.update(cx, |s, cx| s.set_value(&p.host_port, window, cx));
-                let cp = cx.new(|cx| InputState::new(window, cx).placeholder("容器端口"));
+                let cp = cx.new(|cx| InputState::new(window, cx).placeholder(tr("容器端口", "Container port")));
                 cp.update(cx, |s, cx| s.set_value(&p.container_port, window, cx));
                 PortRow { host_ip: hip, host_port: hp, container_port: cp, protocol: p.protocol.clone() }
             })
@@ -515,7 +536,7 @@ impl Home {
             .mounts
             .iter()
             .map(|m| {
-                let src = cx.new(|cx| InputState::new(window, cx).placeholder(if m.kind == "volume" { "卷名称" } else { "/host/path" }));
+                let src = cx.new(|cx| InputState::new(window, cx).placeholder(if m.kind == "volume" { tr("卷名称", "Volume name") } else { "/host/path" }));
                 src.update(cx, |s, cx| s.set_value(&m.source, window, cx));
                 let dst = cx.new(|cx| InputState::new(window, cx).placeholder("/container/path"));
                 dst.update(cx, |s, cx| s.set_value(&m.target, window, cx));
@@ -523,7 +544,7 @@ impl Home {
             })
             .collect();
 
-        let net_custom_in = cx.new(|cx| InputState::new(window, cx).placeholder("自定义网络名或 container:容器名"));
+        let net_custom_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("自定义网络名或 container:容器名", "Custom network or container:<name>")));
         let net_mode_key = if matches!(orig.network_mode.as_str(), "bridge" | "default" | "") {
             "bridge".to_string()
         } else if matches!(orig.network_mode.as_str(), "host" | "none") {
@@ -533,11 +554,11 @@ impl Home {
             "custom".to_string()
         };
 
-        let cpu_in = cx.new(|cx| InputState::new(window, cx).placeholder("不限制"));
+        let cpu_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("不限制", "Unlimited")));
         if let Some(c) = orig.cpu_limit {
             cpu_in.update(cx, |s, cx| s.set_value(&format!("{c}"), window, cx));
         }
-        let mem_in = cx.new(|cx| InputState::new(window, cx).placeholder("不限制"));
+        let mem_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("不限制", "Unlimited")));
         if let Some(m) = orig.memory_mb {
             mem_in.update(cx, |s, cx| s.set_value(&m.to_string(), window, cx));
         }
@@ -670,31 +691,31 @@ impl Home {
 
         let mut recreate = Vec::new();
         if ed.pull_latest {
-            recreate.push("拉取最新镜像");
+            recreate.push(tr("拉取最新镜像", "pull latest image"));
         }
         if image != orig.image {
-            recreate.push("镜像");
+            recreate.push(tr("镜像", "image"));
         }
         if name != orig.name {
-            recreate.push("名称");
+            recreate.push(tr("名称", "name"));
         }
         if ed.privileged != orig.privileged {
-            recreate.push("特权模式");
+            recreate.push(tr("特权模式", "privileged mode"));
         }
         if ports != orig.ports {
-            recreate.push("端口");
+            recreate.push(tr("端口", "ports"));
         }
         if kv_map(&env_user) != kv_map(&orig.env_user) {
-            recreate.push("环境变量");
+            recreate.push(tr("环境变量", "environment"));
         }
         if mounts != orig.mounts {
-            recreate.push("挂载");
+            recreate.push(tr("挂载", "mounts"));
         }
         if net_mode != orig_nm {
-            recreate.push("网络模式");
+            recreate.push(tr("网络模式", "network mode"));
         }
         if kv_map(&labels_user) != kv_map(&orig.labels_user) {
-            recreate.push("标签");
+            recreate.push(tr("标签", "labels"));
         }
         if !recreate.is_empty() {
             return DiffKind::Recreate(recreate);
@@ -703,7 +724,7 @@ impl Home {
         let mut hot = Vec::new();
         let retry: u64 = ed.restart_retry_in.as_ref().and_then(|i| i.read(cx).value().trim().parse().ok()).unwrap_or(0);
         if ed.restart_name != orig.restart_name || (ed.restart_name == "on-failure" && retry != orig.restart_max_retry) {
-            hot.push("重启策略");
+            hot.push(tr("重启策略", "restart policy"));
         }
         let cpu: Option<f64> = ed
             .cpu_in
@@ -720,10 +741,10 @@ impl Home {
                 if s.is_empty() { None } else { s.parse::<u64>().ok().filter(|&v| v > 0) }
             });
         if cpu != orig.cpu_limit {
-            hot.push("CPU 限制");
+            hot.push(tr("CPU 限制", "CPU limit"));
         }
         if mem != orig.memory_mb {
-            hot.push("内存限制");
+            hot.push(tr("内存限制", "memory limit"));
         }
         let shared = net_mode == "host" || net_mode == "none" || net_mode.starts_with("container:");
         if !shared {
@@ -734,12 +755,12 @@ impl Home {
             orig_n.sort();
             orig_n.dedup();
             if cur_n != orig_n {
-                hot.push("连接网络");
+                hot.push(tr("连接网络", "networks"));
             }
         }
         let auto_sched_changed = ed.auto_update && self.ct_edit_parse_auto_sched(cx).ok() != Some(ed.auto_sched_orig);
         if ed.auto_update != ed.auto_update_orig || auto_sched_changed {
-            hot.push("自动更新");
+            hot.push(tr("自动更新", "auto-update"));
         }
         if !hot.is_empty() {
             DiffKind::HotUpdate(hot)
@@ -757,16 +778,16 @@ impl Home {
                 Ok(UpdateSchedule::Daily { hour: h, minute: m })
             }
             AutoSchedKind::Hours => {
-                let n: u32 = raw.parse().map_err(|_| "小时数需为 1 到 168 之间的整数".to_string())?;
+                let n: u32 = raw.parse().map_err(|_| tr("小时数需为 1 到 168 之间的整数", "Hours must be an integer between 1 and 168").to_string())?;
                 if !(1..=168).contains(&n) {
-                    return Err("小时数需在 1 到 168 之间".into());
+                    return Err(tr("小时数需在 1 到 168 之间", "Hours must be between 1 and 168").into());
                 }
                 Ok(UpdateSchedule::EveryHours(n))
             }
             AutoSchedKind::Minutes => {
-                let n: u32 = raw.parse().map_err(|_| "分钟数需为 1 到 1440 之间的整数".to_string())?;
+                let n: u32 = raw.parse().map_err(|_| tr("分钟数需为 1 到 1440 之间的整数", "Minutes must be an integer between 1 and 1440").to_string())?;
                 if !(1..=1440).contains(&n) {
-                    return Err("分钟数需在 1 到 1440 之间".into());
+                    return Err(tr("分钟数需在 1 到 1440 之间", "Minutes must be between 1 and 1440").into());
                 }
                 Ok(UpdateSchedule::EveryMinutes(n))
             }
@@ -784,7 +805,7 @@ impl Home {
         }
 
         let creating = self.dock.edit.creating;
-        let diff = if creating { DiffKind::Recreate(vec!["新建"]) } else { self.ct_edit_diff(cx) };
+        let diff = if creating { DiffKind::Recreate(vec![tr("新建", "create")]) } else { self.ct_edit_diff(cx) };
         let auto_next = self.dock.edit.auto_update;
         let auto_sched_parsed = if auto_next {
             match self.ct_edit_parse_auto_sched(cx) {
@@ -805,7 +826,7 @@ impl Home {
                 || (auto_next && auto_sched_parsed != Some(self.dock.edit.auto_sched_orig))
         };
         // 如果只修改了「自动更新」设置而没有改容器本身配置，直接保存 update.json 并关闭弹窗
-        if !creating && matches!(&diff, DiffKind::HotUpdate(items) if items.len() == 1 && items[0] == "自动更新") {
+        if !creating && matches!(&diff, DiffKind::HotUpdate(items) if items.len() == 1 && items[0] == tr("自动更新", "auto-update")) {
             let mut item = self.dock.ct.cfg.as_ref().map(|c| c.get(&target)).unwrap_or_default();
             item.auto = auto_next;
             if let Some(sched) = auto_sched_parsed {
@@ -820,12 +841,12 @@ impl Home {
         let name = self.dock.edit.name_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         let image = self.dock.edit.image_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if name.is_empty() {
-            self.dock.edit.save_err = Some("容器名称不能为空".into());
+            self.dock.edit.save_err = Some(tr("容器名称不能为空", "Container name cannot be empty").into());
             cx.notify();
             return;
         }
         if image.is_empty() {
-            self.dock.edit.save_err = Some("目标镜像不能为空".into());
+            self.dock.edit.save_err = Some(tr("目标镜像不能为空", "Target image cannot be empty").into());
             cx.notify();
             return;
         }
@@ -837,7 +858,7 @@ impl Home {
             match cpu_str.parse::<f64>() {
                 Ok(v) if v > 0.0 => Some((v * 100.0).round() / 100.0),
                 _ => {
-                    self.dock.edit.save_err = Some("CPU 限制必须是大于 0 的数字（例如 0.5 或 2）".into());
+                    self.dock.edit.save_err = Some(tr("CPU 限制必须是大于 0 的数字（例如 0.5 或 2）", "CPU limit must be a number greater than 0 (e.g. 0.5 or 2)").into());
                     cx.notify();
                     return;
                 }
@@ -850,7 +871,7 @@ impl Home {
             match mem_str.parse::<u64>() {
                 Ok(v) if v >= 4 => Some(v),
                 _ => {
-                    self.dock.edit.save_err = Some("内存限制必须是 ≥ 4 的整数（单位 MB）".into());
+                    self.dock.edit.save_err = Some(tr("内存限制必须是 ≥ 4 的整数（单位 MB）", "Memory limit must be an integer ≥ 4 (in MB)").into());
                     cx.notify();
                     return;
                 }
@@ -949,20 +970,30 @@ impl Home {
 
     fn ct_edit_import_docker_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.dock.edit.save_err = Some("剪贴板里没有文本内容".into());
+            self.dock.edit.save_err = Some(tr("剪贴板里没有文本内容", "Clipboard has no text content").into());
             cx.notify();
             return;
         };
         let avail = self.dock.edit.orig.as_ref().map(|o| o.available_networks.clone()).unwrap_or_else(|| vec!["bridge".into()]);
         match parse_docker_run(&text, avail) {
             Ok(parsed) => {
-                let summary = format!(
-                    "已导入：镜像 {}，{} 个端口，{} 个环境变量，{} 个挂载",
-                    parsed.image,
-                    parsed.ports.len(),
-                    parsed.env_user.len(),
-                    parsed.mounts.len()
-                );
+                let summary = if is_en() {
+                    format!(
+                        "Imported: image {}, {} port(s), {} env var(s), {} mount(s)",
+                        parsed.image,
+                        parsed.ports.len(),
+                        parsed.env_user.len(),
+                        parsed.mounts.len()
+                    )
+                } else {
+                    format!(
+                        "已导入：镜像 {}，{} 个端口，{} 个环境变量，{} 个挂载",
+                        parsed.image,
+                        parsed.ports.len(),
+                        parsed.env_user.len(),
+                        parsed.mounts.len()
+                    )
+                };
                 self.ct_edit_populate(parsed, window, cx);
                 self.dock.edit.save_err = None;
                 self.dock.edit.import_tip = Some(summary);
@@ -976,7 +1007,7 @@ impl Home {
 
     fn ct_edit_paste_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.dock.edit.save_err = Some("剪贴板里没有文本内容".into());
+            self.dock.edit.save_err = Some(tr("剪贴板里没有文本内容", "Clipboard has no text content").into());
             cx.notify();
             return;
         };
@@ -1008,7 +1039,7 @@ impl Home {
             added += 1;
         }
         if added == 0 {
-            self.dock.edit.save_err = Some("未在剪贴板中识别到 KEY=VALUE 格式的环境变量".into());
+            self.dock.edit.save_err = Some(tr("未在剪贴板中识别到 KEY=VALUE 格式的环境变量", "No KEY=VALUE environment variables found in clipboard").into());
         } else {
             self.dock.edit.save_err = None;
         }
@@ -1022,21 +1053,27 @@ impl Home {
 
         let (title, sub) = if ed.creating {
             if let Some(src) = &ed.clone_from {
-                (format!("复制容器 · {src}"), "基于原容器配置创建新容器，修改名称或其他参数后保存".to_string())
+                (
+                    if is_en() { format!("Clone Container · {src}") } else { format!("复制容器 · {src}") },
+                    tr("基于原容器配置创建新容器，修改名称或其他参数后保存", "Create a new container from the original config; edit the name or other settings and save").to_string(),
+                )
             } else {
-                ("新建容器".to_string(), "填写镜像和配置创建新容器，也可从剪贴板导入 docker run 命令".to_string())
+                (
+                    tr("新建容器", "New Container").to_string(),
+                    tr("填写镜像和配置创建新容器，也可从剪贴板导入 docker run 命令", "Fill in the image and settings, or import a docker run command from clipboard").to_string(),
+                )
             }
         } else {
             let s = match &ed.orig {
-                Some(o) => format!("{} · {}", if o.running { "运行中" } else { "已停止" }, o.image),
-                None => "正在读取容器配置…".to_string(),
+                Some(o) => format!("{} · {}", if o.running { tr("运行中", "Running") } else { tr("已停止", "Stopped") }, o.image),
+                None => tr("正在读取容器配置…", "Loading container config…").to_string(),
             };
-            (format!("编辑容器 · {name}"), s)
+            (if is_en() { format!("Edit Container · {name}") } else { format!("编辑容器 · {name}") }, s)
         };
         let head = crate::ui::form_head(title, sub, cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
 
         let body: AnyElement = match &ed.phase {
-            EditPhase::Idle | EditPhase::Loading => div().h(px(BODY_H)).flex().items_center().justify_center().child(crate::ui::loading("正在读取容器配置…")).into_any_element(),
+            EditPhase::Idle | EditPhase::Loading => div().h(px(BODY_H)).flex().items_center().justify_center().child(crate::ui::loading(tr("正在读取容器配置…", "Loading container config…"))).into_any_element(),
             EditPhase::Error(err) => div()
                 .h(px(BODY_H))
                 .flex()
@@ -1046,7 +1083,7 @@ impl Home {
                 .gap(px(10.0))
                 .px(px(32.0))
                 .child(icon(IconName::TriangleAlert, 24.0, c::danger()))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("读取容器配置失败"))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(tr("读取容器配置失败", "Failed to load container config")))
                 .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(err.clone()))
                 .into_any_element(),
             EditPhase::Ready => {
@@ -1061,8 +1098,8 @@ impl Home {
                         .gap(px(10.0))
                         .px(px(36.0))
                         .child(icon(IconName::Lock, 26.0, c::muted()))
-                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(format!("{panel} 托管容器（只读）")))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("为避免和原面板状态冲突，Otter 不直接编辑由其他面板创建的容器。"))
+                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(if is_en() { format!("Managed by {panel} (read-only)") } else { format!("{panel} 托管容器（只读）") }))
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("为避免和原面板状态冲突，Otter 不直接编辑由其他面板创建的容器。", "To avoid state conflicts, Otter does not directly edit containers created by other panels.")))
                         .into_any_element()
                 } else {
                     let compose_banner = orig.compose_readable.then(|| {
@@ -1086,10 +1123,10 @@ impl Home {
                                     .min_w_0()
                                     .text_size(px(t::TYPE_CAPTION))
                                     .text_color(c::secondary())
-                                    .child(format!("该容器属于 Compose 堆栈「{proj}」，直接重建不会同步修改 compose.yml")),
+                                    .child(if is_en() { format!("This container belongs to Compose stack \"{proj}\"; recreating it will not update compose.yml") } else { format!("该容器属于 Compose 堆栈「{proj}」，直接重建不会同步修改 compose.yml") }),
                             )
                             .child(
-                                crate::ui::form_link("ct-edit-go-compose", Some(IconName::Layers), "去编辑堆栈").on_click(cx.listener(move |this, _, window, cx| {
+                                crate::ui::form_link("ct-edit-go-compose", Some(IconName::Layers), tr("去编辑堆栈", "Edit Stack")).on_click(cx.listener(move |this, _, window, cx| {
                                     this.ct_edit_close(cx);
                                     this.comp_open(&proj, window, cx);
                                 })),
@@ -1176,48 +1213,49 @@ impl Home {
         let ready = matches!(ed.phase, EditPhase::Ready) && ed.orig.as_ref().is_some_and(|o| o.managed_by.is_none());
         let diff = if ready && !ed.creating { self.ct_edit_diff(cx) } else { DiffKind::NoChange };
         let (foot_left, btn_label, can_submit) = if let Some(err) = &ed.save_err {
-            (Some((SharedString::from(err.clone()), c::danger())), if ed.creating { "重试创建" } else { "重试保存" }, ready)
+            (Some((SharedString::from(err.clone()), c::danger())), if ed.creating { tr("重试创建", "Retry Create") } else { tr("重试保存", "Retry Save") }, ready)
         } else if !ready {
-            (None, if ed.creating { "创建容器" } else { "保存" }, false)
+            (None, if ed.creating { tr("创建容器", "Create") } else { tr("保存", "Save") }, false)
         } else if ed.creating {
             let has_name = ed.name_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
             let has_img = ed.image_in.as_ref().is_some_and(|i| !i.read(cx).value().trim().is_empty());
             let ok = has_name && has_img;
-            let lbl = if ed.start_after_create { "创建并启动" } else { "创建容器" };
+            let lbl = if ed.start_after_create { tr("创建并启动", "Create & Start") } else { tr("创建容器", "Create") };
             let tip = if let Some(t) = &ed.import_tip {
                 (SharedString::from(t.clone()), c::online())
             } else if !has_img {
-                (SharedString::from("请先填写目标镜像（例如 nginx:alpine）"), c::ghost())
+                (SharedString::from(tr("请先填写目标镜像（例如 nginx:alpine）", "Enter a target image first (e.g. nginx:alpine)")), c::ghost())
             } else if !has_name {
-                (SharedString::from("请填写容器名称（在「常规」分组中）"), c::ghost())
+                (SharedString::from(tr("请填写容器名称（在「常规」分组中）", "Enter a container name (in the General tab)")), c::ghost())
             } else {
-                (SharedString::from("本地缺少镜像时会自动拉取"), c::ghost())
+                (SharedString::from(tr("本地缺少镜像时会自动拉取", "Image will be pulled automatically if not present locally")), c::ghost())
             };
             (Some(tip), lbl, ok)
         } else {
+            let sep = if is_en() { ", " } else { "、" };
             match &diff {
-                DiffKind::NoChange => (Some((SharedString::from("修改配置后即可保存，热更新项不会中断容器运行"), c::ghost())), "保存", false),
+                DiffKind::NoChange => (Some((SharedString::from(tr("修改配置后即可保存，热更新项不会中断容器运行", "Modify settings to save; hot-update fields apply without downtime")), c::ghost())), tr("保存", "Save"), false),
                 DiffKind::HotUpdate(items) => (
-                    Some((SharedString::from(format!("仅修改 {}，将不停机热更新", items.join("、"))), c::online())),
-                    "保存（热更新）",
+                    Some((SharedString::from(if is_en() { format!("Only {} changed — will hot-update without downtime", items.join(sep)) } else { format!("仅修改 {}，将不停机热更新", items.join(sep)) }), c::online())),
+                    tr("保存（热更新）", "Save (Hot Update)"),
                     true,
                 ),
                 DiffKind::Recreate(items) => (
-                    Some((SharedString::from(format!("修改了 {}，保存时将重建容器（失败自动回滚）", items.join("、"))), c::accent())),
-                    "保存并重建",
+                    Some((SharedString::from(if is_en() { format!("{} changed — container will be recreated (auto-rollback on failure)", items.join(sep)) } else { format!("修改了 {}，保存时将重建容器（失败自动回滚）", items.join(sep)) }), c::accent())),
+                    tr("保存并重建", "Save & Recreate"),
                     true,
                 ),
             }
         };
 
-        let cancel = crate::node_form::ctl_btn("ct-edit-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
+        let cancel = crate::node_form::ctl_btn("ct-edit-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
         let busy_txt = ed.saving.then(|| {
             SharedString::from(if ed.creating {
-                "正在创建…"
+                tr("正在创建…", "Creating…")
             } else if matches!(diff, DiffKind::HotUpdate(_)) {
-                "正在热更新…"
+                tr("正在热更新…", "Hot-updating…")
             } else {
-                "正在重建…"
+                tr("正在重建…", "Recreating…")
             })
         });
         let submit = crate::ui::pri_btn("ct-edit-save", btn_label, can_submit, busy_txt).on_click(cx.listener(|this, _, _, cx| this.ct_edit_submit(cx)));
@@ -1244,11 +1282,11 @@ impl Home {
         let checking = self.dock.ct.checking.as_deref().is_some_and(|w| w == "all" || w == name);
         let check_info = self.dock.ct.checks.get(name).map(|r| r.info.clone());
         let (st_label, st_color) = match &check_info {
-            Some(CheckInfo::Update { local, remote }) => (format!("发现新版本（{local} → {remote}）"), c::accent()),
-            Some(CheckInfo::Latest(d)) => (format!("已是最新（{d}）"), c::online()),
-            Some(CheckInfo::Skip(why)) => (format!("已跳过（{why}）"), c::muted()),
-            Some(CheckInfo::Fail(why)) => (format!("检查失败：{why}"), c::danger()),
-            None => ("尚未检查远端镜像".to_string(), c::ghost()),
+            Some(CheckInfo::Update { local, remote }) => (if is_en() { format!("Update available ({local} → {remote})") } else { format!("发现新版本（{local} → {remote}）") }, c::accent()),
+            Some(CheckInfo::Latest(d)) => (if is_en() { format!("Up to date ({d})") } else { format!("已是最新（{d}）") }, c::online()),
+            Some(CheckInfo::Skip(why)) => (if is_en() { format!("Skipped ({why})") } else { format!("已跳过（{why}）") }, c::muted()),
+            Some(CheckInfo::Fail(why)) => (if is_en() { format!("Check failed: {why}") } else { format!("检查失败：{why}") }, c::danger()),
+            None => (tr("尚未检查远端镜像", "Remote image not checked yet").to_string(), c::ghost()),
         };
         let n_chk = name.to_string();
         let check_row = div()
@@ -1265,7 +1303,7 @@ impl Home {
             .border_color(c::field_border())
             .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(st_color).child(st_label))
             .child(
-                button_busy("ct-ed-check", IconName::RefreshCw, if checking { "检查中…" } else { "检查更新" }, checking).on_click(cx.listener(move |this, _, _, cx| {
+                button_busy("ct-ed-check", IconName::RefreshCw, if checking { tr("检查中…", "Checking…") } else { tr("检查更新", "Check Updates") }, checking).on_click(cx.listener(move |this, _, _, cx| {
                     this.ct_check_one(&n_chk, cx);
                 })),
             );
@@ -1286,23 +1324,23 @@ impl Home {
                 .bg(c::field())
                 .border_1()
                 .border_color(c::field_border())
-                .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child("复制一段 docker run 命令后可一键解析填入所有分组"))
-                .child(form_link("ct-ed-import-run", Some(IconName::Clipboard), "从剪贴板导入 docker run").on_click(cx.listener(|this, _, window, cx| {
+                .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(tr("复制一段 docker run 命令后可一键解析填入所有分组", "Copy a docker run command to auto-fill all tabs")))
+                .child(form_link("ct-ed-import-run", Some(IconName::Clipboard), tr("从剪贴板导入 docker run", "Import docker run from Clipboard")).on_click(cx.listener(|this, _, window, cx| {
                     this.ct_edit_import_docker_run(window, cx);
                 })));
             body = body.child(import_bar);
         } else {
-            body = body.child(form_field("远端镜像检测").note("仅比对摘要，不拉取镜像层").child(check_row));
+            body = body.child(form_field(tr("远端镜像检测", "Remote Image Check")).note(tr("仅比对摘要，不拉取镜像层", "Compares digests only without pulling layers")).child(check_row));
         }
 
         if let Some(inp) = &ed.image_in {
             body = body.child(
-                form_field("目标镜像")
+                form_field(tr("目标镜像", "Target Image"))
                     .required()
                     .hint(if ed.creating {
-                        "例如 nginx:alpine、redis:7-alpine 或 ghcr.io/org/app:latest"
+                        tr("例如 nginx:alpine、redis:7-alpine 或 ghcr.io/org/app:latest", "e.g. nginx:alpine, redis:7-alpine, or ghcr.io/org/app:latest")
                     } else {
-                        "修改标签可切换版本；保持原镜像并勾选下方「拉取最新镜像」即可一键升级"
+                        tr("修改标签可切换版本；保持原镜像并勾选下方「拉取最新镜像」即可一键升级", "Change the tag to switch versions, or keep the image and check \"Pull latest image\" below to upgrade")
                     })
                     .child(text_field(inp).mono(true)),
             );
@@ -1312,11 +1350,11 @@ impl Home {
             form_check(
                 "ct-ed-pull",
                 ed.pull_latest,
-                if ed.creating { "创建前强制拉取最新镜像" } else { "保存时拉取最新镜像" },
+                if ed.creating { tr("创建前强制拉取最新镜像", "Force pull latest image before creating") } else { tr("保存时拉取最新镜像", "Pull latest image on save") },
                 if ed.creating {
-                    "本地没有该镜像时默认会自动拉取；勾选后即使本地已有也会重新拉取"
+                    tr("本地没有该镜像时默认会自动拉取；勾选后即使本地已有也会重新拉取", "Missing images are pulled automatically; check to re-pull even if already present locally")
                 } else {
-                    "勾选后即使未改标签也会执行 docker pull 并重建容器"
+                    tr("勾选后即使未改标签也会执行 docker pull 并重建容器", "Runs docker pull and recreates the container even if the tag is unchanged")
                 },
             )
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1329,8 +1367,8 @@ impl Home {
                 form_check(
                     "ct-ed-prune",
                     ed.prune_old,
-                    "重建后清理旧镜像",
-                    "仅当旧镜像不再被任何容器使用时删除",
+                    tr("重建后清理旧镜像", "Remove old image after recreate"),
+                    tr("仅当旧镜像不再被任何容器使用时删除", "Deleted only if unused by any other container"),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dock.edit.prune_old = !this.dock.edit.prune_old;
@@ -1338,8 +1376,8 @@ impl Home {
                 })),
             );
         }
-        let kind_idx = AutoSchedKind::OPTS.iter().position(|(k, _)| *k == ed.auto_kind).unwrap_or(0);
-        let kind_items: Vec<MenuItem> = AutoSchedKind::OPTS.iter().map(|(_, label)| MenuItem::new(*label)).collect();
+        let kind_idx = AutoSchedKind::ALL.iter().position(|k| *k == ed.auto_kind).unwrap_or(0);
+        let kind_items: Vec<MenuItem> = AutoSchedKind::ALL.iter().map(|k| MenuItem::new(k.label())).collect();
         let (ie1, ie2, ie3) = (cx.entity(), cx.entity(), cx.entity());
         let kind_sel = select_sized(
             FIELD_H,
@@ -1355,10 +1393,10 @@ impl Home {
                 });
             },
             move |i, window, cx| {
-                if let Some((kind, _)) = AutoSchedKind::OPTS.get(i) {
+                if let Some(&kind) = AutoSchedKind::ALL.get(i) {
                     ie2.update(cx, |this, cx| {
-                        let changed = this.dock.edit.auto_kind != *kind;
-                        this.dock.edit.auto_kind = *kind;
+                        let changed = this.dock.edit.auto_kind != kind;
+                        this.dock.edit.auto_kind = kind;
                         if changed && let Some(inp) = this.dock.edit.auto_val_in.clone() {
                             inp.update(cx, |s, cx| {
                                 s.set_value(kind.default_input(), window, cx);
@@ -1384,11 +1422,11 @@ impl Home {
             form_check(
                 "ct-ed-auto",
                 ed.auto_update,
-                "自动更新此容器",
+                tr("自动更新此容器", "Auto-update this container"),
                 if pinned {
-                    "镜像已锁定 @sha256 摘要，自动更新会自动跳过"
+                    tr("镜像已锁定 @sha256 摘要，自动更新会自动跳过", "Image is pinned to a @sha256 digest; auto-update will skip it")
                 } else {
-                    "按此容器的更新频率检查远端摘要，有新版才拉取并重建（带回滚）"
+                    tr("按此容器的更新频率检查远端摘要，有新版才拉取并重建（带回滚）", "Checks remote digest on schedule; pulls and recreates with rollback only when updated")
                 },
             )
             .when(!pinned, |d| {
@@ -1411,8 +1449,8 @@ impl Home {
                 div().w(px(130.0)).child(tf)
             });
             let row_label = match ed.auto_kind {
-                AutoSchedKind::Daily => "检查与更新频率（服务器本地时间）",
-                AutoSchedKind::Hours | AutoSchedKind::Minutes => "检查与更新频率",
+                AutoSchedKind::Daily => tr("检查与更新频率（服务器本地时间）", "Check & update schedule (server local time)"),
+                AutoSchedKind::Hours | AutoSchedKind::Minutes => tr("检查与更新频率", "Check & update schedule"),
             };
             auto_box = auto_box.child(
                 div()
@@ -1437,8 +1475,8 @@ impl Home {
         body = body
             .child(div().h(px(1.0)).bg(c::line()))
             .child(
-                form_field("自动更新")
-                    .note("由固定每分钟的系统调度任务按各容器频率分别触发")
+                form_field(tr("自动更新", "Auto-Update"))
+                    .note(tr("由固定每分钟的系统调度任务按各容器频率分别触发", "Triggered per container schedule by a minute-interval system cron job"))
                     .child(auto_box),
             );
         body
@@ -1447,8 +1485,8 @@ impl Home {
     fn ct_edit_tab_general(&self, cx: &mut Context<Self>) -> Div {
         use crate::ui::{FIELD_H, MenuItem, form_body, form_check, form_field, form_pair, select_sized, text_field};
         let ed = &self.dock.edit;
-        let r_idx = RESTART_OPTS.iter().position(|(k, _)| *k == ed.restart_name).unwrap_or(0);
-        let r_items: Vec<MenuItem> = RESTART_OPTS.iter().map(|(_, label)| MenuItem::new(*label)).collect();
+        let r_idx = RESTART_KEYS.iter().position(|k| *k == ed.restart_name).unwrap_or(0);
+        let r_items: Vec<MenuItem> = RESTART_KEYS.iter().map(|k| MenuItem::new(restart_opt_label(k))).collect();
         let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
         let restart_sel = select_sized(
             FIELD_H,
@@ -1465,8 +1503,8 @@ impl Home {
             },
             move |i, _, cx| {
                 e2.update(cx, |this, cx| {
-                    if let Some((k, _)) = RESTART_OPTS.get(i) {
-                        this.dock.edit.restart_name = (*k).to_string();
+                    if let Some(&k) = RESTART_KEYS.get(i) {
+                        this.dock.edit.restart_name = k.to_string();
                     }
                     this.dock.edit.restart_open = false;
                     cx.notify();
@@ -1484,9 +1522,9 @@ impl Home {
         let mut body = form_body();
         if let Some(inp) = &ed.name_in {
             body = body.child(
-                form_field("容器名称")
+                form_field(tr("容器名称", "Container Name"))
                     .required()
-                    .hint(if ed.creating { "容器唯一名称，例如 my-app" } else { "修改名称会重建容器" })
+                    .hint(if ed.creating { tr("容器唯一名称，例如 my-app", "Unique container name, e.g. my-app") } else { tr("修改名称会重建容器", "Renaming will recreate the container") })
                     .child(text_field(inp).mono(true)),
             );
         }
@@ -1495,8 +1533,8 @@ impl Home {
                 form_check(
                     "ct-ed-autostart",
                     ed.start_after_create,
-                    "创建后立即启动容器",
-                    "取消勾选则仅创建容器但不启动",
+                    tr("创建后立即启动容器", "Start container immediately after creation"),
+                    tr("取消勾选则仅创建容器但不启动", "Uncheck to create the container without starting it"),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dock.edit.start_after_create = !this.dock.edit.start_after_create;
@@ -1504,10 +1542,10 @@ impl Home {
                 })),
             );
         }
-        let restart_field = form_field("重启策略").note("支持热更新").child(restart_sel);
+        let restart_field = form_field(tr("重启策略", "Restart Policy")).note(tr("支持热更新", "Hot-updatable")).child(restart_sel);
         if ed.restart_name == "on-failure" {
             if let Some(retry_in) = &ed.restart_retry_in {
-                body = body.child(form_pair(restart_field, form_field("最大重试次数").note("0 为不限").child(text_field(retry_in).mono(true))));
+                body = body.child(form_pair(restart_field, form_field(tr("最大重试次数", "Max Retries")).note(tr("0 为不限", "0 for unlimited")).child(text_field(retry_in).mono(true))));
             }
         } else {
             body = body.child(restart_field);
@@ -1517,8 +1555,8 @@ impl Home {
             form_check(
                 "ct-ed-priv",
                 ed.privileged,
-                "特权模式（Privileged）",
-                "授予容器接近宿主机的完整内核权限，仅在确实需要时开启（修改会重建容器）",
+                tr("特权模式（Privileged）", "Privileged Mode"),
+                tr("授予容器接近宿主机的完整内核权限，仅在确实需要时开启（修改会重建容器）", "Grants near-full host kernel privileges; enable only when necessary (changing recreates container)"),
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dock.edit.privileged = !this.dock.edit.privileged;
@@ -1531,7 +1569,7 @@ impl Home {
     fn ct_edit_tab_ports(&self, cx: &mut Context<Self>) -> Div {
         use crate::ui::{form_body, form_field, form_link, text_field};
         let ed = &self.dock.edit;
-        let add = form_link("ct-ed-add-port", Some(IconName::Plus), "添加端口").on_click(cx.listener(|this, _, window, cx| {
+        let add = form_link("ct-ed-add-port", Some(IconName::Plus), tr("添加端口", "Add Port")).on_click(cx.listener(|this, _, window, cx| {
             let hip = cx.new(|cx| InputState::new(window, cx).placeholder("0.0.0.0"));
             let hp = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
             let cp = cx.new(|cx| InputState::new(window, cx).placeholder("80"));
@@ -1540,7 +1578,7 @@ impl Home {
         }));
 
         let list: AnyElement = if ed.ports.is_empty() {
-            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("暂未配置端口映射，点击右上角「添加端口」新增").into_any_element()
+            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("暂未配置端口映射，点击右上角「添加端口」新增", "No port mappings configured. Click \"Add Port\" above to add one.")).into_any_element()
         } else {
             div()
                 .flex()
@@ -1553,10 +1591,10 @@ impl Home {
                         .gap(px(8.0))
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::ghost())
-                        .child(div().w(px(130.0)).child("宿主机 IP（可空）"))
-                        .child(div().flex_1().child("宿主机端口"))
-                        .child(div().flex_1().child("容器端口"))
-                        .child(div().w(px(62.0)).child("协议"))
+                        .child(div().w(px(130.0)).child(tr("宿主机 IP（可空）", "Host IP (optional)")))
+                        .child(div().flex_1().child(tr("宿主机端口", "Host Port")))
+                        .child(div().flex_1().child(tr("容器端口", "Container Port")))
+                        .child(div().w(px(62.0)).child(tr("协议", "Proto")))
                         .child(div().w(px(28.0))),
                 )
                 .children(ed.ports.iter().enumerate().map(|(i, p)| {
@@ -1607,8 +1645,8 @@ impl Home {
         };
 
         form_body().child(
-            form_field("端口映射")
-                .note("宿主机端口留空则由 Docker 随机分配")
+            form_field(tr("端口映射", "Port Mappings"))
+                .note(tr("宿主机端口留空则由 Docker 随机分配", "Leave host port empty for random assignment by Docker"))
                 .action(add)
                 .child(list),
         )
@@ -1622,10 +1660,10 @@ impl Home {
             .flex_row()
             .items_center()
             .gap(px(14.0))
-            .child(form_link("ct-ed-paste-env", Some(IconName::Clipboard), "从剪贴板导入 .env").on_click(cx.listener(|this, _, window, cx| {
+            .child(form_link("ct-ed-paste-env", Some(IconName::Clipboard), tr("从剪贴板导入 .env", "Import .env from Clipboard")).on_click(cx.listener(|this, _, window, cx| {
                 this.ct_edit_paste_env(window, cx);
             })))
-            .child(form_link("ct-ed-add-env", Some(IconName::Plus), "添加变量").on_click(cx.listener(|this, _, window, cx| {
+            .child(form_link("ct-ed-add-env", Some(IconName::Plus), tr("添加变量", "Add Variable")).on_click(cx.listener(|this, _, window, cx| {
                 let k = cx.new(|cx| InputState::new(window, cx).placeholder("KEY"));
                 let v = cx.new(|cx| InputState::new(window, cx).placeholder("VALUE"));
                 this.dock.edit.env_user.push(KvRow { key: k, value: v });
@@ -1633,7 +1671,7 @@ impl Home {
             })));
 
         let list: AnyElement = if ed.env_user.is_empty() {
-            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("未设置自定义环境变量（镜像内置默认值已自动继承）").into_any_element()
+            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("未设置自定义环境变量（镜像内置默认值已自动继承）", "No custom environment variables (image defaults are inherited automatically)")).into_any_element()
         } else {
             div()
                 .flex()
@@ -1660,15 +1698,20 @@ impl Home {
         };
 
         let mut body = form_body().child(
-            form_field("自定义环境变量")
-                .note("仅显示相对镜像默认新增或覆盖的变量")
+            form_field(tr("自定义环境变量", "Custom Environment Variables"))
+                .note(tr("仅显示相对镜像默认新增或覆盖的变量", "Shows only variables added or overridden relative to image defaults"))
                 .action(actions)
                 .child(list),
         );
 
         if !orig.env_image.is_empty() {
             body = body.child(
-                form_more("ct-ed-img-env-more", ed.env_img_open, format!("镜像内置变量（{}）", orig.env_image.len())).on_click(cx.listener(|this, _, _, cx| {
+                form_more(
+                    "ct-ed-img-env-more",
+                    ed.env_img_open,
+                    if is_en() { format!("Image built-in variables ({})", orig.env_image.len()) } else { format!("镜像内置变量（{}）", orig.env_image.len()) },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.dock.edit.env_img_open = !this.dock.edit.env_img_open;
                     cx.notify();
                 })),
@@ -1695,7 +1738,7 @@ impl Home {
                                 .text_size(px(t::TYPE_CAPTION))
                                 .child(div().w(px(190.0)).truncate().font_family(MONO).text_color(c::secondary()).child(kv.key.clone()))
                                 .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(c::ghost()).child(kv.value.clone()))
-                                .child(form_link(("ct-ed-ovr-env", idx), None, "覆盖").on_click(cx.listener(move |this, _, window, cx| {
+                                .child(form_link(("ct-ed-ovr-env", idx), None, tr("覆盖", "Override")).on_click(cx.listener(move |this, _, window, cx| {
                                     if !this.dock.edit.env_user.iter().any(|r| r.key.read(cx).value().trim() == k_copy) {
                                         let ke = cx.new(|cx| InputState::new(window, cx).placeholder("KEY"));
                                         ke.update(cx, |s, cx| s.set_value(&k_copy, window, cx));
@@ -1715,7 +1758,7 @@ impl Home {
     fn ct_edit_tab_mounts(&self, cx: &mut Context<Self>) -> Div {
         use crate::ui::{form_body, form_field, form_link, text_field};
         let ed = &self.dock.edit;
-        let add = form_link("ct-ed-add-mnt", Some(IconName::Plus), "添加挂载").on_click(cx.listener(|this, _, window, cx| {
+        let add = form_link("ct-ed-add-mnt", Some(IconName::Plus), tr("添加挂载", "Add Mount")).on_click(cx.listener(|this, _, window, cx| {
             let src = cx.new(|cx| InputState::new(window, cx).placeholder("/host/path"));
             let dst = cx.new(|cx| InputState::new(window, cx).placeholder("/container/path"));
             this.dock.edit.mounts.push(MountRow { kind: "bind".into(), source: src, target: dst, read_only: false });
@@ -1723,7 +1766,7 @@ impl Home {
         }));
 
         let list: AnyElement = if ed.mounts.is_empty() {
-            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("暂未配置存储挂载（匿名卷会在重建时自动保留）").into_any_element()
+            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("暂未配置存储挂载（匿名卷会在重建时自动保留）", "No mounts configured (anonymous volumes are preserved on recreate)")).into_any_element()
         } else {
             div()
                 .flex()
@@ -1736,10 +1779,10 @@ impl Home {
                         .gap(px(8.0))
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::ghost())
-                        .child(div().w(px(64.0)).child("类型"))
-                        .child(div().flex_1().child("宿主机路径 / 卷名"))
-                        .child(div().flex_1().child("容器内路径"))
-                        .child(div().w(px(48.0)).child("权限"))
+                        .child(div().w(px(64.0)).child(tr("类型", "Type")))
+                        .child(div().flex_1().child(tr("宿主机路径 / 卷名", "Host Path / Volume")))
+                        .child(div().flex_1().child(tr("容器内路径", "Container Path")))
+                        .child(div().w(px(48.0)).child(tr("权限", "Mode")))
                         .child(div().w(px(28.0))),
                 )
                 .children(ed.mounts.iter().enumerate().map(|(i, m)| {
@@ -1765,7 +1808,7 @@ impl Home {
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::secondary())
                                 .hover(|s| s.border_color(c::accent()))
-                                .child(if is_vol { "存储卷" } else { "绑定" })
+                                .child(if is_vol { tr("存储卷", "Volume") } else { tr("绑定", "Bind") })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(row) = this.dock.edit.mounts.get_mut(i) {
                                         row.kind = if row.kind == "volume" { "bind".into() } else { "volume".into() };
@@ -1790,7 +1833,7 @@ impl Home {
                                 .cursor_pointer()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(if m.read_only { c::accent() } else { c::secondary() })
-                                .child(if m.read_only { "只读" } else { "读写" })
+                                .child(if m.read_only { tr("只读", "RO") } else { tr("读写", "RW") })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(row) = this.dock.edit.mounts.get_mut(i) {
                                         row.read_only = !row.read_only;
@@ -1811,8 +1854,8 @@ impl Home {
         };
 
         form_body().child(
-            form_field("目录与存储卷挂载")
-                .note("点击「绑定/存储卷」和「读写/只读」可切换")
+            form_field(tr("目录与存储卷挂载", "Bind Mounts & Volumes"))
+                .note(tr("点击「绑定/存储卷」和「读写/只读」可切换", "Click Bind/Volume or RW/RO to toggle"))
                 .action(add)
                 .child(list),
         )
@@ -1821,8 +1864,8 @@ impl Home {
     fn ct_edit_tab_network(&self, orig: &EditOrig, cx: &mut Context<Self>) -> Div {
         use crate::ui::{FIELD_H, MenuItem, form_body, form_field, select_sized, text_field};
         let ed = &self.dock.edit;
-        let nm_idx = NET_MODES.iter().position(|(k, _)| *k == ed.network_mode).unwrap_or(0);
-        let nm_items: Vec<MenuItem> = NET_MODES.iter().map(|(_, l)| MenuItem::new(*l)).collect();
+        let nm_idx = NET_MODE_KEYS.iter().position(|k| *k == ed.network_mode).unwrap_or(0);
+        let nm_items: Vec<MenuItem> = NET_MODE_KEYS.iter().map(|k| MenuItem::new(net_mode_label(k))).collect();
         let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
         let nm_sel = select_sized(
             FIELD_H,
@@ -1839,8 +1882,8 @@ impl Home {
             },
             move |i, _, cx| {
                 e2.update(cx, |this, cx| {
-                    if let Some((k, _)) = NET_MODES.get(i) {
-                        this.dock.edit.network_mode = (*k).to_string();
+                    if let Some(&k) = NET_MODE_KEYS.get(i) {
+                        this.dock.edit.network_mode = k.to_string();
                     }
                     this.dock.edit.net_mode_open = false;
                     cx.notify();
@@ -1855,10 +1898,10 @@ impl Home {
             None,
         );
 
-        let mut body = form_body().child(form_field("网络模式").hint("修改网络模式会重建容器").child(nm_sel));
+        let mut body = form_body().child(form_field(tr("网络模式", "Network Mode")).hint(tr("修改网络模式会重建容器", "Changing network mode recreates the container")).child(nm_sel));
         if ed.network_mode == "custom" {
             if let Some(inp) = &ed.net_custom_in {
-                body = body.child(form_field("自定义网络 / 共享容器").hint("填写网络名称，或填 container:<容器名> 与其他容器共享网络命名空间").child(text_field(inp).mono(true)));
+                body = body.child(form_field(tr("自定义网络 / 共享容器", "Custom Network / Shared Container")).hint(tr("填写网络名称，或填 container:<容器名> 与其他容器共享网络命名空间", "Enter a network name, or container:<name> to share another container's network namespace")).child(text_field(inp).mono(true)));
             }
         }
 
@@ -1870,8 +1913,8 @@ impl Home {
                 crate::ui::form_check(
                     "ct-ed-ipv6",
                     ipv6_on,
-                    "启用 IPv6 出网",
-                    "自动接入 otter-ipv6 双栈网络并保障 NAT66，容器内可直接发起 IPv6 请求（支持不停机热更新）",
+                    tr("启用 IPv6 出网", "Enable IPv6 Egress"),
+                    tr("自动接入 otter-ipv6 双栈网络并保障 NAT66，容器内可直接发起 IPv6 请求（支持不停机热更新）", "Attaches to the otter-ipv6 dual-stack network with NAT66 so the container can make outbound IPv6 requests (hot-updatable)"),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     let net = crate::srvdata::IPV6_NET;
@@ -1964,8 +2007,8 @@ impl Home {
             });
 
             body = body.child(
-                form_field("已连接网络")
-                    .note("仅增删网络时支持不停机热更新")
+                form_field(tr("已连接网络", "Connected Networks"))
+                    .note(tr("仅增删网络时支持不停机热更新", "Adding or removing networks only supports hot update without downtime"))
                     .child(
                         div()
                             .flex()
@@ -1985,25 +2028,25 @@ impl Home {
         let mut body = form_body();
         if let (Some(cpu), Some(mem)) = (&ed.cpu_in, &ed.mem_in) {
             body = body.child(form_pair(
-                form_field("CPU 核数上限")
-                    .note("支持热更新")
-                    .hint("留空为不限制，支持小数如 0.5")
-                    .child(text_field(cpu).mono(true).suffix(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("核"))),
-                form_field("内存上限")
-                    .note("支持热更新")
-                    .hint("留空为不限制，单位 MB")
+                form_field(tr("CPU 核数上限", "CPU Limit"))
+                    .note(tr("支持热更新", "Hot-updatable"))
+                    .hint(tr("留空为不限制，支持小数如 0.5", "Leave empty for unlimited; decimals like 0.5 supported"))
+                    .child(text_field(cpu).mono(true).suffix(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("核", "cores")))),
+                form_field(tr("内存上限", "Memory Limit"))
+                    .note(tr("支持热更新", "Hot-updatable"))
+                    .hint(tr("留空为不限制，单位 MB", "Leave empty for unlimited (in MB)"))
                     .child(text_field(mem).mono(true).suffix(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("MB"))),
             ));
         }
 
-        let add = form_link("ct-ed-add-lbl", Some(IconName::Plus), "添加标签").on_click(cx.listener(|this, _, window, cx| {
+        let add = form_link("ct-ed-add-lbl", Some(IconName::Plus), tr("添加标签", "Add Label")).on_click(cx.listener(|this, _, window, cx| {
             let k = cx.new(|cx| InputState::new(window, cx).placeholder("label.key"));
             let v = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
             this.dock.edit.labels_user.push(KvRow { key: k, value: v });
             cx.notify();
         }));
         let list: AnyElement = if ed.labels_user.is_empty() {
-            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("暂未设置自定义标签（Compose 等系统标签已自动保护）").into_any_element()
+            div().py(px(12.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("暂未设置自定义标签（Compose 等系统标签已自动保护）", "No custom labels configured (Compose and system labels are preserved automatically)")).into_any_element()
         } else {
             div()
                 .flex()
@@ -2029,8 +2072,8 @@ impl Home {
                 .into_any_element()
         };
         body = body.child(div().h(px(1.0)).bg(c::line())).child(
-            form_field("自定义标签（Labels）")
-                .note("修改标签会重建容器")
+            form_field(tr("自定义标签（Labels）", "Custom Labels"))
+                .note(tr("修改标签会重建容器", "Changing labels recreates the container"))
                 .action(add)
                 .child(list),
         );
@@ -2043,8 +2086,8 @@ fn kv_map(items: &[KvVal]) -> BTreeMap<&str, &str> {
 }
 
 fn parse_inspect_edit(out: &str) -> Result<EditOrig, String> {
-    let line = out.lines().rev().find(|l| l.trim().starts_with('{')).ok_or_else(|| "服务器返回内容不是有效的 JSON".to_string())?;
-    let v: Value = serde_json::from_str(line).map_err(|e| format!("解析容器配置失败: {e}"))?;
+    let line = out.lines().rev().find(|l| l.trim().starts_with('{')).ok_or_else(|| tr("服务器返回内容不是有效的 JSON", "Server response is not valid JSON").to_string())?;
+    let v: Value = serde_json::from_str(line).map_err(|e| if is_en() { format!("Failed to parse container config: {e}") } else { format!("解析容器配置失败: {e}") })?;
     let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
     let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2274,7 +2317,7 @@ fn parse_docker_run(raw: &str, available_networks: Vec<String>) -> Result<EditOr
         i += 1;
     }
     if i >= tokens.len() {
-        return Err("未识别到有效的 docker run 命令".into());
+        return Err(tr("未识别到有效的 docker run 命令", "No valid docker run command recognized").into());
     }
 
     let mut name = String::new();
@@ -2403,7 +2446,7 @@ fn parse_docker_run(raw: &str, available_networks: Vec<String>) -> Result<EditOr
     }
 
     if image.is_empty() {
-        return Err("未能从命令中识别出镜像名称".into());
+        return Err(tr("未能从命令中识别出镜像名称", "Could not detect an image name from the command").into());
     }
     if name.is_empty() {
         name = suggest_container_name(&image);

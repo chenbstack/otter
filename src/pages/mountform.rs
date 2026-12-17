@@ -6,6 +6,7 @@ use gpui_kit::component::input::InputState;
 use super::super::*;
 use super::dockerpages::DockAsk;
 use crate::docker::Action;
+use crate::i18n::{is_en, tr};
 use crate::mounts::{self, MountKind, MountSpec};
 use crate::sysops::{self, Job, Kind, Mount};
 
@@ -21,11 +22,26 @@ const P0: usize = 6;
 const PARAM_SLOTS: usize = 5;
 
 /// (选项前缀, 名称, 提示, 倍数):界面填的数 × 倍数 = 写进选项的值(NFS 的 timeo 内核按十分之一秒算,界面按秒填)
-fn params(kind: MountKind) -> &'static [(&'static str, &'static str, &'static str, u64)] {
+fn params(kind: MountKind) -> Vec<(&'static str, &'static str, &'static str, u64)> {
     match kind {
-        MountKind::Local => &[("uid=", "属主 UID", "", 1), ("gid=", "属组 GID", "", 1), ("umask=", "权限掩码", "", 1)],
-        MountKind::Nfs => &[("timeo=", "超时(秒)", "", 10), ("retrans=", "重试次数", "", 1), ("rsize=", "读块大小(KB)", "", 1024), ("wsize=", "写块大小(KB)", "", 1024)],
-        MountKind::Cifs => &[("uid=", "文件属主 UID", "", 1), ("gid=", "文件属组 GID", "", 1), ("file_mode=", "文件权限", "", 1), ("dir_mode=", "目录权限", "", 1), ("domain=", "域 / 工作组", "", 1)],
+        MountKind::Local => vec![
+            ("uid=", tr("属主 UID", "Owner UID"), "", 1),
+            ("gid=", tr("属组 GID", "Group GID"), "", 1),
+            ("umask=", tr("权限掩码", "Umask"), "", 1),
+        ],
+        MountKind::Nfs => vec![
+            ("timeo=", tr("超时(秒)", "Timeout (s)"), "", 10),
+            ("retrans=", tr("重试次数", "Retries"), "", 1),
+            ("rsize=", tr("读块大小(KB)", "Read size (KB)"), "", 1024),
+            ("wsize=", tr("写块大小(KB)", "Write size (KB)"), "", 1024),
+        ],
+        MountKind::Cifs => vec![
+            ("uid=", tr("文件属主 UID", "File owner UID"), "", 1),
+            ("gid=", tr("文件属组 GID", "File group GID"), "", 1),
+            ("file_mode=", tr("文件权限", "File mode"), "", 1),
+            ("dir_mode=", tr("目录权限", "Dir mode"), "", 1),
+            ("domain=", tr("域 / 工作组", "Domain / Workgroup"), "", 1),
+        ],
     }
 }
 
@@ -48,7 +64,8 @@ impl Home {
     /// 打开表单:`edit` 是存储列表里的下标,None 是新增
     pub(super) fn mount_open(&mut self, edit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock.sys.mt.inputs.is_none() {
-            let v = ["", "/mnt/data", "auto", "defaults,nofail", "guest", "", "默认", "默认", "默认", "默认", "默认"]
+            let def = tr("默认", "Default");
+            let v = ["", "/mnt/data", "auto", "defaults,nofail", "guest", "", def, def, def, def, def]
                 .iter()
                 .enumerate()
                 .map(|(i, ph)| {
@@ -199,7 +216,7 @@ impl Home {
     /// 表单内容 + 校验结果
     fn mount_check(&self, cx: &App) -> Result<MountSpec, String> {
         let mt = &self.dock.sys.mt;
-        let ins = mt.inputs.as_ref().ok_or("表单没有准备好")?;
+        let ins = mt.inputs.as_ref().ok_or_else(|| tr("表单没有准备好", "Form is not ready").to_string())?;
         let editing = matches!(mt.form, Some(Some(_)));
         let get = |i: usize| ins[i].read(cx).value().to_string();
         let kind = mt.kind;
@@ -215,12 +232,24 @@ impl Home {
             }
             let ok = if *prefix == "domain=" { v.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_')) } else { v.chars().all(|ch| ch.is_ascii_digit()) };
             if !ok {
-                return Err(format!("{name}{}", if *prefix == "domain=" { "只能填字母、数字、点、横线" } else { "只能填数字" }));
+                return Err(if is_en() {
+                    format!("{name} {}", if *prefix == "domain=" { "may only contain letters, digits, dots, and hyphens" } else { "must be a number" })
+                } else {
+                    format!("{name}{}", if *prefix == "domain=" { "只能填字母、数字、点、横线" } else { "只能填数字" })
+                });
             }
             if !options.is_empty() {
                 options.push(',');
             }
-            let v = if *mult == 1 { v } else { v.parse::<u64>().ok().and_then(|n| n.checked_mul(*mult)).ok_or_else(|| format!("{name}数值太大"))?.to_string() };
+            let v = if *mult == 1 {
+                v
+            } else {
+                v.parse::<u64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(*mult))
+                    .ok_or_else(|| if is_en() { format!("{name} value is too large") } else { format!("{name}数值太大") })?
+                    .to_string()
+            };
             options.push_str(&format!("{prefix}{v}"));
         }
         let spec = MountSpec {
@@ -239,7 +268,7 @@ impl Home {
         };
         mounts::validate(&spec, editing, &existing)?;
         if editing && mt.had_cred && kind == MountKind::Cifs && spec.user.is_empty() {
-            return Err("这个挂载用过账号,请填写用户名(密码留空沿用以前保存的)".into());
+            return Err(tr("这个挂载用过账号,请填写用户名(密码留空沿用以前保存的)", "This mount uses credentials; enter a username (leave password blank to keep the saved one)").into());
         }
         Ok(spec)
     }
@@ -256,7 +285,7 @@ impl Home {
         // CIFS 密码走 stdin 第一行,不进脚本、不进命令行
         let input = (spec.kind == MountKind::Cifs && !spec.user.is_empty() && !spec.password.is_empty()).then(|| format!("{}\n", spec.password));
         let job = Job {
-            label: if editing { "修改挂载" } else { "挂载" }.into(),
+            label: if editing { tr("修改挂载", "Edit mount") } else { tr("挂载", "Mount") }.into(),
             target: spec.mount.clone(),
             script: mounts::mount_script(&spec, editing),
             root: true,
@@ -273,7 +302,7 @@ impl Home {
     /// 行内「卸载」:确认后卸载并从 fstab 移除
     pub(super) fn mount_ask_remove(&mut self, m: &Mount, cx: &mut Context<Self>) {
         let job = Job {
-            label: "卸载挂载".into(),
+            label: tr("卸载挂载", "Unmount").into(),
             target: m.mount.clone(),
             script: mounts::remove_script(&m.mount),
             root: true,
@@ -283,15 +312,15 @@ impl Home {
             secs: 90,
             calm: false,
         };
-        let detail = if m.fstab.is_some() { "挂载点,写在 /etc/fstab 里" } else { "挂载点,临时挂载" };
+        let detail = if m.fstab.is_some() { tr("挂载点,写在 /etc/fstab 里", "Mount point, configured in /etc/fstab") } else { tr("挂载点,临时挂载", "Mount point, temporary mount") };
         self.ask(
             DockAsk {
-                title: "卸载挂载",
+                title: tr("卸载挂载", "Unmount"),
                 tile: IconName::Unplug,
                 name: m.mount.clone(),
                 detail,
-                body: "卸载并从 /etc/fstab 移除,不会删除里面的文件,也不会删除挂载点目录。目录正在使用时会卸载失败并提示原因,不会强制卸载",
-                label: "卸载",
+                body: tr("卸载并从 /etc/fstab 移除,不会删除里面的文件,也不会删除挂载点目录。目录正在使用时会卸载失败并提示原因,不会强制卸载", "Unmounts and removes from /etc/fstab. Files and the mount directory are not deleted. If the directory is busy, unmount will fail rather than force-unmount."),
+                label: tr("卸载", "Unmount"),
                 action: Action::Sys(job),
                 list: Vec::new(),
             },
@@ -311,8 +340,22 @@ impl Home {
         let check = self.mount_check(cx);
         let can = check.is_ok();
         let summary = match &check {
-            Ok(s) if s.persist => format!("挂载到 {},并写入 /etc/fstab,开机自动挂载", if editing { editing_mount.clone().unwrap_or_default() } else { s.mount.clone() }),
-            Ok(s) => format!("只临时挂载到 {},重启后不会自动挂载", if editing { editing_mount.clone().unwrap_or_default() } else { s.mount.clone() }),
+            Ok(s) if s.persist => {
+                let target = if editing { editing_mount.clone().unwrap_or_default() } else { s.mount.clone() };
+                if is_en() {
+                    format!("Mount at {target} and add to /etc/fstab for auto-mount on boot")
+                } else {
+                    format!("挂载到 {target},并写入 /etc/fstab,开机自动挂载")
+                }
+            }
+            Ok(s) => {
+                let target = if editing { editing_mount.clone().unwrap_or_default() } else { s.mount.clone() };
+                if is_en() {
+                    format!("Mount temporarily at {target} (will not persist after reboot)")
+                } else {
+                    format!("只临时挂载到 {target},重启后不会自动挂载")
+                }
+            }
             Err(e) => e.clone(),
         };
         // 刚打开、什么都没填时不用红字吓人
@@ -323,41 +366,46 @@ impl Home {
         use crate::ui::{form_check, form_field, form_pair, option_card, option_cards, text_field};
         let mut body = crate::ui::form_body();
         let src_label = match kind {
-            MountKind::Local => "设备",
-            MountKind::Nfs => "NFS 共享",
-            MountKind::Cifs => "SMB 共享",
+            MountKind::Local => tr("设备", "Device"),
+            MountKind::Nfs => tr("NFS 共享", "NFS Share"),
+            MountKind::Cifs => tr("SMB 共享", "SMB Share"),
         };
         if editing {
-            body = body.child(form_field("挂载点").hint(format!("{},挂载点不能改;要换目录请卸载后重新挂载", kind.label())).child(crate::ui::field_static(editing_mount.clone().unwrap_or_default(), true)));
+            let hint = if is_en() {
+                format!("{}: mount point cannot be changed; unmount and remount to move", kind.label())
+            } else {
+                format!("{},挂载点不能改;要换目录请卸载后重新挂载", kind.label())
+            };
+            body = body.child(form_field(tr("挂载点", "Mount Point")).hint(hint).child(crate::ui::field_static(editing_mount.clone().unwrap_or_default(), true)));
         } else {
             let kinds = [
-                (MountKind::Local, IconName::HardDrive, "本地磁盘", "服务器上的硬盘或分区"),
-                (MountKind::Nfs, IconName::Network, "NFS", "Linux 常用的网络共享"),
-                (MountKind::Cifs, IconName::FolderOpen, "SMB", "NAS、Windows 共享"),
+                (MountKind::Local, IconName::HardDrive, tr("本地磁盘", "Local Disk"), tr("服务器上的硬盘或分区", "Disk or partition on server")),
+                (MountKind::Nfs, IconName::Network, "NFS", tr("Linux 常用的网络共享", "Standard Linux network share")),
+                (MountKind::Cifs, IconName::FolderOpen, "SMB", tr("NAS、Windows 共享", "NAS or Windows share")),
             ];
-            body = body.child(form_field("类型").child(option_cards(kinds.into_iter().enumerate().map(|(i, (k, ic, title, desc))| {
+            body = body.child(form_field(tr("类型", "Type")).child(option_cards(kinds.into_iter().enumerate().map(|(i, (k, ic, title, desc))| {
                 option_card(("mt-kind", i), ic, title, desc, kind == k).on_click(cx.listener(move |this, _, window, cx| this.mount_set_kind(k, window, cx)))
             }))));
         }
         body = body.child(form_field(src_label).required().hint(kind.source_hint()).child(text_field(&ins[SRC]).mono(true)));
         if !editing {
-            body = body.child(form_field("挂载点").required().hint("服务器上的目录,不存在会自动创建;写绝对路径").child(text_field(&ins[MNT]).mono(true)));
+            body = body.child(form_field(tr("挂载点", "Mount Point")).required().hint(tr("服务器上的目录,不存在会自动创建;写绝对路径", "Absolute path on server; created automatically if missing")).child(text_field(&ins[MNT]).mono(true)));
         }
         if kind == MountKind::Cifs {
             body = body.child(form_pair(
-                form_field("用户名").note("可不填").hint(if mt.had_cred { "用过账号,请重新填写" } else { "留空是匿名访问" }).child(text_field(&ins[USR])),
-                form_field("密码").note("可不填").hint(if editing { "留空沿用以前保存的密码" } else { "存在 /root 下的凭据文件,权限 600" }).child(text_field(&ins[PWD])),
+                form_field(tr("用户名", "Username")).note(tr("可不填", "Optional")).hint(if mt.had_cred { tr("用过账号,请重新填写", "Credentials were saved; please re-enter username") } else { tr("留空是匿名访问", "Leave blank for guest access") }).child(text_field(&ins[USR])),
+                form_field(tr("密码", "Password")).note(tr("可不填", "Optional")).hint(if editing { tr("留空沿用以前保存的密码", "Leave blank to keep saved password") } else { tr("存在 /root 下的凭据文件,权限 600", "Stored in a mode-600 credentials file under /root") }).child(text_field(&ins[PWD])),
             ));
         }
         body = body.child(
-            form_check("mt-persist", mt.persist, "开机自动挂载", if editing { "写入 /etc/fstab;关掉会去掉这一行,当前挂载保持,重启后不再挂" } else { "写入 /etc/fstab;关掉只做临时挂载,重启后消失" }).on_click(cx.listener(|this, _, window, cx| {
+            form_check("mt-persist", mt.persist, tr("开机自动挂载", "Auto-mount on boot"), if editing { tr("写入 /etc/fstab;关掉会去掉这一行,当前挂载保持,重启后不再挂", "Writes to /etc/fstab; unchecking removes the entry while keeping the current mount until reboot") } else { tr("写入 /etc/fstab;关掉只做临时挂载,重启后消失", "Writes to /etc/fstab; unchecking creates a temporary mount lost on reboot") }).on_click(cx.listener(|this, _, window, cx| {
                 this.mount_refocus(window, cx);
                 this.dock.sys.mt.persist = !this.dock.sys.mt.persist;
                 cx.notify();
             })),
         );
         let adv = mt.adv;
-        body = body.child(div().flex().child(crate::ui::form_more("mt-adv", adv, "高级选项").on_click(cx.listener(|this, _, window, cx| {
+        body = body.child(div().flex().child(crate::ui::form_more("mt-adv", adv, tr("高级选项", "Advanced options")).on_click(cx.listener(|this, _, window, cx| {
             this.mount_refocus(window, cx);
             this.dock.sys.mt.adv = !this.dock.sys.mt.adv;
             this.dock.sys.mt.pick_open = false;
@@ -411,29 +459,29 @@ impl Home {
             let s = |v: &[(&str, &str)]| v.iter().map(|(l, v)| (l.to_string(), v.to_string())).collect::<Vec<_>>();
             match kind {
                 MountKind::Local => {
-                    let items = s(&[("自动识别", "auto"), ("ext4", "ext4"), ("xfs", "xfs"), ("btrfs", "btrfs"), ("exFAT", "exfat"), ("NTFS", "ntfs3"), ("FAT32", "vfat")]);
-                    body = body.child(form_field("文件系统类型").hint("一般选「自动识别」,让系统自己判断").child(dropdown("mt-fst", IconName::HardDrive, items, fst_now.clone(), false, cx)));
+                    let items = s(&[(tr("自动识别", "Auto-detect"), "auto"), ("ext4", "ext4"), ("xfs", "xfs"), ("btrfs", "btrfs"), ("exFAT", "exfat"), ("NTFS", "ntfs3"), ("FAT32", "vfat")]);
+                    body = body.child(form_field(tr("文件系统类型", "Filesystem Type")).hint(tr("一般选「自动识别」,让系统自己判断", "Usually choose Auto-detect to let the system decide")).child(dropdown("mt-fst", IconName::HardDrive, items, fst_now.clone(), false, cx)));
                 }
                 MountKind::Nfs => {
-                    let cards = [("nfs", "自动协商", "客户端和服务器商量版本"), ("nfs4", "NFSv4", "服务器只支持 v4 时选")];
-                    body = body.child(form_field("NFS 版本").child(option_cards(cards.into_iter().enumerate().map(|(i, (v, title, desc))| {
+                    let cards = [("nfs", tr("自动协商", "Auto-negotiate"), tr("客户端和服务器商量版本", "Client and server negotiate version")), ("nfs4", "NFSv4", tr("服务器只支持 v4 时选", "Choose if server only supports v4"))];
+                    body = body.child(form_field(tr("NFS 版本", "NFS Version")).child(option_cards(cards.into_iter().enumerate().map(|(i, (v, title, desc))| {
                         option_card(("mt-nfsv", i), IconName::Network, title, desc, fst_now == v).on_click(cx.listener(move |this, _, window, cx| this.mount_set_fstype(v, window, cx)))
                     }))));
                 }
                 MountKind::Cifs => {
                     let cur = opts.iter().find_map(|x| x.strip_prefix("vers=")).unwrap_or("").to_string();
-                    let items = s(&[("自动", ""), ("3.1.1", "3.1.1"), ("3.0", "3.0"), ("2.1", "2.1"), ("2.0", "2.0")]);
-                    body = body.child(form_field("SMB 版本").hint("「自动」由系统协商;老设备连不上时试 2.1 或 2.0").child(dropdown("mt-vers", IconName::FolderOpen, items, cur, true, cx)));
+                    let items = s(&[(tr("自动", "Auto"), ""), ("3.1.1", "3.1.1"), ("3.0", "3.0"), ("2.1", "2.1"), ("2.0", "2.0")]);
+                    body = body.child(form_field(tr("SMB 版本", "SMB Version")).hint(tr("「自动」由系统协商;老设备连不上时试 2.1 或 2.0", "Auto lets the system negotiate; try 2.1 or 2.0 for older devices")).child(dropdown("mt-vers", IconName::FolderOpen, items, cur, true, cx)));
                 }
             }
             // 挂载选项:复选框两列
-            let mut checks: Vec<(&'static str, &'static str, &'static str)> = vec![("nofail", "不在时继续开机", "设备不在也不卡住开机 · nofail")];
+            let mut checks: Vec<(&'static str, &'static str, &'static str)> = vec![("nofail", tr("不在时继续开机", "Don't block boot"), tr("设备不在也不卡住开机 · nofail", "Continue booting if missing · nofail"))];
             if kind != MountKind::Local {
-                checks.push(("_netdev", "等网络就绪", "网络通了再挂载 · _netdev"));
+                checks.push(("_netdev", tr("等网络就绪", "Wait for network"), tr("网络通了再挂载 · _netdev", "Mount after network is up · _netdev")));
             }
-            checks.push(("ro", "只读", "不能写入 · ro"));
+            checks.push(("ro", tr("只读", "Read-only"), tr("不能写入 · ro", "No writes allowed · ro")));
             if kind != MountKind::Cifs {
-                checks.push(("noatime", "不记访问时间", "减少写入 · noatime"));
+                checks.push(("noatime", tr("不记访问时间", "No access time"), tr("减少写入 · noatime", "Reduce disk writes · noatime")));
             }
             let mut grid = div().flex().flex_col().gap(px(14.0));
             for pair in checks.chunks(2) {
@@ -447,13 +495,13 @@ impl Home {
                 }
                 grid = grid.child(r);
             }
-            body = body.child(form_field("挂载选项").child(grid));
+            body = body.child(form_field(tr("挂载选项", "Mount Options")).child(grid));
             // 数值参数:两个一排
             let ps = params(kind);
             let note = match kind {
-                MountKind::Local => "给 exFAT、NTFS 这类没有属主的文件系统用,如 1000、022;不填用系统默认",
-                MountKind::Nfs => "超时默认 60 秒;块大小一般不用改;不填用系统默认",
-                MountKind::Cifs => "UID / GID 是文件显示为谁的,如 1000;权限如 0664、0775;不填用系统默认",
+                MountKind::Local => tr("给 exFAT、NTFS 这类没有属主的文件系统用,如 1000、022;不填用系统默认", "For filesystems without POSIX ownership like exFAT/NTFS (e.g. 1000, 022); leave blank for defaults"),
+                MountKind::Nfs => tr("超时默认 60 秒;块大小一般不用改;不填用系统默认", "Timeout defaults to 60s; block sizes rarely need tuning; leave blank for defaults"),
+                MountKind::Cifs => tr("UID / GID 是文件显示为谁的,如 1000;权限如 0664、0775;不填用系统默认", "UID/GID for file ownership (e.g. 1000); modes like 0664, 0775; leave blank for defaults"),
             };
             let mut nums = div().flex().flex_col().gap(px(12.0));
             for group in (0..ps.len()).collect::<Vec<_>>().chunks(2) {
@@ -464,29 +512,29 @@ impl Home {
                 };
                 nums = nums.child(form_pair(a, b));
             }
-            body = body.child(form_field("数值参数").note("可不填").hint(note).child(nums));
+            body = body.child(form_field(tr("数值参数", "Numeric Parameters")).note(tr("可不填", "Optional")).hint(note).child(nums));
             // 其他没有对应开关的选项(例如已有挂载里的 uid=、dmask=):原样保留,只读显示
             let known = ["defaults", "nofail", "_netdev", "ro", "rw", "noatime"];
             let other: Vec<&String> = opts.iter().filter(|x| !known.contains(&x.as_str()) && !x.starts_with("vers=")).collect();
             if !other.is_empty() {
-                body = body.child(form_field("其他选项").note("原样保留").child(crate::ui::field_static(other.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(","), true)));
+                body = body.child(form_field(tr("其他选项", "Other Options")).note(tr("原样保留", "Preserved as-is")).child(crate::ui::field_static(other.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(","), true)));
             }
         }
         let title = crate::ui::form_head(
-            if editing { "编辑挂载" } else { "挂载存储" },
-            if editing { "先卸载再按新参数挂载,失败会自动恢复原来的挂载" } else { "用服务器自带的 mount 挂载,先试挂,成功了才改 /etc/fstab" },
+            if editing { tr("编辑挂载", "Edit Mount") } else { tr("挂载存储", "Mount Storage") },
+            if editing { tr("先卸载再按新参数挂载,失败会自动恢复原来的挂载", "Unmounts and remounts with new options; rolls back automatically on failure") } else { tr("用服务器自带的 mount 挂载,先试挂,成功了才改 /etc/fstab", "Tests mount with the server's mount command first; updates /etc/fstab only on success") },
             cx.listener(|this, _, _, cx| {
                 this.dock.sys.mt.form = None;
                 cx.notify();
             }),
         );
         let body = div().id("mt-body").flex_1().min_h_0().overflow_y_scroll().child(body);
-        let cancel = crate::node_form::ctl_btn("mt-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let cancel = crate::node_form::ctl_btn("mt-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.dock.sys.mt.form = None;
             cx.notify();
         }));
-        let submit = crate::ui::pri_btn("mt-ok", if editing { "保存" } else { "挂载" }, can, None).on_click(cx.listener(|this, _, _, cx| this.mount_submit(cx)));
-        let left: SharedString = if untouched { "填好来源和挂载点就可以挂载".into() } else { summary.into() };
+        let submit = crate::ui::pri_btn("mt-ok", if editing { tr("保存", "Save") } else { tr("挂载", "Mount") }, can, None).on_click(cx.listener(|this, _, _, cx| this.mount_submit(cx)));
+        let left: SharedString = if untouched { tr("填好来源和挂载点就可以挂载", "Enter source and mount point to mount").into() } else { summary.into() };
         let footer = crate::ui::form_foot(Some((left, if warn { c::danger() } else { c::ghost() })), [cancel.into_any_element(), submit.into_any_element()]);
         Some(crate::ui::modal(
             "mount-dialog",

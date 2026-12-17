@@ -7,6 +7,7 @@ use gpui_kit::*;
 use zeroize::Zeroizing;
 
 use crate::backupstore as bs;
+use crate::i18n::{is_en, tr};
 use crate::node_form::ctl_btn;
 use crate::store::BackupStoreRow;
 use crate::ui::{empty_state, tag};
@@ -47,9 +48,9 @@ impl Ensure {
     /// 当前阶段的说明
     pub fn status(&self) -> &'static str {
         match self.phase {
-            Phase::Probe => "正在检查服务器…",
-            Phase::Deploy => "正在安装 otter-helper…",
-            Phase::Env => if self.check { "正在连接存储…" } else { "正在写入凭据…" },
+            Phase::Probe => tr("正在检查服务器…", "Checking server..."),
+            Phase::Deploy => tr("正在安装 otter-helper…", "Installing otter-helper..."),
+            Phase::Env => if self.check { tr("正在连接存储…", "Connecting to storage...") } else { tr("正在写入凭据…", "Writing credentials...") },
         }
     }
 }
@@ -75,7 +76,7 @@ impl Home {
             crate::workspace::TabKind::Node(id) => Some(id),
             _ => None,
         });
-        let uh = id.and_then(|id| self.all_nodes().find(|n| n.id == id)).map(|n| n.user_host.clone()).ok_or("先连接一台服务器")?;
+        let uh = id.and_then(|id| self.all_nodes().find(|n| n.id == id)).map(|n| n.user_host.clone()).ok_or_else(|| tr("先连接一台服务器", "Connect to a server first"))?;
         Ok(crate::ctl::split_user_host(&uh).1)
     }
 
@@ -86,10 +87,10 @@ impl Home {
 
     /// 解密已保存的 secret key
     pub(crate) fn bs_secret(&self, id: i64) -> Result<Zeroizing<String>, String> {
-        let (n, ct) = self.store.as_ref().ok_or("本地库不可用")?.backup_store_secret(id)?;
-        let vault = self.vault.as_ref().ok_or("主密钥未就绪")?;
+        let (n, ct) = self.store.as_ref().ok_or_else(|| tr("本地库不可用", "Local database unavailable"))?.backup_store_secret(id)?;
+        let vault = self.vault.as_ref().ok_or_else(|| tr("主密钥未就绪", "Master key not ready"))?;
         let plain = vault.open_secret(&n, &ct, &store_aad(id))?;
-        String::from_utf8(plain.to_vec()).map(Zeroizing::new).map_err(|_| "已保存的内容不是有效文本".to_string())
+        String::from_utf8(plain.to_vec()).map(Zeroizing::new).map_err(|_| tr("已保存的内容不是有效文本", "Saved content is not valid UTF-8 text").to_string())
     }
 
     /// 开始把存储 `row` 配到当前服务器;`secret` 为空就用本机保存的
@@ -102,7 +103,7 @@ impl Home {
             }
         };
         let tag = format!("bs:{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let d = self.bs_docker().ok_or("先连接一台服务器")?;
+        let d = self.bs_docker().ok_or_else(|| tr("先连接一台服务器", "Connect to a server first"))?;
         d.host_run(&tag, bs::probe_script(), 20);
         Ok(Ensure { tag, phase: Phase::Probe, store: row, secret, check, arch: String::new(), started: std::time::Instant::now() })
     }
@@ -113,13 +114,14 @@ impl Home {
         let r = d.db_take(&e.tag)?;
         let out = match r {
             Ok(o) => o,
-            Err(m) => return Some(Err(if e.phase == Phase::Probe { format!("连不上服务器:{m}") } else { m })),
+            Err(m) => return Some(Err(if e.phase == Phase::Probe { if is_en() { format!("Unable to reach server: {m}") } else { format!("连不上服务器:{m}") } } else { m })),
         };
         match e.phase {
             Phase::Probe => {
                 let (arch, os, ver) = bs::parse_probe(&out);
                 if os != "Linux" {
-                    return Some(Err(format!("暂不支持这个系统({})", if os.is_empty() { "未知" } else { &os })));
+                    let shown = if os.is_empty() { tr("未知", "unknown") } else { &os };
+                    return Some(Err(if is_en() { format!("Unsupported OS ({shown})") } else { format!("暂不支持这个系统({shown})") }));
                 }
                 e.arch = arch;
                 if bs::version_ok(&ver) {
@@ -127,7 +129,11 @@ impl Home {
                     d.host_run_in(&e.tag, bs::write_env_script(e.store.id, e.check), bs::env_content(&e.store, &e.secret), 90);
                 } else {
                     let Some(gz) = bs::helper_gz(&e.arch) else {
-                        return Some(Err(format!("这个版本的 Otter 没有带 {} 架构的 otter-helper", e.arch)));
+                        return Some(Err(if is_en() {
+                            format!("This Otter build does not bundle otter-helper for {} architecture", e.arch)
+                        } else {
+                            format!("这个版本的 Otter 没有带 {} 架构的 otter-helper", e.arch)
+                        }));
                     };
                     e.phase = Phase::Deploy;
                     d.host_run_in(&e.tag, bs::deploy_script(), crate::srvdata::b64(gz), 120);
@@ -163,7 +169,7 @@ impl Home {
             region_open: false,
             prov_open: false,
             account: inp("1234567890", &bs::provider(&r.provider).account_of(&r.endpoint), false, window, cx),
-            name: inp("阿里云 OSS 备份", &r.name, false, window, cx),
+            name: inp(tr("阿里云 OSS 备份", "Alibaba OSS Backups"), &r.name, false, window, cx),
             endpoint: inp("https://s3.example.com", &r.endpoint, false, window, cx),
             region: inp("us-east-1", &r.region, false, window, cx),
             bucket: inp("my-backups", &r.bucket, false, window, cx),
@@ -200,10 +206,10 @@ impl Home {
         let custom = pv.endpoint.is_empty();
         let account = val(&d.account, cx);
         if pv.account && account.is_empty() {
-            return Err("请填写 Cloudflare 账号 ID".into());
+            return Err(tr("请填写 Cloudflare 账号 ID", "Please enter your Cloudflare Account ID").into());
         }
         if !account.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err("账号 ID 只能是字母和数字".into());
+            return Err(tr("账号 ID 只能是字母和数字", "Account ID can only contain letters and digits").into());
         }
         let row = BackupStoreRow {
             id: d.id.unwrap_or(0),
@@ -218,14 +224,14 @@ impl Home {
         };
         let sk = d.sk.read(cx).value().trim().to_string();
         if row.name.is_empty() || row.endpoint.is_empty() || (need_bucket && row.bucket.is_empty()) || row.access_key.is_empty() || (d.id.is_none() && sk.is_empty()) {
-            return Err("请填写名称、Endpoint、Bucket、Access Key 和 Secret Key".into());
+            return Err(tr("请填写名称、Endpoint、Bucket、Access Key 和 Secret Key", "Please fill in Name, Endpoint, Bucket, Access Key, and Secret Key").into());
         }
         if !(row.endpoint.starts_with("https://") || row.endpoint.starts_with("http://")) {
-            return Err("Endpoint 要以 https:// 或 http:// 开头".into());
+            return Err(tr("Endpoint 要以 https:// 或 http:// 开头", "Endpoint must start with https:// or http://").into());
         }
         let bad = |s: &str| s.contains(['\n', '\r', '\0']);
         if [&row.name, &row.endpoint, &row.region, &row.bucket, &row.prefix, &row.access_key, &sk].iter().any(|s| bad(s)) {
-            return Err("内容里不能有换行".into());
+            return Err(tr("内容里不能有换行", "Values cannot contain line breaks").into());
         }
         Ok((row, sk))
     }
@@ -246,7 +252,7 @@ impl Home {
             Err(m) => return self.bs_err(m, cx),
         };
         if self.store.is_none() {
-            return self.bs_err("演示模式不保存", cx);
+            return self.bs_err(tr("演示模式不保存", "Not saved in demo mode"), cx);
         }
         if let Err(e) = self.ensure_vault() {
             return self.bs_err(e, cx);
@@ -267,7 +273,7 @@ impl Home {
             }
             Err(e) => {
                 crate::logs::push(crate::logs::Level::Error, "备份存储", format!("保存失败: {e}"));
-                self.bs_err(format!("保存失败:{e}"), cx);
+                self.bs_err(if is_en() { format!("Save failed: {e}") } else { format!("保存失败:{e}") }, cx);
             }
         }
     }
@@ -311,9 +317,9 @@ impl Home {
             }
             d.loading = false;
             d.buckets = Some(match r {
-                Ok(v) if v.is_empty() => Err("账号下没有存储桶,或密钥没有列出桶的权限;可以直接手动输入".to_string()),
+                Ok(v) if v.is_empty() => Err(tr("账号下没有存储桶,或密钥没有列出桶的权限;可以直接手动输入", "No buckets found or key lacks ListBuckets permission — you can enter one manually").to_string()),
                 Ok(v) => Ok(v),
-                Err(m) => Err(format!("加载失败:{m}。可以直接手动输入")),
+                Err(m) => Err(if is_en() { format!("Failed to load: {m}. You can enter one manually") } else { format!("加载失败:{m}。可以直接手动输入") }),
             });
             cx.notify();
         });
@@ -378,9 +384,17 @@ impl Home {
         if self.bs_browse.is_some() {
             return self.bs_browse_view(cx);
         }
-        let add = crate::ui::button("bs-add", IconName::Plus, "添加存储").on_click(cx.listener(|this, _, window, cx| this.open_bs(None, window, cx)));
+        let add = crate::ui::button("bs-add", IconName::Plus, tr("添加存储", "Add Storage")).on_click(cx.listener(|this, _, window, cx| this.open_bs(None, window, cx)));
         let body = if self.bstores.is_empty() {
-            empty_state(IconName::CloudBackup, "还没有备份存储", "添加一个 S3 兼容的对象存储(阿里云 OSS、腾讯 COS、Cloudflare R2、MinIO 等),数据库备份可以直接传上去").into_any_element()
+            empty_state(
+                IconName::CloudBackup,
+                tr("还没有备份存储", "No Backup Storage Yet"),
+                tr(
+                    "添加一个 S3 兼容的对象存储(阿里云 OSS、腾讯 COS、Cloudflare R2、MinIO 等),数据库备份可以直接传上去",
+                    "Add an S3-compatible object store (Alibaba OSS, Tencent COS, Cloudflare R2, MinIO, etc.) to upload database backups directly",
+                ),
+            )
+            .into_any_element()
         } else {
             let rows: Vec<_> = self
                 .bstores
@@ -421,10 +435,20 @@ impl Home {
                 })
                 .collect();
             use crate::pages::dockerpages::head;
-            let header = div().child(div().w(px(32.0)).flex_shrink_0()).child(head("名称 / 地址").flex_1()).child(head("Bucket / 前缀").w(px(200.0)).flex_shrink_0()).child(head("厂商").w(px(90.0)).flex_shrink_0()).child(div().w(px(84.0)).flex_shrink_0());
+            let header = div()
+                .child(div().w(px(32.0)).flex_shrink_0())
+                .child(head(tr("名称 / 地址", "Name / Endpoint")).flex_1())
+                .child(head(tr("Bucket / 前缀", "Bucket / Prefix")).w(px(200.0)).flex_shrink_0())
+                .child(head(tr("厂商", "Provider")).w(px(90.0)).flex_shrink_0())
+                .child(div().w(px(84.0)).flex_shrink_0());
             Self::list_table("bs-scroll", header, rows).into_any_element()
         };
-        Self::side_view("备份存储", "管理对象存储账号。密钥加密后保存在本机,用到时才会写到对应服务器", Some(add), body)
+        Self::side_view(
+            tr("备份存储", "Backup Storage"),
+            tr("管理对象存储账号。密钥加密后保存在本机,用到时才会写到对应服务器", "Manage object storage accounts. Credentials are encrypted locally and only pushed to servers when needed"),
+            Some(add),
+            body,
+        )
     }
 
     pub(crate) fn bs_modal_view(&self, _window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -433,16 +457,16 @@ impl Home {
             let b = self.bstores.iter().find(|b| b.id == *id);
             let spec = crate::confirm::Confirm {
                 ids: ["bs-del-cancel", "bs-del-ok"],
-                title: "删除备份存储",
+                title: tr("删除备份存储", "Delete Backup Storage"),
                 tile: Self::icon_tile(IconName::CloudBackup, c::accent(), c::accent_soft()).into_any_element(),
                 name: b.map(|b| b.name.clone()).unwrap_or_default().into(),
                 detail: b.map(|b| b.endpoint.clone()).unwrap_or_default().into(),
                 points: vec![
-                    (IconName::KeyRound, c::danger(), "本机保存的密钥会删除,当前连接的服务器上的凭据文件一并清除".into()),
-                    (IconName::Server, c::warn(), "其它服务器上的凭据文件需要连上后手动删除(/opt/otter/secrets/);已经传到存储里的备份不受影响".into()),
-                    (IconName::CalendarClock, c::warn(), "用到它的定时备份在下次运行时会上传失败,请先改掉".into()),
+                    (IconName::KeyRound, c::danger(), tr("本机保存的密钥会删除,当前连接的服务器上的凭据文件一并清除", "Saved keys on this device and credentials on the connected server will be removed").into()),
+                    (IconName::Server, c::warn(), tr("其它服务器上的凭据文件需要连上后手动删除(/opt/otter/secrets/);已经传到存储里的备份不受影响", "Credentials on other servers must be removed manually (/opt/otter/secrets/); backups already uploaded are unaffected").into()),
+                    (IconName::CalendarClock, c::warn(), tr("用到它的定时备份在下次运行时会上传失败,请先改掉", "Scheduled backups using this storage will fail to upload next run — update them first").into()),
                 ],
-                ok_label: "删除",
+                ok_label: tr("删除", "Delete"),
                 kind: crate::confirm::ConfirmKind::Danger,
                 extra: None,
             };
@@ -518,21 +542,21 @@ impl Home {
         };
         let prov_sel = bs::PROVIDERS.iter().position(|p| p.key == d.provider).unwrap_or(0);
         let prov_el = dd("bs-prov", IconName::Cloud, bs::PROVIDERS.iter().map(|p| crate::ui::MenuItem::new(p.name)).collect(), prov_sel, d.prov_open, false, cx);
-        let need = |m: bool| m.then_some("必填");
+        let need = |m: bool| m.then_some(tr("必填", "Required"));
         let mut body = crate::ui::form_body()
-            .child(form_pair(form_field("服务商").hint(pv.hint).child(prov_el), form_field("名称").required().err(need(m_name)).child(text_field(&d.name).error(m_name))));
+            .child(form_pair(form_field(tr("服务商", "Provider")).hint(pv.hint).child(prov_el), form_field(tr("名称", "Name")).required().err(need(m_name)).child(text_field(&d.name).error(m_name))));
         if custom {
             body = body.child(form_field("Endpoint").required().err(need(m_ep)).child(text_field(&d.endpoint).error(m_ep).mono(true)));
-            body = body.child(form_pair(form_field("Region").note("可不填").child(text_field(&d.region).mono(true)), div()));
+            body = body.child(form_pair(form_field("Region").note(tr("可不填", "Optional")).child(text_field(&d.region).mono(true)), div()));
         } else {
             let region_f = (pv.regions.len() > 1).then(|| {
                 let items: Vec<crate::ui::MenuItem> = pv.regions.iter().map(|(id, label)| crate::ui::MenuItem::new(format!("{label}  ·  {id}"))).collect();
                 let sel = pv.regions.iter().position(|(id, _)| *id == d.sel_region).unwrap_or(0);
-                form_field("地域").child(dd("bs-region", IconName::MapPin, items, sel, d.region_open, true, cx))
+                form_field(tr("地域", "Region")).child(dd("bs-region", IconName::MapPin, items, sel, d.region_open, true, cx))
             });
             let account_f = pv.account.then(|| {
                 let bad = m_acct;
-                form_field("账号 ID").required().err(bad.then_some("必填")).child(text_field(&d.account).error(bad).mono(true))
+                form_field(tr("账号 ID", "Account ID")).required().err(bad.then_some(tr("必填", "Required"))).child(text_field(&d.account).error(bad).mono(true))
             });
             match (account_f, region_f) {
                 (Some(a), Some(r)) => body = body.child(form_pair(a, r)),
@@ -541,10 +565,14 @@ impl Home {
                 (None, None) => {}
             }
             let ep = pv.endpoint_for(&d.sel_region, &acct_now);
-            body = body.child(form_field("Endpoint").hint("按服务商和地域自动生成").child(field_static(if ep.is_empty() { "填完账号 ID 后生成".to_string() } else { ep }, true)));
+            body = body.child(
+                form_field("Endpoint")
+                    .hint(tr("按服务商和地域自动生成", "Auto-generated from provider and region"))
+                    .child(field_static(if ep.is_empty() { tr("填完账号 ID 后生成", "Generated after entering Account ID").to_string() } else { ep }, true)),
+            );
         }
         // Bucket:标签行右侧「加载列表」,加载到的名字以小标签列在输入框下,点一下填入
-        let load = form_link("bs-load", Some(IconName::RefreshCw), if d.loading { "加载中…" } else { "加载列表" }).on_click(cx.listener(|this, _, _, cx| this.load_buckets(cx)));
+        let load = form_link("bs-load", Some(IconName::RefreshCw), if d.loading { tr("加载中…", "Loading...") } else { tr("加载列表", "Load Buckets") }).on_click(cx.listener(|this, _, _, cx| this.load_buckets(cx)));
         let mut bucket_f = form_field("Bucket").required().action(load).child(text_field(&d.bucket).error(m_bucket).mono(true));
         match &d.buckets {
             Some(Ok(v)) => {
@@ -564,13 +592,13 @@ impl Home {
             None => {}
         }
         body = body
-            .child(form_pair(bucket_f, form_field("路径前缀").note("可不填").hint("备份放在这个目录下").child(text_field(&d.prefix).mono(true))))
+            .child(form_pair(bucket_f, form_field(tr("路径前缀", "Path Prefix")).note(tr("可不填", "Optional")).hint(tr("备份放在这个目录下", "Backups will be stored under this directory")).child(text_field(&d.prefix).mono(true))))
             .child(form_pair(
                 form_field("Access Key").required().err(need(m_ak)).child(text_field(&d.ak).error(m_ak).mono(true)),
-                form_field("Secret Key").when_required(!editing).note(if editing { "留空不修改" } else { "" }).err(need(m_sk)).child(text_field(&d.sk).error(m_sk).mono(true)),
+                form_field("Secret Key").when_required(!editing).note(if editing { tr("留空不修改", "Leave blank to keep unchanged") } else { "" }).err(need(m_sk)).child(text_field(&d.sk).error(m_sk).mono(true)),
             ));
         if custom {
-            body = body.child(form_check("bs-pathstyle", d.path_style, "路径风格", "MinIO、自建存储需要勾选;阿里云、腾讯云、AWS 不勾").on_click(cx.listener(|this, _, _, cx| {
+            body = body.child(form_check("bs-pathstyle", d.path_style, tr("路径风格", "Path-Style URLs"), tr("MinIO、自建存储需要勾选;阿里云、腾讯云、AWS 不勾", "Enable for MinIO / self-hosted S3; leave off for Alibaba, Tencent, or AWS")).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(BsModal::Edit(d)) = &mut this.bs_modal {
                     d.path_style = !d.path_style;
                 }
@@ -579,21 +607,21 @@ impl Home {
         }
         let left: (SharedString, Rgba) = match (&d.error, &d.test_result, d.testing) {
             (Some(e), _, _) => (e.clone(), c::danger()),
-            (_, _, true) => ("正在连接存储…".into(), c::muted()),
-            (_, Some(Ok(_)), _) => ("连接正常,读写都通过".into(), c::online()),
+            (_, _, true) => (tr("正在连接存储…", "Connecting to storage...").into(), c::muted()),
+            (_, Some(Ok(_)), _) => (tr("连接正常,读写都通过", "Connected — read & write verified").into(), c::online()),
             (_, Some(Err(e)), _) => (e.clone().into(), c::danger()),
-            _ => ("测试在本机直连存储:列出、写入、读回并删除一个小对象".into(), c::ghost()),
+            _ => (tr("测试在本机直连存储:列出、写入、读回并删除一个小对象", "Tests directly from this device: list, write, read back, and delete a small test object").into(), c::ghost()),
         };
-        let test = ctl_btn("bs-test", Some(IconName::Zap), "测试连接", 34.0).on_click(cx.listener(|this, _, _, cx| this.test_bs(cx)));
-        let cancel = ctl_btn("bs-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let test = ctl_btn("bs-test", Some(IconName::Zap), tr("测试连接", "Test Connection"), 34.0).on_click(cx.listener(|this, _, _, cx| this.test_bs(cx)));
+        let cancel = ctl_btn("bs-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.bs_modal = None;
             cx.notify();
         }));
-        let save = crate::ui::pri_btn("bs-save", "保存", true, None).on_click(cx.listener(|this, _, _, cx| this.submit_bs(cx)));
+        let save = crate::ui::pri_btn("bs-save", tr("保存", "Save"), true, None).on_click(cx.listener(|this, _, _, cx| this.submit_bs(cx)));
         let footer = crate::ui::form_foot(Some(left), [test.into_any_element(), cancel.into_any_element(), save.into_any_element()]);
         let head = crate::ui::form_head(
-            if editing { "编辑备份存储" } else { "添加备份存储" },
-            "S3 兼容的对象存储。建议用只授权这个 bucket 的子账号密钥:用到时它会存到对应服务器上",
+            if editing { tr("编辑备份存储", "Edit Backup Storage") } else { tr("添加备份存储", "Add Backup Storage") },
+            tr("S3 兼容的对象存储。建议用只授权这个 bucket 的子账号密钥:用到时它会存到对应服务器上", "S3-compatible object storage. Use a scoped sub-account key for this bucket — it will be written to servers when needed."),
             cx.listener(|this, _, _, cx| {
                 this.bs_modal = None;
                 cx.notify();

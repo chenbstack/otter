@@ -9,8 +9,8 @@ A native SSH client: terminal, files (SFTP), SSH tunnels, and server management 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/screenshots/stacks.png" alt="Stacks"><br>
-      <b>Stacks & Containers</b><br>Live CPU, memory, network and disk curves for Compose stacks and containers; one-click lifecycle actions, streaming image archive upload, and SemVer auto-updates.
+      <img src="assets/screenshots/topo.png" alt="Live Service Topology"><br>
+      <b>Live Service Topology</b><br>4-lane auto-layout (Web / Services / Worker / Data) with fiber beam density reflecting live traffic and service health at a glance.
     </td>
     <td width="50%" valign="top">
       <img src="assets/screenshots/store.png" alt="App store"><br>

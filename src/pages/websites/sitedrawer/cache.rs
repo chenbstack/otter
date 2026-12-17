@@ -3,9 +3,19 @@
 //! 打开时 `from` 把已有设置拆回选项(认不出的状态码、响应头原样保留)。
 
 use super::*;
+use crate::i18n::{is_en, tr};
 
-/// 时长单位:(显示, nginx 后缀)
-const UNITS: [(&str, &str); 4] = [("秒", "s"), ("分钟", "m"), ("小时", "h"), ("天", "d")];
+/// 时长单位: nginx 后缀
+const UNIT_SUFFIX: [&str; 4] = ["s", "m", "h", "d"];
+
+fn unit_label(i: usize) -> &'static str {
+    match i {
+        0 => tr("秒", "Sec"),
+        1 => tr("分钟", "Min"),
+        2 => tr("小时", "Hr"),
+        _ => tr("天", "Day"),
+    }
+}
 
 /// 缓存表单,参照 1Panel:服务器缓存(启用/停用 + 时间)和浏览器缓存(不修改/启用/停用 + 时间)分开控制。
 /// 状态码、缓存键、忽略的响应头不让用户配置:新建用默认(200 301 302 304、默认键、忽略 Set-Cookie 等头),
@@ -39,29 +49,29 @@ fn split_dur(t: &str) -> (String, u8) {
         _ if t == "max" => (n, "d"),
         s => (n, s),
     };
-    let unit = UNITS.iter().position(|u| u.1 == suffix).unwrap_or(1) as u8;
+    let unit = UNIT_SUFFIX.iter().position(|u| *u == suffix).unwrap_or(1) as u8;
     (n.to_string(), unit)
 }
 
 fn dur_text(num: &str, unit: u8) -> Result<String, String> {
-    let n: u32 = num.trim().parse().map_err(|_| "缓存时长要填正整数".to_string())?;
+    let n: u32 = num.trim().parse().map_err(|_| tr("缓存时长要填正整数", "Cache duration must be a positive integer").to_string())?;
     if n == 0 {
-        return Err("缓存时长要大于 0".into());
+        return Err(tr("缓存时长要大于 0", "Cache duration must be greater than 0").into());
     }
-    Ok(format!("{n}{}", UNITS[unit.min(3) as usize].1))
+    Ok(format!("{n}{}", UNIT_SUFFIX[unit.min(3) as usize]))
 }
 
 impl CacheForm {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Home>) -> CacheForm {
         CacheForm {
-            num: mk_in("数字", "10", window, cx),
+            num: mk_in(tr("数字", "Number"), "10", window, cx),
             unit: 1,
             codes: "200 301 302 304".into(),
             rest: Vec::new(),
             key: None,
             ignore: ["Set-Cookie", "Cache-Control", "expires"].map(String::from).to_vec(),
             b_mode: 0,
-            b_num: mk_in("数字", "7", window, cx),
+            b_num: mk_in(tr("数字", "Number"), "7", window, cx),
             b_unit: 3,
         }
     }
@@ -72,7 +82,7 @@ impl CacheForm {
         if let Some((codes, t)) = c.valid.first() {
             let (n, unit) = split_dur(t);
             f.codes = codes.clone();
-            f.num = mk_in("数字", &n, window, cx);
+            f.num = mk_in(tr("数字", "Number"), &n, window, cx);
             f.unit = unit;
         }
         f.rest = c.valid.iter().skip(1).cloned().collect();
@@ -89,7 +99,7 @@ impl CacheForm {
             web::BrowserCache::For(t) => {
                 let (n, unit) = split_dur(t);
                 self.b_mode = 1;
-                self.b_num = mk_in("数字", &n, window, cx);
+                self.b_num = mk_in(tr("数字", "Number"), &n, window, cx);
                 self.b_unit = unit;
             }
         }
@@ -97,14 +107,14 @@ impl CacheForm {
 
     pub(super) fn duplicate(&self, window: &mut Window, cx: &mut Context<Home>) -> CacheForm {
         CacheForm {
-            num: mk_in("数字", &val(&self.num, cx), window, cx),
+            num: mk_in(tr("数字", "Number"), &val(&self.num, cx), window, cx),
             unit: self.unit,
             codes: self.codes.clone(),
             rest: self.rest.clone(),
             key: self.key.clone(),
             ignore: self.ignore.clone(),
             b_mode: self.b_mode,
-            b_num: mk_in("数字", &val(&self.b_num, cx), window, cx),
+            b_num: mk_in(tr("数字", "Number"), &val(&self.b_num, cx), window, cx),
             b_unit: self.b_unit,
         }
     }
@@ -113,25 +123,31 @@ impl CacheForm {
     pub(super) fn summary(&self, server: bool, cx: &App) -> Vec<String> {
         let mut v = Vec::new();
         if server {
-            v.push(format!("缓存 {}{}", val(&self.num, cx), UNITS[self.unit.min(3) as usize].0));
+            let n = val(&self.num, cx);
+            let u = self.unit.min(3) as usize;
+            v.push(if is_en() { format!("Cache {n}{}", UNIT_SUFFIX[u]) } else { format!("缓存 {n}{}", unit_label(u)) });
         }
         match self.b_mode {
-            1 => v.push(format!("浏览器 {}{}", val(&self.b_num, cx), UNITS[self.b_unit.min(3) as usize].0)),
-            2 => v.push("浏览器不缓存".into()),
+            1 => {
+                let n = val(&self.b_num, cx);
+                let u = self.b_unit.min(3) as usize;
+                v.push(if is_en() { format!("Browser {n}{}", UNIT_SUFFIX[u]) } else { format!("浏览器 {n}{}", unit_label(u)) });
+            }
+            2 => v.push(tr("浏览器不缓存", "No browser cache").into()),
             _ => {}
         }
         v
     }
 
     pub(super) fn read(&self, cx: &App) -> Result<web::ProxyCache, String> {
-        let mut valid = vec![(self.codes.clone(), dur_text(&val(&self.num, cx), self.unit).map_err(|e| format!("服务器{e}"))?)];
+        let mut valid = vec![(self.codes.clone(), dur_text(&val(&self.num, cx), self.unit).map_err(|e| if is_en() { format!("Server: {e}") } else { format!("服务器{e}") })?)];
         valid.extend(self.rest.iter().cloned());
         Ok(web::ProxyCache { valid, key: self.key.clone(), ignore: self.ignore.clone() })
     }
 
     pub(super) fn read_browser(&self, cx: &App) -> Result<web::BrowserCache, String> {
         Ok(match self.b_mode {
-            1 => web::BrowserCache::For(dur_text(&val(&self.b_num, cx), self.b_unit).map_err(|e| format!("浏览器{e}"))?),
+            1 => web::BrowserCache::For(dur_text(&val(&self.b_num, cx), self.b_unit).map_err(|e| if is_en() { format!("Browser: {e}") } else { format!("浏览器{e}") })?),
             2 => web::BrowserCache::Off,
             _ => web::BrowserCache::Keep,
         })
@@ -173,7 +189,8 @@ impl Home {
 
     /// 「时间 + 单位」一行;输入框和选项按钮统一 28 高
     fn dur_row(&self, num: &Entity<InputState>, id: &'static str, unit: u8, set: impl Fn(&mut CacheForm, u8) + Clone + 'static, cx: &mut Context<Self>) -> Div {
-        let units = self.seg(id, &UNITS.map(|u| u.0), unit as usize, move |this, k| {
+        let labels = [unit_label(0), unit_label(1), unit_label(2), unit_label(3)];
+        let units = self.seg(id, &labels, unit as usize, move |this, k| {
             if let Some(p) = this.pc() {
                 set(p, k as u8);
             }
@@ -187,7 +204,7 @@ impl Home {
         let Some(Draft::Loc(l)) = sd.ed.as_ref().map(|e| &e.draft) else { return Vec::new() };
         let p = &l.pc;
 
-        let srv_choice = self.seg("web-sd-pc-srv", &["启用", "停用"], if l.cache { 0 } else { 1 }, |this, k| {
+        let srv_choice = self.seg("web-sd-pc-srv", &[tr("启用", "Enable"), tr("停用", "Disable")], if l.cache { 0 } else { 1 }, |this, k| {
             if let Some(l) = this.ed_loc() {
                 l.cache = k == 0;
             }
@@ -198,12 +215,17 @@ impl Home {
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
-                .child(div().w(px(84.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("缓存时间"))
+                .child(div().w(px(84.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("缓存时间", "Cache TTL")))
                 .child(self.dur_row(&p.num, "web-sd-pc-unit", p.unit, |p, u| p.unit = u, cx))
         });
-        let server = card("服务器缓存", "相同请求在到期前直接返回服务器上的缓存,不再请求后端;缓存区在 /var/cache,站点共用一块,最多 1g", srv_choice, srv_detail);
+        let server = card(
+            tr("服务器缓存", "Server Cache"),
+            tr("相同请求在到期前直接返回服务器上的缓存,不再请求后端;缓存区在 /var/cache,站点共用一块,最多 1g", "Serve identical requests directly from server cache before expiry without hitting the backend; shared cache zone in /var/cache up to 1g"),
+            srv_choice,
+            srv_detail,
+        );
 
-        let b_choice = self.seg("web-sd-pc-exp", &["不修改", "启用", "停用"], p.b_mode as usize, |this, k| {
+        let b_choice = self.seg("web-sd-pc-exp", &[tr("不修改", "Keep"), tr("启用", "Enable"), tr("停用", "Disable")], p.b_mode as usize, |this, k| {
             if let Some(p) = this.pc() {
                 p.b_mode = k as u8;
             }
@@ -214,15 +236,15 @@ impl Home {
                 .flex_row()
                 .items_center()
                 .gap(px(12.0))
-                .child(div().w(px(84.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("缓存时间"))
+                .child(div().w(px(84.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("缓存时间", "Cache TTL")))
                 .child(self.dur_row(&p.b_num, "web-sd-pc-eunit", p.b_unit, |p, u| p.b_unit = u, cx))
         });
         let hint = match p.b_mode {
-            1 => "让浏览器缓存这么久(响应头 expires),期间不再发请求",
-            2 => "让浏览器不缓存(expires -1),每次都重新请求",
-            _ => "不修改后端返回的缓存响应头",
+            1 => tr("让浏览器缓存这么久(响应头 expires),期间不再发请求", "Cache in the browser for this duration (expires header) without re-requesting"),
+            2 => tr("让浏览器不缓存(expires -1),每次都重新请求", "Disable browser caching (expires -1) so every request hits the server"),
+            _ => tr("不修改后端返回的缓存响应头", "Keep cache headers returned by the backend unchanged"),
         };
-        let browser = card("浏览器缓存", hint, b_choice, b_detail);
+        let browser = card(tr("浏览器缓存", "Browser Cache"), hint, b_choice, b_detail);
         vec![server.into_any_element(), browser.into_any_element()]
     }
 }

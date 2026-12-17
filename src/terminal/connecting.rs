@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use super::ssh::{STEP_LABELS, Step, StepState};
 use super::*;
+use crate::i18n::{is_en, tr};
 
 /// 连接页服务的对象:终端标签(下标),或文件页的 SFTP 连接。
 #[derive(Clone, Copy)]
@@ -21,6 +22,17 @@ pub(crate) enum ConnTarget {
 }
 
 pub(crate) const SFTP_STEP_LABELS: [&str; 3] = ["连接服务器", "身份认证", "打开 SFTP"];
+
+fn tr_step_label(s: &'static str) -> &'static str {
+    match s {
+        "连接服务器" => tr("连接服务器", "Connect"),
+        "身份认证" => tr("身份认证", "Authenticate"),
+        "打开终端" => tr("打开终端", "Open Terminal"),
+        "打开 SFTP" => tr("打开 SFTP", "Open SFTP"),
+        "检测 Docker" => tr("检测 Docker", "Check Docker"),
+        other => other,
+    }
+}
 
 impl Home {
     pub(crate) fn connecting_view(&self, steps: Vec<Step>, cx: &mut Context<Self>) -> Div {
@@ -146,7 +158,7 @@ impl Home {
                         .child(div().w(px(20.0)).flex_shrink_0().flex().items_center().justify_center().child(mark))
                         .child(right),
                 )
-                .child(div().text_size(px(t::TYPE_CONTROL)).text_color(tone).when(matches!(state, Some(StepState::Running)), |d| d.font_weight(FontWeight::SEMIBOLD)).child(labels[i]))
+                .child(div().text_size(px(t::TYPE_CONTROL)).text_color(tone).when(matches!(state, Some(StepState::Running)), |d| d.font_weight(FontWeight::SEMIBOLD)).child(tr_step_label(labels[i])))
         };
 
         // 本次连接的日志:只看这台主机、从最近一次「开始连接」起,旧的在上,始终滚到最下面
@@ -185,7 +197,7 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::SEMIBOLD).text_color(c::muted()).child("连接日志"))
+            .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::SEMIBOLD).text_color(c::muted()).child(tr("连接日志", "Connection Log")))
             .child(log_rows);
 
         // 首次连接的主机指纹确认:卡片替代下面的日志和操作按钮
@@ -209,7 +221,11 @@ impl Home {
             _ => None,
         };
         let has_secret = secret_card.is_some();
-        let title = if failed { format!("无法连接 {name}") } else { format!("正在连接 {name}") };
+        let title = if failed {
+            if is_en() { format!("Failed to connect to {name}") } else { format!("无法连接 {name}") }
+        } else {
+            if is_en() { format!("Connecting to {name}") } else { format!("正在连接 {name}") }
+        };
         let actions = div()
             .flex()
             .flex_row()
@@ -233,7 +249,7 @@ impl Home {
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.88))
                         .child(icon(IconName::RotateCw, 13.0, c::on_accent()))
-                        .child("重新连接")
+                        .child(tr("重新连接", "Reconnect"))
                         .on_click(cx.listener(move |this, _, window, cx| match target {
                             ConnTarget::Terminal(_) => this.reconnect_terminal(window, cx),
                             ConnTarget::Sftp(_) => {
@@ -248,7 +264,7 @@ impl Home {
                             }
                         })),
                 )
-                .child(button("conn-edit", IconName::Pencil, "编辑节点").on_click(cx.listener(move |this, _, window, cx| {
+                .child(button("conn-edit", IconName::Pencil, tr("编辑节点", "Edit Node")).on_click(cx.listener(move |this, _, window, cx| {
                     let id = match target {
                         ConnTarget::Terminal(a) => this.workspace.tabs.get(a).and_then(|t| t.node()),
                         ConnTarget::Docker => Some(this.sel),
@@ -258,13 +274,13 @@ impl Home {
                         this.open_edit_node(id, window, cx);
                     }
                 })))
-                .child(button("conn-logs", IconName::ScrollText, "查看日志").on_click(cx.listener(|this, _, _, cx| {
+                .child(button("conn-logs", IconName::ScrollText, tr("查看日志", "View Logs")).on_click(cx.listener(|this, _, _, cx| {
                     this.activate(0);
                     this.set_nodes_view(crate::nodes::NodesView::Logs, cx);
                     cx.notify();
                 })))
             })
-            .child(button("conn-close", IconName::X, if failed { "关闭" } else { "取消" }).on_click(cx.listener(move |this, _, _, cx| match target {
+            .child(button("conn-close", IconName::X, if failed { tr("关闭", "Close") } else { tr("取消", "Cancel") }).on_click(cx.listener(move |this, _, _, cx| match target {
             ConnTarget::Terminal(a) => this.close_tab(a, cx),
             ConnTarget::Sftp(tab) => this.close_sftp_page(tab, cx),
             ConnTarget::Docker => {
@@ -405,7 +421,7 @@ impl Home {
                             this.conn_save = !this.conn_save;
                             cx.notify();
                         })))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child("把新密码保存到这个节点")),
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::text()).child(tr("把新密码保存到这个节点", "Save new password to this node")))
                 )
             })
             .child(
@@ -414,7 +430,7 @@ impl Home {
                     .flex_row()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(button("secret-deny", IconName::X, "取消").on_click(cx.listener(|this, _, _, cx| this.answer_conn_secret(false, cx))))
+                    .child(button("secret-deny", IconName::X, tr("取消", "Cancel")).on_click(cx.listener(|this, _, _, cx| this.answer_conn_secret(false, cx))))
                     .child(
                         div()
                             .id("secret-ok")
@@ -432,7 +448,7 @@ impl Home {
                             .when(empty, |d| d.opacity(0.4))
                             .hover(|s| s.opacity(0.88))
                             .child(icon(IconName::Check, 13.0, c::on_accent()))
-                            .child("继续")
+                            .child(tr("继续", "Continue"))
                             .on_click(cx.listener(|this, _, _, cx| this.answer_conn_secret(true, cx))),
                     ),
             )
@@ -507,8 +523,8 @@ pub(crate) fn host_key_card(
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("首次连接这台服务器"))
-                                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("otter 还不认识它。请核对指纹与服务器一致,再继续;继续后会记住这台主机。")),
+                                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("首次连接这台服务器", "First time connecting to this server")))
+                                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("otter 还不认识它。请核对指纹与服务器一致,再继续;继续后会记住这台主机。", "Otter doesn't recognize this host yet. Verify the fingerprint matches your server before continuing; it will be remembered afterward."))),
                         ),
                 )
                 .child(
@@ -521,9 +537,9 @@ pub(crate) fn host_key_card(
                         .bg(c::field())
                         .border_1()
                         .border_color(c::field_border())
-                        .child(row("主机", format!("{}:{}", p.host, p.port), true))
-                        .child(row("算法", p.algo.clone(), true))
-                        .child(row("指纹", p.fingerprint.clone(), true)),
+                        .child(row(tr("主机", "Host"), format!("{}:{}", p.host, p.port), true))
+                        .child(row(tr("算法", "Algo"), p.algo.clone(), true))
+                        .child(row(tr("指纹", "Key"), p.fingerprint.clone(), true)),
                 )
                 .child(
                     div()
@@ -531,7 +547,7 @@ pub(crate) fn host_key_card(
                         .flex_row()
                         .justify_end()
                         .gap(px(8.0))
-                        .child(button("host-deny", IconName::X, "取消").on_click(deny))
+                        .child(button("host-deny", IconName::X, tr("取消", "Cancel")).on_click(deny))
                         .child(
                             div()
                                 .id("host-accept")
@@ -548,7 +564,7 @@ pub(crate) fn host_key_card(
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.88))
                                 .child(icon(IconName::Check, 13.0, c::on_accent()))
-                                .child("信任并继续")
+                                .child(tr("信任并继续", "Trust & Continue"))
                                 .on_click(accept),
                         ),
                 )

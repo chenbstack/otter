@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod confirm;
+pub mod i18n;
 mod log_hl;
 mod logview;
 mod helper_sync;
@@ -147,27 +148,28 @@ impl Page {
         matches!(self, Page::Processes | Page::Services | Page::Firewall | Page::Storage | Page::Cron | Page::Websites | Page::Toolbox)
     }
     fn label(self) -> &'static str {
+        use crate::i18n::tr;
         match self {
-            Page::Overview => "概览",
-            Page::Diagnose => "巡检",
-            Page::Apps => "应用",
-            Page::Topology => "拓扑",
-            Page::Containers => "容器",
-            Page::Database => "数据库",
-            Page::Stacks => "堆栈",
-            Page::Images => "镜像",
-            Page::Volumes => "存储卷",
-            Page::Registry => "仓库",
-            Page::Config => "配置",
-            Page::Processes => "进程",
-            Page::Services => "服务",
-            Page::Firewall => "防火墙",
-            Page::Storage => "存储",
-            Page::Cron => "计划任务",
-            Page::Websites => "网站",
-            Page::Store => "应用商店",
-            Page::Tunnels => "隧道",
-            Page::Toolbox => "工具箱",
+            Page::Overview => tr("概览", "Overview"),
+            Page::Diagnose => tr("巡检", "Diagnostics"),
+            Page::Apps => tr("应用", "Apps"),
+            Page::Topology => tr("拓扑", "Topology"),
+            Page::Containers => tr("容器", "Containers"),
+            Page::Database => tr("数据库", "Databases"),
+            Page::Stacks => tr("堆栈", "Stacks"),
+            Page::Images => tr("镜像", "Images"),
+            Page::Volumes => tr("存储卷", "Volumes"),
+            Page::Registry => tr("仓库", "Registries"),
+            Page::Config => tr("配置", "Config"),
+            Page::Processes => tr("进程", "Processes"),
+            Page::Services => tr("服务", "Services"),
+            Page::Firewall => tr("防火墙", "Firewall"),
+            Page::Storage => tr("存储", "Storage"),
+            Page::Cron => tr("计划任务", "Cron"),
+            Page::Websites => tr("网站", "Websites"),
+            Page::Store => tr("应用商店", "App Store"),
+            Page::Tunnels => tr("隧道", "Tunnels"),
+            Page::Toolbox => tr("工具箱", "Toolbox"),
         }
     }
     fn icon(self) -> IconName {
@@ -313,6 +315,7 @@ impl Home {
     /// `demo`:载入 mock 示例数据且不碰本地库(`--demo`;截图也用它,保证画面可复现)。
     /// 否则打开本地库;库打不开时给出日志并退回空列表(此时新增的节点只在内存里)。
     fn new(demo: bool) -> Self {
+        i18n::apply_language(prefs::language());
         let mut store = None;
         let groups = if demo {
             mock::groups()
@@ -324,6 +327,7 @@ impl Home {
                     terminal::theme::restore(&s);
                     terminal::ssh::restore_prefs(&s);
                     prefs::restore(&s);
+                    i18n::apply_language(prefs::language());
                     takeover::restore_prefs(&s);
                     winstate::set_remember(s.get_setting(winstate::KEY_REMEMBER).as_deref() != Some("off"));
                     update_ui::restore(&s);
@@ -334,8 +338,16 @@ impl Home {
                     g
                 }
                 Err(e) => {
-                    logs::push(logs::Level::Error, "本地库", &format!("{e};本次运行的节点不会保存"));
-                    vec![Group { id: 0, name: "未分组".into(), color: 0x7d8ea6, nodes: vec![] }]
+                    logs::push(
+                        logs::Level::Error,
+                        i18n::tr("本地库", "Local DB"),
+                        &if i18n::is_en() {
+                            format!("{e}; nodes added in this session will not be saved")
+                        } else {
+                            format!("{e};本次运行的节点不会保存")
+                        },
+                    );
+                    vec![Group { id: 0, name: i18n::tr("未分组", "Ungrouped").into(), color: 0x7d8ea6, nodes: vec![] }]
                 }
             }
         };
@@ -379,7 +391,7 @@ impl Home {
                     },
                     store::TunnelRow {
                         id: 3,
-                        name: "Webhook 本地联调".into(),
+                        name: i18n::tr("Webhook 本地联调", "Webhook Local Tunnel").into(),
                         node_id: second_id,
                         kind: store::TunnelKind::Remote,
                         local_host: "127.0.0.1".into(),
@@ -523,12 +535,35 @@ impl Render for Home {
         self.track_window(window, cx);
         self.track_tabs();
         self.sync_conn_secret(window, cx);
-        if let Some((path, frames)) = &mut self.shot {
+        let shot_step = if let Some((path, frames)) = &mut self.shot {
             *frames += 1;
-            let target: u32 = std::env::var("OTTER_SHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
-            if *frames == target {
+            Some((path.clone(), *frames))
+        } else {
+            None
+        };
+        if let Some((path, frames)) = shot_step {
+            let warmup: u32 = std::env::var("OTTER_SHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+            let seq: u32 = std::env::var("OTTER_SHOT_SEQ").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if seq > 0 {
+                if frames >= warmup {
+                    let idx = frames - warmup;
+                    self.topo_set_anim_override(Some(idx as f32 / 30.0));
+                    let out = format!("{path}_{idx:04}.png");
+                    if let Ok(img) = window.render_to_image() {
+                        let _ = img.save(&out);
+                    }
+                    if idx + 1 >= seq {
+                        println!("序列截图已完成: {seq} 帧 -> {path}_*.png");
+                        cx.quit();
+                    } else {
+                        window.request_animation_frame();
+                    }
+                } else {
+                    window.request_animation_frame();
+                }
+            } else if frames == warmup {
                 match window.render_to_image() {
-                    Ok(img) => match img.save(&*path) {
+                    Ok(img) => match img.save(&path) {
                         Ok(()) => println!("截图已保存: {path}"),
                         Err(e) => println!("保存失败: {e}"),
                     },
@@ -649,6 +684,7 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 let mut h = Home::new(demo);
+                i18n::apply_language(prefs::language());
                 // 按已恢复的外观偏好初始化深色/亮色主题,并监听 macOS 系统外观变化
                 let sys_ap = window.appearance();
                 let ap_mode = match std::env::var("OTTER_APPEARANCE").ok().as_deref() {
@@ -715,7 +751,7 @@ fn main() {
                     window.on_window_should_close(cx, move |_, app| weak.upgrade().map_or(true, |me| me.update(app, |this, cx| this.request_quit(cx))));
                 }
                 if empty {
-                    h.groups = vec![Group { id: 0, name: "未分组".into(), color: 0x7d8ea6, nodes: vec![] }];
+                    h.groups = vec![Group { id: 0, name: i18n::tr("未分组", "Ungrouped").into(), color: 0x7d8ea6, nodes: vec![] }];
                     h.sel = NodeId(0);
                 }
                 h.init_node_search(window, cx);

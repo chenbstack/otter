@@ -4,6 +4,7 @@
 //! 目录里只有数据,没有可执行的东西:compose 模板经变量替换后还要过危险字段扫描和镜像仓库白名单。
 
 use crate::dbinstall::{valid_cpus, valid_memory, valid_password, valid_tag};
+use crate::i18n::{is_en, tr};
 use crate::srvdata::{self, b64, write_file_cmd};
 use crate::sysops::quote;
 use serde::{Deserialize, Serialize};
@@ -100,7 +101,7 @@ pub fn start_daily_refresh() {
 /// 阻塞:依次请求目录地址,第一个合法的就写缓存并换成当前目录。放后台线程调用
 pub fn refresh_remote() -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10))).user_agent("otter").build().into();
-    let mut last = String::from("没有可用的目录地址");
+    let mut last = tr("没有可用的目录地址", "No catalog URL available").to_string();
     for u in CATALOG_URLS {
         let got = agent.get(u).call().map_err(|e| e.to_string()).and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()));
         match got.and_then(|t| parse_catalog(&t).map(|c| (t, c))) {
@@ -319,17 +320,17 @@ pub struct Post {
 
 /// 解析并校验目录。不认识的 schema、重复 id、模板错误都拒绝
 pub fn parse_catalog(text: &str) -> Result<Catalog, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("目录不是合法的 JSON:{e}"))?;
+    let v: Value = serde_json::from_str(text).map_err(|e| if is_en() { format!("Invalid catalog JSON: {e}") } else { format!("目录不是合法的 JSON:{e}") })?;
     let schema = v.get("schema").and_then(|s| s.as_u64()).unwrap_or(0) as u32;
     if schema > SCHEMA {
-        return Err("目录格式比当前版本新,请升级 Otter".into());
+        return Err(tr("目录格式比当前版本新,请升级 Otter", "Catalog schema is newer than this version; please upgrade Otter").into());
     }
-    let cat: Catalog = serde_json::from_value(v).map_err(|e| format!("目录格式不对:{e}"))?;
+    let cat: Catalog = serde_json::from_value(v).map_err(|e| if is_en() { format!("Invalid catalog format: {e}") } else { format!("目录格式不对:{e}") })?;
     let mut seen = Vec::new();
     for a in &cat.apps {
-        check_app(a).map_err(|e| format!("应用 {}:{e}", a.id))?;
+        check_app(a).map_err(|e| if is_en() { format!("App {}: {e}", a.id) } else { format!("应用 {}:{e}", a.id) })?;
         if seen.contains(&a.id) {
-            return Err(format!("应用 {} 重复", a.id));
+            return Err(if is_en() { format!("Duplicate app {}", a.id) } else { format!("应用 {} 重复", a.id) });
         }
         seen.push(a.id.clone());
     }
@@ -435,17 +436,17 @@ pub fn fetch_hub_local(repo: &str, search: Option<&str>, pages: u32) -> Result<S
             .map(|p| {
                 let (agent, url) = (&agent, hub_url(repo, search, p));
                 sc.spawn(move || -> Result<String, String> {
-                    let mut resp = agent.get(&url).call().map_err(|e| format!("请求 Docker Hub 失败:{e}"))?;
-                    resp.body_mut().read_to_string().map_err(|e| format!("读取响应失败:{e}"))
+                    let mut resp = agent.get(&url).call().map_err(|e| if is_en() { format!("Docker Hub request failed: {e}") } else { format!("请求 Docker Hub 失败:{e}") })?;
+                    resp.body_mut().read_to_string().map_err(|e| if is_en() { format!("Failed to read response: {e}") } else { format!("读取响应失败:{e}") })
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("线程异常".into()))).collect()
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(tr("线程异常", "Worker thread panicked").into()))).collect()
     });
     let first_err = res.iter().find_map(|r| r.as_ref().err().cloned());
     let all: Vec<String> = res.into_iter().filter_map(Result::ok).collect();
     if all.is_empty() {
-        return Err(first_err.unwrap_or_else(|| "Docker Hub 没有响应".into()));
+        return Err(first_err.unwrap_or_else(|| tr("Docker Hub 没有响应", "No response from Docker Hub").into()));
     }
     Ok(all.join("\n"))
 }
@@ -690,49 +691,53 @@ fn check_param(p: &Param, raw: &str) -> Result<String, String> {
     let v = raw.trim();
     if v.is_empty() {
         if p.required || matches!(p.ty, PType::Password | PType::Port | PType::Number | PType::Select) {
-            return Err(format!("请填写「{l}」"));
+            return Err(if is_en() { format!("Please fill in \"{l}\"") } else { format!("请填写「{l}」") });
         }
         return Ok(String::new());
     }
     match p.ty {
         PType::Text => {
             if bad_text(v) {
-                return Err(format!("「{l}」里不能有引号、$、\\ 和控制字符"));
+                return Err(if is_en() { format!("\"{l}\" cannot contain quotes, $, \\, or control characters") } else { format!("「{l}」里不能有引号、$、\\ 和控制字符") });
             }
             if let Some(re) = &p.pattern {
                 if !regex::Regex::new(re).map(|r| r.is_match(v)).unwrap_or(false) {
-                    return Err(format!("「{l}」的格式不对"));
+                    return Err(if is_en() { format!("Invalid format for \"{l}\"") } else { format!("「{l}」的格式不对") });
                 }
             }
         }
         PType::Number => {
-            let n: i64 = v.parse().map_err(|_| format!("「{l}」要填整数"))?;
+            let n: i64 = v.parse().map_err(|_| if is_en() { format!("\"{l}\" must be an integer") } else { format!("「{l}」要填整数") })?;
             if p.min.is_some_and(|m| n < m) || p.max.is_some_and(|m| n > m) {
-                return Err(format!("「{l}」要在 {} 到 {} 之间", p.min.unwrap_or(i64::MIN), p.max.unwrap_or(i64::MAX)));
+                return Err(if is_en() {
+                    format!("\"{l}\" must be between {} and {}", p.min.unwrap_or(i64::MIN), p.max.unwrap_or(i64::MAX))
+                } else {
+                    format!("「{l}」要在 {} 到 {} 之间", p.min.unwrap_or(i64::MIN), p.max.unwrap_or(i64::MAX))
+                });
             }
         }
         PType::Port => {
-            let n: u32 = v.parse().map_err(|_| format!("「{l}」要填端口号"))?;
+            let n: u32 = v.parse().map_err(|_| if is_en() { format!("\"{l}\" must be a port number") } else { format!("「{l}」要填端口号") })?;
             let min = p.min.unwrap_or(1).max(1) as u32;
             if n < min || n > 65535 {
-                return Err(format!("「{l}」要在 {min} 到 65535 之间"));
+                return Err(if is_en() { format!("\"{l}\" must be between {min} and 65535") } else { format!("「{l}」要在 {min} 到 65535 之间") });
             }
         }
         PType::Password => valid_password(raw)?,
         PType::Select => {
             if !p.options.iter().any(|o| o.value == v) {
-                return Err(format!("「{l}」不在可选范围内"));
+                return Err(if is_en() { format!("\"{l}\" is not a valid option") } else { format!("「{l}」不在可选范围内") });
             }
         }
         PType::Bool => {
             if v != "true" && v != "false" {
-                return Err(format!("「{l}」要填 true 或 false"));
+                return Err(if is_en() { format!("\"{l}\" must be true or false") } else { format!("「{l}」要填 true 或 false") });
             }
         }
-        PType::Size => valid_memory(v).map_err(|_| format!("「{l}」填整数加 m 或 g,如 512m、2g"))?,
+        PType::Size => valid_memory(v).map_err(|_| if is_en() { format!("\"{l}\" must be an integer with m or g (e.g. 512m, 2g)") } else { format!("「{l}」填整数加 m 或 g,如 512m、2g") })?,
         PType::Path => {
             if !v.starts_with('/') || v.contains("..") || bad_text(v) {
-                return Err(format!("「{l}」要是以 / 开头的绝对路径"));
+                return Err(if is_en() { format!("\"{l}\" must be an absolute path starting with /") } else { format!("「{l}」要是以 / 开头的绝对路径") });
             }
         }
     }
@@ -793,15 +798,19 @@ fn substitute(tpl: &str, vars: &BTreeMap<String, String>, envs: &BTreeMap<String
 /// 校验表单值并渲染。出错的消息直接给用户看
 pub fn render(a: &App, v: &Values) -> Result<Plan, String> {
     if !valid_tag(&v.version) {
-        return Err("版本号只能用字母、数字、. _ -".into());
+        return Err(tr("版本号只能用字母、数字、. _ -", "Version can only contain letters, digits, ., _, and -").into());
     }
-    for (what, n) in [("堆栈名", &v.project), ("容器名", &v.container)] {
+    for (what, n) in [(tr("堆栈名", "Stack name"), &v.project), (tr("容器名", "Container name"), &v.container)] {
         if !crate::docker::valid_project(n) {
-            return Err(format!("{what}只能用小写字母、数字、- 和 _,并以字母或数字开头"));
+            return Err(if is_en() {
+                format!("{what} must start with a letter or digit and use only lowercase letters, digits, -, and _")
+            } else {
+                format!("{what}只能用小写字母、数字、- 和 _,并以字母或数字开头")
+            });
         }
     }
     if !a.limits && (!v.cpus.is_empty() || !v.memory.is_empty()) {
-        return Err("这个应用不支持资源限制".into());
+        return Err(tr("这个应用不支持资源限制", "This app does not support resource limits").into());
     }
     valid_cpus(&v.cpus)?;
     valid_memory(&v.memory)?;
@@ -827,7 +836,7 @@ pub fn render(a: &App, v: &Values) -> Result<Plan, String> {
         if p.ty == PType::Port {
             if let Ok(n) = val.parse::<u16>() {
                 if ports.contains(&n) {
-                    return Err(format!("「{}」和别的端口重复了", p.label));
+                    return Err(if is_en() { format!("\"{}\" conflicts with another port", p.label) } else { format!("「{}」和别的端口重复了", p.label) });
                 }
                 ports.push(n);
             }
@@ -980,12 +989,16 @@ impl Record {
 /// 升级:大版本不同的数据库拒绝(数据目录格式不兼容,需要导出导入)
 pub fn check_upgrade(a: &App, old: &str, new: &str) -> Result<(), String> {
     if old == new {
-        return Err("已经是这个版本".into());
+        return Err(tr("已经是这个版本", "Already on this version").into());
     }
     if a.kind.as_deref() == Some("database") {
         if let (Some(x), Some(y)) = (major(old), major(new)) {
             if x != y {
-                return Err(format!("{} 主版本从 {x} 到 {y} 的数据格式不兼容,不能原地升级;请新装一个再迁移数据", a.name));
+                return Err(if is_en() {
+                    format!("{} major upgrade from {x} to {y} is incompatible in-place; install a new instance and migrate data", a.name)
+                } else {
+                    format!("{} 主版本从 {x} 到 {y} 的数据格式不兼容,不能原地升级;请新装一个再迁移数据", a.name)
+                });
             }
         }
     }
@@ -1106,7 +1119,7 @@ pub fn uninstall_script(dir: &str, container: &str, delete_data: bool) -> Result
     let prefix = format!("{}/", srvdata::compose_dir(""));
     let prefix = prefix.trim_end_matches('/').to_string() + "/";
     if !dir.starts_with(&prefix) || dir.contains("..") || dir.len() <= prefix.len() || dir[prefix.len()..].contains('/') {
-        return Err("堆栈目录不在 Otter 的目录下,不能删除".into());
+        return Err(tr("堆栈目录不在 Otter 的目录下,不能删除", "Stack directory is outside Otter's managed path and cannot be removed").into());
     }
     let v = if delete_data { " -v" } else { "" };
     let mut s = format!("set -e\nD={}\n{COMPOSE_UP}\ncd \"$D\"\necho \"==> 停止并删除容器\"\n$DC down{v}\n", quote(dir));
@@ -1182,7 +1195,7 @@ pub fn extract_compose_image_tag(compose: &str) -> Option<String> {
 pub fn replace_compose_image_tag(compose: &str, new_tag: &str) -> Result<String, String> {
     let tag = new_tag.trim();
     if tag.is_empty() || tag.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
-        return Err("版本号不合法".into());
+        return Err(tr("版本号不合法", "Invalid version tag").into());
     }
     let mut replaced = false;
     let mut out = Vec::new();
@@ -1224,7 +1237,7 @@ pub fn replace_compose_image_tag(compose: &str, new_tag: &str) -> Result<String,
         out.push(line.to_string());
     }
     if !replaced {
-        return Err("compose 文件里找不到 image: 配置行".into());
+        return Err(tr("compose 文件里找不到 image: 配置行", "No image: line found in compose file").into());
     }
     let mut res = out.join("\n");
     if compose.ends_with('\n') {
@@ -1527,6 +1540,340 @@ impl App {
         let sa = norm_arch(server_arch);
         sa.is_empty() || self.arch.is_empty() || self.arch.iter().any(|x| norm_arch(x) == sa)
     }
+}
+
+// ---------------------------------------------------------------- 目录双语映射
+
+pub fn category_name<'a>(id: &str, zh: &'a str) -> &'a str {
+    if !is_en() {
+        return zh;
+    }
+    match id {
+        "database" => "Database",
+        "ai" => "AI",
+        "web" => "Web",
+        "storage" => "Storage",
+        "monitor" => "Monitoring",
+        "dev" => "DevTools",
+        _ => zh,
+    }
+}
+
+pub fn port_label(raw: &str) -> String {
+    if is_en() {
+        let mapped = match raw.trim() {
+            "宿主机端口" => "Default",
+            "HTTP 端口" => "HTTP",
+            "HTTPS 端口" => "HTTPS",
+            "API 端口" => "API",
+            "控制台端口" => "Console",
+            "Web 端口" => "Web",
+            "Git SSH 端口" => "Git SSH",
+            "HTTP / 面板端口" => "HTTP / UI",
+            "gRPC 端口" => "gRPC",
+            "AMQP 端口" => "AMQP",
+            "管理后台端口" => "Admin UI",
+            "S3 API 端口" => "S3 API",
+            "Web 控制台端口" => "Web UI",
+            "数据同步端口" => "Sync",
+            other => other,
+        };
+        return mapped.to_string();
+    }
+    let short_label = raw.replace("宿主机", "").replace("端口", "").trim().to_string();
+    if short_label.is_empty() { "默认".into() } else { short_label }
+}
+
+pub fn app_intro(a: &App) -> String {
+    if is_en() {
+        if let Some(en) = app_intro_en(&a.id) {
+            return en.to_string();
+        }
+    }
+    if !a.description.trim().is_empty() {
+        a.description.clone()
+    } else {
+        a.summary.clone()
+    }
+}
+
+pub fn app_features(a: &App) -> Vec<String> {
+    if is_en() {
+        if let Some(en) = app_features_en(&a.id) {
+            return en.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+    a.features.clone()
+}
+
+pub fn app_post_notes(a: &App) -> Option<String> {
+    if is_en() {
+        if let Some(en) = app_post_notes_en(&a.id) {
+            return Some(en.to_string());
+        }
+    }
+    a.post.as_ref().map(|p| p.notes.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn app_intro_en(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "postgres" => "Full-featured open-source relational database renowned for reliability, SQL compliance, and extensibility.",
+        "mysql" => "One of the most widely used open-source relational databases for web apps and general workloads (8.4 LTS default).",
+        "mariadb" => "Community-developed MySQL fork with wire compatibility, extra storage engines, and performance optimizations.",
+        "redis" => "In-memory key-value store widely used for caching, sessions, message queues, and real-time leaderboards.",
+        "openresty" => "High-performance web platform built on Nginx and LuaJIT; manage sites directly from Otter's Websites page.",
+        "uptime-kuma" => "Self-hosted uptime monitoring tool with a clean UI, status pages, and 90+ alert channels.",
+        "memos" => "Lightweight self-hosted note-taking service for quickly capturing ideas in a timeline feed.",
+        "minio" => "High-performance Amazon S3-compatible object storage ideal for self-hosted files and backups.",
+        "mongodb" => "Document-oriented NoSQL database built for flexible JSON/BSON schemas and rapid iteration.",
+        "meilisearch" => "Ultra-fast Rust full-text search engine with typo tolerance, filtering, and vector search.",
+        "umami" => "Lightweight, cookie-free, privacy-focused web analytics compatible with PostgreSQL and MySQL.",
+        "n8n" => "Open-source visual workflow automation and AI Agent orchestration platform with 400+ integrations.",
+        "gitea" => "Lightweight self-hosted Git service written in Go with repos, PRs, Issues, Packages, and CI/CD Actions.",
+        "vaultwarden" => "Lightweight Rust password manager server fully compatible with official Bitwarden clients.",
+        "filebrowser" => "Clean, fast web file manager supporting uploads, previews, user permissions, and share links.",
+        "it-tools" => "Self-hosted developer toolbox (JSON, JWT, encoding, Cron, crypto) running purely in the browser.",
+        "new-api" => "Unified LLM API gateway supporting OpenAI, Claude, Gemini, and DeepSeek with routing and quotas.",
+        "open-webui" => "Feature-rich self-hosted AI chat interface for Ollama and OpenAI-compatible APIs with built-in RAG.",
+        "qdrant" => "High-performance Rust vector database for AI similarity search and RAG with a built-in Web Dashboard.",
+        "rabbitmq" => "Reliable open-source AMQP message broker with a built-in Web Management console.",
+        "valkey" => "Linux Foundation open-source successor to Redis, 100% compatible with Redis clients and protocol.",
+        "pocketbase" => "Single-binary open-source backend with embedded SQLite, auth, file storage, and real-time APIs.",
+        "rustfs" => "High-performance Apache 2.0 S3-compatible object storage in Rust with a built-in Web Console.",
+        "adminer" => "Lightweight web database client for managing PostgreSQL, MySQL, MariaDB, and MongoDB.",
+        "halo" => "Modern open-source CMS and blogging platform with rich-text/Markdown editor, themes, and plugins.",
+        "wikijs" => "Modern Node.js team documentation and knowledge base with Markdown, Git sync, and granular permissions.",
+        "sun-panel" => "Minimalist self-hosted server dashboard and personal startpage with visual drag-and-drop editing.",
+        "ntfy" => "Lightweight self-hosted HTTP push notification service to send server alerts to mobile and desktop.",
+        "stirling-pdf" => "All-in-one self-hosted PDF toolkit for merging, splitting, compressing, OCR, and format conversion.",
+        "grafana" => "Industry-standard observability and metrics visualization platform with dashboards and alerting.",
+        "syncthing" => "Decentralized, end-to-end encrypted peer-to-peer file synchronization across all your devices.",
+        _ => return None,
+    })
+}
+
+fn app_features_en(id: &str) -> Option<&'static [&'static str]> {
+    Some(match id {
+        "postgres" => &[
+            "Full SQL & ACID transactions",
+            "JSON/JSONB, full-text search & PostGIS extensions",
+            "Streaming & logical replication, point-in-time recovery",
+            "Rich index types and extension ecosystem",
+        ],
+        "mysql" => &[
+            "InnoDB transactional engine with row-level locking",
+            "Primary-replica and group replication",
+            "JSON support, window functions & CTEs",
+            "Mature tooling and broad framework support",
+        ],
+        "mariadb" => &[
+            "Drop-in compatibility with MySQL clients & apps",
+            "Multiple storage engines (InnoDB, Aria, ColumnStore)",
+            "Galera multi-primary clustering",
+            "Community-maintained, 100% open source",
+        ],
+        "redis" => &[
+            "Strings, hashes, lists, sets & sorted sets",
+            "RDB snapshots and AOF persistence",
+            "Pub/Sub messaging and Streams",
+            "Sub-millisecond in-memory latency",
+        ],
+        "openresty" => &[
+            "Reverse proxy & static site hosting",
+            "Automated HTTPS certificates & multi-domain routing",
+            "Lua scripting for dynamic request logic",
+            "Managed directly via Otter's Websites page",
+        ],
+        "uptime-kuma" => &[
+            "HTTP(S), TCP, Ping, DNS & Docker health checks",
+            "90+ alert channels (Telegram, Email, Webhook, etc.)",
+            "Public status pages",
+            "Latency charts & SSL expiry notifications",
+        ],
+        "memos" => &[
+            "Markdown, tags & instant full-text search",
+            "Image and file attachment uploads",
+            "Public sharing & multi-user support",
+            "All data stored privately on your server",
+        ],
+        "minio" => &[
+            "S3-compatible API for existing SDKs & tools",
+            "Web Console for buckets & access keys",
+            "Object versioning & lifecycle rules",
+            "Single-node or distributed deployment",
+        ],
+        "mongodb" => &[
+            "Flexible JSON/BSON document model",
+            "Powerful aggregation pipeline & secondary indexes",
+            "Replica sets & horizontal sharding",
+            "First-class Node.js, Python & Go drivers",
+        ],
+        "meilisearch" => &[
+            "Instant search-as-you-type with typo tolerance",
+            "Built-in CJK tokenization, faceting & sorting",
+            "Hybrid & vector semantic search",
+            "Tiny memory footprint in a single container",
+        ],
+        "umami" => &[
+            "Cookie-free & privacy-compliant by default",
+            "Real-time visitors, pageviews, referrers & devices",
+            "Ultra-light tracking script (<2 KB)",
+            "Multi-site & public dashboard sharing",
+        ],
+        "n8n" => &[
+            "Visual drag-and-drop workflow & webhook triggers",
+            "Built-in AI Agent, LLM & RAG nodes",
+            "Custom JavaScript & Python code nodes",
+            "400+ service and API integrations",
+        ],
+        "gitea" => &[
+            "Low memory footprint with built-in SQLite",
+            "Git hosting, pull requests, Issues & Wiki",
+            "GitHub Actions-compatible CI/CD runner",
+            "Package registry (Docker, npm, PyPI, Maven)",
+        ],
+        "vaultwarden" => &[
+            "100% compatible with official Bitwarden clients",
+            "End-to-end encrypted vault on your own server",
+            "TOTP authenticator, shared orgs & attachments",
+            "Written in Rust; runs on tens of MB of RAM",
+        ],
+        "filebrowser" => &[
+            "Clean web UI with drag-and-drop & previews",
+            "Public or password-protected share links",
+            "Multi-user isolation & granular permissions",
+            "Single-binary image with minimal overhead",
+        ],
+        "it-tools" => &[
+            "80+ developer utilities (JWT, regex, Cron, crypto)",
+            "Stateless static app with zero dependencies",
+            "All processing runs locally in your browser",
+            "Instant startup using only a few MB of RAM",
+        ],
+        "new-api" => &[
+            "Unified OpenAI, Anthropic & Gemini API proxy",
+            "Weighted load balancing, failover & rate limits",
+            "API key issuance, quotas & usage analytics",
+            "Built-in SQLite or external DB support",
+        ],
+        "open-webui" => &[
+            "Connects to Ollama & any OpenAI-compatible API",
+            "Document uploads, RAG search & web browsing",
+            "Multi-user RBAC, prompts & model presets",
+            "Syntax highlighting, LaTeX & Artifacts preview",
+        ],
+        "qdrant" => &[
+            "Fast Rust HNSW vector index & quantization",
+            "Dense, sparse vectors & payload filtering",
+            "Dual REST HTTP and gRPC APIs",
+            "Built-in Web Dashboard for collections",
+        ],
+        "rabbitmq" => &[
+            "Supports AMQP, MQTT & STOMP protocols",
+            "Flexible exchanges, dead-letter & delayed queues",
+            "Built-in Web Management console",
+            "Durable queues & delivery acknowledgements",
+        ],
+        "valkey" => &[
+            "100% compatible with Redis protocol & drivers",
+            "Permissive BSD-3 open-source license",
+            "AOF persistence, Streams & Pub/Sub",
+            "Auth password & AOF enabled by default",
+        ],
+        "pocketbase" => &[
+            "Embedded SQLite in WAL mode for high speed",
+            "Admin UI for tables, rules & request logs",
+            "Built-in email/OAuth2 auth & real-time API",
+            "Ideal for indie apps and rapid prototyping",
+        ],
+        "rustfs" => &[
+            "Full AWS S3 API & rclone compatibility",
+            "High-throughput, low-latency Rust engine",
+            "Visual Web Console for buckets & keys",
+            "Apache 2.0 license — open MinIO alternative",
+        ],
+        "adminer" => &[
+            "Single UI for PostgreSQL, MySQL, MariaDB & MongoDB",
+            "SQL runner, table editor & import/export",
+            "Built-in host.docker.internal mapping",
+            "Stateless ultra-light image",
+        ],
+        "halo" => &[
+            "Rich-text & Markdown dual-mode editor",
+            "Theme marketplace & plugin ecosystem",
+            "Built-in H2 database for single-container start",
+            "Multi-user roles, custom pages & backups",
+        ],
+        "wikijs" => &[
+            "Built-in SQLite for instant single-container setup",
+            "Markdown, diagrams, math & full-text search",
+            "Two-way GitHub / Gitea Git sync",
+            "Team groups & page-level access control",
+        ],
+        "sun-panel" => &[
+            "Visual drag-and-drop layout & icon library",
+            "One-click LAN / WAN URL switching",
+            "System status widgets & multi-user spaces",
+            "Zero dependencies, runs on tens of MB RAM",
+        ],
+        "ntfy" => &[
+            "Send notifications with a single curl command",
+            "Official iOS, Android & web apps",
+            "Priorities, attachments & action buttons",
+            "Pairs with cron jobs, Uptime Kuma & backups",
+        ],
+        "stirling-pdf" => &[
+            "50+ PDF tools: merge, split, compress, watermark",
+            "Convert PDF to/from images, Word, Markdown & HTML",
+            "Built-in OCR & batch processing",
+            "Private self-hosted processing — no cloud uploads",
+        ],
+        "grafana" => &[
+            "100+ data sources (Prometheus, Loki, Postgres, MySQL)",
+            "One-click community dashboard imports",
+            "Multi-dimensional alerts via Webhook & Email",
+            "Organizations, RBAC & shareable snapshots",
+        ],
+        "syncthing" => &[
+            "End-to-end TLS encrypted P2P sync",
+            "Incremental sync, file versioning & ignore rules",
+            "Clients for macOS, Linux, Windows & Android",
+            "Built-in Web UI for folders & devices",
+        ],
+        _ => return None,
+    })
+}
+
+fn app_post_notes_en(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "postgres" | "mysql" | "mariadb" | "redis" => "Admin password is shown only once and is not saved by Otter.",
+        "uptime-kuma" => "Create your admin account on first visit.",
+        "memos" => "The first account registered on initial visit becomes the administrator.",
+        "minio" => "Sign in to the console with the credentials above; the password is shown only once.",
+        "mongodb" | "valkey" => "Admin password is shown only once; please save it securely.",
+        "meilisearch" => "The Master Key is used for auth and issuing API keys; it is shown only once.",
+        "umami" => "Default login is admin / umami. Change the password immediately after signing in.",
+        "n8n" => "Create your admin account on first visit. For public access, configure an HTTPS reverse proxy on the Websites page.",
+        "gitea" => "Complete initial setup in the web UI using built-in SQLite or an existing PostgreSQL/MySQL database.",
+        "vaultwarden" => "Requires HTTPS (add a reverse proxy with SSL on the Websites page). Admin panel is at /admin; token is shown only once.",
+        "filebrowser" => "A random admin password is generated on first start (check container logs for user 'admin') — change it after login.",
+        "it-tools" => "Pure static frontend toolbox — open in your browser and start using immediately.",
+        "new-api" => "Set up your admin account on first visit to add model channels and issue API keys.",
+        "open-webui" => "The first registered account becomes admin. Configure OpenAI-compatible APIs or Ollama under Admin → Connections.",
+        "qdrant" => "API Key is shown only once. Open /dashboard and sign in with your API Key.",
+        "rabbitmq" => "Sign in to the Management UI with the credentials above; the password is shown only once.",
+        "pocketbase" => "Check container logs for the setup link on first start, or visit /_/ to create the superuser.",
+        "rustfs" => "Sign in to the Console with the Access Key / Secret Key above; shown only once.",
+        "adminer" => "Server defaults to host.docker.internal. If your database only listens on 127.0.0.1, enter the reachable address.",
+        "halo" => "Visit /console on first launch to complete the setup wizard and create your admin account.",
+        "wikijs" => "Follow the setup wizard on first visit to create your admin account and configure the site URL.",
+        "sun-panel" => "Default login is admin@sun.cc / 12345678. Please change the password after first login.",
+        "ntfy" => "Subscribe to a topic in the web UI, then test with: curl -d \"hello\" http://<server>:${port}/<topic>",
+        "stirling-pdf" => "Open in your browser to use all PDF tools right away; switch UI language from the top-right menu.",
+        "grafana" => "Sign in with the admin credentials above; the password is shown only once.",
+        "syncthing" => "After opening the Web UI, set a login username and password under Settings → GUI.",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

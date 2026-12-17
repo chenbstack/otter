@@ -43,6 +43,8 @@ num_pref!(bell, set_bell, BELL, KEY_BELL, "term_bell", 0, 0, 2);
 // 通用
 // 界面外观:0 深色 / 1 亮色 / 2 跟随系统
 num_pref!(appearance, set_appearance, APPEARANCE, KEY_APPEARANCE, "ui_appearance", 0, 0, 2);
+// 界面语言:0 简体中文 / 1 English / 2 跟随系统
+num_pref!(language, set_language, LANGUAGE, KEY_LANGUAGE, "ui_language", 0, 0, 2);
 bool_pref!(confirm_quit, set_confirm_quit, CONFIRM_QUIT, KEY_CONFIRM_QUIT, "confirm_quit", false);
 bool_pref!(restore_tabs, set_restore_tabs, RESTORE_TABS, KEY_RESTORE_TABS, "restore_tabs", false);
 /// 上次退出时打开的节点标签(节点 id,逗号分隔)和活动的那个
@@ -70,6 +72,7 @@ pub fn restore(st: &crate::store::Store) {
     let num = |k: &str| st.get_setting(k).and_then(|v| v.parse::<u64>().ok());
     if let Some(v) = num(KEY_SCROLLBACK) { set_scrollback(v) }
     if let Some(v) = num(KEY_APPEARANCE) { set_appearance(v) }
+    if let Some(v) = num(KEY_LANGUAGE) { set_language(v) }
     if let Some(v) = num(KEY_CURSOR_STYLE) { set_cursor_style(v) }
     if let Some(v) = num(KEY_DEFAULT_MODE) { set_default_mode(v) }
     if let Some(v) = num(KEY_BELL) { set_bell(v) }

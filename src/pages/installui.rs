@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::*;
 use super::composeedit::field_col;
 use crate::appstore::{self, App as AppDef, PType, Param, Plan, Record, Values};
+use crate::i18n::{is_en, tr};
 use crate::web;
 
 const POLL_EVERY: Duration = Duration::from_millis(1500);
@@ -152,7 +153,14 @@ impl Home {
     /// 打开某个应用的安装抽屉
     pub(crate) fn api_open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock.api.project.is_none() {
-            let (a, b, c1, c2, c3, c4) = (mk_input("如 17.5-alpine", false, window, cx), mk_input("搜索版本,如 8.4", false, window, cx), mk_input("小写字母、数字、- 和 _", false, window, cx), mk_input("小写字母、数字、- 和 _", false, window, cx), mk_input("不限制", false, window, cx), mk_input("不限制", false, window, cx));
+            let (a, b, c1, c2, c3, c4) = (
+                mk_input(tr("如 17.5-alpine", "e.g. 17.5-alpine"), false, window, cx),
+                mk_input(tr("搜索版本,如 8.4", "Search version, e.g. 8.4"), false, window, cx),
+                mk_input(tr("小写字母、数字、- 和 _", "Lowercase letters, digits, - and _"), false, window, cx),
+                mk_input(tr("小写字母、数字、- 和 _", "Lowercase letters, digits, - and _"), false, window, cx),
+                mk_input(tr("不限制", "Unlimited"), false, window, cx),
+                mk_input(tr("不限制", "Unlimited"), false, window, cx),
+            );
             let u = &mut self.dock.api;
             (u.ver_custom, u.ver_search, u.project, u.container, u.cpus, u.memory) = (Some(a), Some(b), Some(c1), Some(c2), Some(c3), Some(c4));
         }
@@ -218,13 +226,13 @@ impl Home {
     pub(super) fn api_demo_job(&mut self, mode: &str) {
         let now = Instant::now();
         let (log, done): (&str, Option<i32>) = match mode.trim_end_matches("-bg") {
-            "run" => ("==> 检查环境\n==> 拉取镜像\n Image openresty/openresty:1.31.9.1-alpine Pulling\n", None),
-            "fail" => ("==> 检查环境\n==> 拉取镜像\nError response from daemon: pull access denied for minio/minio, repository does not exist\n", Some(1)),
-            _ => ("==> 检查环境\n==> 拉取镜像\n Image openresty/openresty:1.31.9.1-alpine Pulled\n==> 启动容器\n Container otter-openresty Started\n==> OpenResty 已启动\n", Some(0)),
+            "run" => (tr("==> 检查环境\n==> 拉取镜像\n Image openresty/openresty:1.31.9.1-alpine Pulling\n", "==> Checking environment\n==> Pulling image\n Image openresty/openresty:1.31.9.1-alpine Pulling\n"), None),
+            "fail" => (tr("==> 检查环境\n==> 拉取镜像\nError response from daemon: pull access denied for minio/minio, repository does not exist\n", "==> Checking environment\n==> Pulling image\nError response from daemon: pull access denied for minio/minio, repository does not exist\n"), Some(1)),
+            _ => (tr("==> 检查环境\n==> 拉取镜像\n Image openresty/openresty:1.31.9.1-alpine Pulled\n==> 启动容器\n Container otter-openresty Started\n==> OpenResty 已启动\n", "==> Checking environment\n==> Pulling image\n Image openresty/openresty:1.31.9.1-alpine Pulled\n==> Starting container\n Container otter-openresty Started\n==> OpenResty started\n"), Some(0)),
         };
         self.dock.api.app = "openresty".into();
         self.dock.api.open = !mode.ends_with("-bg");
-        self.dock.api.job = Some(AppJob { app_id: "openresty".into(), title: "安装 OpenResty".into(), app_name: "OpenResty".into(), container: "otter-openresty".into(), kind: Some("website".into()), starting: false, inflight: false, offset: 0, log: log.into(), started: now, last: now, done, secrets: vec![], notes: String::new(), url: "http://192.168.64.5:80".into(), close_on_ok: false, db_port: String::new(), db_local: false });
+        self.dock.api.job = Some(AppJob { app_id: "openresty".into(), title: tr("安装 OpenResty", "Install OpenResty").into(), app_name: "OpenResty".into(), container: "otter-openresty".into(), kind: Some("website".into()), starting: false, inflight: false, offset: 0, log: log.into(), started: now, last: now, done, secrets: vec![], notes: String::new(), url: "http://192.168.64.5:80".into(), close_on_ok: false, db_port: String::new(), db_local: false });
     }
 
     pub(super) fn api_close(&mut self, cx: &mut Context<Self>) {
@@ -393,7 +401,7 @@ impl Home {
         }
         let id = app.id.clone();
         if !self.dock.api.tags.contains_key(&id) && !self.dock.api.tag_fail.contains(&id) {
-            self.dock.api.error = Some("版本列表还在获取,请稍候".into());
+            self.dock.api.error = Some(tr("版本列表还在获取,请稍候", "Fetching version list, please wait").into());
             cx.notify();
             return;
         }
@@ -411,7 +419,7 @@ impl Home {
             let text = ed.read(cx).value().to_string();
             if text != self.dock.api.compose_seed {
                 if !text.contains("services:") {
-                    self.dock.api.error = Some("compose 文件里要有 services:".into());
+                    self.dock.api.error = Some(tr("compose 文件里要有 services:", "Compose file must contain services:").into());
                     cx.notify();
                     return;
                 }
@@ -420,11 +428,11 @@ impl Home {
         }
         let taken = self.taken_names();
         if taken.contains(&v.project) {
-            self.dock.api.error = Some("已经有同名的堆栈".into());
+            self.dock.api.error = Some(tr("已经有同名的堆栈", "A stack with this name already exists").into());
         } else if taken.contains(&v.container) {
-            self.dock.api.error = Some("已经有同名的容器".into());
+            self.dock.api.error = Some(tr("已经有同名的容器", "A container with this name already exists").into());
         } else if let Some(p) = plan.ports.iter().find(|p| self.used_ports().contains(p)) {
-            self.dock.api.error = Some(format!("服务器上 {p} 端口已被占用,换一个"));
+            self.dock.api.error = Some(if is_en() { format!("Port {p} is already in use on the server; choose another") } else { format!("服务器上 {p} 端口已被占用,换一个") });
         } else {
             self.dock.api.error = None;
         }
@@ -435,7 +443,8 @@ impl Home {
         let rec = Record::new(&plan, &v);
         let script = appstore::install_script(&app, &plan, &rec, purge);
         let secrets = self.api_secrets(&app, &v);
-        self.api_job_start(&app, &plan, format!("安装 {}", app.name), script, secrets, false, cx);
+        let title = if is_en() { format!("Install {}", app.name) } else { format!("安装 {}", app.name) };
+        self.api_job_start(&app, &plan, title, script, secrets, false, cx);
         if app.kind.as_deref() == Some("database") {
             let port = plan.public_values.get("port").cloned().unwrap_or_default();
             let local = v.params.get("public").is_none_or(|x| x != "true");
@@ -474,7 +483,7 @@ impl Home {
             starting: !demo,
             inflight: false,
             offset: 0,
-            log: if demo { "==> 检查\n==> 拉取镜像\n==> 启动容器\n==> 已启动\n".into() } else { String::new() },
+            log: if demo { tr("==> 检查\n==> 拉取镜像\n==> 启动容器\n==> 已启动\n", "==> Checking\n==> Pulling image\n==> Starting container\n==> Started\n").into() } else { String::new() },
             started: now,
             last: now - POLL_EVERY,
             done: demo.then_some(0),
@@ -504,7 +513,13 @@ impl Home {
         let steps: Vec<&str> = j.log.lines().filter(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim()).collect();
         let last = j.log.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("==>")).unwrap_or("");
         let secs = j.started.elapsed().as_secs();
-        let title = if running { j.title.clone() } else { format!("{} 完成", j.title) };
+        let title = if running {
+            j.title.clone()
+        } else if is_en() {
+            format!("{} Complete", j.title)
+        } else {
+            format!("{} 完成", j.title)
+        };
         let n = steps.len();
         let list = steps.iter().enumerate().skip(n.saturating_sub(4)).map(|(i, st)| {
             let cur = running && i + 1 == n;
@@ -529,10 +544,14 @@ impl Home {
                 .gap(px(10.0))
                 .child(icon(icon_name, 34.0, c::accent()))
                 .child(div().mt(px(4.0)).text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(SharedString::from(title)))
-                .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(if running { format!("已运行 {secs} 秒,在服务器上后台进行,关掉 Otter 也不会中断") } else { "正在刷新列表…".to_string() }))
+                .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(if running {
+                    if is_en() { format!("Running for {secs}s in the background on the server; closing Otter will not interrupt it") } else { format!("已运行 {secs} 秒,在服务器上后台进行,关掉 Otter 也不会中断") }
+                } else {
+                    tr("正在刷新列表…", "Refreshing list…").to_string()
+                }))
                 .child(div().mt(px(6.0)).flex().flex_col().children(list))
                 .children((!last.is_empty() && running).then(|| div().max_w(px(520.0)).truncate().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(last.to_string()))))
-                .child(div().mt(px(6.0)).child(button("api-job-view", IconName::Terminal, "查看详情").on_click(cx.listener(move |this, _, _, cx| {
+                .child(div().mt(px(6.0)).child(button("api-job-view", IconName::Terminal, tr("查看详情", "View Details")).on_click(cx.listener(move |this, _, _, cx| {
                     this.dock.api.app = app_id.clone();
                     this.dock.api.open = true;
                     cx.notify();
@@ -545,7 +564,7 @@ impl Home {
     pub(super) fn api_host(&self) -> String {
         let uh = &self.node().user_host;
         let h = uh.rsplit('@').next().unwrap_or(uh).split(':').next().unwrap_or("");
-        if h.is_empty() { "服务器地址".into() } else { h.to_string() }
+        if h.is_empty() { tr("服务器地址", "server-host").into() } else { h.to_string() }
     }
 
     /// 数据库装完后读一次服务器网卡地址,给完成卡片列内网/公网地址
@@ -596,7 +615,7 @@ impl Home {
             None => {
                 let low = p.log.to_lowercase();
                 let Some((id, name)) = [("postgres", "PostgreSQL"), ("mariadb", "MariaDB"), ("mysql", "MySQL"), ("redis", "Redis"), ("openresty", "OpenResty")].into_iter().find(|(k, _)| low.contains(k)) else { return };
-                (id.to_string(), String::new(), format!("安装 {name}"))
+                (id.to_string(), String::new(), if is_en() { format!("Install {name}") } else { format!("安装 {name}") })
             }
         };
         let Some(app) = appstore::current().apps.iter().find(|a| a.id == id).cloned() else { return };
@@ -639,11 +658,11 @@ impl Home {
                 Some(Ok(out)) if out.contains("ERR:已经有一个任务在进行") => {
                     j.starting = false;
                     j.offset = 0;
-                    j.log = "==> 服务器上已有一个任务在进行,接上它的进度(这次的请求没有再启动)\n".to_string();
+                    j.log = tr("==> 服务器上已有一个任务在进行,接上它的进度(这次的请求没有再启动)\n", "==> A task is already running on the server; attached to its progress (new request was not started)\n").to_string();
                     j.last = Instant::now() - POLL_EVERY;
                 }
                 Some(Ok(out)) if out.contains("ERR:") => {
-                    j.log = out.lines().find_map(|l| l.strip_prefix("ERR:")).unwrap_or("启动失败").to_string();
+                    j.log = out.lines().find_map(|l| l.strip_prefix("ERR:")).unwrap_or(tr("启动失败", "Failed to start")).to_string();
                     j.done = Some(1);
                     j.starting = false;
                 }
@@ -715,9 +734,9 @@ impl Home {
     pub(super) fn api_job_output(&self) -> Option<(String, String, Vec<String>)> {
         let j = self.dock.api.job.as_ref()?;
         let status = match j.done {
-            None => "进行中".to_string(),
-            Some(0) => "已完成".to_string(),
-            Some(c) => format!("失败(退出码 {c})"),
+            None => tr("进行中", "In Progress").to_string(),
+            Some(0) => tr("已完成", "Completed").to_string(),
+            Some(c) => if is_en() { format!("Failed (exit code {c})") } else { format!("失败(退出码 {c})") },
         };
         Some((j.title.to_string(), status, j.log.lines().map(String::from).collect()))
     }
@@ -775,7 +794,7 @@ impl Home {
             "notebook-pen" => IconName::NotebookPen,
             _ => IconName::Package,
         };
-        let title = u.job.as_ref().map(|j| j.title.clone()).unwrap_or_else(|| format!("安装 {}", app.name));
+        let title = u.job.as_ref().map(|j| j.title.clone()).unwrap_or_else(|| if is_en() { format!("Install {}", app.name) } else { format!("安装 {}", app.name) });
         let head = div()
             .h(px(52.0))
             .flex_shrink_0()
@@ -788,7 +807,7 @@ impl Home {
             .border_color(c::border())
             .child(icon(ic, 16.0, c::secondary()))
             .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(SharedString::from(title)))
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("api-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))), "关闭"));
+            .child(super::syspages::tip(super::dockerpages::icon_btn(("api-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))), tr("关闭", "Close")));
         let (body, foot) = if u.job.is_some() { (self.api_job_body(cx), self.api_job_foot(cx)) } else { (self.api_form_body(&app, cx), self.api_form_foot(cx)) };
         Some(crate::ui::drawer("api-drawer", w, true, cx.listener(|this, _, _, cx| this.api_close(cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
@@ -813,7 +832,7 @@ impl Home {
             .text_color(c::on_accent())
             .cursor_pointer()
             .hover(|s| s.opacity(0.88))
-            .child("安装")
+            .child(tr("安装", "Install"))
             .on_click(cx.listener(|this, _, _, cx| this.api_submit(cx)));
         div()
             .flex_shrink_0()
@@ -825,7 +844,7 @@ impl Home {
             .py(px(12.0))
             .border_t_1()
             .border_color(c::border())
-            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(if u.error.is_some() { c::danger() } else { c::ghost() }).child(SharedString::from(u.error.clone().unwrap_or_else(|| "镜像要先拉取,第一次安装可能要几分钟".into()))))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(if u.error.is_some() { c::danger() } else { c::ghost() }).child(SharedString::from(u.error.clone().unwrap_or_else(|| tr("镜像要先拉取,第一次安装可能要几分钟", "Images will be pulled first; initial installation may take a few minutes").into()))))
             .child(ok)
     }
 
@@ -834,25 +853,25 @@ impl Home {
         let mut right = div().flex().flex_row().gap(px(8.0));
         match j.done {
             None => {
-                right = right.child(crate::node_form::ctl_btn("api-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+                right = right.child(crate::node_form::ctl_btn("api-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                     this.api_cancel();
                     cx.notify();
                 })));
             }
             Some(0) => {
-                right = right.child(crate::node_form::ctl_btn("api-done", None, "完成", 34.0).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))));
+                right = right.child(crate::node_form::ctl_btn("api-done", None, tr("完成", "Done"), 34.0).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))));
             }
             Some(_) => {
                 right = right
-                    .child(crate::node_form::ctl_btn("api-back", None, "返回修改", 34.0).on_click(cx.listener(|this, _, _, cx| {
+                    .child(crate::node_form::ctl_btn("api-back", None, tr("返回修改", "Back to Edit"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                         this.dock.api.job = None;
                         cx.notify();
                     })))
-                    .child(crate::node_form::ctl_btn("api-close", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))));
+                    .child(crate::node_form::ctl_btn("api-close", None, tr("关闭", "Close"), 34.0).on_click(cx.listener(|this, _, _, cx| this.api_close(cx))));
             }
         }
         let hint = match j.done {
-            None => "任务在服务器上独立运行,关掉 Otter 也不会中断".to_string(),
+            None => tr("任务在服务器上独立运行,关掉 Otter 也不会中断", "Task runs independently on the server; closing Otter will not interrupt it").to_string(),
             _ => String::new(),
         };
         div().flex_shrink_0().flex().flex_row().items_center().gap(px(10.0)).px(px(16.0)).py(px(12.0)).border_t_1().border_color(c::border()).child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(hint))).child(right)
@@ -869,10 +888,24 @@ impl Home {
         };
         let steps: Vec<String> = j.log.lines().filter(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string()).collect();
         let (headline, sub) = match j.done {
-            None => (j.title.clone(), format!("{} · 已运行 {} 秒", steps.last().cloned().unwrap_or_else(|| "正在启动…".into()), j.started.elapsed().as_secs())),
-            Some(0) => (format!("{} 完成", j.title), String::new()),
-            Some(-1) => (format!("{} 中断", j.title), "任务被中断(服务器重启或被结束)".into()),
-            Some(c) => (format!("{} 失败", j.title), format!("退出码 {c}{}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default())),
+            None => {
+                let step = steps.last().cloned().unwrap_or_else(|| tr("正在启动…", "Starting…").into());
+                let secs = j.started.elapsed().as_secs();
+                (j.title.clone(), if is_en() { format!("{step} · {secs}s elapsed") } else { format!("{step} · 已运行 {secs} 秒") })
+            }
+            Some(0) => (if is_en() { format!("{} Complete", j.title) } else { format!("{} 完成", j.title) }, String::new()),
+            Some(-1) => (
+                if is_en() { format!("{} Interrupted", j.title) } else { format!("{} 中断", j.title) },
+                tr("任务被中断(服务器重启或被结束)", "Task was interrupted (server rebooted or process terminated)").into(),
+            ),
+            Some(c) => (
+                if is_en() { format!("{} Failed", j.title) } else { format!("{} 失败", j.title) },
+                if is_en() {
+                    format!("Exit code {c}{}", web::explain(&j.log).map(|e| format!(": {e}")).unwrap_or_default())
+                } else {
+                    format!("退出码 {c}{}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default())
+                },
+            ),
         };
         let hero = div()
             .flex_shrink_0()
@@ -929,8 +962,8 @@ impl Home {
                     .rounded(px(t::RADIUS_MD))
                     .border_1()
                     .border_color(c::field_border())
-                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child("上次安装留下了残留"))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("服务器上没有运行的容器,但留着上次的堆栈目录和数据卷。里面如果没有要保留的数据,可以清理后重新安装;清理会删除这个目录和数据卷,不能恢复。"))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(tr("上次安装留下了残留", "Leftover files from previous installation")))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("服务器上没有运行的容器,但留着上次的堆栈目录和数据卷。里面如果没有要保留的数据,可以清理后重新安装;清理会删除这个目录和数据卷,不能恢复。", "No running container was found, but the previous stack directory and volumes remain. If you don't need the data, you can purge them and reinstall (irreversible).")))
                     .child(
                         div()
                             .id("api-purge")
@@ -948,7 +981,7 @@ impl Home {
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.88))
-                            .child("清理残留并重新安装")
+                            .child(tr("清理残留并重新安装", "Purge & Reinstall"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dock.api.job = None;
                                 this.api_submit_with(true, cx);
@@ -971,24 +1004,24 @@ impl Home {
                     .child(div().w(px(72.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(k)))
                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CONTROL)).child(SharedString::from(v)))
                     .children(extra)
-                    .child(super::syspages::tip(super::dockerpages::icon_btn(("api-copy", id), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(vc.clone())))), "复制"))
+                    .child(super::syspages::tip(super::dockerpages::icon_btn(("api-copy", id), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(vc.clone())))), tr("复制", "Copy")))
             };
             let mut card = div().flex_shrink_0().flex().flex_col().rounded(px(t::RADIUS_XL)).border_1().border_color(c::border()).overflow_hidden();
-            card = card.child(row("容器".into(), j.container.clone(), 0, true, None, cx));
+            card = card.child(row(tr("容器", "Container").into(), j.container.clone(), 0, true, None, cx));
             if !j.url.is_empty() {
-                card = card.child(row("访问地址".into(), j.url.clone(), 1, false, None, cx));
+                card = card.child(row(tr("访问地址", "URL").into(), j.url.clone(), 1, false, None, cx));
             }
             let mut next_id = 2;
             // 数据库:和「连接信息」一样列出各个地址(各带复制连接串)、端口、用户名
             if let Some(kind) = (!j.db_port.is_empty()).then(|| crate::dbinst::kind_of_image(&j.app_id)).flatten() {
                 let node_host = self.api_host();
                 let (private, public) = self.dock.api.addrs.as_deref().map(|o| crate::dbinst::classify_addrs(o, &node_host)).unwrap_or_default();
-                let mut addrs: Vec<(String, &'static str)> = vec![("127.0.0.1".into(), "本机")];
+                let mut addrs: Vec<(String, &'static str)> = vec![("127.0.0.1".into(), tr("本机", "Local"))];
                 if !j.db_local {
-                    addrs.extend(private.into_iter().map(|a| (a, "内网")));
-                    addrs.extend(public.into_iter().map(|a| (a, "公网")));
+                    addrs.extend(private.into_iter().map(|a| (a, tr("内网", "Private"))));
+                    addrs.extend(public.into_iter().map(|a| (a, tr("公网", "Public"))));
                     if !addrs.iter().any(|(a, _)| *a == node_host) {
-                        addrs.push((node_host.clone(), "主机"));
+                        addrs.push((node_host.clone(), tr("主机", "Host")));
                     }
                 }
                 let user = match kind {
@@ -999,14 +1032,14 @@ impl Home {
                 let pw = j.secrets.first().map(|(_, v)| v.clone()).unwrap_or_default();
                 for (a, label) in addrs.iter().take(8) {
                     let uri = crate::dbinst::conn_uri(kind, user, &pw, a, &j.db_port, "", false);
-                    let btn = super::syspages::tip(super::dockerpages::icon_btn(("api-uri", next_id), IconName::Link, c::muted()), "复制连接串").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(uri.clone())))).into_any_element();
+                    let btn = super::syspages::tip(super::dockerpages::icon_btn(("api-uri", next_id), IconName::Link, c::muted()), tr("复制连接串", "Copy URI")).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(uri.clone())))).into_any_element();
                     card = card.child(row(label.to_string(), a.clone(), next_id, false, Some(btn), cx));
                     next_id += 1;
                 }
-                card = card.child(row("端口".into(), j.db_port.clone(), next_id, false, None, cx));
+                card = card.child(row(tr("端口", "Port").into(), j.db_port.clone(), next_id, false, None, cx));
                 next_id += 1;
                 if !user.is_empty() {
-                    card = card.child(row("用户名".into(), user.into(), next_id, false, None, cx));
+                    card = card.child(row(tr("用户名", "Username").into(), user.into(), next_id, false, None, cx));
                     next_id += 1;
                 }
             }
@@ -1026,7 +1059,7 @@ impl Home {
                         .rounded(px(t::RADIUS_MD))
                         .bg(c::warn_soft())
                         .child(icon(IconName::TriangleAlert, 14.0, c::warn()))
-                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("密码只在这里显示这一次,Otter 不会保存。请现在复制;之后可以在服务器上该堆栈目录的 .env 里找到。")),
+                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("密码只在这里显示这一次,Otter 不会保存。请现在复制;之后可以在服务器上该堆栈目录的 .env 里找到。", "Passwords are only shown once here and are not saved by Otter. Copy them now; you can later find them in the stack's .env file on the server."))),
                 );
             }
             if !j.notes.is_empty() && !(!j.secrets.is_empty() && j.notes.contains("只显示这一次")) {
@@ -1034,8 +1067,8 @@ impl Home {
             }
             // 下一步
             let next = match j.kind.as_deref() {
-                Some("website") => Some((Page::Websites, "去「网站」页添加站点")),
-                Some("database") => Some((Page::Database, "去「数据库」页管理")),
+                Some("website") => Some((Page::Websites, tr("去「网站」页添加站点", "Go to Websites to add a site"))),
+                Some("database") => Some((Page::Database, tr("去「数据库」页管理", "Go to Databases to manage"))),
                 _ => None,
             };
             if let Some((pg, text)) = next {
@@ -1068,7 +1101,7 @@ impl Home {
         }
 
         if !j.log.is_empty() {
-            col = col.child(div().flex_shrink_0().flex().flex_row().child(button("api-log", IconName::ScrollText, "查看日志").on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::App, cx)))));
+            col = col.child(div().flex_shrink_0().flex().flex_row().child(button("api-log", IconName::ScrollText, tr("查看日志", "View Logs")).on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::App, cx)))));
         }
         col
     }
@@ -1088,9 +1121,9 @@ impl Home {
         let failed_all = u.tag_fail.contains(&app.id) && !u.tags.contains_key(&app.id);
         let custom = (u.version >= vers.len() && !vers.is_empty()) || (vers.is_empty() && failed_all);
         let loading = !u.tags.contains_key(&app.id) && !failed_all;
-        let mut items: Vec<crate::ui::MenuItem> = if loading { vec![crate::ui::MenuItem::new("正在获取版本列表…")] } else { vers.iter().map(|v| crate::ui::MenuItem::new(v.clone())).collect() };
+        let mut items: Vec<crate::ui::MenuItem> = if loading { vec![crate::ui::MenuItem::new(tr("正在获取版本列表…", "Fetching versions…"))] } else { vers.iter().map(|v| crate::ui::MenuItem::new(v.clone())).collect() };
         if !loading {
-            items.push(crate::ui::MenuItem::new("自定义版本号…"));
+            items.push(crate::ui::MenuItem::new(tr("自定义版本号…", "Custom version…")));
         }
         let (t1, t2, t3) = (cx.entity(), cx.entity(), cx.entity());
         let search = u.ver_search.clone().map(|i| {
@@ -1138,18 +1171,29 @@ impl Home {
             Some(sq) => crate::ui::select_search(34.0, "api-ver", IconName::Tag, items, cur, open, sq, ver_toggle, ver_pick, ver_dismiss, spin),
             None => crate::ui::select_sized(34.0, "api-ver", IconName::Tag, items, cur, open, move |w, cx| ver_toggle(w, cx), ver_pick, ver_dismiss, spin),
         };
-        let ver_col = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0)).child(label("版本")).child(div().h(px(34.0)).child(select));
+        let ver_col = div().flex_1().min_w_0().flex().flex_col().gap(px(6.0)).child(label(tr("版本", "Version"))).child(div().h(px(34.0)).child(select));
         let src_note = match u.tags.get(&app.id) {
-            Some(t) => format!("版本列表来自{}", match t.1 {
-                "目录" => "应用目录".to_string(),
-                "本地" => "本地(24 小时内更新过)".to_string(),
-                f => format!("{f}的 Docker Hub"),
-            }),
-            None if loading => "服务器和本机都会尝试访问 Docker Hub".to_string(),
-            None => "服务器和本机都没能访问 Docker Hub,请手填版本号".to_string(),
+            Some(t) => if is_en() {
+                match t.1 {
+                    "目录" => "Version list from app catalog".to_string(),
+                    "本地" => "Version list from local cache (updated within 24h)".to_string(),
+                    "内置备份" => "Version list from built-in fallback".to_string(),
+                    "本机" => "Version list from local Docker Hub".to_string(),
+                    "服务器" => "Version list from server Docker Hub".to_string(),
+                    f => format!("Version list from {f}"),
+                }
+            } else {
+                format!("版本列表来自{}", match t.1 {
+                    "目录" => "应用目录".to_string(),
+                    "本地" => "本地(24 小时内更新过)".to_string(),
+                    f => format!("{f}的 Docker Hub"),
+                })
+            },
+            None if loading => tr("服务器和本机都会尝试访问 Docker Hub", "Both server and local machine will try querying Docker Hub").to_string(),
+            None => tr("服务器和本机都没能访问 Docker Hub,请手填版本号", "Neither server nor local machine could reach Docker Hub; enter a version manually").to_string(),
         };
         let failed = !loading && !u.tags.contains_key(&app.id);
-        let ver_hint = if loading { "" } else if custom { "填写镜像的 tag" } else { "" };
+        let ver_hint = if loading { "" } else if custom { tr("填写镜像的 tag", "Enter image tag") } else { "" };
 
         // 内存单位
         let gb = u.mem_gb;
@@ -1173,7 +1217,7 @@ impl Home {
                 }))
         };
         let mem_unit = div().flex().flex_row().gap(px(2.0)).child(seg("api-mem-mb", "MB", !gb, false)).child(seg("api-mem-gb", "GB", gb, true)).into_any_element();
-        let core_unit = div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("核").into_any_element();
+        let core_unit = div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("核", "cores")).into_any_element();
 
         let mut body = div().id("api-body").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(16.0)).p(px(16.0));
         if !app.summary.is_empty() {
@@ -1192,7 +1236,7 @@ impl Home {
                     .text_color(c::ghost())
                     .child(SharedString::from(if ver_hint.is_empty() { src_note.clone() } else { format!("{ver_hint}  ·  {src_note}") }))
                     .when(failed, |d| {
-                        d.child(div().id("api-ver-retry").cursor_pointer().text_color(c::accent()).hover(|s| s.opacity(0.8)).child("重试").on_click(cx.listener(|this, _, _, cx| {
+                        d.child(div().id("api-ver-retry").cursor_pointer().text_color(c::accent()).hover(|s| s.opacity(0.8)).child(tr("重试", "Retry")).on_click(cx.listener(|this, _, _, cx| {
                             let id = this.dock.api.app.clone();
                             let u = &mut this.dock.api;
                             u.tag_req.retain(|x| *x != id);
@@ -1207,7 +1251,7 @@ impl Home {
                     }),
             );
             if custom {
-                body = body.child(full(half("自定义版本号", input(u.ver_custom.clone()), true)));
+                body = body.child(full(half(tr("自定义版本号", "Custom Version"), input(u.ver_custom.clone()), true)));
             }
         }
         // 应用参数:小的两两并排,密码、开关、选择各占一行
@@ -1248,12 +1292,12 @@ impl Home {
                 body = body.child(help_row(h));
             }
         }
-        body = body.child(row2(half("堆栈名称", input(u.project.clone()), true), half("容器名称", input(u.container.clone()), true)));
+        body = body.child(row2(half(tr("堆栈名称", "Stack Name"), input(u.project.clone()), true), half(tr("容器名称", "Container Name"), input(u.container.clone()), true)));
         if app.limits {
-            body = body.child(row2(field_col("CPU 限制", None, input_unit(u.cpus.clone(), core_unit)), field_col("内存限制", None, input_unit(u.memory.clone(), mem_unit))));
+            body = body.child(row2(field_col(tr("CPU 限制", "CPU Limit"), None, input_unit(u.cpus.clone(), core_unit)), field_col(tr("内存限制", "Memory Limit"), None, input_unit(u.memory.clone(), mem_unit))));
         }
         let dir = appstore::stack_dir(app, &u.project.as_ref().map(|p| p.read(cx).value().trim().to_string()).filter(|p| !p.is_empty()).unwrap_or_else(|| format!("otter-{}", app.id)));
-        body = body.child(full(field_col("存储地址", None, crate::ui::field_static(dir, true))));
+        body = body.child(full(field_col(tr("存储地址", "Storage Path"), None, crate::ui::field_static(dir, true))));
 
         // compose 预览
         let shown = u.show_compose;
@@ -1269,7 +1313,7 @@ impl Home {
             .text_color(c::muted())
             .hover(|s| s.text_color(c::secondary()))
             .child(icon(if shown { IconName::ChevronDown } else { IconName::ChevronRight }, 12.0, c::ghost()))
-            .child(if shown { "收起 compose 文件" } else { "查看将创建的 compose 文件" })
+            .child(if shown { tr("收起 compose 文件", "Hide compose file") } else { tr("查看将创建的 compose 文件", "Preview compose file") })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dock.api.show_compose = !this.dock.api.show_compose;
                 cx.notify();
@@ -1277,14 +1321,23 @@ impl Home {
         let rendered = if shown { appstore::render(app, &self.api_form(app, cx)).map_err(|e| e) } else { Err(String::new()) };
         let preview = div().flex_shrink_0().flex().flex_col().gap(px(8.0)).child(toggle).when(shown, |d| {
             let (path, env) = match &rendered {
-                Ok(p) => (format!("{}/{}", p.dir, appstore::COMPOSE_FILE), (!p.env_masked.is_empty()).then(|| format!("密码保存在 {}/.env,不在这里显示", p.dir))),
+                Ok(p) => (
+                    format!("{}/{}", p.dir, appstore::COMPOSE_FILE),
+                    (!p.env_masked.is_empty()).then(|| {
+                        if is_en() {
+                            format!("Passwords are saved in {}/.env and hidden here", p.dir)
+                        } else {
+                            format!("密码保存在 {}/.env,不在这里显示", p.dir)
+                        }
+                    }),
+                ),
                 Err(e) => (e.clone(), None),
             };
             let edited = self.dock.api.compose_ed.as_ref().is_some_and(|e| e.read(cx).value() != self.dock.api.compose_seed.as_str());
             let mut cap = div().flex().flex_row().items_center().gap(px(8.0)).child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(SharedString::from(path)));
             if edited {
-                cap = cap.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child("已手动编辑,上面表单的改动不再同步"));
-                cap = cap.child(div().id("api-compose-reset").cursor_pointer().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).hover(|s| s.text_color(c::text())).child("重置").on_click(cx.listener(|this, _, _, cx| {
+                cap = cap.child(div().text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child(tr("已手动编辑,上面表单的改动不再同步", "Manually edited; form changes above will no longer sync")));
+                cap = cap.child(div().id("api-compose-reset").cursor_pointer().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).hover(|s| s.text_color(c::text())).child(tr("重置", "Reset")).on_click(cx.listener(|this, _, _, cx| {
                     this.dock.api.compose_ed = None;
                     cx.notify();
                 })));
@@ -1316,7 +1369,7 @@ impl Home {
                         }
                         cx.notify();
                     })),
-                    if show { "隐藏密码" } else { "显示密码" },
+                    if show { tr("隐藏密码", "Hide password") } else { tr("显示密码", "Show password") },
                 );
                 let pid2 = pid.clone();
                 let regen = p.generate.then(|| {
@@ -1326,7 +1379,7 @@ impl Home {
                                 i.update(cx, |s, cx| s.set_value(&crate::dbinstall::gen_password(), window, cx));
                             }
                         })),
-                        "重新生成",
+                        tr("重新生成", "Regenerate"),
                     )
                 });
                 let inner = match u.inputs.get(&p.id) {
@@ -1340,7 +1393,7 @@ impl Home {
                     .flex_col()
                     .gap(px(4.0))
                     .child(div().flex().flex_row().child(field_col(l, None, inner)))
-                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if p.secret { "密码已打码,只写进同目录的 .env" } else { "" }))
+                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if p.secret { tr("密码已打码,只写进同目录的 .env", "Masked; written only to .env in the same directory") } else { "" }))
                     .into_any_element()
             }
             PType::Bool => {

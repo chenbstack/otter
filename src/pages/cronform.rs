@@ -13,6 +13,7 @@ use gpui_kit::component::Sizable as _;
 use super::super::*;
 use crate::crontasks::{self, PruneOpts};
 use crate::dbinst::{self, DbInstance};
+use crate::i18n::{is_en, tr};
 use crate::sysops::{self, Freq, FreqKind, Job, Kind};
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -63,8 +64,23 @@ const KEEPS: [u32; 4] = [3, 7, 14, 30];
 const MIN_EVERY: [u32; 5] = [1, 5, 10, 15, 30];
 const HOUR_EVERY: [u32; 7] = [1, 2, 3, 4, 6, 8, 12];
 /// 周几的显示顺序(周一在前)和 cron 里的编号
-const WEEK: [(&str, u32); 7] = [("周一", 1), ("周二", 2), ("周三", 3), ("周四", 4), ("周五", 5), ("周六", 6), ("周日", 0)];
-const FREQS: [(&str, FreqKind); 6] = [("每隔几分钟", FreqKind::Minutes), ("每隔几小时", FreqKind::Hours), ("每天", FreqKind::Daily), ("每周", FreqKind::Weekly), ("每月", FreqKind::Monthly), ("开机时", FreqKind::Reboot)];
+const WEEK: [(&str, &str, u32); 7] = [
+    ("周一", "Mon", 1),
+    ("周二", "Tue", 2),
+    ("周三", "Wed", 3),
+    ("周四", "Thu", 4),
+    ("周五", "Fri", 5),
+    ("周六", "Sat", 6),
+    ("周日", "Sun", 0),
+];
+const FREQS: [(&str, &str, FreqKind); 6] = [
+    ("每隔几分钟", "Every N minutes", FreqKind::Minutes),
+    ("每隔几小时", "Every N hours", FreqKind::Hours),
+    ("每天", "Daily", FreqKind::Daily),
+    ("每周", "Weekly", FreqKind::Weekly),
+    ("每月", "Monthly", FreqKind::Monthly),
+    ("开机时", "On reboot", FreqKind::Reboot),
+];
 
 /// 新任务编号:取当前时间的低位,6 位字母数字
 fn new_task_id() -> String {
@@ -210,7 +226,7 @@ impl Home {
         }
         if self.dock.sys.cf.all.is_none() && self.dock.sys.cf.loading.is_none() {
             if !inst.container.running() {
-                self.dock.sys.cf.all = Some(Err("这个数据库容器没有在运行,读不了库列表".into()));
+                self.dock.sys.cf.all = Some(Err(tr("这个数据库容器没有在运行,读不了库列表", "Database container is not running; cannot list databases").into()));
                 return;
             }
             if let Some(d) = self.sys_docker() {
@@ -222,7 +238,11 @@ impl Home {
 
     /// 打开运行日志抽屉
     pub(super) fn cron_log_open(&mut self, name: &str, path: &str) {
-        crate::logs::push(crate::logs::Level::Info, "计划任务", format!("查看{name}的运行日志"));
+        crate::logs::push(
+            crate::logs::Level::Info,
+            tr("计划任务", "Cron Jobs"),
+            if is_en() { format!("Viewing log for {name}") } else { format!("查看{name}的运行日志") },
+        );
         self.dock.sys.cron_log = Some((name.to_string(), path.to_string()));
         self.dock.sys.cron_logs.reset();
     }
@@ -255,7 +275,15 @@ impl Home {
         let (name, path) = self.dock.sys.cron_log.clone()?;
         if self.demo {
             if self.dock.sys.cron_logs.lines.is_none() {
-                self.dock.sys.cron_logs.got(Ok((1..=12).map(|d| format!("2026-11-{d:02} 03:00:04 备份 shop 完成,12.4 MB")).collect()));
+                self.dock.sys.cron_logs.got(Ok((1..=12)
+                    .map(|d| {
+                        if is_en() {
+                            format!("2026-11-{d:02} 03:00:04 Backup shop completed, 12.4 MB")
+                        } else {
+                            format!("2026-11-{d:02} 03:00:04 备份 shop 完成,12.4 MB")
+                        }
+                    })
+                    .collect()));
             }
         } else if self.dock.sys.cron_logs.due() {
             // 文件还没有(任务没跑过)就什么都不输出,界面显示「还没有日志」
@@ -269,7 +297,7 @@ impl Home {
         let sub = div().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(path));
         let close = drawer_close("cron-log-close").on_click(cx.listener(|this, _, _, cx| this.cron_log_close(cx)));
         let head = drawer_head(IconName::ScrollText, name, sub, [], close);
-        let body = self.log_pane("cron-log", &self.dock.sys.cron_logs, |h| &mut h.dock.sys.cron_logs, "任务还没有运行记录", cx);
+        let body = self.log_pane("cron-log", &self.dock.sys.cron_logs, |h| &mut h.dock.sys.cron_logs, tr("任务还没有运行记录", "No run logs yet"), cx);
         Some(crate::ui::drawer("cron-log-drawer", drawer_width(window), true, cx.listener(|this, _, _, cx| this.cron_log_close(cx)), [head.into_any_element(), body]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.cron_log_close(cx);
@@ -290,20 +318,26 @@ impl Home {
         let cf = &self.dock.sys.cf;
         if cf.advanced {
             let s = ins[0].read(cx).value().split_whitespace().collect::<Vec<_>>().join(" ");
-            return if s.is_empty() { Err("还没有填计划".into()) } else if sysops::valid_schedule(&s) { Ok(s) } else { Err("还不是合法的计划:要 5 段(分 时 日 月 周),或 @daily 这样的简写".into()) };
+            return if s.is_empty() {
+                Err(tr("还没有填计划", "Schedule is required").into())
+            } else if sysops::valid_schedule(&s) {
+                Ok(s)
+            } else {
+                Err(tr("还不是合法的计划:要 5 段(分 时 日 月 周),或 @daily 这样的简写", "Invalid schedule: use 5 fields (min hour day month weekday) or a macro like @daily").into())
+            };
         }
         let mut f = cf.freq;
         if matches!(f.kind, FreqKind::Daily | FreqKind::Weekly | FreqKind::Monthly) {
-            let (h, m) = sysops::parse_hhmm(&ins[2].read(cx).value()).ok_or("时间要写成 03:00 这样(24 小时制)")?;
+            let (h, m) = sysops::parse_hhmm(&ins[2].read(cx).value()).ok_or_else(|| tr("时间要写成 03:00 这样(24 小时制)", "Time must be in 24-hour format like 03:00").to_string())?;
             (f.hour, f.minute) = (h, m);
         }
         if f.kind == FreqKind::Monthly {
-            f.day = ins[3].read(cx).value().trim().parse().map_err(|_| "每月几号要填数字".to_string())?;
+            f.day = ins[3].read(cx).value().trim().parse().map_err(|_| tr("每月几号要填数字", "Day of month must be a number").to_string())?;
         }
         if f.kind == FreqKind::Weekly && f.weekdays & 0x7f == 0 {
-            return Err("至少选一个星期几".into());
+            return Err(tr("至少选一个星期几", "Select at least one weekday").into());
         }
-        f.to_cron().ok_or_else(|| "运行时间不合法".to_string())
+        f.to_cron().ok_or_else(|| tr("运行时间不合法", "Invalid schedule").to_string())
     }
 
     fn cron_submit(&mut self, cx: &mut Context<Self>) {
@@ -319,9 +353,9 @@ impl Home {
         match self.dock.sys.cf.ty {
             TaskType::Cert => {
                 let Some((h, m)) = sched.split_whitespace().collect::<Vec<_>>().get(..2).and_then(|v| Some((v[1].parse::<u32>().ok()?, v[0].parse::<u32>().ok()?))) else {
-                    return self.cron_notice("续期只能设成每天固定时间", cx);
+                    return self.cron_notice(tr("续期只能设成每天固定时间", "Renewal must be scheduled at a fixed daily time"), cx);
                 };
-                let job = Job { label: "修改证书续期时间".into(), target: "crontab".into(), script: crate::web::cron_script(m, h), root: true, input: None, reload, guard: None, secs: 0, calm: false };
+                let job = Job { label: tr("修改证书续期时间", "Update cert renewal schedule").into(), target: "crontab".into(), script: crate::web::cron_script(m, h), root: true, input: None, reload, guard: None, secs: 0, calm: false };
                 self.dock.sys.cron_form = None;
                 return self.sys_run(job, cx);
             }
@@ -331,7 +365,7 @@ impl Home {
                 let script = crontasks::prune_script(&cf.prune).and_then(|body| crontasks::install(&format!("prune-{id}.sh"), &body, &crontasks::prune_crond(&id), &sched, &crontasks::prune_cmd("@@BIN@@", &id, &cf.prune)));
                 match script {
                     Ok(script) => {
-                        let job = Job { label: "保存计划任务".into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
+                        let job = Job { label: tr("保存计划任务", "Save cron job").into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
                         self.dock.sys.cron_form = None;
                         self.dock.sys.cron_row = None;
                         self.sys_run(job, cx);
@@ -349,19 +383,19 @@ impl Home {
         if self.dock.sys.cf.ty == TaskType::Custom {
             let cmd = self.cron_cmd_text(cx);
             if cmd.is_empty() {
-                return self.cron_notice("命令不能为空", cx);
+                return self.cron_notice(tr("命令不能为空", "Command cannot be empty"), cx);
             }
             if let Some((file, raw, user)) = self.dock.sys.cf.sys.clone() {
-                let Some(job) = sysops::cron_file_replace_job("修改任务", &file, &raw, &format!("{sched} {user} {cmd}")) else { return self.cron_notice("这个文件不能改", cx) };
+                let Some(job) = sysops::cron_file_replace_job(tr("修改任务", "Edit job"), &file, &raw, &format!("{sched} {user} {cmd}")) else { return self.cron_notice(tr("这个文件不能改", "This file cannot be modified"), cx) };
                 self.dock.sys.cron_form = None;
                 return self.sys_run(job, cx);
             }
             let text = sysops::crontab_replace(&info.user_text, line, Some(&format!("{sched} {cmd}")));
             self.dock.sys.cron_form = None;
-            return self.cron_write(if line.is_some() { "修改任务" } else { "添加任务" }, text, cx);
+            return self.cron_write(if line.is_some() { tr("修改任务", "Edit job") } else { tr("添加任务", "Add job") }, text, cx);
         }
         // 备份数据库
-        let Some(inst) = self.cron_inst() else { return self.cron_notice("先选一个数据库实例", cx) };
+        let Some(inst) = self.cron_inst() else { return self.cron_notice(tr("先选一个数据库实例", "Select a database instance first"), cx) };
         let cf = &self.dock.sys.cf;
         let order = cf.all.as_ref().and_then(|r| r.as_ref().ok());
         let mut dbs: Vec<String> = match order {
@@ -371,7 +405,7 @@ impl Home {
         // 已选但这次没读到的(库被删了)不留
         dbs.dedup();
         if dbs.is_empty() {
-            return self.cron_notice("至少选一个要备份的库", cx);
+            return self.cron_notice(tr("至少选一个要备份的库", "Select at least one database to back up"), cx);
         }
         let (ctr, keep, id, store) = (inst.container.name.clone(), cf.keep, cf.id.clone(), cf.store.filter(|sid| self.bstores.iter().any(|r| r.id == *sid)));
         let remote = match store.map(|sid| self.bs_remote(sid, inst.kind, &ctr)).transpose() {
@@ -401,7 +435,7 @@ impl Home {
         if let Some(old) = cf.file.as_ref().filter(|f| **f != dbinst::sched_crond_file(&ctr, &id) && !f.contains(['\'', '\n'])) {
             script.push_str(&format!("rm -f '{old}'\n"));
         }
-        let job = Job { label: "保存备份任务".into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
+        let job = Job { label: tr("保存备份任务", "Save backup job").into(), target: "crontab".into(), script, root: true, input: None, reload, guard: None, secs: 0, calm: false };
         // 旧版本装在登录用户 crontab 里的任务:迁到 root 之后,把那一行从用户 crontab 里删掉
         let migrate = line.map(|l| sysops::crontab_replace(&info.user_text, Some(l), None));
         self.dock.sys.cron_form = None;
@@ -411,7 +445,7 @@ impl Home {
             match self.ensure_start(row, None, false) {
                 Ok(e) => {
                     self.dock.sys.cron_ens = Some((e, job, migrate));
-                    self.dock.notice = Some(("正在配置备份存储…".into(), Instant::now()));
+                    self.dock.notice = Some((tr("正在配置备份存储…", "Configuring backup storage…").into(), Instant::now()));
                 }
                 Err(m) => self.dock.notice = Some((m.into(), Instant::now())),
             }
@@ -419,7 +453,7 @@ impl Home {
         }
         self.sys_run(job, cx);
         if let Some(text) = migrate {
-            self.cron_write("迁移旧备份任务", text, cx);
+            self.cron_write(tr("迁移旧备份任务", "Migrate legacy backup job"), text, cx);
         }
     }
 
@@ -431,11 +465,12 @@ impl Home {
             Some(Ok(_)) => {
                 self.sys_run(job, cx);
                 if let Some(text) = migrate {
-                    self.cron_write("迁移旧备份任务", text, cx);
+                    self.cron_write(tr("迁移旧备份任务", "Migrate legacy backup job"), text, cx);
                 }
             }
             Some(Err(m)) => {
-                self.dock.notice = Some((format!("备份存储配置失败,任务没有保存:{m}").into(), Instant::now()));
+                let msg = if is_en() { format!("Failed to configure backup storage; job not saved: {m}") } else { format!("备份存储配置失败,任务没有保存:{m}") };
+                self.dock.notice = Some((msg.into(), Instant::now()));
                 cx.notify();
             }
         }
@@ -476,36 +511,47 @@ impl Home {
         let inst = self.cron_inst();
 
         // 能不能保存 + 底部那句话
-        let (can, summary): (bool, String) = if matches!(cf.ty, TaskType::Prune) {
+        let meaning = |s: &str| {
+            let d = sysops::describe(s);
+            if is_en() { format!("Schedule: {d}") } else { format!("含义:{d}") }
+        };
+        let (can, summary, is_hint): (bool, String, bool) = if matches!(cf.ty, TaskType::Prune) {
             match (&sched, cf.prune.any()) {
-                (Err(e), _) => (false, e.clone()),
-                (_, false) => (false, "至少选一项要清理的内容".into()),
-                (Ok(s), _) => (true, format!("{},清理{}", sysops::describe(s), cf.prune.describe())),
+                (Err(e), _) => (false, e.clone(), false),
+                (_, false) => (false, tr("至少选一项要清理的内容", "Select at least one item to prune").into(), false),
+                (Ok(s), _) => {
+                    let (d, p) = (sysops::describe(s), cf.prune.describe());
+                    (true, if is_en() { format!("{d}, prune {p}") } else { format!("{d},清理{p}") }, false)
+                }
             }
         } else if cf.ty == TaskType::Cert {
             match &sched {
-                Ok(s) => (true, format!("含义:{}", sysops::describe(s))),
-                Err(e) => (false, e.clone()),
+                Ok(s) => (true, meaning(s), true),
+                Err(e) => (false, e.clone(), false),
             }
         } else if backup {
             if inst.is_none() {
-                (false, if insts.is_empty() { "这台服务器上没有找到 PostgreSQL、MySQL、MariaDB 容器".into() } else { "先选一个数据库实例".into() })
+                (false, if insts.is_empty() { tr("这台服务器上没有找到 PostgreSQL、MySQL、MariaDB 容器", "No PostgreSQL, MySQL, or MariaDB containers found on this server").into() } else { tr("先选一个数据库实例", "Select a database instance first").into() }, false)
             } else if cf.dbs.is_empty() {
-                (false, "至少选一个要备份的库".into())
+                (false, tr("至少选一个要备份的库", "Select at least one database to back up").into(), false)
             } else {
                 match &sched {
-                    Ok(s) => (true, format!("{},备份 {} 个库,保留 {} 份", sysops::describe(s), cf.dbs.len(), cf.keep)),
-                    Err(e) => (false, e.clone()),
+                    Ok(s) => {
+                        let d = sysops::describe(s);
+                        let msg = if is_en() { format!("{d}, back up {} DB(s), keep {}", cf.dbs.len(), cf.keep) } else { format!("{d},备份 {} 个库,保留 {} 份", cf.dbs.len(), cf.keep) };
+                        (true, msg, false)
+                    }
+                    Err(e) => (false, e.clone(), false),
                 }
             }
         } else {
             match &sched {
-                Ok(s) if self.cron_cmd_text(cx).is_empty() => (false, format!("含义:{}", sysops::describe(s))),
-                Ok(s) => (true, format!("含义:{}", sysops::describe(s))),
-                Err(e) => (false, e.clone()),
+                Ok(s) if self.cron_cmd_text(cx).is_empty() => (false, meaning(s), true),
+                Ok(s) => (true, meaning(s), true),
+                Err(e) => (false, e.clone(), false),
             }
         };
-        let warn = !can && !summary.is_empty() && !summary.starts_with("含义");
+        let warn = !can && !summary.is_empty() && !is_hint;
 
         let close = |this: &mut Home, cx: &mut Context<Home>| {
             this.dock.sys.cron_form = None;
@@ -529,15 +575,20 @@ impl Home {
         // ---- 任务类型 ----
         if cf.ty == TaskType::Cert {
             // 和新建时同一种选项卡片;类型固定,只有一张
-            let card = option_card("cron-ty-cert", IconName::ShieldCheck, "证书续期", format!("检查网站证书,不到 {} 天到期的自动续期", crate::web::RENEW_DAYS), true).cursor_default();
-            body = body.child(form_field("任务类型").hint("由网站模块安装,这里只能改每天检查的时间").child(option_cards([card])));
+            let desc = if is_en() {
+                format!("Checks site certs and auto-renews those expiring within {} days", crate::web::RENEW_DAYS)
+            } else {
+                format!("检查网站证书,不到 {} 天到期的自动续期", crate::web::RENEW_DAYS)
+            };
+            let card = option_card("cron-ty-cert", IconName::ShieldCheck, tr("证书续期", "Cert Renewal"), desc, true).cursor_default();
+            body = body.child(form_field(tr("任务类型", "Task Type")).hint(tr("由网站模块安装,这里只能改每天检查的时间", "Installed by Websites module; only the daily check time can be changed here")).child(option_cards([card])));
         } else {
             let types = [
-                (TaskType::Backup, IconName::DatabaseBackup, "备份数据库", "定时导出,保留最近几份"),
-                (TaskType::Prune, IconName::BrushCleaning, "Docker 清理", "清掉不用的镜像和缓存"),
-                (TaskType::Custom, IconName::SquareTerminal, "自定义命令", "写进登录用户的 crontab"),
+                (TaskType::Backup, IconName::DatabaseBackup, tr("备份数据库", "Database Backup"), tr("定时导出,保留最近几份", "Scheduled dumps, keeping recent copies")),
+                (TaskType::Prune, IconName::BrushCleaning, tr("Docker 清理", "Docker Prune"), tr("清掉不用的镜像和缓存", "Remove unused images and cache")),
+                (TaskType::Custom, IconName::SquareTerminal, tr("自定义命令", "Custom Command"), tr("写进登录用户的 crontab", "Written to the login user's crontab")),
             ];
-            body = body.child(form_field("任务类型").child(option_cards(types.into_iter().enumerate().map(|(i, (ty, ic, title, desc))| {
+            body = body.child(form_field(tr("任务类型", "Task Type")).child(option_cards(types.into_iter().enumerate().map(|(i, (ty, ic, title, desc))| {
                 option_card(("cron-ty", i), ic, title, desc, cf.ty == ty).on_click(cx.listener(move |this, _, _, cx| {
                     this.dock.sys.cf.ty = ty;
                     this.dock.sys.cf.pick = None;
@@ -552,7 +603,7 @@ impl Home {
         // ---- 类型专属 ----
         if backup {
             let inst_el: AnyElement = if insts.is_empty() {
-                field_static("没有找到可备份的数据库容器", false).into_any_element()
+                field_static(tr("没有找到可备份的数据库容器", "No supported database containers found"), false).into_any_element()
             } else {
                 let labels = insts.iter().map(|d| format!("{} · {}", d.container.name, d.kind.label())).collect();
                 let sel = insts.iter().position(|d| cf.inst.as_deref() == Some(&d.container.name)).unwrap_or(0);
@@ -563,16 +614,16 @@ impl Home {
                 }, cx)
                 .into_any_element()
             };
-            body = body.child(form_field("数据库实例").required().hint(if insts.is_empty() { "支持 PostgreSQL、MySQL、MariaDB 容器" } else { "" }).child(inst_el));
+            body = body.child(form_field(tr("数据库实例", "Database Instance")).required().hint(if insts.is_empty() { tr("支持 PostgreSQL、MySQL、MariaDB 容器", "Supports PostgreSQL, MySQL, and MariaDB containers") } else { "" }).child(inst_el));
 
-            let mut dbs_field = form_field("备份哪些库").required();
+            let mut dbs_field = form_field(tr("备份哪些库", "Databases")).required();
             // 选择框一直显示:读取中框尾转圈,读不到时原因写在占位或框下方
             let (all, loading, placeholder, error): (Vec<String>, bool, &'static str, Option<String>) = match (&cf.all, &inst) {
-                (_, None) => (Vec::new(), false, "先选实例", None),
-                (None, _) => (Vec::new(), true, "正在读取库列表…", None),
-                (Some(Err(e)), _) => (Vec::new(), false, "读不到库列表", Some(e.clone())),
-                (Some(Ok(all)), _) if all.is_empty() => (Vec::new(), false, "这个实例里还没有可备份的库", None),
-                (Some(Ok(all)), _) => (all.clone(), false, "选择要备份的库", None),
+                (_, None) => (Vec::new(), false, tr("先选实例", "Select an instance first"), None),
+                (None, _) => (Vec::new(), true, tr("正在读取库列表…", "Loading databases…"), None),
+                (Some(Err(e)), _) => (Vec::new(), false, tr("读不到库列表", "Failed to list databases"), Some(e.clone())),
+                (Some(Ok(all)), _) if all.is_empty() => (Vec::new(), false, tr("这个实例里还没有可备份的库", "No backupable databases in this instance"), None),
+                (Some(Ok(all)), _) => (all.clone(), false, tr("选择要备份的库", "Select databases to back up"), None),
             };
             let checked: Vec<usize> = all.iter().enumerate().filter(|(_, d)| cf.dbs.contains(d)).map(|(i, _)| i).collect();
             // 标签右侧:已选计数 + 全选 / 清空(用不上的那个不显示)
@@ -584,15 +635,15 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(12.0))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("已选 {} / {}", checked.len(), all.len()))))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(if is_en() { format!("Selected {} / {}", checked.len(), all.len()) } else { format!("已选 {} / {}", checked.len(), all.len()) })))
                         .when(checked.len() < all.len(), |d| {
-                            d.child(form_link("cron-db-all", None, "全选").on_click(cx.listener(move |this, _, _, cx| {
+                            d.child(form_link("cron-db-all", None, tr("全选", "Select All")).on_click(cx.listener(move |this, _, _, cx| {
                                 this.dock.sys.cf.dbs = every.clone();
                                 cx.notify();
                             })))
                         })
                         .when(!checked.is_empty(), |d| {
-                            d.child(form_link("cron-db-none", None, "清空").on_click(cx.listener(|this, _, _, cx| {
+                            d.child(form_link("cron-db-none", None, tr("清空", "Clear")).on_click(cx.listener(|this, _, _, cx| {
                                 this.dock.sys.cf.dbs.clear();
                                 cx.notify();
                             })))
@@ -618,30 +669,35 @@ impl Home {
                 .when_some(error, |d, e| d.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::warn()).child(SharedString::from(e))));
             // 说明行一直占着:读完才冒出来的话,窗口高度会跳
             let skipped = cf.skipped;
-            body = body.child(dbs_field.hint(if skipped > 0 { format!("另有 {skipped} 个库的名字含特殊字符(如 -),不能定时备份") } else { "名字含特殊字符(如 -)的库不能定时备份".to_string() }).child(dbs_body));
+            let skip_hint = if skipped > 0 {
+                if is_en() { format!("{skipped} other DB(s) contain special chars (e.g. -) and cannot be scheduled") } else { format!("另有 {skipped} 个库的名字含特殊字符(如 -),不能定时备份") }
+            } else {
+                tr("名字含特殊字符(如 -)的库不能定时备份", "Databases with special characters (e.g. -) cannot be scheduled").to_string()
+            };
+            body = body.child(dbs_field.hint(skip_hint).child(dbs_body));
 
             let keeps: Vec<u32> = KEEPS.iter().copied().chain((!KEEPS.contains(&cf.keep)).then_some(cf.keep)).collect();
             let sel = keeps.iter().position(|n| *n == cf.keep).unwrap_or(0);
-            let keep_el = self.cron_select("cron-keep", IconName::Archive, keeps.iter().map(|n| format!("{n} 份")).collect(), sel, move |h, i, _| h.dock.sys.cf.keep = keeps[i], cx);
-            let keep_f = form_field("保留份数").hint("只清理这个任务自己的旧备份,手动备份不删").child(keep_el);
+            let keep_el = self.cron_select("cron-keep", IconName::Archive, keeps.iter().map(|n| if is_en() { format!("{n} copies") } else { format!("{n} 份") }).collect(), sel, move |h, i, _| h.dock.sys.cf.keep = keeps[i], cx);
+            let keep_f = form_field(tr("保留份数", "Retention")).hint(tr("只清理这个任务自己的旧备份,手动备份不删", "Only prunes old backups from this job; manual backups are kept")).child(keep_el);
             if self.bstores.is_empty() {
                 body = body.child(form_pair(keep_f, div()));
             } else {
-                let mut opts: Vec<(Option<i64>, String)> = vec![(None, "只留在服务器".into())];
+                let mut opts: Vec<(Option<i64>, String)> = vec![(None, tr("只留在服务器", "Server only").into())];
                 opts.extend(self.bstores.iter().map(|r| (Some(r.id), r.name.clone())));
                 let sel = opts.iter().position(|(sid, _)| *sid == cf.store).unwrap_or(0);
                 let ids: Vec<Option<i64>> = opts.iter().map(|(sid, _)| *sid).collect();
                 let st_el = self.cron_select("cron-store", IconName::CloudUpload, opts.into_iter().map(|(_, n)| n).collect(), sel, move |h, i, _| h.dock.sys.cf.store = ids[i], cx);
-                body = body.child(form_pair(keep_f, form_field("上传到").hint("由服务器上传,App 不在线也能传").child(st_el)));
+                body = body.child(form_pair(keep_f, form_field(tr("上传到", "Upload To")).hint(tr("由服务器上传,App 不在线也能传", "Uploaded directly by the server even when the app is closed")).child(st_el)));
             }
         } else if cf.ty == TaskType::Prune {
             let o = cf.prune;
             let opts: [(&str, &str, bool, fn(&mut PruneOpts)); 5] = [
-                ("悬空镜像", "没有标签的旧镜像层", o.dangling, |o| o.dangling = !o.dangling),
-                ("已停止的容器", "停着的容器连同可写层", o.containers, |o| o.containers = !o.containers),
-                ("未使用的网络", "没有容器连接的网络", o.networks, |o| o.networks = !o.networks),
-                ("构建缓存", "docker build 留下的缓存", o.builder, |o| o.builder = !o.builder),
-                ("所有未使用的镜像", "下次启动要重新拉取", o.all_images, |o| o.all_images = !o.all_images),
+                (tr("悬空镜像", "Dangling images"), tr("没有标签的旧镜像层", "Untagged old image layers"), o.dangling, |o| o.dangling = !o.dangling),
+                (tr("已停止的容器", "Stopped containers"), tr("停着的容器连同可写层", "Exited containers and their writable layers"), o.containers, |o| o.containers = !o.containers),
+                (tr("未使用的网络", "Unused networks"), tr("没有容器连接的网络", "Networks with no connected containers"), o.networks, |o| o.networks = !o.networks),
+                (tr("构建缓存", "Build cache"), tr("docker build 留下的缓存", "Cache left by docker build"), o.builder, |o| o.builder = !o.builder),
+                (tr("所有未使用的镜像", "All unused images"), tr("下次启动要重新拉取", "Will need to be re-pulled next time"), o.all_images, |o| o.all_images = !o.all_images),
             ];
             let checks = opts
                 .into_iter()
@@ -655,10 +711,10 @@ impl Home {
                         .into_any_element()
                 })
                 .collect();
-            body = body.child(form_field("清理什么").required().hint("不清理存储卷:里面是数据,请到「存储卷」页手动处理").child(grid(checks)));
+            body = body.child(form_field(tr("清理什么", "What to Prune")).required().hint(tr("不清理存储卷:里面是数据,请到「存储卷」页手动处理", "Volumes are never pruned automatically; manage them in the Volumes page")).child(grid(checks)));
             let sel = PRUNE_DAYS.iter().position(|n| *n == o.days).unwrap_or(0);
-            let days_el = self.cron_select("cron-pdays", IconName::CalendarClock, PRUNE_DAYS.iter().map(|n| if *n == 0 { "不限".to_string() } else { format!("{n} 天以前") }).collect(), sel, |h, i, _| h.dock.sys.cf.prune.days = PRUNE_DAYS[i], cx);
-            body = body.child(form_pair(form_field("只清理多久以前的").hint("刚更新留下的旧镜像先留几天,方便回退").child(days_el), div()));
+            let days_el = self.cron_select("cron-pdays", IconName::CalendarClock, PRUNE_DAYS.iter().map(|n| if *n == 0 { tr("不限", "Any age").to_string() } else if is_en() { format!("Older than {n}d") } else { format!("{n} 天以前") }).collect(), sel, |h, i, _| h.dock.sys.cf.prune.days = PRUNE_DAYS[i], cx);
+            body = body.child(form_pair(form_field(tr("只清理多久以前的", "Minimum Age")).hint(tr("刚更新留下的旧镜像先留几天,方便回退", "Keep recently replaced images for a few days for easy rollback")).child(days_el), div()));
         } else if cf.ty == TaskType::Custom {
             let area = div()
                 .rounded(px(t::RADIUS_MD))
@@ -670,16 +726,16 @@ impl Home {
                 .font_family(MONO)
                 .text_size(px(t::TYPE_CONTROL))
                 .children(self.dock.sys.cron_cmd.as_ref().map(|e| gpui_kit::component::input::Textarea::new(e).appearance(false).with_size(px(12.0 / 0.875))));
-            body = body.child(form_field("命令").required().hint("可以分多行写,每行一条,保存时按顺序用分号连起来;用登录用户的身份执行,路径写绝对路径更稳妥").child(area));
+            body = body.child(form_field(tr("命令", "Command")).required().hint(tr("可以分多行写,每行一条,保存时按顺序用分号连起来;用登录用户的身份执行,路径写绝对路径更稳妥", "Multiple lines are joined with semicolons; runs as the login user — prefer absolute paths")).child(area));
         }
 
         // ---- 运行时间 ----
-        let time_f = || form_field("时间").child(text_field(&ins[2]).mono(true));
+        let time_f = || form_field(tr("时间", "Time")).child(text_field(&ins[2]).mono(true));
         if cf.ty == TaskType::Cert {
-            body = body.child(form_pair(form_field("运行频率").child(field_static("每天", false)), time_f()));
+            body = body.child(form_pair(form_field(tr("运行频率", "Frequency")).child(field_static(tr("每天", "Daily"), false)), time_f()));
         } else {
             // 切换「直接写 cron」:切过去时把当前选择翻成表达式放进输入框;切回时能反解就回填
-            let toggle = form_link("cron-adv", None, if cf.advanced { "返回简单设置" } else { "直接写 cron" }).on_click(cx.listener(|this, _, window, cx| {
+            let toggle = form_link("cron-adv", None, if cf.advanced { tr("返回简单设置", "Simple mode") } else { tr("直接写 cron", "Edit cron expression") }).on_click(cx.listener(|this, _, window, cx| {
                 let cur = this.cron_sched(cx).ok();
                 let Some(ins) = this.dock.sys.cron_inputs.clone() else { return };
                 this.dock.sys.cf.pick = None;
@@ -700,50 +756,50 @@ impl Home {
                 cx.notify();
             }));
             if cf.advanced {
-                body = body.child(form_field("cron 表达式").required().action(toggle).hint("分 时 日 月 周,或 @daily、@reboot 这样的简写").child(text_field(&ins[0]).mono(true)));
+                body = body.child(form_field(tr("cron 表达式", "Cron Expression")).required().action(toggle).hint(tr("分 时 日 月 周,或 @daily、@reboot 这样的简写", "min hour day month weekday, or macros like @daily, @reboot")).child(text_field(&ins[0]).mono(true)));
             } else {
                 let f = cf.freq;
-                let sel = FREQS.iter().position(|(_, k)| *k == f.kind).unwrap_or(0);
-                let freq_el = self.cron_select("cron-freq", IconName::CalendarClock, FREQS.iter().map(|(l, _)| l.to_string()).collect(), sel, |h, i, _| h.dock.sys.cf.freq.kind = FREQS[i].1, cx);
-                let freq_f = form_field("运行频率").action(toggle).child(freq_el);
+                let sel = FREQS.iter().position(|(_, _, k)| *k == f.kind).unwrap_or(0);
+                let freq_el = self.cron_select("cron-freq", IconName::CalendarClock, FREQS.iter().map(|(zh, en, _)| tr(zh, en).to_string()).collect(), sel, |h, i, _| h.dock.sys.cf.freq.kind = FREQS[i].2, cx);
+                let freq_f = form_field(tr("运行频率", "Frequency")).action(toggle).child(freq_el);
                 let every = |list: &[u32], max: u32, unit: &'static str, id: &'static str, cx: &mut Context<Self>| {
                     let ns: Vec<u32> = list.iter().copied().chain((!list.contains(&f.every) && f.every <= max).then_some(f.every)).collect();
                     let sel = ns.iter().position(|n| *n == f.every).unwrap_or(0);
                     let labels = ns.iter().map(|n| format!("{n} {unit}")).collect();
-                    form_field("间隔").child(self.cron_select(id, IconName::Timer, labels, sel, move |h, i, _| h.dock.sys.cf.freq.every = ns[i], cx))
+                    form_field(tr("间隔", "Interval")).child(self.cron_select(id, IconName::Timer, labels, sel, move |h, i, _| h.dock.sys.cf.freq.every = ns[i], cx))
                 };
                 let right: AnyElement = match f.kind {
-                    FreqKind::Minutes => every(&MIN_EVERY, 59, "分钟", "cron-min", cx).into_any_element(),
-                    FreqKind::Hours => every(&HOUR_EVERY, 23, "小时", "cron-hour", cx).into_any_element(),
+                    FreqKind::Minutes => every(&MIN_EVERY, 59, tr("分钟", "min"), "cron-min", cx).into_any_element(),
+                    FreqKind::Hours => every(&HOUR_EVERY, 23, tr("小时", "hr"), "cron-hour", cx).into_any_element(),
                     FreqKind::Daily | FreqKind::Weekly | FreqKind::Monthly => time_f().into_any_element(),
                     FreqKind::Reboot => div().into_any_element(),
                 };
                 body = body.child(form_pair(freq_f, right));
                 if f.kind == FreqKind::Weekly {
-                    let days = div().flex().flex_row().flex_wrap().gap(px(14.0)).children(WEEK.iter().enumerate().map(|(i, (label, d))| {
+                    let days = div().flex().flex_row().flex_wrap().gap(px(14.0)).children(WEEK.iter().enumerate().map(|(i, (zh, en, d))| {
                         let d = *d;
-                        form_check(("cron-wd", i), f.weekdays & (1 << d) != 0, *label, "").on_click(cx.listener(move |this, _, _, cx| {
+                        form_check(("cron-wd", i), f.weekdays & (1 << d) != 0, tr(zh, en), "").on_click(cx.listener(move |this, _, _, cx| {
                             this.dock.sys.cf.freq.weekdays ^= 1 << d;
                             cx.notify();
                         }))
                     }));
-                    body = body.child(form_field("星期").required().child(days));
+                    body = body.child(form_field(tr("星期", "Weekdays")).required().child(days));
                 } else if f.kind == FreqKind::Monthly {
-                    let suffix = div().text_size(px(t::TYPE_BODY)).text_color(c::ghost()).child("号");
-                    body = body.child(form_pair(form_field("日期").note("1–31").child(text_field(&ins[3]).mono(true).suffix(suffix)), div()));
+                    let suffix = div().text_size(px(t::TYPE_BODY)).text_color(c::ghost()).child(tr("号", ""));
+                    body = body.child(form_pair(form_field(tr("日期", "Day of Month")).note("1–31").child(text_field(&ins[3]).mono(true).suffix(suffix)), div()));
                 }
             }
         }
 
         let (heading, sub) = match cf.ty {
-            TaskType::Custom => (if editing { "编辑计划任务" } else { "新增计划任务" }, "写进当前登录用户的 crontab,注释和其他任务保持不变"),
-            TaskType::Backup => (if editing { "编辑计划任务" } else { "新增计划任务" }, "在服务器上定时运行,App 关着也照常备份;备份可在「数据库」页下载、恢复"),
-            _ => (if editing { "编辑计划任务" } else { "新增计划任务" }, "在服务器上定时运行,App 关着也会照常执行"),
+            TaskType::Custom => (if editing { tr("编辑计划任务", "Edit Cron Job") } else { tr("新增计划任务", "New Cron Job") }, tr("写进当前登录用户的 crontab,注释和其他任务保持不变", "Written to the login user's crontab; existing comments and jobs are preserved")),
+            TaskType::Backup => (if editing { tr("编辑计划任务", "Edit Cron Job") } else { tr("新增计划任务", "New Cron Job") }, tr("在服务器上定时运行,App 关着也照常备份;备份可在「数据库」页下载、恢复", "Runs on schedule on the server even when the app is closed; download or restore in Databases")),
+            _ => (if editing { tr("编辑计划任务", "Edit Cron Job") } else { tr("新增计划任务", "New Cron Job") }, tr("在服务器上定时运行,App 关着也会照常执行", "Runs on schedule on the server even when the app is closed")),
         };
         let title = crate::ui::form_head(heading, sub, cx.listener(move |this, _, _, cx| close(this, cx)));
         let body = div().id("cron-body").flex_1().min_h_0().overflow_y_scroll().child(body);
-        let cancel = crate::node_form::ctl_btn("cron-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
-        let submit = crate::ui::pri_btn("cron-ok", "保存", can, None).on_click(cx.listener(|this, _, _, cx| this.cron_submit(cx)));
+        let cancel = crate::node_form::ctl_btn("cron-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let submit = crate::ui::pri_btn("cron-ok", tr("保存", "Save"), can, None).on_click(cx.listener(|this, _, _, cx| this.cron_submit(cx)));
         let footer = crate::ui::form_foot(Some((summary.into(), if warn { c::danger() } else { c::ghost() })), [cancel.into_any_element(), submit.into_any_element()]);
         Some(crate::ui::modal(
             "cron-dialog",

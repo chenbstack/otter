@@ -4,6 +4,7 @@
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
+use crate::i18n::{is_en, tr};
 use crate::store::{TunnelKind, TunnelRow};
 use crate::tunnel::{TunnelManager, TunnelState, fmt_bytes};
 use crate::ui::{MenuItem, select_search};
@@ -123,12 +124,12 @@ impl Home {
             kind,
             node_id,
             node_open: false,
-            node_q: mk("搜索主机名或地址…", "", window, cx),
-            name: mk("如 PostgreSQL 隧道(可留空自动生成)", &name_v, window, cx),
+            node_q: mk(tr("搜索主机名或地址…", "Search host or address…"), "", window, cx),
+            name: mk(tr("如 PostgreSQL 隧道(可留空自动生成)", "e.g. PostgreSQL tunnel (auto-generated if blank)"), &name_v, window, cx),
             local_host: mk("127.0.0.1", &lh_v, window, cx),
-            local_port: mk("如 15432", &lp_v, window, cx),
+            local_port: mk(tr("如 15432", "e.g. 15432"), &lp_v, window, cx),
             remote_host: mk("127.0.0.1", &rh_v, window, cx),
-            remote_port: mk("如 5432", &rp_v, window, cx),
+            remote_port: mk(tr("如 5432", "e.g. 5432"), &rp_v, window, cx),
             auto_reconnect,
             err: None,
         });
@@ -323,7 +324,7 @@ impl Home {
                 if open_browser {
                     crate::update::open_page(&url);
                 } else {
-                    self.dock.notice = Some((format!("隧道「{}」运行中:127.0.0.1:{}", row.name, row.local_port).into(), std::time::Instant::now()));
+                    self.dock.notice = Some((if is_en() { format!("Tunnel \"{}\" running: 127.0.0.1:{}", row.name, row.local_port) } else { format!("隧道「{}」运行中:127.0.0.1:{}", row.name, row.local_port) }.into(), std::time::Instant::now()));
                     cx.notify();
                 }
                 return;
@@ -332,7 +333,7 @@ impl Home {
             let lp = row.local_port;
             let rname = row.name.clone();
             self.tunnel_start_id(tid, cx);
-            self.dock.notice = Some((format!("已启动隧道「{rname}」(127.0.0.1:{lp})").into(), std::time::Instant::now()));
+            self.dock.notice = Some((if is_en() { format!("Started tunnel \"{rname}\" (127.0.0.1:{lp})") } else { format!("已启动隧道「{rname}」(127.0.0.1:{lp})") }.into(), std::time::Instant::now()));
             cx.notify();
             if open_browser {
                 cx.spawn(async move |this, cx| {
@@ -361,11 +362,11 @@ impl Home {
         let running_lp = existing.as_ref().and_then(|(r, s)| s.state.is_running().then_some(r.local_port));
         let stopped_lp = existing.as_ref().and_then(|(r, s)| (!s.state.is_running()).then_some(r.local_port));
         let tip_text = if let Some(lp) = running_lp {
-            format!("SSH 隧道运行中 (127.0.0.1:{lp}) · 点击在浏览器打开")
+            if is_en() { format!("SSH tunnel running (127.0.0.1:{lp}) · Click to open in browser") } else { format!("SSH 隧道运行中 (127.0.0.1:{lp}) · 点击在浏览器打开") }
         } else if let Some(lp) = stopped_lp {
-            format!("点击启动已有 SSH 隧道 (127.0.0.1:{lp}) 并打开")
+            if is_en() { format!("Click to start SSH tunnel (127.0.0.1:{lp}) and open") } else { format!("点击启动已有 SSH 隧道 (127.0.0.1:{lp}) 并打开") }
         } else {
-            format!("点击为 {ct_name}:{port} 建立 SSH 本地转发隧道")
+            if is_en() { format!("Click to create SSH local tunnel for {ct_name}:{port}") } else { format!("点击为 {ct_name}:{port} 建立 SSH 本地转发隧道") }
         };
         let tun_name = format!("{ct_name} :{port}");
         let mut pill = div()
@@ -412,7 +413,7 @@ impl Home {
         let Some(m) = self.tunnels.modal.as_ref() else { return };
         let Some(node_id) = m.node_id else {
             if let Some(m) = self.tunnels.modal.as_mut() {
-                m.err = Some("请先选择一个主机".into());
+                m.err = Some(tr("请先选择一个主机", "Select a host first").into());
             }
             cx.notify();
             return;
@@ -423,7 +424,7 @@ impl Home {
         let rp = m.remote_port.read(cx).value().trim().parse::<u16>().ok().filter(|&p| p > 0);
         let (Some(local_port), Some(remote_port)) = (lp, rp) else {
             if let Some(m) = self.tunnels.modal.as_mut() {
-                m.err = Some("请填写合法的端口号(1-65535)".into());
+                m.err = Some(tr("请填写合法的端口号(1-65535)", "Enter a valid port number (1-65535)").into());
             }
             cx.notify();
             return;
@@ -433,8 +434,8 @@ impl Home {
         let raw_name = m.name.read(cx).value().trim().to_string();
         let name = if raw_name.is_empty() {
             match m.kind {
-                TunnelKind::Local => format!("本地 :{local_port} ← :{remote_port}"),
-                TunnelKind::Remote => format!("远程 :{remote_port} ← :{local_port}"),
+                TunnelKind::Local => if is_en() { format!("Local :{local_port} ← :{remote_port}") } else { format!("本地 :{local_port} ← :{remote_port}") },
+                TunnelKind::Remote => if is_en() { format!("Remote :{remote_port} ← :{local_port}") } else { format!("远程 :{remote_port} ← :{local_port}") },
             }
         } else {
             raw_name
@@ -499,7 +500,7 @@ impl Home {
 
     pub(crate) fn tunnel_header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let cur_nid = self.sel;
-        let all_btn = crate::node_form::ctl_btn("tun-all-btn", Some(IconName::ArrowRightLeft), "全部主机隧道", crate::ui::SEARCH_H).on_click(cx.listener(|this, _, _, cx| {
+        let all_btn = crate::node_form::ctl_btn("tun-all-btn", Some(IconName::ArrowRightLeft), tr("全部主机隧道", "All Host Tunnels"), crate::ui::SEARCH_H).on_click(cx.listener(|this, _, _, cx| {
             this.workspace.active = None;
             this.nodes_view = crate::nodes::NodesView::Tunnels;
             cx.notify();
@@ -520,7 +521,7 @@ impl Home {
             .cursor_pointer()
             .hover(|s| s.opacity(0.9))
             .child(icon(IconName::Plus, 13.0, c::on_accent()))
-            .child("新建隧道")
+            .child(tr("新建隧道", "New Tunnel"))
             .on_click(cx.listener(move |this, _, window, cx| this.tunnel_open_modal_for_node(cur_nid, window, cx)));
         vec![all_btn.into_any_element(), new_btn.into_any_element()]
     }
@@ -546,11 +547,11 @@ impl Home {
             .cursor_pointer()
             .hover(|s| s.opacity(0.9))
             .child(icon(IconName::Plus, 13.0, c::on_accent()))
-            .child("新建隧道")
+            .child(tr("新建隧道", "New Tunnel"))
             .on_click(cx.listener(|this, _, window, cx| this.tunnel_open_modal(None, window, cx)));
 
         let content = self.tunnels_content(None, true, cx);
-        Self::side_view("隧道", "精确单端口 SSH 转发(本地转发 -L / 远程转发 -R),默认仅绑定 127.0.0.1", Some(new_btn), content)
+        Self::side_view(tr("隧道", "Tunnels"), tr("精确单端口 SSH 转发(本地转发 -L / 远程转发 -R),默认仅绑定 127.0.0.1", "Single-port SSH forwarding (Local -L / Remote -R), bound to 127.0.0.1 by default"), Some(new_btn), content)
     }
 
     fn tunnels_content(&self, node_filter: Option<NodeId>, with_pad: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -586,9 +587,9 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .gap(px(4.0))
-                    .child(filter_chip("tun-f-all", format!("全部 {all_n}"), TunnelFilter::All))
-                    .child(filter_chip("tun-f-loc", format!("本地转发 {local_n}"), TunnelFilter::Local))
-                    .child(filter_chip("tun-f-rem", format!("远程转发 {remote_n}"), TunnelFilter::Remote)),
+                    .child(filter_chip("tun-f-all", format!("{} {all_n}", tr("全部", "All")), TunnelFilter::All))
+                    .child(filter_chip("tun-f-loc", format!("{} {local_n}", tr("本地转发", "Local (-L)")), TunnelFilter::Local))
+                    .child(filter_chip("tun-f-rem", format!("{} {remote_n}", tr("远程转发", "Remote (-R)")), TunnelFilter::Remote)),
             )
             .when(running_n > 0, |d| {
                 d.child(
@@ -600,7 +601,7 @@ impl Home {
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::online())
                         .child(div().size(px(6.0)).rounded_full().bg(c::online()))
-                        .child(SharedString::from(format!("运行中 {running_n}"))),
+                        .child(SharedString::from(format!("{} {running_n}", tr("运行中", "Running")))),
                 )
             });
 
@@ -624,11 +625,11 @@ impl Home {
                 .py(px(60.0))
                 .child(div().size(px(44.0)).flex().items_center().justify_center().rounded(px(t::RADIUS_LG)).bg(c::field()).border_1().border_color(c::border()).child(icon(IconName::ArrowRightLeft, 20.0, c::muted())))
                 .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(if all_n == 0 {
-                    if node_filter.is_some() { "这台主机还没有 SSH 隧道" } else { "还没有 SSH 隧道" }
+                    if node_filter.is_some() { tr("这台主机还没有 SSH 隧道", "No SSH tunnels on this host") } else { tr("还没有 SSH 隧道", "No SSH tunnels yet") }
                 } else {
-                    "当前筛选下没有隧道"
+                    tr("当前筛选下没有隧道", "No tunnels match this filter")
                 }))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("通过精确单端口转发安全访问远程 127.0.0.1 数据库与内网服务"))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("通过精确单端口转发安全访问远程 127.0.0.1 数据库与内网服务", "Securely access remote 127.0.0.1 databases and internal services via single-port SSH forwarding")))
                 .into_any_element()
         } else {
             let show_host = node_filter.is_none();
@@ -643,10 +644,10 @@ impl Home {
                 .bg(if c::is_light() { c::sunken() } else { c::sunken().opacity(0.45) })
                 .border_b_1()
                 .border_color(c::line())
-                .child(th("隧道").w(px(275.0)).flex_shrink_0())
-                .child(th("转发链路").flex_1().min_w(px(320.0)))
-                .child(th("状态 / 流量").w(px(140.0)).flex_shrink_0())
-                .child(th("操作").w(px(148.0)).flex_shrink_0().flex().justify_end());
+                .child(th(tr("隧道", "Tunnel")).w(px(275.0)).flex_shrink_0())
+                .child(th(tr("转发链路", "Forwarding Route")).flex_1().min_w(px(320.0)))
+                .child(th(tr("状态 / 流量", "Status / Traffic")).w(px(140.0)).flex_shrink_0())
+                .child(th(tr("操作", "Actions")).w(px(148.0)).flex_shrink_0().flex().justify_end());
             let rows: Vec<Div> = filtered.iter().enumerate().map(|(i, row)| self.tunnel_row(row, i, show_host, i + 1 == filtered.len(), cx)).collect();
             let table = div()
                 .w_full()
@@ -683,15 +684,15 @@ impl Home {
         let active = snap.state.is_active();
         let is_local = row.kind == TunnelKind::Local;
         let node = self.node_by_id(row.node_id);
-        let node_name = node.map(|n| n.name.clone()).unwrap_or_else(|| format!("主机 #{}", row.node_id.0));
+        let node_name = node.map(|n| n.name.clone()).unwrap_or_else(|| format!("{} #{}", tr("主机", "Host"), row.node_id.0));
         let node_addr = node.map(|n| n.user_host.clone()).unwrap_or_default();
 
         let (st_text, st_color, st_bg) = match &snap.state {
-            TunnelState::Running => ("运行中".to_string(), c::online(), c::online_soft()),
-            TunnelState::Connecting => ("连接中…".to_string(), c::accent(), c::accent_soft()),
-            TunnelState::Reconnecting(n) => (format!("重连中 #{n}"), c::warn(), c::warn_soft()),
-            TunnelState::Error(_) => ("异常".to_string(), c::danger(), c::danger().opacity(0.12)),
-            TunnelState::Stopped => ("已停止".to_string(), c::muted(), c::idle_soft()),
+            TunnelState::Running => (tr("运行中", "Running").to_string(), c::online(), c::online_soft()),
+            TunnelState::Connecting => (tr("连接中…", "Connecting…").to_string(), c::accent(), c::accent_soft()),
+            TunnelState::Reconnecting(n) => (if is_en() { format!("Reconnecting #{n}") } else { format!("重连中 #{n}") }, c::warn(), c::warn_soft()),
+            TunnelState::Error(_) => (tr("异常", "Error").to_string(), c::danger(), c::danger().opacity(0.12)),
+            TunnelState::Stopped => (tr("已停止", "Stopped").to_string(), c::muted(), c::idle_soft()),
         };
 
         let (kind_tag, kind_fg, kind_bg) = if is_local {
@@ -855,8 +856,8 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child("运行中"))
-                        .child(div().font_family(MONO).text_size(px(10.0)).text_color(c::ghost()).child(SharedString::from(format!("{} 连接", snap.active_conns)))),
+                        .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child(tr("运行中", "Running")))
+                        .child(div().font_family(MONO).text_size(px(10.0)).text_color(c::ghost()).child(SharedString::from(if is_en() { format!("{} conn", snap.active_conns) } else { format!("{} 连接", snap.active_conns) }))),
                 )
                 .child(
                     div()
@@ -902,7 +903,7 @@ impl Home {
             acts = acts.child(
                 super::syspages::tip(
                     super::dockerpages::icon_btn(("tun-cp", idx), if copied { IconName::Check } else { IconName::Copy }, if copied { c::online() } else { c::muted() }),
-                    if copied { "已复制" } else { "复制本地地址" },
+                    if copied { tr("已复制", "Copied") } else { tr("复制本地地址", "Copy local address") },
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_addr.clone()));
@@ -912,18 +913,18 @@ impl Home {
             );
             if snap.state.is_running() {
                 acts = acts.child(
-                    super::syspages::tip(super::dockerpages::icon_btn(("tun-open", idx), IconName::ExternalLink, c::muted()), "浏览器访问")
+                    super::syspages::tip(super::dockerpages::icon_btn(("tun-open", idx), IconName::ExternalLink, c::muted()), tr("浏览器访问", "Open in browser"))
                         .on_click(move |_, _, _| crate::update::open_page(&open_url)),
                 );
             }
         }
         acts = acts
             .child(
-                super::syspages::tip(super::dockerpages::icon_btn(("tun-edit", idx), IconName::Pencil, c::muted()), "编辑隧道")
+                super::syspages::tip(super::dockerpages::icon_btn(("tun-edit", idx), IconName::Pencil, c::muted()), tr("编辑隧道", "Edit tunnel"))
                     .on_click(cx.listener(move |this, _, window, cx| this.tunnel_open_modal(Some(row_edit.clone()), window, cx))),
             )
             .child(
-                super::syspages::tip(super::dockerpages::icon_btn(("tun-del", idx), IconName::Trash, c::danger()), "删除隧道").on_click(cx.listener(move |this, _, _, cx| {
+                super::syspages::tip(super::dockerpages::icon_btn(("tun-del", idx), IconName::Trash, c::danger()), tr("删除隧道", "Delete tunnel")).on_click(cx.listener(move |this, _, _, cx| {
                     this.tunnels.del = Some(row_del.clone());
                     cx.notify();
                 })),
@@ -984,9 +985,13 @@ impl Home {
                 this.tunnels.del = None;
                 cx.notify();
             };
-            let head = crate::ui::form_head(format!("删除隧道「{}」", d.name), "若隧道正在运行将先停止转发并释放端口", cx.listener(move |this, _, _, cx| close(this, cx)));
-            let cancel = crate::node_form::ctl_btn("tun-del-c", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
-            let go = crate::confirm::danger_btn("tun-del-ok", "删除", crate::confirm::ConfirmKind::Danger).on_click(cx.listener(move |this, _, _, cx| {
+            let head = crate::ui::form_head(
+                if is_en() { format!("Delete Tunnel \"{}\"", d.name) } else { format!("删除隧道「{}」", d.name) },
+                tr("若隧道正在运行将先停止转发并释放端口", "Active tunnels will be stopped and their ports released."),
+                cx.listener(move |this, _, _, cx| close(this, cx)),
+            );
+            let cancel = crate::node_form::ctl_btn("tun-del-c", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+            let go = crate::confirm::danger_btn("tun-del-ok", tr("删除", "Delete"), crate::confirm::ConfirmKind::Danger).on_click(cx.listener(move |this, _, _, cx| {
                 this.tunnels.mgr.stop(id);
                 if let Some(st) = this.store.as_ref() {
                     let _ = st.delete_tunnel(id);
@@ -1013,7 +1018,7 @@ impl Home {
         let nodes: Vec<(NodeId, String, String)> = self.groups.iter().flat_map(|g| g.nodes.iter()).map(|n| (n.id, n.name.clone(), n.user_host.clone())).collect();
         let sel_idx = m.node_id.and_then(|nid| nodes.iter().position(|(id, _, _)| *id == nid)).unwrap_or(0);
         let items: Vec<MenuItem> = if nodes.is_empty() {
-            vec![MenuItem::new("请先在「主机」页添加服务器")]
+            vec![MenuItem::new(tr("请先在「主机」页添加服务器", "Add a server on the Hosts page first"))]
         } else {
             nodes.iter().map(|(_, name, addr)| MenuItem::new(format!("{name} ({addr})"))).collect()
         };
@@ -1103,8 +1108,8 @@ impl Home {
             cx.notify();
         };
         let head = crate::ui::form_head(
-            if is_edit { "编辑 SSH 隧道" } else { "新建 SSH 隧道" },
-            "精确单端口转发,复用主机已保存的 SSH 认证、密钥与前置敲门",
+            if is_edit { tr("编辑 SSH 隧道", "Edit SSH Tunnel") } else { tr("新建 SSH 隧道", "New SSH Tunnel") },
+            tr("精确单端口转发,复用主机已保存的 SSH 认证、密钥与前置敲门", "Single-port forwarding reusing the host's saved SSH auth, keys, and port knocking."),
             cx.listener(move |this, _, _, cx| close(this, cx)),
         );
 
@@ -1123,18 +1128,18 @@ impl Home {
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .child(seg("tun-k-loc", "本地转发 (-L)", "本机访问远程：把服务器端口映射到本地，适合连数据库、内网面板", TunnelKind::Local))
-                    .child(seg("tun-k-rem", "远程转发 (-R)", "远程访问本机：把本地服务暴露到服务器端口，适合联调、接 Webhook", TunnelKind::Remote)),
+                    .child(seg("tun-k-loc", tr("本地转发 (-L)", "Local Forward (-L)"), tr("本机访问远程：把服务器端口映射到本地，适合连数据库、内网面板", "Local to remote: map a server port locally for databases and private panels"), TunnelKind::Local))
+                    .child(seg("tun-k-rem", tr("远程转发 (-R)", "Remote Forward (-R)"), tr("远程访问本机：把本地服务暴露到服务器端口，适合联调、接 Webhook", "Remote to local: expose a local service on the server for webhooks or testing"), TunnelKind::Remote)),
             )
-            .child(crate::ui::form_field("SSH 主机").required().child(node_sel))
-            .child(crate::ui::form_field("规则名称").child(crate::ui::text_field(&m.name)))
+            .child(crate::ui::form_field(tr("SSH 主机", "SSH Host")).required().child(node_sel))
+            .child(crate::ui::form_field(tr("规则名称", "Tunnel Name")).child(crate::ui::text_field(&m.name)))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap(px(10.0))
-                    .child(div().flex_1().min_w_0().child(crate::ui::form_field(if is_local { "本机监听地址" } else { "本机目标地址" }).child(crate::ui::text_field(&m.local_host).mono(true))))
-                    .child(div().w(px(130.0)).flex_shrink_0().child(crate::ui::form_field(if is_local { "本机监听端口" } else { "本机目标端口" }).required().child(crate::ui::text_field(&m.local_port).mono(true)))),
+                    .child(div().flex_1().min_w_0().child(crate::ui::form_field(if is_local { tr("本机监听地址", "Local Bind Address") } else { tr("本机目标地址", "Local Target Address") }).child(crate::ui::text_field(&m.local_host).mono(true))))
+                    .child(div().w(px(130.0)).flex_shrink_0().child(crate::ui::form_field(if is_local { tr("本机监听端口", "Local Bind Port") } else { tr("本机目标端口", "Local Target Port") }).required().child(crate::ui::text_field(&m.local_port).mono(true)))),
             )
             .child(
                 div()
@@ -1143,12 +1148,12 @@ impl Home {
                     .gap(px(10.0))
                     .child(
                         div().flex_1().min_w_0().child(
-                            crate::ui::form_field(if is_local { "远程目标地址" } else { "远程监听地址" })
-                                .when(is_local, |f| f.hint("支持 127.0.0.1 或 docker:<容器名>（动态解析容器内网 IP）"))
+                            crate::ui::form_field(if is_local { tr("远程目标地址", "Remote Target Address") } else { tr("远程监听地址", "Remote Bind Address") })
+                                .when(is_local, |f| f.hint(tr("支持 127.0.0.1 或 docker:<容器名>（动态解析容器内网 IP）", "Supports 127.0.0.1 or docker:<container> (dynamically resolves container IP)")))
                                 .child(crate::ui::text_field(&m.remote_host).mono(true)),
                         ),
                     )
-                    .child(div().w(px(130.0)).flex_shrink_0().child(crate::ui::form_field(if is_local { "远程目标端口" } else { "远程监听端口" }).required().child(crate::ui::text_field(&m.remote_port).mono(true)))),
+                    .child(div().w(px(130.0)).flex_shrink_0().child(crate::ui::form_field(if is_local { tr("远程目标端口", "Remote Target Port") } else { tr("远程监听端口", "Remote Bind Port") }).required().child(crate::ui::text_field(&m.remote_port).mono(true)))),
             )
             .children(public_listen.then(|| {
                 div()
@@ -1160,10 +1165,10 @@ impl Home {
                     .border_color(c::warn().opacity(0.35))
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::warn())
-                    .child("监听 0.0.0.0 会把转发端口暴露给局域网/公网(远程转发还需 sshd 开启 GatewayPorts),请确认防火墙与鉴权安全")
+                    .child(tr("监听 0.0.0.0 会把转发端口暴露给局域网/公网(远程转发还需 sshd 开启 GatewayPorts),请确认防火墙与鉴权安全", "Binding 0.0.0.0 exposes this port to LAN/internet (remote forwarding also requires GatewayPorts in sshd). Verify firewall and auth."))
             }))
             .child(
-                crate::ui::form_check("tun-auto-reconn", m.auto_reconnect, "断线自动重连", "SSH 网络波动断开后自动按指数退避重连").on_click(cx.listener(|this, _, _, cx| {
+                crate::ui::form_check("tun-auto-reconn", m.auto_reconnect, tr("断线自动重连", "Auto-reconnect"), tr("SSH 网络波动断开后自动按指数退避重连", "Automatically reconnect with exponential backoff if SSH drops")).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(m) = this.tunnels.modal.as_mut() {
                         m.auto_reconnect = !m.auto_reconnect;
                     }
@@ -1171,11 +1176,11 @@ impl Home {
                 })),
             );
 
-        let cancel = crate::node_form::ctl_btn("tun-m-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let cancel = crate::node_form::ctl_btn("tun-m-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
         let save_only = (!is_edit).then(|| {
-            crate::node_form::ctl_btn("tun-m-save", None, "仅保存", 34.0).on_click(cx.listener(|this, _, _, cx| this.tunnel_save(false, cx))).into_any_element()
+            crate::node_form::ctl_btn("tun-m-save", None, tr("仅保存", "Save Only"), 34.0).on_click(cx.listener(|this, _, _, cx| this.tunnel_save(false, cx))).into_any_element()
         });
-        let primary = crate::ui::pri_btn("tun-m-go", if is_edit { "保存" } else { "保存并启动" }, !nodes.is_empty(), None).on_click(cx.listener(move |this, _, _, cx| {
+        let primary = crate::ui::pri_btn("tun-m-go", if is_edit { tr("保存", "Save") } else { tr("保存并启动", "Save & Start") }, !nodes.is_empty(), None).on_click(cx.listener(move |this, _, _, cx| {
             this.tunnel_save(!is_edit, cx);
         }));
         let mut btns: Vec<AnyElement> = vec![cancel.into_any_element()];
@@ -1209,7 +1214,7 @@ struct TunnelFlowTip {
 
 impl Render for TunnelFlowTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let kind_label = if self.is_local { "本地转发 (-L)" } else { "远程转发 (-R)" };
+        let kind_label = if self.is_local { tr("本地转发 (-L)", "Local Forward (-L)") } else { tr("远程转发 (-R)", "Remote Forward (-R)") };
         let kind_color = if self.is_local { c::net() } else { c::disk() };
         let row = |k: &'static str, v: String, mono: bool| {
             div()
@@ -1217,7 +1222,7 @@ impl Render for TunnelFlowTip {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().w(px(34.0)).flex_shrink_0().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(k))
+                .child(div().w(px(if is_en() { 48.0 } else { 34.0 })).flex_shrink_0().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(k))
                 .child(div().text_size(px(t::TYPE_CAPTION)).when(mono, |d| d.font_family(MONO)).text_color(c::text()).child(SharedString::from(v)))
         };
         let host_line = if self.node_addr.is_empty() {
@@ -1227,12 +1232,12 @@ impl Render for TunnelFlowTip {
         };
         let docker_cname = crate::tunnel::docker_target(&self.remote_host).map(str::to_string);
         let remote_line = match &docker_cname {
-            Some(cname) => format!("容器 {cname}:{}", self.remote_port),
+            Some(cname) => if is_en() { format!("Container {cname}:{}", self.remote_port) } else { format!("容器 {cname}:{}", self.remote_port) },
             None => format!("{}:{}", self.remote_host, self.remote_port),
         };
         let dynamic_ip_line = docker_cname.as_ref().map(|_| match &self.resolved_remote {
-            Some(ip) => format!("{ip} (动态解析)"),
-            None => "启动时自动解析".to_string(),
+            Some(ip) => if is_en() { format!("{ip} (dynamic)") } else { format!("{ip} (动态解析)") },
+            None => tr("启动时自动解析", "Resolved on start").to_string(),
         });
         div().pt(px(crate::ui::TIP_OFFSET_Y)).child(
             div()
@@ -1257,13 +1262,13 @@ impl Render for TunnelFlowTip {
                         .border_b_1()
                         .border_color(c::line())
                         .child(div().text_size(px(t::TYPE_MICRO)).font_weight(FontWeight::SEMIBOLD).text_color(kind_color).child(kind_label))
-                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if self.auto_reconnect { "自动重连" } else { "不自动重连" })),
+                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if self.auto_reconnect { tr("自动重连", "Auto-reconnect") } else { tr("不自动重连", "Manual") })),
                 )
-                .child(row("本机", self.local_addr.clone(), true))
-                .child(row("主机", host_line, false))
-                .child(row("远端", remote_line, docker_cname.is_none()))
-                .when_some(dynamic_ip_line, |d, line| d.child(row("内网", line, true)))
-                .child(div().pt(px(2.0)).text_size(px(10.0)).text_color(c::ghost()).child("点击本机地址可直接复制")),
+                .child(row(tr("本机", "Local"), self.local_addr.clone(), true))
+                .child(row(tr("主机", "Host"), host_line, false))
+                .child(row(tr("远端", "Remote"), remote_line, docker_cname.is_none()))
+                .when_some(dynamic_ip_line, |d, line| d.child(row(tr("内网", "IP"), line, true)))
+                .child(div().pt(px(2.0)).text_size(px(10.0)).text_color(c::ghost()).child(tr("点击本机地址可直接复制", "Click local address to copy"))),
         )
     }
 }

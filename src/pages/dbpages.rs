@@ -4,6 +4,7 @@ use super::super::*;
 use super::dockerpages::problem_text;
 use crate::dbinst::{self, DbInstance, DbKind};
 use crate::docker::Problem;
+use crate::i18n::tr;
 
 pub(crate) const DB_TABS: [(&str, &[DbKind]); 3] = [("PostgreSQL", &[DbKind::Postgres]), ("MySQL", &[DbKind::Mysql, DbKind::Mariadb]), ("Redis", &[DbKind::Redis])];
 
@@ -12,8 +13,8 @@ impl Home {
     pub(crate) fn db_problem_page(&self, p: Problem, cx: &mut Context<Self>) -> Div {
         let (_, title, sub) = problem_text(&p);
         let (hint, go) = match p {
-            Problem::NoDocker => ("数据库以容器方式运行,请先到「容器」页安装 Docker".to_string(), "去安装 Docker"),
-            _ => (sub, "去容器页处理"),
+            Problem::NoDocker => (tr("数据库以容器方式运行,请先到「容器」页安装 Docker", "Databases run in containers. Please install Docker on the Containers page first.").to_string(), tr("去安装 Docker", "Install Docker")),
+            _ => (sub, tr("去容器页处理", "Go to Containers")),
         };
         div()
             .flex_1()
@@ -56,9 +57,9 @@ impl Home {
             if let Some(e) = self.api_job_empty(IconName::Database, |id| ids.contains(&id), cx) {
                 return e;
             }
-            return div().flex_1().flex().flex_col().child(empty(IconName::Database, "没有这类数据库")
-                    .desc("这台服务器上没有运行这类数据库容器")
-                    .action(button("db-install", IconName::Plus, "安装数据库").on_click(cx.listener(|this, _, window, cx| { let id = match this.db_tab { 1 => "mysql", 2 => "redis", _ => "postgres" }; this.api_open(id, window, cx) })))).into_any_element();
+            return div().flex_1().flex().flex_col().child(empty(IconName::Database, tr("没有这类数据库", "No databases of this type"))
+                    .desc(tr("这台服务器上没有运行这类数据库容器", "No database containers of this type are running on this server"))
+                    .action(button("db-install", IconName::Plus, tr("安装数据库", "Install Database")).on_click(cx.listener(|this, _, window, cx| { let id = match this.db_tab { 1 => "mysql", 2 => "redis", _ => "postgres" }; this.api_open(id, window, cx) })))).into_any_element();
         }
         self.dbm_page(list, cx)
     }

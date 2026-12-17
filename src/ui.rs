@@ -800,7 +800,7 @@ impl RenderOnce for TextField {
         let probe = crate::ui_ctl::is_recording().then(|| {
             let st = self.state.read(cx);
             let val = st.value().to_string();
-            crate::ui_ctl::UiProbe::new("input", "输入框").value(val).selected(focused)
+            crate::ui_ctl::UiProbe::new("input", crate::i18n::tr("输入框", "Input")).value(val).selected(focused)
         });
         let lead = self.icon.is_some() || !self.prefix.is_empty();
         // Input 自己左右各带约 8px 内边距:没有前导内容时外框左边只留 6,文字落在 14;有图标时把 Input 往左拉 8
@@ -970,7 +970,13 @@ pub fn form_link(id: impl Into<ElementId>, ic: Option<IconName>, text: impl Into
 /// 「显示高级选项 ⌄」:点开后内容在原处展开
 pub fn form_more(id: impl Into<ElementId>, open: bool, text: impl Into<SharedString>) -> Stateful<Div> {
     let text: SharedString = text.into();
-    let display = if open { format!("收起{text}") } else { format!("显示{text}") };
+    let display = if crate::i18n::is_en() {
+        if open { format!("Hide {text}") } else { format!("Show {text}") }
+    } else if open {
+        format!("收起{text}")
+    } else {
+        format!("显示{text}")
+    };
     let probe = crate::ui_ctl::probe("button", display.clone());
     div()
         .id(id)
@@ -1197,7 +1203,7 @@ fn dropdown_menu_impl(
                 .max_h(px((max_h - 52.0).max(80.0)))
                 .overflow_y_scroll()
                 .children(rows)
-                .when(empty_list, |d| d.child(div().h(px(36.0)).px(px(12.0)).flex().items_center().text_size(px(t::TYPE_BODY)).text_color(c::ghost()).child("没有匹配的选项"))),
+                .when(empty_list, |d| d.child(div().h(px(36.0)).px(px(12.0)).flex().items_center().text_size(px(t::TYPE_BODY)).text_color(c::ghost()).child(crate::i18n::tr("没有匹配的选项", "No matching options")))),
         ),
     };
     deferred(menu).with_priority(1)

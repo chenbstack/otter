@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ::gpui::{Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, point, size};
 
 use super::super::*;
+use crate::i18n::{is_en, tr};
 use crate::pages::ctpanel::CtTab;
 use crate::topo::{
     self, FRAME_HEAD, LaidEdge, LaidNode, LaneFrame, Pt, TopoEdgeKind, TopoFilter, TopoHealth, TopoKind, TopoLane, TopoLayout, TopoNode, TopoProbe, VOL_H,
@@ -74,6 +75,8 @@ pub(crate) struct TopoUi {
     layout: Arc<TopoLayout>,
     /// 连线流动动画起始时间
     anim_epoch: Instant,
+    /// 录屏序列模式下的固定帧时间(秒,None = 实时时钟)
+    pub(crate) anim_override: Option<f32>,
     /// 上一次采样时各边的累计字节 `(total, tx, rx)`（用于计算两次探针之间的真实字节吞吐速率）
     prev_edge_bytes: HashMap<(String, String), (u64, u64, u64)>,
     prev_probe_ts: Option<Instant>,
@@ -122,6 +125,7 @@ impl Default for TopoUi {
             viewport: Rc::new(Cell::new(Bounds::default())),
             layout: Arc::new(TopoLayout::default()),
             anim_epoch: Instant::now(),
+            anim_override: None,
             prev_edge_bytes: HashMap::new(),
             prev_probe_ts: None,
             prev_helper_ts_ms: 0,
@@ -140,6 +144,10 @@ impl Home {
     }
 
     /// 触发一次只读深度探针（同时按需补齐应用与网站数据，确保直达拓扑页也有完整关系）
+    pub(crate) fn topo_set_anim_override(&mut self, t: Option<f32>) {
+        self.dock.topo.anim_override = t;
+    }
+
     pub(crate) fn topo_refresh(&mut self) {
         if self.demo {
             self.dock.topo.probe.loaded = true;
@@ -465,13 +473,17 @@ impl Home {
             return;
         }
         let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
-        let mut g = topo::build_graph(
-            &self.dock.snap,
-            &self.dock.apps.snap,
-            web,
-            &self.dock.topo.probe,
-            self.dock.topo.filter,
-        );
+        let mut g = if self.demo {
+            topo::demo_graph(self.dock.topo.filter)
+        } else {
+            topo::build_graph(
+                &self.dock.snap,
+                &self.dock.apps.snap,
+                web,
+                &self.dock.topo.probe,
+                self.dock.topo.filter,
+            )
+        };
         if !self.dock.topo.show_stopped {
             g.nodes.retain(|n| n.health != TopoHealth::Stopped);
             let keep: std::collections::HashSet<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -498,13 +510,17 @@ impl Home {
 
     fn topo_rebuild_layout(&mut self) {
         let web = self.dock.sys.web.state().or(self.dock.topo.web_cache.as_ref());
-        let mut g = topo::build_graph(
-            &self.dock.snap,
-            &self.dock.apps.snap,
-            web,
-            &self.dock.topo.probe,
-            self.dock.topo.filter,
-        );
+        let mut g = if self.demo {
+            topo::demo_graph(self.dock.topo.filter)
+        } else {
+            topo::build_graph(
+                &self.dock.snap,
+                &self.dock.apps.snap,
+                web,
+                &self.dock.topo.probe,
+                self.dock.topo.filter,
+            )
+        };
         if !self.dock.topo.show_stopped {
             g.nodes.retain(|n| n.health != TopoHealth::Stopped);
             let keep: std::collections::HashSet<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -618,9 +634,9 @@ impl Home {
             .items_center()
             .gap(px(2.0))
             .glass(t::RADIUS_MD, GlassStyle::CONTROL)
-            .child(filter_pill("topo-f-all", TopoFilter::All, "全部"))
-            .child(filter_pill("topo-f-apps", TopoFilter::AppsOnly, "仅应用"))
-            .child(filter_pill("topo-f-issues", TopoFilter::IssuesOnly, "仅异常"));
+            .child(filter_pill("topo-f-all", TopoFilter::All, tr("全部", "All")))
+            .child(filter_pill("topo-f-apps", TopoFilter::AppsOnly, tr("仅应用", "Apps")))
+            .child(filter_pill("topo-f-issues", TopoFilter::IssuesOnly, tr("仅异常", "Issues")));
 
         let show_stopped = self.dock.topo.show_stopped;
         let stopped_btn = div()
@@ -638,7 +654,7 @@ impl Home {
             .text_size(px(t::TYPE_CAPTION))
             .text_color(if show_stopped { c::text() } else { c::muted() })
             .child(div().size(px(5.5)).rounded_full().bg(if show_stopped { c::accent() } else { c::ghost() }))
-            .child("显示已停止")
+            .child(tr("显示已停止", "Show stopped"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dock.topo.show_stopped = !this.dock.topo.show_stopped;
                 this.dock.topo.user_moved = false;
@@ -647,7 +663,7 @@ impl Home {
                 cx.notify();
             }));
 
-        let refresh_btn = button_busy("topo-refresh", IconName::RefreshCw, "刷新", probing)
+        let refresh_btn = button_busy("topo-refresh", IconName::RefreshCw, tr("刷新", "Refresh"), probing)
             .h(px(split_h))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.topo_refresh();
@@ -662,11 +678,22 @@ impl Home {
         let nodes = l.nodes.len();
         let edges = l.edges.len();
         let issues = l.nodes.iter().filter(|n| n.node.health != TopoHealth::Ok).count();
-        let mut parts = vec![format!("{nodes} 个服务"), format!("{edges} 条依赖")];
+        let mut parts = if is_en() {
+            vec![
+                if nodes == 1 { "1 service".into() } else { format!("{nodes} services") },
+                if edges == 1 { "1 dependency".into() } else { format!("{edges} dependencies") },
+            ]
+        } else {
+            vec![format!("{nodes} 个服务"), format!("{edges} 条依赖")]
+        };
         if issues > 0 {
-            parts.push(format!("{issues} 个需关注"));
+            parts.push(if is_en() {
+                if issues == 1 { "1 issue".into() } else { format!("{issues} issues") }
+            } else {
+                format!("{issues} 个需关注")
+            });
         } else if nodes > 0 {
-            parts.push("全部健康".into());
+            parts.push(tr("全部健康", "All healthy").into());
         }
         parts.join(" · ")
     }
@@ -688,9 +715,18 @@ impl Home {
         // 空状态
         if layout.nodes.is_empty() {
             let (title, hint) = match self.dock.topo.filter {
-                TopoFilter::IssuesOnly => ("当前没有异常服务", "服务器上的服务均处于健康运行状态，切换到「全部」可查看完整架构拓扑"),
-                TopoFilter::AppsOnly => ("还没有单机应用", "前往左侧「应用」页面创建单机应用后，这里会自动呈现多副本服务与依赖链路"),
-                TopoFilter::All => ("暂无容器或服务", "服务器上还没有运行中的 Docker 容器或单机应用"),
+                TopoFilter::IssuesOnly => (
+                    tr("当前没有异常服务", "No unhealthy services"),
+                    tr("服务器上的服务均处于健康运行状态，切换到「全部」可查看完整架构拓扑", "All services on this server are running normally. Switch to \"All\" to view the full topology."),
+                ),
+                TopoFilter::AppsOnly => (
+                    tr("还没有单机应用", "No apps yet"),
+                    tr("前往左侧「应用」页面创建单机应用后，这里会自动呈现多副本服务与依赖链路", "Create an app in the Apps page to see multi-replica services and dependencies here."),
+                ),
+                TopoFilter::All => (
+                    tr("暂无容器或服务", "No containers or services"),
+                    tr("服务器上还没有运行中的 Docker 容器或单机应用", "There are no running Docker containers or apps on this server."),
+                ),
             };
             return div()
                 .flex_1()
@@ -713,6 +749,7 @@ impl Home {
         let need_initial_fit = !self.dock.topo.fitted;
         let user_moved = self.dock.topo.user_moved;
         let anim_epoch = self.dock.topo.anim_epoch;
+        let anim_override = self.dock.topo.anim_override;
         let edge_anim_cell = self.dock.topo.edge_anim.clone();
         let last_frame_cell = self.dock.topo.last_frame_at.clone();
 
@@ -748,9 +785,13 @@ impl Home {
                 let ox = f32::from(b.origin.x);
                 let oy = f32::from(b.origin.y);
                 let now = Instant::now();
-                let dt = now.saturating_duration_since(last_frame_cell.get()).as_secs_f32().clamp(0.0, 0.08);
+                let dt = if anim_override.is_some() {
+                    1.0 / 30.0
+                } else {
+                    now.saturating_duration_since(last_frame_cell.get()).as_secs_f32().clamp(0.0, 0.08)
+                };
                 last_frame_cell.set(now);
-                let elapsed_s = anim_epoch.elapsed().as_secs_f32();
+                let elapsed_s = anim_override.unwrap_or_else(|| anim_epoch.elapsed().as_secs_f32());
 
                 // (a) 泳道虚线外框（背景直接透出全局点阵 backdrop，与页头无缝衔接）
                 for frame in &canvas_layout.frames {
@@ -758,6 +799,7 @@ impl Home {
                 }
 
                 // (b) 三次贝塞尔科技感束状光纤连线（快升慢降视觉缓冲 + 连续相位积分 + 无阶跃丝滑分叉/收拢）
+                let edge_count = canvas_layout.edges.len();
                 let mut anim_map = edge_anim_cell.borrow_mut();
                 for (ei, le) in canvas_layout.edges.iter().enumerate() {
                     let is_hovered = hover_edge_owned.as_deref() == Some(le.edge.id.as_str());
@@ -811,6 +853,7 @@ impl Home {
                         zoom,
                         le,
                         ei,
+                        edge_count,
                         elapsed_s,
                         vis_intensity,
                         base_phase,
@@ -897,8 +940,8 @@ impl Home {
                     .unwrap_or(le.edge.to.as_str());
                 let title = format!("{from_name} → {to_name}");
                 let tag = match le.edge.kind {
-                    TopoEdgeKind::Declared => "已配置",
-                    TopoEdgeKind::Inferred => "推断",
+                    TopoEdgeKind::Declared => tr("已配置", "Configured"),
+                    TopoEdgeKind::Inferred => tr("推断", "Inferred"),
                 };
                 let traffic = &le.edge.traffic;
                 let has_err = traffic.err_5xx > 0;
@@ -954,14 +997,19 @@ impl Home {
                 metrics.push(
                     div()
                         .text_color(if traffic.active_conns > 0 { c::text() } else { c::muted() })
-                        .child(format!("{} 条连接", traffic.active_conns))
+                        .child(if is_en() {
+                            if traffic.active_conns == 1 { "1 conn".to_string() } else { format!("{} conns", traffic.active_conns) }
+                        } else {
+                            format!("{} 条连接", traffic.active_conns)
+                        })
                         .into_any_element(),
                 );
                 if let Some(ms) = traffic.rtt_ms {
                     metrics.push(div().child(format!("RTT {}", topo::format_rtt_ms(ms))).into_any_element());
                 }
                 if traffic.total_bytes > 0 {
-                    metrics.push(div().child(format!("累计 {}", topo::format_bytes_short(traffic.total_bytes))).into_any_element());
+                    let short = topo::format_bytes_short(traffic.total_bytes);
+                    metrics.push(div().child(if is_en() { format!("Total {short}") } else { format!("累计 {short}") }).into_any_element());
                 }
                 if traffic.reqs_per_min > 0 {
                     metrics.push(div().child(format!("{} req/min", traffic.reqs_per_min)).into_any_element());
@@ -1032,7 +1080,7 @@ impl Home {
                                             .items_center()
                                             .gap(px(4.0))
                                             .child(div().size(px(6.0)).rounded_full().bg(status_col))
-                                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(status_col).child("实时")),
+                                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(status_col).child(tr("实时", "Live"))),
                                     ),
                             ),
                     )
@@ -1109,7 +1157,7 @@ impl Home {
                                 .items_center()
                                 .gap(px(8.0))
                                 .text_size(px(t::TYPE_MICRO))
-                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("延迟"));
+                                .child(div().w(px(if is_en() { 42.0 } else { 28.0 })).flex_shrink_0().text_color(c::ghost()).child(tr("延迟", "Lat")));
                             if let Some(v) = traffic.avg_ms {
                                 row = row.child(
                                     div()
@@ -1147,7 +1195,7 @@ impl Home {
                                 .gap_x(px(8.0))
                                 .gap_y(px(2.0))
                                 .text_size(px(t::TYPE_MICRO))
-                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("状态"));
+                                .child(div().w(px(if is_en() { 42.0 } else { 28.0 })).flex_shrink_0().text_color(c::ghost()).child(tr("状态", "Status")));
                             if traffic.s2xx > 0 {
                                 row = row.child(div().font_family(MONO).text_color(c::online()).child(format!("2xx {}", traffic.s2xx)));
                             }
@@ -1172,7 +1220,7 @@ impl Home {
                                     div()
                                         .font_family(MONO)
                                         .text_color(c::ghost())
-                                        .child(format!("均包 {}", topo::format_bytes_short(avg_bytes))),
+                                        .child(if is_en() { format!("Avg {}", topo::format_bytes_short(avg_bytes)) } else { format!("均包 {}", topo::format_bytes_short(avg_bytes)) }),
                                 );
                             }
                             if traffic.long_reqs > 0 {
@@ -1180,7 +1228,7 @@ impl Home {
                                     div()
                                         .font_family(MONO)
                                         .text_color(c::ghost())
-                                        .child(format!("含 {} 长轮询", traffic.long_reqs)),
+                                        .child(if is_en() { format!("{} long-poll", traffic.long_reqs) } else { format!("含 {} 长轮询", traffic.long_reqs) }),
                                 );
                             }
                             http_rows.push(row.into_any_element());
@@ -1194,7 +1242,7 @@ impl Home {
                                     .items_center()
                                     .gap(px(8.0))
                                     .text_size(px(t::TYPE_MICRO))
-                                    .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("最慢"))
+                                    .child(div().w(px(if is_en() { 42.0 } else { 28.0 })).flex_shrink_0().text_color(c::ghost()).child(tr("最慢", "Slow")))
                                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(c::secondary()).child(slow.clone()))
                                     .child(div().flex_shrink_0().font_family(MONO).text_color(slow_col).child(topo::format_latency_ms(max_ms)))
                                     .into_any_element(),
@@ -1214,22 +1262,22 @@ impl Home {
                                 .gap_x(px(8.0))
                                 .gap_y(px(2.0))
                                 .text_size(px(t::TYPE_MICRO))
-                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child(if is_db_edge { "数据" } else { "流量" }));
+                                .child(div().w(px(if is_en() { 42.0 } else { 28.0 })).flex_shrink_0().text_color(c::ghost()).child(if is_db_edge { tr("数据", "Data") } else { tr("流量", "Traffic") }));
                             let mut has_io_item = false;
                             if let Some(ref dbn) = traffic.db_name {
-                                io_row = io_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(format!("库 {dbn}")));
+                                io_row = io_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(if is_en() { format!("DB {dbn}") } else { format!("库 {dbn}") }));
                                 has_io_item = true;
                             }
                             if traffic.tx_bytes > 0 || traffic.rx_bytes > 0 {
                                 io_row = io_row
-                                    .child(div().font_family(MONO).text_color(c::secondary()).child(format!("发 {}", topo::format_bytes_short(traffic.tx_bytes))))
-                                    .child(div().font_family(MONO).text_color(c::secondary()).child(format!("收 {}", topo::format_bytes_short(traffic.rx_bytes))));
+                                    .child(div().font_family(MONO).text_color(c::secondary()).child(if is_en() { format!("TX {}", topo::format_bytes_short(traffic.tx_bytes)) } else { format!("发 {}", topo::format_bytes_short(traffic.tx_bytes)) }))
+                                    .child(div().font_family(MONO).text_color(c::secondary()).child(if is_en() { format!("RX {}", topo::format_bytes_short(traffic.rx_bytes)) } else { format!("收 {}", topo::format_bytes_short(traffic.rx_bytes)) }));
                                 has_io_item = true;
                             }
                             if let Some(hp) = traffic.db_hit_permille {
                                 let pct = hp as f32 / 10.0;
                                 let hcol = if hp >= 950 { c::online() } else { c::warn() };
-                                io_row = io_row.child(div().font_family(MONO).text_color(hcol).child(format!("命中 {pct:.1}%")));
+                                io_row = io_row.child(div().font_family(MONO).text_color(hcol).child(if is_en() { format!("Hit {pct:.1}%") } else { format!("命中 {pct:.1}%") }));
                                 has_io_item = true;
                             }
                             if has_io_item {
@@ -1258,28 +1306,28 @@ impl Home {
                                 .gap_x(px(8.0))
                                 .gap_y(px(2.0))
                                 .text_size(px(t::TYPE_MICRO))
-                                .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("连接"));
+                                .child(div().w(px(if is_en() { 42.0 } else { 28.0 })).flex_shrink_0().text_color(c::ghost()).child(tr("连接", "Conn")));
                             if show_svc_pool {
                                 let ratio = svc_db_conns as f32 / traffic.db_pool_max as f32;
                                 let pcol = if ratio >= 0.85 { c::danger() } else if ratio >= 0.70 { c::warn() } else { c::secondary() };
-                                conn_row = conn_row.child(div().font_family(MONO).text_color(pcol).child(format!("占用 {svc_db_conns}/{}", traffic.db_pool_max)));
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(pcol).child(if is_en() { format!("Pool {svc_db_conns}/{}", traffic.db_pool_max) } else { format!("占用 {svc_db_conns}/{}", traffic.db_pool_max) }));
                             }
                             if let (Some(act), Some(idle)) = (traffic.db_active, traffic.db_idle) {
                                 conn_row = conn_row
-                                    .child(div().font_family(MONO).text_color(if act > 0 { c::online() } else { c::secondary() }).child(format!("活跃 {act}")))
-                                    .child(div().font_family(MONO).text_color(c::muted()).child(format!("空闲 {idle}")));
+                                    .child(div().font_family(MONO).text_color(if act > 0 { c::online() } else { c::secondary() }).child(if is_en() { format!("Active {act}") } else { format!("活跃 {act}") }))
+                                    .child(div().font_family(MONO).text_color(c::muted()).child(if is_en() { format!("Idle {idle}") } else { format!("空闲 {idle}") }));
                             }
                             if traffic.db_idle_tx > 0 {
-                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("事务空闲 {}", traffic.db_idle_tx)));
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(if is_en() { format!("Idle-in-tx {}", traffic.db_idle_tx) } else { format!("事务空闲 {}", traffic.db_idle_tx) }));
                             }
                             if traffic.db_lock_wait > 0 {
-                                conn_row = conn_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::danger()).child(format!("锁等待 {}", traffic.db_lock_wait)));
+                                conn_row = conn_row.child(div().font_family(MONO).font_weight(FontWeight::MEDIUM).text_color(c::danger()).child(if is_en() { format!("Lock wait {}", traffic.db_lock_wait) } else { format!("锁等待 {}", traffic.db_lock_wait) }));
                             }
                             if traffic.time_wait >= 5 {
                                 conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("TIME_WAIT {}", traffic.time_wait)));
                             }
                             if traffic.retrans > 0 {
-                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(format!("重传 {}", traffic.retrans)));
+                                conn_row = conn_row.child(div().font_family(MONO).text_color(c::warn()).child(if is_en() { format!("Retrans {}", traffic.retrans) } else { format!("重传 {}", traffic.retrans) }));
                             }
                             http_rows.push(conn_row.into_any_element());
                         }
@@ -1292,7 +1340,7 @@ impl Home {
                                     .items_center()
                                     .gap(px(8.0))
                                     .text_size(px(t::TYPE_MICRO))
-                                    .child(div().w(px(28.0)).flex_shrink_0().text_color(c::ghost()).child("慢查"))
+                                    .child(div().w(px(if is_en() { 42.0 } else { 28.0 })).flex_shrink_0().text_color(c::ghost()).child(tr("慢查", "Slow")))
                                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_color(c::secondary()).child(slow_sql.clone()))
                                     .child(div().flex_shrink_0().font_family(MONO).text_color(scol).child(topo::format_latency_ms(slow_ms)))
                                     .into_any_element(),
@@ -1307,7 +1355,7 @@ impl Home {
                             let mut common_dst: Option<String> = None;
                             let mut ok = true;
                             for line in le.edge.evidence.lines() {
-                                if let Some(rest) = line.strip_prefix("反代 ")
+                                if let Some(rest) = line.strip_prefix("反代 ").or_else(|| line.strip_prefix("Proxy "))
                                     && let Some((dom, dst_raw)) = rest.split_once(" → ")
                                 {
                                     // 去掉末尾可能由实时 TCP 探测追加的「 · 实时连接 :port」后缀，避免破坏同目标聚合
@@ -1336,7 +1384,7 @@ impl Home {
                                 .gap(px(6.0))
                                 .text_size(px(t::TYPE_MICRO))
                                 .text_color(c::muted())
-                                .child(div().flex_shrink_0().child("反代"))
+                                .child(div().flex_shrink_0().child(tr("反代", "Proxy")))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1456,7 +1504,7 @@ impl Home {
                     .items_center()
                     .gap(px(6.0))
                     .child(div().w(px(18.0)).h(px(1.5)).bg(c::secondary().opacity(0.75)))
-                    .child("已配置"),
+                    .child(tr("已配置", "Configured")),
             )
             .child(
                 div()
@@ -1474,10 +1522,10 @@ impl Home {
                             .child(div().w(px(5.0)).h(px(1.5)).bg(c::muted().opacity(0.8)))
                             .child(div().w(px(4.0)).h(px(1.5)).bg(c::muted().opacity(0.8))),
                     )
-                    .child("活跃连接 / 配置推断"),
+                    .child(tr("活跃连接 / 配置推断", "Active / Inferred")),
             )
             .child(div().w(px(1.0)).h(px(12.0)).bg(c::line()))
-            .child(div().text_color(c::muted()).child("光束密度 = 实时流量"))
+            .child(div().text_color(c::muted()).child(tr("光束密度 = 实时流量", "Beam density = live traffic")))
             .child(div().w(px(1.0)).h(px(12.0)).bg(c::line()))
             .child(div().text_color(c::secondary()).child(format!("{}%", (zoom * 100.0).round() as i32)));
 
@@ -1625,10 +1673,10 @@ impl Home {
 
         let is_updating = n.updating.is_some();
         let updating_short = n.updating.as_deref().map(|s| match s {
-            "pulling" => "拉取镜像",
-            "starting" => "启动新副本",
-            "switching" => "切换副本",
-            _ => "镜像更新中",
+            "pulling" => tr("拉取镜像", "Pulling image"),
+            "starting" => tr("启动新副本", "Starting replica"),
+            "switching" => tr("切换副本", "Switching replica"),
+            _ => tr("镜像更新中", "Updating image"),
         });
         let (dot_col, status_col) = if is_updating {
             (c::accent(), c::accent())
@@ -1728,7 +1776,7 @@ impl Home {
                                 .font_family(MONO)
                                 .text_size(px(fs))
                                 .text_color(col)
-                                .child(format!("连接 {used}/{max}"))
+                                .child(if is_en() { format!("Conn {used}/{max}") } else { format!("连接 {used}/{max}") })
                                 .into_any_element(),
                         );
                     }
@@ -1741,7 +1789,7 @@ impl Home {
                                 .font_family(MONO)
                                 .text_size(px(fs))
                                 .text_color(hcol)
-                                .child(format!("命中 {pct:.1}%"))
+                                .child(if is_en() { format!("Hit {pct:.1}%") } else { format!("命中 {pct:.1}%") })
                                 .into_any_element(),
                         );
                     }
@@ -1766,9 +1814,9 @@ impl Home {
         let db_alert = match db_card_info {
             Some((_, _, _, lw, itx)) => {
                 if lw > 0 {
-                    Some((format!("锁等待 {lw}"), c::danger()))
+                    Some((if is_en() { format!("Lock {lw}") } else { format!("锁等待 {lw}") }, c::danger()))
                 } else if itx > 0 {
-                    Some((format!("事务空闲 {itx}"), c::warn()))
+                    Some((if is_en() { format!("Idle-tx {itx}") } else { format!("事务空闲 {itx}") }, c::warn()))
                 } else {
                     None
                 }
@@ -1877,7 +1925,7 @@ impl Home {
                                                     .text_size(px((9.5 * k).clamp(8.0, 11.0)))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(c::accent())
-                                                    .child("更新中"),
+                                                    .child(tr("更新中", "Updating")),
                                             )
                                         } else {
                                             d.child(
@@ -2088,7 +2136,7 @@ fn render_lane_header(f: &LaneFrame, pan_x: f32, pan_y: f32, k: f32) -> AnyEleme
                 .text_color(c::muted())
                 .child(f.lane.label()),
         )
-        .when(k >= 0.65, |d| {
+        .when(k >= 0.65 && !is_en(), |d| {
             d.child(
                 div()
                     .text_size(px((10.0 * k).clamp(8.0, 11.5)))
@@ -2222,7 +2270,7 @@ struct FiberStrand {
 
 /// 将中心折线按连续平滑强度展开为 1～7 股光纤束：
 /// 每对侧丝按固定阈值区间通过 `smoothstep` 连续淡入并从主线丝滑舒展，回落时平滑收拢淡隐，彻底消除股数阶跃跳变。
-fn build_smooth_fiber_strands(center: &[(f32, f32)], intensity: f32, k: f32, edge_idx: usize) -> Vec<FiberStrand> {
+fn build_smooth_fiber_strands(center: &[(f32, f32)], intensity: f32, k: f32, edge_idx: usize, max_strands: usize) -> Vec<FiberStrand> {
     if center.len() < 2 {
         return Vec::new();
     }
@@ -2268,8 +2316,9 @@ fn build_smooth_fiber_strands(center: &[(f32, f32)], intensity: f32, k: f32, edg
     }
 
     let pi = std::f32::consts::PI;
-    let mut out = Vec::with_capacity(7);
-    for &(slot, lane, lo, hi) in &SLOTS {
+    let slot_cap = max_strands.clamp(1, SLOTS.len());
+    let mut out = Vec::with_capacity(slot_cap);
+    for &(slot, lane, lo, hi) in &SLOTS[..slot_cap] {
         let presence = if slot == 0 { 1.0 } else { smoothstep(lo, hi, intensity) };
         if presence <= 0.015 {
             continue;
@@ -2307,6 +2356,7 @@ fn paint_edge(
     k: f32,
     le: &LaidEdge,
     edge_idx: usize,
+    edge_count: usize,
     elapsed_s: f32,
     vis_intensity: f32,
     base_phase: f32,
@@ -2314,7 +2364,18 @@ fn paint_edge(
     hovered: bool,
     related: bool,
 ) {
-    let raw_pts = topo::sample_segs(&le.segs, 24);
+    // 按边数自适应采样密度与最大股数，避免多边拓扑 Lyon 路径三角化导致掉帧
+    let samples_per_seg = if edge_count > 10 { 12 } else if edge_count > 5 { 16 } else { 20 };
+    let max_strands = if hovered {
+        5
+    } else if edge_count > 10 {
+        3
+    } else if edge_count > 5 {
+        5
+    } else {
+        7
+    };
+    let raw_pts = topo::sample_segs(&le.segs, samples_per_seg);
     if raw_pts.len() < 2 {
         return;
     }
@@ -2334,7 +2395,7 @@ fn paint_edge(
 
     match le.edge.kind {
         TopoEdgeKind::Declared => {
-            let strands = build_smooth_fiber_strands(&center_coords, intensity, k, edge_idx);
+            let strands = build_smooth_fiber_strands(&center_coords, intensity, k, edge_idx, max_strands);
 
             // 宽幅暗光纤外鞘（随缓冲强度平滑亮起，无骤变）
             let sheath_vis = if hovered { 0.20 } else { 0.04 + intensity * 0.11 };
@@ -2440,7 +2501,8 @@ fn paint_edge(
                             false,
                         );
                     }
-                    if rx_int > 0.01 || (!has_dir_split && intensity > 0.01) {
+                    // 外缘细丝仅在低密度边下绘制双向回流，高密度边集中在主股上，兼顾观感通透与 60fps 帧率
+                    if (is_center || edge_count <= 6) && (rx_int > 0.01 || (!has_dir_split && intensity > 0.01)) {
                         let rev_pts: Vec<(f32, f32)> = strand.pts.iter().rev().copied().collect();
                         let rx_phase = base_phase * speed_scale * (0.75 + 0.55 * rx_int) + strand.slot as f32 * 0.237 + 0.5;
                         let rx_alpha = alpha * pres * (1.0 - dist * 0.30) * (0.68 + rx_int * 0.32);
@@ -2559,8 +2621,8 @@ fn paint_fiber_beam(
     };
     let pulse_len = (total * pulse_ratio).clamp(32.0 * k.clamp(0.7, 1.3), 132.0 * k.clamp(0.7, 1.3));
 
-    // 第二波光束同样使用平滑淡入权重，避免跨过阈值时突然闪现第二道光斑
-    let wave2_vis = if subtle {
+    // 第二波光束同样使用平滑淡入权重，外缘细丝保持单波以降低每帧三角化次数
+    let wave2_vis = if subtle || !rich_core {
         0.0
     } else if total > 340.0 * k.clamp(0.7, 1.3) {
         1.0
@@ -2600,7 +2662,7 @@ fn paint_fiber_beam(
             continue;
         }
 
-        let slices: usize = if rich_core { 5 } else { 3 };
+        let slices: usize = if rich_core { 3 } else { 2 };
         let span = head_clamped - tail_d;
         for si in 0..slices {
             let t0 = si as f32 / slices as f32;
@@ -2625,24 +2687,13 @@ fn paint_fiber_beam(
             };
 
             if rich_core {
-                // Layer 1: 宽幅柔光外晕
-                paint_stroke((stroke_w * (4.8 + intensity * 1.4)).clamp(4.2, 11.5), fiber_col.opacity(vis * (0.10 + intensity * 0.06) * grad), window);
-                // Layer 2: 中层霓虹辉光
-                paint_stroke((stroke_w * 2.5).clamp(2.4, 5.6), fiber_col.opacity(vis * (0.32 + intensity * 0.14) * grad), window);
-                // Layer 3: 高饱和主光束
-                paint_stroke((stroke_w * 1.3).clamp(1.2, 2.8), fiber_col.opacity(vis * 0.88 * (0.35 + 0.65 * grad)), window);
-                // Layer 4: 前半段炽白光芯（呈现光纤过曝高光质感）
-                if si >= 2 {
-                    let core_f = ((si - 1) as f32 / (slices - 2) as f32).powi(2);
-                    paint_stroke((stroke_w * 0.82).clamp(0.85, 1.75), rgb(0xFFFFFF).opacity(vis * (0.85 + intensity * 0.14) * core_f), window);
-                }
+                // Layer 1: 柔光辉晕
+                paint_stroke((stroke_w * (3.2 + intensity * 0.9)).clamp(2.8, 7.2), fiber_col.opacity(vis * (0.22 + intensity * 0.10) * grad), window);
+                // Layer 2: 高饱和主光束
+                paint_stroke((stroke_w * 1.3).clamp(1.2, 2.7), fiber_col.opacity(vis * 0.90 * (0.35 + 0.65 * grad)), window);
             } else {
-                // 外缘细丝：2 层轻盈流光 + 尾部白尖，既丝丝分明又零性能压力
-                paint_stroke((stroke_w * 2.4).clamp(2.0, 4.4), fiber_col.opacity(vis * 0.24 * grad), window);
-                paint_stroke((stroke_w * 1.15).clamp(0.95, 2.1), fiber_col.opacity(vis * 0.78 * (0.35 + 0.65 * grad)), window);
-                if si + 1 == slices {
-                    paint_stroke((stroke_w * 0.72).clamp(0.75, 1.35), rgb(0xFFFFFF).opacity(vis * 0.72), window);
-                }
+                // 外缘细丝：单层轻盈流光，既丝丝分明又大幅降低三角化开销
+                paint_stroke((stroke_w * 1.25).clamp(0.95, 2.2), fiber_col.opacity(vis * 0.78 * (0.35 + 0.65 * grad)), window);
             }
         }
 

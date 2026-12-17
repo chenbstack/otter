@@ -15,6 +15,7 @@ use super::logpane::{drawer_close, drawer_head, drawer_width, LogPane};
 use super::dockerpages::{head, icon_btn, row, small, table_flow};
 use super::syspages::tip;
 use crate::confirm::{Confirm, ConfirmKind};
+use crate::i18n::{is_en, tr};
 use crate::sysops::Kind;
 use crate::web::{self, CertEntry, DnsAcct, IssueReq, SiteEntry, SiteKind, SiteSpec, WebState};
 
@@ -312,12 +313,12 @@ fn card(title: &'static str, sub: impl Into<SharedString>, right: Option<AnyElem
 fn proxy_summary(ls: &[web::Location]) -> String {
     let show = |l: &web::Location| match &l.backend {
         web::Backend::Url(u) => u.clone(),
-        web::Backend::Group { name, .. } => format!("后端组 {name}"),
+        web::Backend::Group { name, .. } => if is_en() { format!("Upstream {name}") } else { format!("后端组 {name}") },
     };
     match ls {
         [] => String::new(),
         [one] => show(one),
-        [first, rest @ ..] => format!("{} 等 {} 条路径", show(first), rest.len() + 1),
+        [first, rest @ ..] => if is_en() { format!("{} ({} paths)", show(first), rest.len() + 1) } else { format!("{} 等 {} 条路径", show(first), rest.len() + 1) },
     }
 }
 
@@ -376,7 +377,15 @@ fn days_color(d: i64) -> Rgba {
 
 
 fn fmt_days(d: i64) -> String {
-    if d < 0 { format!("已过期 {} 天", -d) } else if d == 0 { "今天到期".into() } else { format!("{d} 天后到期") }
+    if d < 0 {
+        if is_en() { format!("Expired {}d ago", -d) } else { format!("已过期 {} 天", -d) }
+    } else if d == 0 {
+        tr("今天到期", "Expires today").into()
+    } else if is_en() {
+        format!("Expires in {d}d")
+    } else {
+        format!("{d} 天后到期")
+    }
 }
 
 impl Home {
@@ -444,7 +453,7 @@ impl Home {
 
     fn web_run(&mut self, label: &'static str, script: String, tag: OpTag, cx: &mut Context<Self>) {
         if self.demo {
-            return self.web_notice("演示数据,不会真的执行", cx);
+            return self.web_notice(tr("演示数据,不会真的执行", "Demo data, action not executed"), cx);
         }
         if self.web_ui().busy.is_some() {
             return;
@@ -458,7 +467,7 @@ impl Home {
     }
 
     pub(super) fn web_op_done(&mut self, res: Result<String, String>, cx: &mut Context<Self>) {
-        let label = self.web_ui().busy.unwrap_or("操作");
+        let label = self.web_ui().busy.unwrap_or_else(|| tr("操作", "Operation"));
         let tag = self.web_ui().tag;
         self.web_mut().busy = None;
         if tag == OpTag::DnsSecret {
@@ -481,7 +490,7 @@ impl Home {
                 if self.web_ui().dlg.is_some() {
                     self.web_mut().err = Some(e);
                 } else {
-                    self.web_notice(format!("{label}失败:{e}"), cx);
+                    self.web_notice(if is_en() { format!("{label} failed: {e}") } else { format!("{label}失败:{e}") }, cx);
                 }
                 // 申请前的预检失败不影响继续
                 if tag == OpTag::Preflight {
@@ -516,7 +525,11 @@ impl Home {
                     if let Some(sp) = saved_site {
                         self.apps_sync_from_site_spec(&sp, cx);
                     }
-                    let msg = if out.is_empty() { format!("已完成:{label}") } else { format!("{label}:{}", out.lines().next().unwrap_or("")) };
+                    let msg = if out.is_empty() {
+                        if is_en() { format!("Done: {label}") } else { format!("已完成:{label}") }
+                    } else {
+                        format!("{label}: {}", out.lines().next().unwrap_or(""))
+                    };
                     self.web_notice(msg, cx);
                     self.web_refresh();
                     if self.page == Page::Apps {
@@ -537,7 +550,7 @@ impl Home {
             if !p.has {
                 return;
             }
-            w.job = Some(JobView { title: "后台任务".into(), offset: 0, log: String::new(), last: Instant::now() - POLL_EVERY, started: Instant::now(), done: None, cert: None });
+            w.job = Some(JobView { title: tr("后台任务", "Background task").into(), offset: 0, log: String::new(), last: Instant::now() - POLL_EVERY, started: Instant::now(), done: None, cert: None });
         }
         let Some(j) = w.job.as_mut() else { return };
         j.offset += p.log.len();
@@ -612,10 +625,10 @@ impl Home {
             return;
         }
         let tag = format!("webhelper:{}", HELPER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let Some(d) = self.sys_docker() else { return self.web_helper_fail("先连接一台服务器".into(), cx) };
+        let Some(d) = self.sys_docker() else { return self.web_helper_fail(tr("先连接一台服务器", "Connect to a server first").into(), cx) };
         d.host_run(&tag, crate::backupstore::probe_script(), 20);
         let w = self.web_mut();
-        w.busy = Some("准备 otter-helper");
+        w.busy = Some(tr("准备 otter-helper", "Preparing otter-helper"));
         w.err = None;
         w.helper = Some(HelperEns { tag, deploying: false, then });
         cx.notify();
@@ -656,19 +669,40 @@ impl Home {
         };
         let out = match r {
             Ok(o) => o,
-            Err(m) => return self.web_helper_fail(if e.deploying { format!("安装 otter-helper 失败:{m}") } else { format!("连不上服务器:{m}") }, cx),
+            Err(m) => {
+                let msg = if e.deploying {
+                    if is_en() { format!("Failed to install otter-helper: {m}") } else { format!("安装 otter-helper 失败:{m}") }
+                } else if is_en() {
+                    format!("Cannot connect to server: {m}")
+                } else {
+                    format!("连不上服务器:{m}")
+                };
+                return self.web_helper_fail(msg, cx);
+            }
         };
         if e.deploying {
             return self.web_helper_go(e.then, cx);
         }
         let (arch, os, ver) = bs::parse_probe(&out);
         if os != "Linux" {
-            return self.web_helper_fail(format!("暂不支持这个系统({})", if os.is_empty() { "未知" } else { &os }), cx);
+            let msg = if is_en() {
+                format!("Unsupported OS ({})", if os.is_empty() { "unknown" } else { &os })
+            } else {
+                format!("暂不支持这个系统({})", if os.is_empty() { "未知" } else { &os })
+            };
+            return self.web_helper_fail(msg, cx);
         }
         if bs::version_ok(&ver) {
             return self.web_helper_go(e.then, cx);
         }
-        let Some(gz) = bs::helper_gz(&arch) else { return self.web_helper_fail(format!("这个版本的 Otter 没有带 {arch} 架构的 otter-helper"), cx) };
+        let Some(gz) = bs::helper_gz(&arch) else {
+            let msg = if is_en() {
+                format!("This Otter build does not include otter-helper for {arch}")
+            } else {
+                format!("这个版本的 Otter 没有带 {arch} 架构的 otter-helper")
+            };
+            return self.web_helper_fail(msg, cx);
+        };
         if let Some(d) = self.sys_docker() {
             d.host_run_in(&e.tag, bs::deploy_script(), crate::srvdata::b64(gz), 120);
         }
@@ -702,7 +736,7 @@ impl Home {
         self.web_mut().job = None;
         self.web_mut().job_checked = true;
         if !self.demo {
-            self.web_run("清理任务", web::job_clear_script(), OpTag::Plain, cx);
+            self.web_run(tr("清理任务", "Clear task"), web::job_clear_script(), OpTag::Plain, cx);
         }
         cx.notify();
     }
@@ -765,7 +799,7 @@ impl Home {
     }
 
     fn web_open_site(&mut self, edit: Option<SiteEntry>, window: &mut Window, cx: &mut Context<Self>) {
-        self.web_inputs(&["留空则用第一个域名", "127.0.0.1:8080", "如 100m,留空沿用全局设置", "默认 300"], &[], window, cx);
+        self.web_inputs(&[tr("留空则用第一个域名", "Defaults to first domain"), "127.0.0.1:8080", tr("如 100m,留空沿用全局设置", "e.g. 100m, leave blank for global default"), tr("默认 300", "Default 300")], &[], window, cx);
         let w = self.web_mut();
         (w.s_kind, w.s_ws, w.s_host, w.s_spa, w.s_index, w.s_code, w.s_ipv6, w.s_hsts, w.s_enabled, w.s_scheme, w.s_scheme_open, w.s_adv) = (0, true, true, true, false, 301, false, false, true, 0, false, false);
         w.s_ssl_open = None;
@@ -818,7 +852,7 @@ impl Home {
     }
 
     fn web_open_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.web_inputs(&["证书名,如 example.com"], &[], window, cx);
+        self.web_inputs(&[tr("证书名,如 example.com", "Cert name, e.g. example.com")], &[], window, cx);
         self.web_areas(&[(6, "-----BEGIN CERTIFICATE-----"), (6, "-----BEGIN PRIVATE KEY-----")], window, cx);
         self.web_mut().dlg = Some(Dlg::CertUpload);
         cx.notify();
@@ -827,12 +861,12 @@ impl Home {
     /// 打开证书编辑:名字都能改;ACME 证书带续期设置;上传证书带替换文件的两个文本框(留空不替换)
     fn web_open_cert_edit(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ce) = self.web_state().and_then(|s| s.certs.iter().find(|c| c.name == name).cloned()) else { return };
-        self.web_inputs(&["证书名"], &[], window, cx);
+        self.web_inputs(&[tr("证书名", "Certificate name")], &[], window, cx);
         if let Some(e) = self.web_ui().ins.first().cloned() {
             e.update(cx, |s, cx| s.set_value(name, window, cx));
         }
         if ce.meta.source == "upload" {
-            self.web_areas(&[(6, "留空表示不替换"), (6, "留空表示不替换")], window, cx);
+            self.web_areas(&[(6, tr("留空表示不替换", "Leave blank to keep current")), (6, tr("留空表示不替换", "Leave blank to keep current"))], window, cx);
         }
         let w = self.web_mut();
         (w.c_auto, w.i_dns, w.i_ca, w.i_acct, w.i_ca_open, w.i_acct_open) = (ce.meta.auto, ce.meta.method.as_deref() == Some("dns"), ce.meta.acct.clone(), ce.meta.dns.clone(), false, false);
@@ -843,8 +877,8 @@ impl Home {
 
     /// 保存证书编辑:改名和别的改动不同时做(改名要重写站点配置,单独一个事务)
     fn web_cert_edit_script(&mut self, old: &str, cx: &mut Context<Self>) -> Result<(&'static str, String), String> {
-        let (st, tg) = (self.web_state().ok_or("还没有读到服务器状态")?.clone(), self.web_target());
-        let ce = st.certs.iter().find(|c| c.name == old).cloned().ok_or("证书已经不存在")?;
+        let (st, tg) = (self.web_state().ok_or_else(|| tr("还没有读到服务器状态", "Server state not loaded yet"))?.clone(), self.web_target());
+        let ce = st.certs.iter().find(|c| c.name == old).cloned().ok_or_else(|| tr("证书已经不存在", "Certificate no longer exists"))?;
         let new = self.web_val(0, cx);
         let (cert, key) = (self.web_area_val(0, cx), self.web_area_val(1, cx));
         let replace = !cert.trim().is_empty() || !key.trim().is_empty();
@@ -862,23 +896,23 @@ impl Home {
         let meta_changed = meta != ce.meta;
         if new != old {
             if meta_changed || replace {
-                return Err("改名和其他改动请分开保存:先改名保存,再改其他的".into());
+                return Err(tr("改名和其他改动请分开保存:先改名保存,再改其他的", "Save rename separately from other changes: rename first, then edit the rest").into());
             }
             crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:证书重命名 {old} → {new}"));
-            return web::cert_rename_script(old, &new, &st.sites, &tg).map(|s| ("重命名证书", s));
+            return web::cert_rename_script(old, &new, &st.sites, &tg).map(|s| (tr("重命名证书", "Rename certificate"), s));
         }
         if replace {
             if ce.meta.source != "upload" {
-                return Err("只有上传的证书能替换文件".into());
+                return Err(tr("只有上传的证书能替换文件", "Only uploaded certificates can replace files").into());
             }
             crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:替换证书文件 {old}"));
-            return web::cert_upload_script(old, &cert, &key, true).map(|s| ("替换证书文件", s));
+            return web::cert_upload_script(old, &cert, &key, true).map(|s| (tr("替换证书文件", "Replace certificate files"), s));
         }
         if meta_changed {
             crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:修改证书续期设置 {old}"));
-            return web::cert_meta_script(old, &meta).map(|s| ("保存续期设置", s));
+            return web::cert_meta_script(old, &meta).map(|s| (tr("保存续期设置", "Save renewal settings"), s));
         }
-        Err("没有改动".into())
+        Err(tr("没有改动", "No changes").into())
     }
 
     /// 拖入的证书/私钥文件:按内容分辨后填进两个文本框;证书名为空时用文件名(去扩展名)
@@ -898,7 +932,7 @@ impl Home {
             }
         }
         if cert.is_none() && key.is_none() {
-            self.web_mut().err = Some("没有识别到证书或私钥(要 PEM 文本格式)".into());
+            self.web_mut().err = Some(tr("没有识别到证书或私钥(要 PEM 文本格式)", "No certificate or private key recognized (PEM text format required)").into());
             cx.notify();
             return;
         }
@@ -964,7 +998,7 @@ impl Home {
 
     fn web_open_dns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.web_push();
-        self.web_inputs(&["如 主域名", "", ""], &[1, 2], window, cx);
+        self.web_inputs(&[tr("如 主域名", "e.g. Primary domain"), "", ""], &[1, 2], window, cx);
         let w = self.web_mut();
         w.d_prov = 0;
         w.d_edit = None;
@@ -980,7 +1014,7 @@ impl Home {
     fn web_open_dns_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = self.web_state().and_then(|s| s.dns.iter().find(|d| d.id == id).cloned()) else { return };
         self.web_push();
-        self.web_inputs(&["如 主域名", "", ""], &[1, 2], window, cx);
+        self.web_inputs(&[tr("如 主域名", "e.g. Primary domain"), "", ""], &[1, 2], window, cx);
         let name = a.name.clone();
         if let Some(e) = self.web_ui().ins.first().cloned() {
             e.update(cx, |s, cx| s.set_value(name.as_str(), window, cx));
@@ -997,7 +1031,7 @@ impl Home {
         // 先显示窗口,密钥在后台读;读完前眼睛转圈
         if self.web_ui().busy.is_none() && !self.demo {
             self.web_mut().d_loading = true;
-            self.web_run("读取密钥", web::dns_secret_script(&a.id), OpTag::DnsSecret, cx);
+            self.web_run(tr("读取密钥", "Load credentials"), web::dns_secret_script(&a.id), OpTag::DnsSecret, cx);
         }
         cx.notify();
     }
@@ -1011,7 +1045,7 @@ impl Home {
         if self.demo {
             let w = self.web_mut();
             w.err = None;
-            w.d_test_res = Some(Ok("演示模式,未真实请求".into()));
+            w.d_test_res = Some(Ok(tr("演示模式,未真实请求", "Demo mode, no real request sent").into()));
             cx.notify();
             return;
         }
@@ -1026,7 +1060,7 @@ impl Home {
             let v = v.trim();
             if v.is_empty() || v.contains(['\n', '\r', '\'', '"', ' ']) {
                 let w = self.web_mut();
-                w.err = Some("密钥不能为空,也不能含空格、引号或换行".into());
+                w.err = Some(tr("密钥不能为空,也不能含空格、引号或换行", "Credentials cannot be empty or contain spaces, quotes, or newlines").into());
                 w.d_test_res = None;
                 cx.notify();
                 return;
@@ -1067,7 +1101,8 @@ impl Home {
             .iter()
             .zip(&cur)
             .map(|(it, v)| {
-                let e = cx.new(|cx| InputState::new(window, cx).placeholder(format!("默认 {}", it.default)));
+                let ph = if is_en() { format!("Default {}", it.default) } else { format!("默认 {}", it.default) };
+                let e = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
                 if let Some(v) = v {
                     e.update(cx, |s, cx| s.set_value(v.as_str(), window, cx));
                 }
@@ -1170,9 +1205,11 @@ impl Home {
         let mut listeners: Vec<web::Listener> = Vec::new();
         for (i, f) in w.s_ls.iter().enumerate() {
             let domains = web::split_domains(&f.domains.read(cx).value());
-            let port: u16 = f.port.read(cx).value().trim().parse().map_err(|_| format!("第 {} 组的端口要填 1–65535 的数字", i + 1))?;
+            let port: u16 = f.port.read(cx).value().trim().parse().map_err(|_| {
+                if is_en() { format!("Listener {} port must be a number between 1 and 65535", i + 1) } else { format!("第 {} 组的端口要填 1–65535 的数字", i + 1) }
+            })?;
             if f.ssl && f.cert.is_none() {
-                return Err(format!("第 {} 组选了 HTTPS,还没选证书", i + 1));
+                return Err(if is_en() { format!("Listener {} has HTTPS enabled but no certificate selected", i + 1) } else { format!("第 {} 组选了 HTTPS,还没选证书", i + 1) });
             }
             listeners.push(web::Listener { domains, port, cert: f.cert.clone().filter(|_| f.ssl), force_https: f.force && !f.ssl });
         }
@@ -1192,13 +1229,13 @@ impl Home {
             _ => SiteKind::Redirect { to: target, code: w.s_code },
         };
         let timeout = self.web_val(3, cx);
-        let read_timeout = if timeout.is_empty() { None } else { Some(timeout.parse::<u32>().map_err(|_| "读取超时要填秒数".to_string())?) };
+        let read_timeout = if timeout.is_empty() { None } else { Some(timeout.parse::<u32>().map_err(|_| tr("读取超时要填秒数", "Read timeout must be in seconds").to_string())?) };
         let adv = web::Advanced { max_body: Some(self.web_val(2, cx)).filter(|v| !v.is_empty()), read_timeout, ..Default::default() };
         let spec = SiteSpec { name, kind, listeners, ipv6: w.s_ipv6, hsts: w.s_hsts && w.s_ls.iter().any(|f| f.ssl), adv };
         spec.check()?;
         // 新建时不能和现有站点重名
         if matches!(w.dlg, Some(Dlg::Site(None))) && self.web_state().is_some_and(|s| s.sites.iter().any(|e| e.file.trim_end_matches(".off").trim_end_matches(".conf") == spec.name)) {
-            return Err(format!("已经有叫 {} 的站点", spec.name));
+            return Err(if is_en() { format!("A site named {} already exists", spec.name) } else { format!("已经有叫 {} 的站点", spec.name) });
         }
         Ok((spec, w.s_enabled))
     }
@@ -1214,41 +1251,41 @@ impl Home {
             Dlg::Conf => {
                 let text = self.web_ui().conf_ed.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
                 if self.web_target().adopted {
-                    Err("接管的 nginx 不在这里改全局配置".into())
+                    Err(tr("接管的 nginx 不在这里改全局配置", "Global config cannot be edited here for adopted nginx").into())
                 } else if !text.contains("http") {
-                    Err("nginx.conf 里至少要有 http 块".into())
+                    Err(tr("nginx.conf 里至少要有 http 块", "nginx.conf must contain at least an http block").into())
                 } else {
                     let text = if text.ends_with('\n') { text } else { text + "\n" };
-                    Ok(("保存全局配置", web::global::write_script(&text)))
+                    Ok((tr("保存全局配置", "Save global config"), web::global::write_script(&text)))
                 }
             }
             Dlg::Site(_) => self.web_site_spec(cx).and_then(|(s, en)| {
                 web::site_save_script(&s, en, &tg).map(|sc| {
                     let paths: Vec<String> = [true, false].iter().map(|e| web::site_path(&if *e { format!("{}.conf", s.name) } else { format!("{}.conf.off", s.name) })).collect();
-                    ("保存站点", self.web_state().map(|st| st.guard(sc.clone(), &paths)).unwrap_or(sc))
+                    (tr("保存站点", "Save site"), self.web_state().map(|st| st.guard(sc.clone(), &paths)).unwrap_or(sc))
                 })
             }),
             Dlg::CertUpload => {
                 let (n, cert, key) = (self.web_val(0, cx), self.web_area_val(0, cx), self.web_area_val(1, cx));
-                web::cert_upload_script(&n, &cert, &key, false).map(|s| ("上传证书", s))
+                web::cert_upload_script(&n, &cert, &key, false).map(|s| (tr("上传证书", "Upload certificate"), s))
             }
             Dlg::Dns => {
                 let (name, k1, k2) = (self.web_val(0, cx), self.web_val(1, cx), self.web_val(2, cx));
                 let all = self.web_state().map(|s| s.dns.clone()).unwrap_or_default();
                 if name.is_empty() {
-                    Err("给账号起个名字".into())
+                    Err(tr("给账号起个名字", "Enter a name for the account").into())
                 } else if let Some(id) = self.web_ui().d_edit.clone() {
                     let Some(cur) = all.iter().find(|a| a.id == id) else { return };
                     if k1.is_empty() && k2.is_empty() {
-                        web::dns_account_rename_script(&id, &name, &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
+                        web::dns_account_rename_script(&id, &name, &all).map(|s| (tr("保存 DNS 账号", "Save DNS account"), self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                     } else {
-                        web::dns_account_script(&id, &cur.provider.clone(), &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
+                        web::dns_account_script(&id, &cur.provider.clone(), &name, [&k1, &k2], &all).map(|s| (tr("保存 DNS 账号", "Save DNS account"), self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                     }
                 } else {
                     let prov = web::dns_providers()[self.web_ui().d_prov.min(9)];
                     let id = web::dns_acct_id(prov.0, &name, &all);
                     self.web_mut().i_acct = Some(id.clone());
-                    web::dns_account_script(&id, prov.0, &name, [&k1, &k2], &all).map(|s| ("保存 DNS 账号", self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
+                    web::dns_account_script(&id, prov.0, &name, [&k1, &k2], &all).map(|s| (tr("保存 DNS 账号", "Save DNS account"), self.web_state().map(|st| st.guard(s.clone(), &[web::DNS_INDEX.to_string()])).unwrap_or(s)))
                 }
             }
             Dlg::Acme => {
@@ -1256,7 +1293,7 @@ impl Home {
                 let all = self.web_state().map(|s| s.acme.clone()).unwrap_or_default();
                 let email = self.web_val(0, cx);
                 self.web_mut().i_ca = Some(web::acme_acct_id(ca, &email));
-                web::acme_account_script(ca, &email, &all).map(|s| ("注册证书账号", self.web_state().map(|st| st.guard(s.clone(), &[web::ACME_INDEX.to_string()])).unwrap_or(s)))
+                web::acme_account_script(ca, &email, &all).map(|s| (tr("注册证书账号", "Register ACME account"), self.web_state().map(|st| st.guard(s.clone(), &[web::ACME_INDEX.to_string()])).unwrap_or(s)))
             }
             Dlg::CertEdit(old) => self.web_cert_edit_script(&old, cx),
             Dlg::Issue => return self.web_issue(cx),
@@ -1278,7 +1315,7 @@ impl Home {
         let domains = web::split_domains(&self.web_val(0, cx));
         let name = Some(self.web_val(1, cx)).filter(|n| !n.is_empty()).or_else(|| domains.first().map(|d| crate::srvdata::name_of_domain(d))).unwrap_or_default();
         let dns = w.i_acct.as_ref().and_then(|id| self.web_state().and_then(|s| s.dns.iter().find(|d| &d.id == id).cloned()));
-        let Some(acct) = w.i_ca.as_ref().and_then(|id| self.web_state().and_then(|s| s.acme.iter().find(|a| &a.id == id).cloned())) else { return Err("先选择或添加一个证书账号".into()) };
+        let Some(acct) = w.i_ca.as_ref().and_then(|id| self.web_state().and_then(|s| s.acme.iter().find(|a| &a.id == id).cloned())) else { return Err(tr("先选择或添加一个证书账号", "Select or add a certificate account first").into()) };
         let req = IssueReq {
             name,
             domains,
@@ -1291,7 +1328,7 @@ impl Home {
         };
         req.check()?;
         if self.web_state().is_some_and(|s| s.certs.iter().any(|c| c.name == req.name)) {
-            return Err(format!("已经有叫 {} 的证书", req.name));
+            return Err(if is_en() { format!("A certificate named {} already exists", req.name) } else { format!("已经有叫 {} 的证书", req.name) });
         }
         Ok(req)
     }
@@ -1307,7 +1344,7 @@ impl Home {
             }
         };
         if req.method == "http" && self.web_ui().i_warn.is_none() {
-            return self.web_run("检查域名解析", web::preflight_script(&req.domains), OpTag::Preflight, cx);
+            return self.web_run(tr("检查域名解析", "Check domain DNS"), web::preflight_script(&req.domains), OpTag::Preflight, cx);
         }
         self.web_issue_start(cx);
     }
@@ -1325,7 +1362,7 @@ impl Home {
             Ok(body) => {
                 let name = req.name.clone();
                 self.web_mut().busy = None;
-                self.web_with_helper(Then::Job { title: "申请证书", body, cert: Some(name) }, cx);
+                self.web_with_helper(Then::Job { title: tr("申请证书", "Issue certificate"), body, cert: Some(name) }, cx);
             }
             Err(e) => self.web_mut().err = Some(e),
         }
@@ -1346,7 +1383,7 @@ impl Home {
                 let w = self.web_mut();
                 (w.mig_c, w.mig_open, w.mig, w.mig_why, w.mig_err, w.mig_started) = (container, true, None, None, None, false);
                 // 先确认 otter-helper 装好:账号和证书元数据由它在服务器上读 1Panel 的库
-                self.web_with_helper(Then::Run { label: "读取 1Panel 配置", script, tag: OpTag::MigScan }, cx);
+                self.web_with_helper(Then::Run { label: tr("读取 1Panel 配置", "Read 1Panel config"), script, tag: OpTag::MigScan }, cx);
             }
             Err(e) => self.web_notice(e, cx),
         }
@@ -1395,7 +1432,7 @@ impl Home {
         match web::migrate::job_script(&p) {
             Ok(body) => {
                 crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:从 1Panel 迁入 容器={} 站点={}", p.container, p.sites.iter().map(|s| s.spec.name.as_str()).collect::<Vec<_>>().join(",")));
-                self.web_with_helper(Then::Job { title: "从 1Panel 迁入", body, cert: None }, cx);
+                self.web_with_helper(Then::Job { title: tr("从 1Panel 迁入", "Migrate from 1Panel"), body, cert: None }, cx);
             }
             Err(e) => self.web_notice(e, cx),
         }
@@ -1449,10 +1486,18 @@ impl Home {
             let steps: Vec<String> = j.log.lines().filter(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string()).collect();
             let rolled = j.log.contains("已回滚");
             let (ic, color, head_text) = match j.done {
-                None => (IconName::Clock, c::accent(), format!("正在迁入,已运行 {} 秒", j.started.elapsed().as_secs())),
-                Some(0) => (IconName::Check, c::online(), "迁入完成:站点已由 Otter 的 OpenResty 接管,旧容器已停止,文件原样保留".to_string()),
-                Some(-1) => (IconName::TriangleAlert, c::danger(), "任务被中断(服务器重启或被结束),请检查两边容器的状态".to_string()),
-                Some(code) => (IconName::TriangleAlert, c::danger(), format!("迁入失败(退出码 {code}){}", if rolled { ",已自动回滚到 1Panel 的 OpenResty" } else { ",切换前失败,1Panel 的容器没有被动过" })),
+                None => (IconName::Clock, c::accent(), if is_en() { format!("Migrating, elapsed {}s", j.started.elapsed().as_secs()) } else { format!("正在迁入,已运行 {} 秒", j.started.elapsed().as_secs()) }),
+                Some(0) => (IconName::Check, c::online(), tr("迁入完成:站点已由 Otter 的 OpenResty 接管,旧容器已停止,文件原样保留", "Migration complete: sites are now managed by Otter's OpenResty, old container stopped, original files preserved").to_string()),
+                Some(-1) => (IconName::TriangleAlert, c::danger(), tr("任务被中断(服务器重启或被结束),请检查两边容器的状态", "Task interrupted (server restarted or killed); check the status of both containers").to_string()),
+                Some(code) => (
+                    IconName::TriangleAlert,
+                    c::danger(),
+                    if is_en() {
+                        format!("Migration failed (exit code {code}){}", if rolled { ", rolled back to 1Panel's OpenResty" } else { ", failed before switch, 1Panel container untouched" })
+                    } else {
+                        format!("迁入失败(退出码 {code}){}", if rolled { ",已自动回滚到 1Panel 的 OpenResty" } else { ",切换前失败,1Panel 的容器没有被动过" })
+                    },
+                ),
             };
             let mut list = div().flex_shrink_0().flex().flex_col().gap(px(6.0));
             for (i, st) in steps.iter().enumerate() {
@@ -1467,48 +1512,54 @@ impl Home {
                 list = list.child(div().flex().flex_row().items_center().gap(px(8.0)).child(div().w(px(16.0)).flex().justify_center().child(mark)).child(div().text_size(px(t::TYPE_CONTROL)).text_color(col).child(SharedString::from(st.clone()))));
             }
             if steps.is_empty() {
-                list = list.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在启动…"));
+                list = list.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("正在启动…", "Starting…")));
             }
             let status = div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).p(px(12.0)).rounded(px(t::RADIUS_MD)).bg(color.opacity(0.08)).border_1().border_color(color.opacity(0.3)).child(if running { crate::ui::dot_spinner(("wmig-head-spin", 0), color).into_any_element() } else { icon(ic, 15.0, color).into_any_element() }).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(head_text)));
             let mut b = self.web_body().child(status).child(list);
             if !j.log.trim().is_empty() {
-                foot_btns.push(crate::node_form::ctl_btn("wmig-log", None, "查看日志", 34.0).on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::Web, cx))).into_any_element());
+                foot_btns.push(crate::node_form::ctl_btn("wmig-log", None, tr("查看日志", "View logs"), 34.0).on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::Web, cx))).into_any_element());
             }
             body = b;
-            sub = "迁入在服务器后台执行,关掉窗口或 Otter 都不会中断".into();
+            sub = tr("迁入在服务器后台执行,关掉窗口或 Otter 都不会中断", "Migration runs in the background on the server; closing this window or Otter won't interrupt it").into();
             if running {
-                foot_btns.push(close_btn("隐藏窗口").into_any_element());
+                foot_btns.push(close_btn(tr("隐藏窗口", "Hide window")).into_any_element());
             } else {
-                foot_btns.push(close_btn("完成").into_any_element());
+                foot_btns.push(close_btn(tr("完成", "Done")).into_any_element());
             }
         } else if let Some(e) = &w.mig_err {
-            sub = "没能读到 1Panel 的配置".into();
-            body = self.web_body().child(center(IconName::TriangleAlert, c::danger(), "读取失败".into(), e.clone()));
-            foot_btns.push(close_btn("关闭").into_any_element());
+            sub = tr("没能读到 1Panel 的配置", "Failed to read 1Panel configuration").into();
+            body = self.web_body().child(center(IconName::TriangleAlert, c::danger(), tr("读取失败", "Read failed").into(), e.clone()));
+            foot_btns.push(close_btn(tr("关闭", "Close")).into_any_element());
         } else if let Some(why) = &w.mig_why {
-            sub = "预检没通过,什么都没改".into();
+            sub = tr("预检没通过,什么都没改", "Preflight check failed, nothing was modified").into();
             let mut list = div().flex_shrink_0().flex().flex_col().gap(px(6.0));
             for (i, x) in why.iter().take(20).enumerate() {
                 list = list.child(div().id(("wmig-why", i)).flex().flex_row().items_start().gap(px(8.0)).px(px(12.0)).py(px(8.0)).rounded(px(t::RADIUS_MD)).border_1().border_color(c::line()).child(div().pt(px(2.0)).child(icon(IconName::TriangleAlert, 13.0, c::warn()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(x.clone()))));
             }
-            body = self.web_body().child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("迁入要把全部站点一次接过来,下面这些 Otter 还原不了,所以不会动手。1Panel 的容器、站点、证书原样在运行。")).child(list);
-            foot_btns.push(close_btn("知道了").into_any_element());
+            body = self.web_body().child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("迁入要把全部站点一次接过来,下面这些 Otter 还原不了,所以不会动手。1Panel 的容器、站点、证书原样在运行。", "Migration transfers all sites at once. Otter cannot reproduce the items below, so no changes were made. 1Panel's container, sites, and certificates remain running untouched."))).child(list);
+            foot_btns.push(close_btn(tr("知道了", "Got it")).into_any_element());
         } else if let Some(p) = &w.mig {
             // ---- 确认方案 ----
-            sub = format!("{} · {} 个站点,预检通过", p.container, p.sites.len());
-            let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_MIG_KIND))).child(head("证书 / 续期").w(px(COL_MIG_CERT))).child(head("不迁移的配置").flex_1().min_w_0());
+            sub = if is_en() { format!("{} · {} sites, preflight passed", p.container, p.sites.len()) } else { format!("{} · {} 个站点,预检通过", p.container, p.sites.len()) };
+            let header = div().child(head(tr("域名", "Domain")).w(px(COL_SITE_DOMAIN))).child(head(tr("类型", "Type")).w(px(COL_MIG_KIND))).child(head(tr("证书 / 续期", "Cert / Renewal")).w(px(COL_MIG_CERT))).child(head(tr("不迁移的配置", "Skipped config")).flex_1().min_w_0());
             let rows: Vec<_> = p
                 .sites
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
                     let domains = s.spec.listeners.iter().flat_map(|l| l.domains.iter().cloned()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" ");
-                    let kept = if matches!(&s.spec.kind, web::SiteKind::Proxy { locations, .. } if locations.iter().any(|l| l.cache.is_some())) { "缓存已迁入" } else { "无" };
-                    let skipped = if s.notes.is_empty() { kept.to_string() } else { format!("{};另有 {} 项调优配置不迁", kept, s.notes.len()) };
+                    let kept = if matches!(&s.spec.kind, web::SiteKind::Proxy { locations, .. } if locations.iter().any(|l| l.cache.is_some())) { tr("缓存已迁入", "Cache migrated") } else { tr("无", "None") };
+                    let skipped = if s.notes.is_empty() {
+                        kept.to_string()
+                    } else if is_en() {
+                        format!("{kept}; {} tuning items skipped", s.notes.len())
+                    } else {
+                        format!("{};另有 {} 项调优配置不迁", kept, s.notes.len())
+                    };
                     row(("wmig-row", i))
                         .child(div().w(px(COL_SITE_DOMAIN)).flex_shrink_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(SharedString::from(domains)))
                         .child(div().w(px(COL_MIG_KIND)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(s.spec.kind.label()))
-                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => c::online(), web::migrate::CertPlan::Acme(_) => c::secondary(), web::migrate::CertPlan::Upload { .. } => c::warn(), web::migrate::CertPlan::None => c::ghost() }).child(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => "自动续期".to_string(), web::migrate::CertPlan::Acme(_) => "ACME · 手动续期".to_string(), web::migrate::CertPlan::Upload { .. } => "上传证书 · 不续期".to_string(), web::migrate::CertPlan::None if !s.cert_name.is_empty() && s.cert_name != s.spec.name => format!("共用 {}", s.cert_name), web::migrate::CertPlan::None => "无".to_string() }))
+                        .child(div().w(px(COL_MIG_CERT)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => c::online(), web::migrate::CertPlan::Acme(_) => c::secondary(), web::migrate::CertPlan::Upload { .. } => c::warn(), web::migrate::CertPlan::None => c::ghost() }).child(match &s.renew { web::migrate::CertPlan::Acme(a) if a.auto => tr("自动续期", "Auto-renew").to_string(), web::migrate::CertPlan::Acme(_) => tr("ACME · 手动续期", "ACME · Manual").to_string(), web::migrate::CertPlan::Upload { .. } => tr("上传证书 · 不续期", "Uploaded · No renew").to_string(), web::migrate::CertPlan::None if !s.cert_name.is_empty() && s.cert_name != s.spec.name => if is_en() { format!("Shared {}", s.cert_name) } else { format!("共用 {}", s.cert_name) }, web::migrate::CertPlan::None => tr("无", "None").to_string() }))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(if s.notes.is_empty() { c::ghost() } else { c::warn() }).child(SharedString::from(skipped)))
                 })
                 .collect();
@@ -1531,21 +1582,32 @@ impl Home {
                 .flex()
                 .flex_row()
                 .gap(px(10.0))
-                .child(step(IconName::Copy, c::accent(), "1 复制", "站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件原样保留".into()))
-                .child(step(IconName::CirclePause, c::warn(), "2 切换", format!("停止 {} 并改成不自启,启动 Otter 的 OpenResty,约几秒中断", p.container)))
-                .child(step(IconName::ShieldCheck, c::online(), "3 校验 / 回滚", "逐站点复测;任何一步失败,自动停掉新的并恢复旧容器".into()));
+                .child(step(IconName::Copy, c::accent(), tr("1 复制", "1 Copy"), tr("站点、证书、静态文件复制到 Otter 的目录,1Panel 的文件原样保留", "Copy sites, certificates, and static files to Otter's directory; 1Panel files stay intact").into()))
+                .child(step(IconName::CirclePause, c::warn(), tr("2 切换", "2 Switch"), if is_en() { format!("Stop {} and disable auto-start, then start Otter's OpenResty (a few seconds downtime)", p.container) } else { format!("停止 {} 并改成不自启,启动 Otter 的 OpenResty,约几秒中断", p.container) }))
+                .child(step(IconName::ShieldCheck, c::online(), tr("3 校验 / 回滚", "3 Verify / Rollback"), tr("逐站点复测;任何一步失败,自动停掉新的并恢复旧容器", "Verify each site; if any step fails, stop the new container and restore the old one").into()));
             let note = |text: String| div().flex().flex_row().items_start().gap(px(8.0)).child(div().pt(px(2.0)).child(icon(IconName::Info, 12.0, c::muted()))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text)));
-            let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note("不迁移:WAF 规则、访问统计、面板里的站点备注。静态资源缓存、代理超时、客户端超时会按 Otter 的写法迁入".into()));
+            let mut notes = div().flex_shrink_0().flex().flex_col().gap(px(6.0)).child(note(tr("不迁移:WAF 规则、访问统计、面板里的站点备注。静态资源缓存、代理超时、客户端超时会按 Otter 的写法迁入", "Not migrated: WAF rules, access analytics, panel site notes. Static asset caching, proxy timeouts, and client timeouts will be migrated in Otter's format").into()));
             let n_acme = p.sites.iter().filter(|s| matches!(s.renew, web::migrate::CertPlan::Acme(_))).count();
             if n_acme > 0 {
                 let accts: Vec<String> = p.sites.iter().filter_map(|s| match &s.renew { web::migrate::CertPlan::Acme(a) => a.dns.as_ref().map(|d| d.name.clone()), _ => None }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-                let dns_text = if accts.is_empty() { String::new() } else { format!(",DNS 账号「{}」的密钥由服务器直接从 1Panel 的库读取,不经过本机", accts.join("」「")) };
-                notes = notes.child(note(format!("{n_acme} 张证书按 ACME 证书迁入:ACME 账号用同一邮箱在 Otter 重新注册{dns_text},到期前由服务器上的定时任务自动续期")));
+                let msg = if is_en() {
+                    let dns_text = if accts.is_empty() { String::new() } else { format!(", DNS account \"{}\" credentials are read directly from 1Panel's database on the server without passing through this machine", accts.join("\", \"")) };
+                    format!("{n_acme} certificate(s) migrated as ACME: ACME account re-registered in Otter with the same email{dns_text}, auto-renewed by server cron before expiry")
+                } else {
+                    let dns_text = if accts.is_empty() { String::new() } else { format!(",DNS 账号「{}」的密钥由服务器直接从 1Panel 的库读取,不经过本机", accts.join("」「")) };
+                    format!("{n_acme} 张证书按 ACME 证书迁入:ACME 账号用同一邮箱在 Otter 重新注册{dns_text},到期前由服务器上的定时任务自动续期")
+                };
+                notes = notes.child(note(msg));
             }
             for (i, s) in p.sites.iter().enumerate() {
                 if let web::migrate::CertPlan::Upload { why } = &s.renew {
                     if i < 6 {
-                        notes = notes.child(note(format!("{} 的证书按上传证书迁入,不会自动续期:{why}", s.spec.listeners.iter().flat_map(|l| l.domains.iter()).next().cloned().unwrap_or_else(|| s.spec.name.clone()))));
+                        let dom = s.spec.listeners.iter().flat_map(|l| l.domains.iter()).next().cloned().unwrap_or_else(|| s.spec.name.clone());
+                        notes = notes.child(note(if is_en() {
+                            format!("Certificate for {dom} migrated as uploaded (no auto-renewal): {why}")
+                        } else {
+                            format!("{dom} 的证书按上传证书迁入,不会自动续期:{why}")
+                        }));
                     }
                 }
             }
@@ -1564,18 +1626,18 @@ impl Home {
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(!busy, |d| d.bg(c::accent()).text_color(c::on_accent()).cursor_pointer().hover(|s| s.opacity(0.88)))
                 .when(busy, |d| d.bg(c::field()).border_1().border_color(c::field_border()).text_color(c::ghost()).child(crate::ui::dot_spinner(("wmig-ok-spin", 0), c::muted())))
-                .child(if busy { "准备中" } else { "开始迁入" })
+                .child(if busy { tr("准备中", "Preparing") } else { tr("开始迁入", "Start migration") })
                 .on_click(cx.listener(|this, _, _, cx| this.web_migrate_go(cx)));
-            foot_left = "点「开始迁入」后,进度和结果在这个窗口里显示".into();
-            foot_btns.push(close_btn("取消").into_any_element());
+            foot_left = tr("点「开始迁入」后,进度和结果在这个窗口里显示", "Click \"Start migration\" to view progress and results in this window").into();
+            foot_btns.push(close_btn(tr("取消", "Cancel")).into_any_element());
             foot_btns.push(ok.into_any_element());
         } else {
-            sub = "只读扫描,不会改动 1Panel 的任何东西".into();
-            body = self.web_body().child(center(IconName::Search, c::accent(), "正在读取 1Panel 的 OpenResty 配置…".into(), "读取站点、证书和挂载,检查能不能完整迁入".into()));
-            foot_btns.push(close_btn("取消").into_any_element());
+            sub = tr("只读扫描,不会改动 1Panel 的任何东西", "Read-only scan; nothing in 1Panel will be modified").into();
+            body = self.web_body().child(center(IconName::Search, c::accent(), tr("正在读取 1Panel 的 OpenResty 配置…", "Reading 1Panel OpenResty configuration…").into(), tr("读取站点、证书和挂载,检查能不能完整迁入", "Reading sites, certificates, and mounts to check migration compatibility").into()));
+            foot_btns.push(close_btn(tr("取消", "Cancel")).into_any_element());
         }
         let started = w.mig_started;
-        let title = crate::ui::form_head("从 1Panel 迁入", SharedString::from(sub), cx.listener(move |this, _, _, cx| {
+        let title = crate::ui::form_head(tr("从 1Panel 迁入", "Migrate from 1Panel"), SharedString::from(sub), cx.listener(move |this, _, _, cx| {
             if !started || this.web_ui().job.as_ref().is_some_and(|j| j.done.is_some()) {
                 this.web_migrate_close(cx);
             }
@@ -1602,41 +1664,41 @@ impl Home {
     fn web_confirmed(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.web_mut().confirm.take() else { return };
         match c.act {
-            Pending::Act(ConfAct::Uninstall) => self.web_ctl("卸载 OpenResty", "remove", cx),
-            Pending::Act(ConfAct::Stop) => self.web_ctl("停止 OpenResty", "stop", cx),
-            Pending::Act(ConfAct::RemoveCron) => self.web_run("移除自动续期", web::cron_remove_script(), OpTag::Plain, cx),
-            Pending::Act(ConfAct::FixPerms) => self.web_run("修复权限", web::fix_perms_script(), OpTag::Plain, cx),
+            Pending::Act(ConfAct::Uninstall) => self.web_ctl(tr("卸载 OpenResty", "Uninstall OpenResty"), "remove", cx),
+            Pending::Act(ConfAct::Stop) => self.web_ctl(tr("停止 OpenResty", "Stop OpenResty"), "stop", cx),
+            Pending::Act(ConfAct::RemoveCron) => self.web_run(tr("移除自动续期", "Remove auto-renewal"), web::cron_remove_script(), OpTag::Plain, cx),
+            Pending::Act(ConfAct::FixPerms) => self.web_run(tr("修复权限", "Fix permissions"), web::fix_perms_script(), OpTag::Plain, cx),
             Pending::DeleteSite(file) => match web::site_delete_script(&file) {
-                Ok(s) => self.web_run("删除站点", s, OpTag::Plain, cx),
+                Ok(s) => self.web_run(tr("删除站点", "Delete site"), s, OpTag::Plain, cx),
                 Err(e) => self.web_notice(e, cx),
             },
             Pending::DeleteCert(n) => match web::cert_delete_script(&n) {
-                Ok(s) => self.web_run("删除证书", s, OpTag::Plain, cx),
+                Ok(s) => self.web_run(tr("删除证书", "Delete certificate"), s, OpTag::Plain, cx),
                 Err(e) => self.web_notice(e, cx),
             },
             Pending::Dismiss => {}
             Pending::Migrate(p) => match web::migrate::job_script(&p) {
                 Ok(body) => {
                     crate::logs::push(crate::logs::Level::Info, "网站", format!("用户操作:从 1Panel 迁入 容器={} 站点={}", p.container, p.sites.iter().map(|s| s.spec.name.as_str()).collect::<Vec<_>>().join(",")));
-                    self.web_with_helper(Then::Job { title: "从 1Panel 迁入", body, cert: None }, cx);
+                    self.web_with_helper(Then::Job { title: tr("从 1Panel 迁入", "Migrate from 1Panel"), body, cert: None }, cx);
                 }
                 Err(e) => self.web_notice(e, cx),
             },
             Pending::Adopt(t) => match web::adopt_script(&t) {
-                Ok(s) => self.web_run("接管 OpenResty", s, OpTag::Plain, cx),
+                Ok(s) => self.web_run(tr("接管 OpenResty", "Adopt OpenResty"), s, OpTag::Plain, cx),
                 Err(e) => self.web_notice(e, cx),
             },
             Pending::DeleteAcme(id) => {
                 let (all, certs) = self.web_state().map(|s| (s.acme.clone(), s.certs.clone())).unwrap_or_default();
                 match web::acme_account_delete_script(&id, &all, &certs) {
-                    Ok(s) => self.web_run("删除证书账号", s, OpTag::Plain, cx),
+                    Ok(s) => self.web_run(tr("删除证书账号", "Delete certificate account"), s, OpTag::Plain, cx),
                     Err(e) => self.web_notice(e, cx),
                 }
             }
             Pending::DeleteDns(id) => {
                 let all = self.web_state().map(|s| s.dns.clone()).unwrap_or_default();
                 match web::dns_account_delete_script(&id, &all) {
-                    Ok(s) => self.web_run("删除 DNS 账号", s, OpTag::Plain, cx),
+                    Ok(s) => self.web_run(tr("删除 DNS 账号", "Delete DNS account"), s, OpTag::Plain, cx),
                     Err(e) => self.web_notice(e, cx),
                 }
             }
@@ -1663,14 +1725,18 @@ impl Home {
             let s = t + days * 86400;
             chrono::DateTime::from_timestamp(s, 0).map(|d| d.format("%b %e %H:%M:%S %Y GMT").to_string()).unwrap_or_default()
         };
+        let demo_dns_name = tr("主域名", "Primary domain");
+        let demo_renew_log = tr("2026-11-24 03:17:02 example.com 续期成功\n2026-11-24 03:17:09 已重载 OpenResty", "2026-11-24 03:17:02 example.com renewed\n2026-11-24 03:17:09 OpenResty reloaded");
         let out = format!(
-            "@@DOCKER\nok\n@@LAYOUT\n{{\"layout\":1}}\n@@PORTS\n@@PANEL\n@@CONTAINER\nrunning openresty/openresty:alpine\n@@VERSION\nnginx version: openresty/1.27.1.1\n@@SITES\n@@F app.example.com.conf\n{}@@F blog.conf\n{}@@F old.conf.off\n{}@@F legacy.conf\nserver {{ listen 8081; location / {{ return 200 'ok'; }} }}\n@@CERTS\n@@C app.example.com\n{{\"source\":\"acme\",\"main\":\"app.example.com\",\"acct\":\"letsencrypt-me\",\"auto\":true}}\n@@X\nnotAfter={}\nissuer=C = US, O = Let's Encrypt, CN = R11\nsubject=CN = app.example.com\nX509v3 Subject Alternative Name: \n    DNS:app.example.com\n@@C example.com\n{{\"source\":\"acme\",\"main\":\"example.com\",\"acct\":\"letsencrypt-me\",\"method\":\"dns\",\"dns\":\"cloudflare-main\",\"auto\":true}}\n@@X\nnotAfter={}\nissuer=C = US, O = Let's Encrypt, CN = R11\nsubject=CN = example.com\nX509v3 Subject Alternative Name: \n    DNS:example.com, DNS:*.example.com\n@@C internal\n{{\"source\":\"self\"}}\n@@X\nnotAfter={}\nissuer=CN = internal.lan\nsubject=CN = internal.lan\n@@ACME\n[{{\"id\":\"letsencrypt-me\",\"ca\":\"letsencrypt\",\"email\":\"me@example.com\"}}]\n@@DNS\n[{{\"id\":\"cloudflare-main\",\"name\":\"主域名\",\"provider\":\"cloudflare\"}}]\n@@CRON\n17 3 * * * root /opt/otter/websites/bin/renew.sh\n@@RENEW\n2026-11-24 03:17:02 example.com 续期成功\n2026-11-24 03:17:09 已重载 OpenResty\n@@HEALTH\n@@END\n",
+            "@@DOCKER\nok\n@@LAYOUT\n{{\"layout\":1}}\n@@PORTS\n@@PANEL\n@@CONTAINER\nrunning openresty/openresty:alpine\n@@VERSION\nnginx version: openresty/1.27.1.1\n@@SITES\n@@F app.example.com.conf\n{}@@F blog.conf\n{}@@F old.conf.off\n{}@@F legacy.conf\nserver {{ listen 8081; location / {{ return 200 'ok'; }} }}\n@@CERTS\n@@C app.example.com\n{{\"source\":\"acme\",\"main\":\"app.example.com\",\"acct\":\"letsencrypt-me\",\"auto\":true}}\n@@X\nnotAfter={}\nissuer=C = US, O = Let's Encrypt, CN = R11\nsubject=CN = app.example.com\nX509v3 Subject Alternative Name: \n    DNS:app.example.com\n@@C example.com\n{{\"source\":\"acme\",\"main\":\"example.com\",\"acct\":\"letsencrypt-me\",\"method\":\"dns\",\"dns\":\"cloudflare-main\",\"auto\":true}}\n@@X\nnotAfter={}\nissuer=C = US, O = Let's Encrypt, CN = R11\nsubject=CN = example.com\nX509v3 Subject Alternative Name: \n    DNS:example.com, DNS:*.example.com\n@@C internal\n{{\"source\":\"self\"}}\n@@X\nnotAfter={}\nissuer=CN = internal.lan\nsubject=CN = internal.lan\n@@ACME\n[{{\"id\":\"letsencrypt-me\",\"ca\":\"letsencrypt\",\"email\":\"me@example.com\"}}]\n@@DNS\n[{{\"id\":\"cloudflare-main\",\"name\":\"{}\",\"provider\":\"cloudflare\"}}]\n@@CRON\n17 3 * * * root /opt/otter/websites/bin/renew.sh\n@@RENEW\n{}\n@@HEALTH\n@@END\n",
             web::render_site(&proxy, &web::Target::own()),
             web::render_site(&blog, &web::Target::own()),
             web::render_site(&old, &web::Target::own()),
             notafter(61),
             notafter(12),
-            notafter(300)
+            notafter(300),
+            demo_dns_name,
+            demo_renew_log
         );
         w.st = Some(Ok(web::parse_state(&out)));
         // 调试:OTTER_WEB=install|certs|settings|site|issue|job|log
@@ -1683,7 +1749,7 @@ impl Home {
             "ext" => {
                 let ex = |p: &str, d: i64| web::ExtCert { path: p.into(), domains: vec![], issuer: "Let's Encrypt".into(), not_after: Some(now_secs() + d * 86400) };
                 let site = |n: &str, k: &str, t: &str, cert: Option<&str>| web::ExtSite { names: vec![n.into()], listen: if cert.is_some() { vec!["443 ssl".into()] } else { vec!["80".into()] }, cert: cert.map(Into::into), target: t.into(), kind: k.into() };
-                let x = web::ExtNginx { name: "fp-openresty-8703d5-openresty-1".into(), image: "openresty/openresty:1.27.1.1-alpine".into(), adopt: Ok(web::Target { container: "fp-openresty-8703d5-openresty-1".into(), bin: "openresty".into(), conf: "/opt/fleet-agent/openresty/conf.d".into(), certs: Some(("/opt/fleet-agent/acme/certs".into(), "/etc/openresty/certs".into())), acme: Some(("/opt/fleet-agent/acme/webroot".into(), "/var/www/acme".into())), sites: Some(("/opt/fleet-agent/openresty/www".into(), "/var/www/sites".into())), adopted: true, ports: (80, 443) }), sites: vec![site("blog.example.com", "静态站点", "/var/www/blog", Some("/c/blog.pem")), site("api.example.com", "反向代理", "http://127.0.0.1:8080", Some("/c/api.pem")), site("_", "其他", "", None)], certs: vec![ex("/c/blog.pem", 70), ex("/c/api.pem", 9)], ports: vec![(80, 80), (443, 443)], host_net: false, ports_known: true };
+                let x = web::ExtNginx { name: "fp-openresty-8703d5-openresty-1".into(), image: "openresty/openresty:1.27.1.1-alpine".into(), adopt: Ok(web::Target { container: "fp-openresty-8703d5-openresty-1".into(), bin: "openresty".into(), conf: "/opt/fleet-agent/openresty/conf.d".into(), certs: Some(("/opt/fleet-agent/acme/certs".into(), "/etc/openresty/certs".into())), acme: Some(("/opt/fleet-agent/acme/webroot".into(), "/var/www/acme".into())), sites: Some(("/opt/fleet-agent/openresty/www".into(), "/var/www/sites".into())), adopted: true, ports: (80, 443) }), sites: vec![site("blog.example.com", tr("静态站点", "Static site"), "/var/www/blog", Some("/c/blog.pem")), site("api.example.com", tr("反向代理", "Reverse proxy"), "http://127.0.0.1:8080", Some("/c/api.pem")), site("_", tr("其他", "Other"), "", None)], certs: vec![ex("/c/blog.pem", 70), ex("/c/api.pem", 9)], ports: vec![(80, 80), (443, 443)], host_net: false, ports_known: true };
                 w.st = Some(Ok(web::WebState { docker: "ok".into(), ext: vec![x], ..Default::default() }));
             }
             "panel" => w.st = Some(Ok(web::WebState { docker: "ok".into(), panel: Some("1panel".into()), ..Default::default() })),
@@ -1691,7 +1757,18 @@ impl Home {
             "settings" => w.tab = 2,
             "perf" => w.tab = 3,
             "job" => {
-                w.job = Some(JobView { title: "安装 OpenResty".into(), offset: 0, log: "==> 初始化数据目录 /opt/otter\n==> 写入配置\n==> 拉取镜像 openresty/openresty:alpine\nalpine: Pulling from openresty/openresty\n5d3e392a13a0: Pull complete\nc0a1e1f4b3d2: Downloading [=====>      ] 4.2MB/12MB\n".into(), last: Instant::now(), started: Instant::now(), done: None, cert: None })
+                w.job = Some(JobView {
+                    title: tr("安装 OpenResty", "Install OpenResty").into(),
+                    offset: 0,
+                    log: tr(
+                        "==> 初始化数据目录 /opt/otter\n==> 写入配置\n==> 拉取镜像 openresty/openresty:alpine\nalpine: Pulling from openresty/openresty\n5d3e392a13a0: Pull complete\nc0a1e1f4b3d2: Downloading [=====>      ] 4.2MB/12MB\n",
+                        "==> Initialize data directory /opt/otter\n==> Write configuration\n==> Pull image openresty/openresty:alpine\nalpine: Pulling from openresty/openresty\n5d3e392a13a0: Pull complete\nc0a1e1f4b3d2: Downloading [=====>      ] 4.2MB/12MB\n",
+                    ).into(),
+                    last: Instant::now(),
+                    started: Instant::now(),
+                    done: None,
+                    cert: None,
+                })
             }
             _ => {}
         }
@@ -1769,19 +1846,19 @@ impl Home {
             0 => {
                 let nid = self.sel;
                 v.push(
-                    button("web-tun-r", IconName::ArrowRightLeft, "本地联调 (-R)")
+                    button("web-tun-r", IconName::ArrowRightLeft, tr("本地联调 (-R)", "Local dev (-R)"))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.tunnel_open_remote_preset(nid, "本地联调 Webhook".into(), 3000, 18080, window, cx);
+                            this.tunnel_open_remote_preset(nid, tr("本地联调 Webhook", "Local dev Webhook").into(), 3000, 18080, window, cx);
                         }))
                         .into_any_element(),
                 );
-                v.push(button("web-site-add", IconName::Plus, "新建站点").on_click(cx.listener(|this, _, window, cx| this.web_open_site(None, window, cx))).into_any_element());
+                v.push(button("web-site-add", IconName::Plus, tr("新建站点", "New site")).on_click(cx.listener(|this, _, window, cx| this.web_open_site(None, window, cx))).into_any_element());
             }
             1 => {
-                v.push(button("web-acct-dns", IconName::Cloud, "DNS 账号").on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(true, cx))).into_any_element());
-                v.push(button("web-acct-acme", IconName::Mail, "证书账号").on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(false, cx))).into_any_element());
-                v.push(button("web-cert-up", IconName::Upload, "上传").on_click(cx.listener(|this, _, window, cx| this.web_open_upload(window, cx))).into_any_element());
-                v.push(button("web-cert-issue", IconName::ShieldCheck, "申请证书").on_click(cx.listener(|this, _, window, cx| this.web_open_issue(window, cx))).into_any_element());
+                v.push(button("web-acct-dns", IconName::Cloud, tr("DNS 账号", "DNS accounts")).on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(true, cx))).into_any_element());
+                v.push(button("web-acct-acme", IconName::Mail, tr("证书账号", "Cert accounts")).on_click(cx.listener(|this, _, _, cx| this.web_open_accounts(false, cx))).into_any_element());
+                v.push(button("web-cert-up", IconName::Upload, tr("上传", "Upload")).on_click(cx.listener(|this, _, window, cx| this.web_open_upload(window, cx))).into_any_element());
+                v.push(button("web-cert-issue", IconName::ShieldCheck, tr("申请证书", "Issue cert")).on_click(cx.listener(|this, _, window, cx| this.web_open_issue(window, cx))).into_any_element());
             }
             _ => {}
         }
@@ -1790,7 +1867,7 @@ impl Home {
 
     /// 站点 / 证书 / 设置页签:版式和数据库页的页签一致,挂在页头下面
     pub(crate) fn web_tabs(&self, cx: &mut Context<Self>) -> Div {
-        let tabs = ["站点", "证书", "设置", "性能调整"].into_iter().enumerate().map(|(i, name)| {
+        let tabs = [tr("站点", "Sites"), tr("证书", "Certificates"), tr("设置", "Settings"), tr("性能调整", "Performance")].into_iter().enumerate().map(|(i, name)| {
             crate::ui::page_tab(("web-tab", i), name, None, self.web_ui().tab == i as u8).on_click(cx.listener(move |this, _, window, cx| {
                 this.web_mut().tab = i as u8;
                 if i == 3 && this.web_ui().perf.is_empty() {
@@ -1813,10 +1890,10 @@ impl Home {
             return None;
         }
         let (state, color) = match st.container.as_ref().map(|c| c.0.as_str()) {
-            Some("running") => ("运行中", c::online()),
-            Some("exited") | Some("created") => ("已停止", c::warn()),
-            Some(_) => ("异常", c::danger()),
-            None => ("未安装", c::ghost()),
+            Some("running") => (tr("运行中", "Running"), c::online()),
+            Some("exited") | Some("created") => (tr("已停止", "Stopped"), c::warn()),
+            Some(_) => (tr("异常", "Error"), c::danger()),
+            None => (tr("未安装", "Not installed"), c::ghost()),
         };
         let image = st.container.as_ref().map(|c| c.1.clone()).unwrap_or_default();
         let dot = || div().text_color(c::ghost()).child("·");
@@ -1841,31 +1918,35 @@ impl Home {
         if let Some(Ok(st)) = &self.web_ui().st {
             if st.installed() {
                 let state = match st.container.as_ref().map(|c| c.0.as_str()) {
-                    Some("running") => "运行中",
-                    Some("exited") | Some("created") => "已停止",
-                    Some(_) => "异常",
-                    None => "未安装",
+                    Some("running") => tr("运行中", "Running"),
+                    Some("exited") | Some("created") => tr("已停止", "Stopped"),
+                    Some(_) => tr("异常", "Error"),
+                    None => tr("未安装", "Not installed"),
                 };
                 let image = st.container.as_ref().map(|c| c.1.clone()).unwrap_or_default();
                 return format!("OpenResty {} · {} · {}", st.version, state, image);
             }
         }
-        format!("{} 上的 OpenResty 站点、证书和自动续期", self.node().name)
+        if is_en() {
+            format!("OpenResty sites, certificates, and auto-renewal on {}", self.node().name)
+        } else {
+            format!("{} 上的 OpenResty 站点、证书和自动续期", self.node().name)
+        }
     }
 
     // ---------------------------------------------------------------- 页面
 
     pub(crate) fn web_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let st = match &self.web_ui().st {
-            None => return crate::ui::loading("正在读取网站信息…").into_any_element(),
+            None => return crate::ui::loading(tr("正在读取网站信息…", "Loading website info…")).into_any_element(),
             Some(Err(e)) => {
                 return div()
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .child(empty_state(IconName::TriangleAlert, "读取不了网站信息", "要 root 权限(免密 sudo,或在节点里保存密码)。处理后点「重试」"))
+                    .child(empty_state(IconName::TriangleAlert, tr("读取不了网站信息", "Failed to load website info"), tr("要 root 权限(免密 sudo,或在节点里保存密码)。处理后点「重试」", "Requires root privileges (passwordless sudo or saved password on the node). Click \"Retry\" once resolved")))
                     .child(div().px(px(24.0)).pb(px(16.0)).flex().justify_center().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(SharedString::from(e.clone())))
-                    .child(div().pb(px(60.0)).flex().justify_center().child(button("web-retry", IconName::RefreshCw, "重试").on_click(cx.listener(|this, _, _, cx| {
+                    .child(div().pb(px(60.0)).flex().justify_center().child(button("web-retry", IconName::RefreshCw, tr("重试", "Retry")).on_click(cx.listener(|this, _, _, cx| {
                         this.web_refresh();
                         cx.notify();
                     }))))
@@ -1887,38 +1968,52 @@ impl Home {
             // 接管的 OpenResty 只出一条提示:标题说是谁的,灰字说限制和配置目录;细节(迁入怎么做、失败回滚)在迁入窗口里讲
             let mut missing = Vec::new();
             if st.target.certs.is_none() {
-                missing.push("证书目录");
+                missing.push(tr("证书目录", "certificates directory"));
             }
             if st.target.acme.is_none() {
-                missing.push("HTTP 验证目录");
+                missing.push(tr("HTTP 验证目录", "HTTP verification directory"));
             }
             if st.target.sites.is_none() {
-                missing.push("静态站点目录");
+                missing.push(tr("静态站点目录", "static sites directory"));
             }
             if st.panel.is_some() {
                 let name = st.target.container.clone();
                 let busy = self.web_ui().busy.is_some();
-                let sub = format!("只能改站点配置原文,证书和续期在 1Panel 里操作。配置目录 {},1Panel 重写它时会覆盖这里的改动", st.target.conf);
+                let sub = if is_en() {
+                    format!("Only raw site configs can be edited here; manage certificates and renewals in 1Panel. Config dir {}, changes here may be overwritten when 1Panel rewrites it", st.target.conf)
+                } else {
+                    format!("只能改站点配置原文,证书和续期在 1Panel 里操作。配置目录 {},1Panel 重写它时会覆盖这里的改动", st.target.conf)
+                };
                 col = col.child(
-                    self.web_callout(IconName::Link, c::accent(), "这台服务器的网站由 1Panel 管理", &sub)
-                        .child(super::syspages::tip(button("web-migrate", IconName::Download, "迁入 Otter 管理"), "复制站点和证书到 Otter 的 OpenResty,停掉 1Panel 的容器(文件保留),失败自动回滚").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx)))),
+                    self.web_callout(IconName::Link, c::accent(), tr("这台服务器的网站由 1Panel 管理", "Websites on this server are managed by 1Panel"), &sub)
+                        .child(super::syspages::tip(button("web-migrate", IconName::Download, tr("迁入 Otter 管理", "Migrate to Otter")), tr("复制站点和证书到 Otter 的 OpenResty,停掉 1Panel 的容器(文件保留),失败自动回滚", "Copy sites and certificates to Otter's OpenResty, stop the 1Panel container (files preserved), auto-rollback on failure")).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx)))),
                 );
             } else {
-                let mut sub = format!("站点配置直接改 {};原来的程序重写这个目录时会覆盖这里的改动", st.target.conf);
+                let mut sub = if is_en() {
+                    format!("Site configs are edited directly in {}; changes may be overwritten if the original tool rewrites this directory", st.target.conf)
+                } else {
+                    format!("站点配置直接改 {};原来的程序重写这个目录时会覆盖这里的改动", st.target.conf)
+                };
                 if !missing.is_empty() {
-                    sub.push_str(&format!("。没有挂载{},对应功能不可用", missing.join("、")));
+                    if is_en() {
+                        sub.push_str(&format!(". {} not mounted, related features are unavailable", missing.join(", ")));
+                    } else {
+                        sub.push_str(&format!("。没有挂载{},对应功能不可用", missing.join("、")));
+                    }
                 }
-                col = col.child(self.web_callout(IconName::Link, c::accent(), &format!("正在管理已有的 {}", st.target.container), &sub));
+                let title = if is_en() { format!("Managing existing {}", st.target.container) } else { format!("正在管理已有的 {}", st.target.container) };
+                col = col.child(self.web_callout(IconName::Link, c::accent(), &title, &sub));
             }
         }
         if st.too_new() {
-            col = col.child(self.web_banner(IconName::Lock, c::warn(), "服务器上的数据目录比这个版本的 Otter 新,为避免破坏数据,网站管理暂时只读。请升级 Otter。"));
+            col = col.child(self.web_banner(IconName::Lock, c::warn(), tr("服务器上的数据目录比这个版本的 Otter 新,为避免破坏数据,网站管理暂时只读。请升级 Otter。", "The server data directory is newer than this version of Otter. Website management is read-only to prevent data loss. Please upgrade Otter.")));
         }
         if !st.running() {
-            col = col.child(self.web_banner(IconName::TriangleAlert, c::danger(), "OpenResty 没有在运行,站点暂时访问不了。到「设置」里启动它。"));
+            col = col.child(self.web_banner(IconName::TriangleAlert, c::danger(), tr("OpenResty 没有在运行,站点暂时访问不了。到「设置」里启动它。", "OpenResty is not running; sites are currently unreachable. Start it in Settings.")));
         }
         for h in &st.health {
-            col = col.child(self.web_banner(IconName::ShieldAlert, c::warn(), &format!("{h};到「设置」里一键修复权限")));
+            let msg = if is_en() { format!("{h}; fix permissions with one click in Settings") } else { format!("{h};到「设置」里一键修复权限") };
+            col = col.child(self.web_banner(IconName::ShieldAlert, c::warn(), &msg));
         }
         match self.web_ui().tab {
             0 => col.child(self.web_sites(&st, cx)),
@@ -1977,9 +2072,20 @@ impl Home {
     fn web_external(&self, st: &WebState, cx: &mut Context<Self>) -> AnyElement {
         let now = now_secs();
         let mut out = div().flex_shrink_0().flex().flex_col().gap(px(16.0));
-        out = out.child(self.web_banner(IconName::Lock, c::accent(), "这台服务器上已经有网站服务占用着 80/443,Otter 不会再装第二个 OpenResty。能接管的点「接管它」后用 Otter 管理;不能接管的只读查看。"));
+        out = out.child(self.web_banner(IconName::Lock, c::accent(), tr("这台服务器上已经有网站服务占用着 80/443,Otter 不会再装第二个 OpenResty。能接管的点「接管它」后用 Otter 管理;不能接管的只读查看。", "Another web service is already using ports 80/443 on this server, so Otter will not install a second OpenResty. Click \"Adopt\" to manage compatible ones, or view others read-only.")));
         for (xi, x) in st.ext.iter().enumerate() {
             let busy = self.web_ui().busy.is_some();
+            let port_desc = if x.host_net {
+                tr("host 网络", "Host network").to_string()
+            } else if !x.ports_known {
+                String::new()
+            } else if x.ports.is_empty() {
+                tr("没有发布端口", "No published ports").to_string()
+            } else {
+                let sep = if is_en() { ", " } else { "、" };
+                let list = x.ports.iter().map(|(h, c)| if h == c { h.to_string() } else { format!("{h}→{c}") }).collect::<Vec<_>>().join(sep);
+                if is_en() { format!("Host ports {list}") } else { format!("宿主机端口 {list}") }
+            };
             let mut head_row = div()
                 .flex_shrink_0()
                 .flex()
@@ -1989,13 +2095,13 @@ impl Home {
                 .child(icon(IconName::Server, 16.0, c::muted()))
                 .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(x.name.clone())))
                 .child(div().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(x.image.clone())))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(if x.host_net { "host 网络".to_string() } else if !x.ports_known { String::new() } else if x.ports.is_empty() { "没有发布端口".to_string() } else { format!("宿主机端口 {}", x.ports.iter().map(|(h, c)| if h == c { h.to_string() } else { format!("{h}→{c}") }).collect::<Vec<_>>().join("、")) })))
-                .children((x.ports_known && !x.occupies()).then(|| div().px(px(8.0)).py(px(2.0)).rounded(px(t::RADIUS_SM)).bg(c::field()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("不占 80/443")))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(port_desc)))
+                .children((x.ports_known && !x.occupies()).then(|| div().px(px(8.0)).py(px(2.0)).rounded(px(t::RADIUS_SM)).bg(c::field()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("不占 80/443", "Not using 80/443"))))
                 .child(div().flex_1().min_w_0());
             let mut note: Option<(IconName, Rgba, String)> = None;
             if st.panel.as_deref() == Some("1panel") && x.image.to_lowercase().contains("openresty") {
                 let name = x.name.clone();
-                head_row = head_row.child(button("web-migrate-ext", IconName::Download, "从 1Panel 迁入").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx))));
+                head_row = head_row.child(button("web-migrate-ext", IconName::Download, tr("从 1Panel 迁入", "Migrate from 1Panel")).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| this.web_migrate_start(name.clone(), cx))));
             }
             match &x.adopt {
                 Ok(t) => {
@@ -2005,29 +2111,45 @@ impl Home {
                         t.certs = None;
                         t.acme = None;
                     }
-                    let mut notes: Vec<String> = vec![format!("站点配置写进 {}", t.conf)];
-                    notes.push(match &t.certs { Some((h, _)) => format!("证书目录 {h}"), None => "没有证书目录挂载:不能管证书、配不了 HTTPS".into() });
-                    notes.push(match &t.acme { Some((h, _)) => format!("HTTP 验证目录 {h}"), None => "没有验证目录挂载:申请证书只能用 DNS 验证".into() });
-                    notes.push(match &t.sites { Some((h, _)) => format!("静态站点根目录 {h}"), None => "没有静态站点目录挂载:建不了静态站点".into() });
+                    let mut notes: Vec<String> = vec![if is_en() { format!("Site configs written to {}", t.conf) } else { format!("站点配置写进 {}", t.conf) }];
+                    notes.push(match &t.certs {
+                        Some((h, _)) => if is_en() { format!("Certificates dir {h}") } else { format!("证书目录 {h}") },
+                        None => tr("没有证书目录挂载:不能管证书、配不了 HTTPS", "No certificates mount: cannot manage certificates or HTTPS").into(),
+                    });
+                    notes.push(match &t.acme {
+                        Some((h, _)) => if is_en() { format!("HTTP verification dir {h}") } else { format!("HTTP 验证目录 {h}") },
+                        None => tr("没有验证目录挂载:申请证书只能用 DNS 验证", "No ACME webroot mount: DNS verification only").into(),
+                    });
+                    notes.push(match &t.sites {
+                        Some((h, _)) => if is_en() { format!("Static sites root {h}") } else { format!("静态站点根目录 {h}") },
+                        None => tr("没有静态站点目录挂载:建不了静态站点", "No static sites mount: cannot create static sites").into(),
+                    });
                     let name = t.container.clone();
-                    let points: Vec<(IconName, Rgba, String)> = notes.into_iter().map(|n| (IconName::Folder, c::muted(), n)).chain([(IconName::TriangleAlert, c::warn(), "原来创建它的面板如果会重写 conf.d,可能覆盖 Otter 的改动".to_string()), (IconName::Check, c::online(), "容器不会被重建或重启,随时可以取消接管".to_string())]).collect();
-                    head_row = head_row.child(button("web-adopt", IconName::Link, "接管它").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
-                        this.web_ask(WebConfirm { title: "接管 OpenResty", name: name.clone(), detail: "已有的 nginx/OpenResty 容器".into(), points: points.clone(), label: "接管", danger: false, act: Pending::Adopt(t.clone()) }, cx);
+                    let points: Vec<(IconName, Rgba, String)> = notes
+                        .into_iter()
+                        .map(|n| (IconName::Folder, c::muted(), n))
+                        .chain([
+                            (IconName::TriangleAlert, c::warn(), tr("原来创建它的面板如果会重写 conf.d,可能覆盖 Otter 的改动", "If the original panel rewrites conf.d, it may overwrite Otter's changes").to_string()),
+                            (IconName::Check, c::online(), tr("容器不会被重建或重启,随时可以取消接管", "The container will not be recreated or restarted; you can un-adopt anytime").to_string()),
+                        ])
+                        .collect();
+                    head_row = head_row.child(button("web-adopt", IconName::Link, tr("接管它", "Adopt")).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
+                        this.web_ask(WebConfirm { title: tr("接管 OpenResty", "Adopt OpenResty"), name: name.clone(), detail: tr("已有的 nginx/OpenResty 容器", "Existing nginx/OpenResty container").into(), points: points.clone(), label: tr("接管", "Adopt"), danger: false, act: Pending::Adopt(t.clone()) }, cx);
                     })));
                 }
                 Err(why) => {
-                    head_row = head_row.child(div().px(px(8.0)).py(px(2.0)).rounded(px(t::RADIUS_SM)).bg(c::warn().opacity(0.12)).text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child("只读"));
-                    note = Some((IconName::Info, c::muted(), format!("不能接管:{why}")));
+                    head_row = head_row.child(div().px(px(8.0)).py(px(2.0)).rounded(px(t::RADIUS_SM)).bg(c::warn().opacity(0.12)).text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(tr("只读", "Read-only")));
+                    note = Some((IconName::Info, c::muted(), if is_en() { format!("Cannot adopt: {why}") } else { format!("不能接管:{why}") }));
                 }
             }
             let mut sec = div().flex_shrink_0().flex().flex_col().gap(px(8.0)).child(head_row);
             if let Some((ic, color, text)) = note {
                 sec = sec.child(div().flex().flex_row().items_start().gap(px(6.0)).child(div().pt(px(2.0)).child(icon(ic, 12.0, color))).child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(text))));
             }
-            let header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_SITE_KIND))).child(head("监听 / 证书").flex_1().min_w_0());
+            let header = div().child(head(tr("域名", "Domain")).w(px(COL_SITE_DOMAIN))).child(head(tr("类型", "Type")).w(px(COL_SITE_KIND))).child(head(tr("监听 / 证书", "Listen / Cert")).flex_1().min_w_0());
             let mut rows = Vec::new();
             for (i, sv) in x.sites.iter().enumerate() {
-                let names = if sv.names.is_empty() { "(未写 server_name)".to_string() } else { sv.names.join(" ") };
+                let names = if sv.names.is_empty() { tr("(未写 server_name)", "(no server_name)").to_string() } else { sv.names.join(" ") };
                 let cert = sv.cert.as_ref().and_then(|p| x.certs.iter().find(|c| &c.path == p));
                 let (cert_text, cert_color) = match (&sv.cert, cert) {
                     (None, _) => (listen_summary(&sv.listen), c::muted()),
@@ -2035,7 +2157,7 @@ impl Home {
                         Some(d) => (format!("{} · {}", listen_summary(&sv.listen), fmt_days(d)), days_color(d)),
                         None => (listen_summary(&sv.listen), c::muted()),
                     },
-                    (Some(_), None) => (format!("{} · 证书读取不了", listen_summary(&sv.listen)), c::warn()),
+                    (Some(_), None) => (if is_en() { format!("{} · Unreadable cert", listen_summary(&sv.listen)) } else { format!("{} · 证书读取不了", listen_summary(&sv.listen)) }, c::warn()),
                 };
                 rows.push(
                     row(("wx-row", xi * 1000 + i))
@@ -2044,7 +2166,7 @@ impl Home {
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(cert_color).child(SharedString::from(cert_text))),
                 );
             }
-            sec = sec.child(if rows.is_empty() { empty_state(IconName::Globe, "没有读到站点", "它的配置里没有 server 块").into_any_element() } else { table_flow(header, rows, true).into_any_element() });
+            sec = sec.child(if rows.is_empty() { empty_state(IconName::Globe, tr("没有读到站点", "No sites found"), tr("它的配置里没有 server 块", "No server blocks found in its configuration")).into_any_element() } else { table_flow(header, rows, true).into_any_element() });
             out = out.child(sec);
         }
         out.into_any_element()
@@ -2058,16 +2180,16 @@ impl Home {
         let busy = self.web_ui().busy.is_some() || self.web_ui().job.is_some();
         let (desc, warn) = match (&blocker, st.panel.is_some()) {
             (Some(b), _) => (b.clone(), true),
-            (None, true) => ("这台服务器上的网站由面板管理,Otter 只读不改,避免和面板互相覆盖配置".to_string(), false),
-            (None, false) => ("用 Docker 运行 OpenResty,站点直接监听 80/443;配置和证书放在 /opt/otter/websites/,证书续期交给服务器自己的 cron".to_string(), false),
+            (None, true) => (tr("这台服务器上的网站由面板管理,Otter 只读不改,避免和面板互相覆盖配置", "Websites on this server are managed by a panel; Otter stays read-only to avoid overwriting its config").to_string(), false),
+            (None, false) => (tr("用 Docker 运行 OpenResty,站点直接监听 80/443;配置和证书放在 /opt/otter/websites/,证书续期交给服务器自己的 cron", "Runs OpenResty in Docker listening on ports 80/443; configs and certificates are stored in /opt/otter/websites/, renewed by server cron").to_string(), false),
         };
-        let mut e = empty(IconName::Globe, "这台服务器还没有网站服务").desc(desc);
+        let mut e = empty(IconName::Globe, tr("这台服务器还没有网站服务", "No web server on this server")).desc(desc);
         if warn {
             e = e.warn();
         }
         if blocker.is_none() {
             e = e.action(
-                button("web-install", IconName::Plus, "安装 OpenResty").when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, window, cx| {
+                button("web-install", IconName::Plus, tr("安装 OpenResty", "Install OpenResty")).when(busy, |d| d.opacity(0.5)).on_click(cx.listener(move |this, _, window, cx| {
                     if !busy {
                         this.api_open("openresty", window, cx);
                     }
@@ -2082,12 +2204,16 @@ impl Home {
     pub(super) fn web_job_output(&self) -> Option<(String, String, Vec<String>)> {
         let j = self.web_ui().job.as_ref()?;
         let status = match j.done {
-            None => j.log.lines().rev().find(|l| l.starts_with("==>")).map_or_else(|| "正在启动…".into(), |l| l.trim_start_matches("==>").trim().to_string()),
-            Some(0) => "已完成".into(),
-            Some(-1) => "任务被中断(服务器重启或被结束)".into(),
-            Some(c) => format!("失败(退出码 {c}){}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default()),
+            None => j.log.lines().rev().find(|l| l.starts_with("==>")).map_or_else(|| tr("正在启动…", "Starting…").into(), |l| l.trim_start_matches("==>").trim().to_string()),
+            Some(0) => tr("已完成", "Completed").into(),
+            Some(-1) => tr("任务被中断(服务器重启或被结束)", "Task interrupted (server restarted or killed)").into(),
+            Some(c) => {
+                let extra = web::explain(&j.log).map(|e| format!(": {e}")).unwrap_or_default();
+                if is_en() { format!("Failed (exit code {c}){extra}") } else { format!("失败(退出码 {c}){extra}") }
+            }
         };
-        Some((j.title.to_string(), format!("{status} · 保留最近 {JOB_KEEP} 行"), j.log.lines().map(String::from).collect()))
+        let sub = if is_en() { format!("{status} · Keeping last {JOB_KEEP} lines") } else { format!("{status} · 保留最近 {JOB_KEEP} 行") };
+        Some((j.title.to_string(), sub, j.log.lines().map(String::from).collect()))
     }
 
     fn web_job_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -2100,25 +2226,36 @@ impl Home {
         };
         let step = j.log.lines().rev().find(|l| l.starts_with("==>")).map(|l| l.trim_start_matches("==>").trim().to_string());
         let status = match j.done {
-            None => step.clone().unwrap_or_else(|| "正在启动…".into()),
-            Some(0) => "已完成".into(),
-            Some(-1) => "任务被中断(服务器重启或被结束)".into(),
-            Some(c) => format!("失败(退出码 {c}){}", web::explain(&j.log).map(|e| format!(":{e}")).unwrap_or_default()),
+            None => step.clone().unwrap_or_else(|| tr("正在启动…", "Starting…").into()),
+            Some(0) => tr("已完成", "Completed").into(),
+            Some(-1) => tr("任务被中断(服务器重启或被结束)", "Task interrupted (server restarted or killed)").into(),
+            Some(c) => {
+                let extra = web::explain(&j.log).map(|e| format!(": {e}")).unwrap_or_default();
+                if is_en() { format!("Failed (exit code {c}){extra}") } else { format!("失败(退出码 {c}){extra}") }
+            }
         };
         let mut right = div().flex().flex_row().gap(px(6.0));
-        right = right.child(crate::node_form::ctl_btn("web-job-view", None, "查看日志", 28.0).on_click(cx.listener(|this, _, _, cx| {
+        right = right.child(crate::node_form::ctl_btn("web-job-view", None, tr("查看日志", "View logs"), 28.0).on_click(cx.listener(|this, _, _, cx| {
             this.output_open(super::logpane::Output::Web, cx);
         })));
         if running {
-            right = right.child(crate::node_form::ctl_btn("web-job-cancel", None, "取消", 28.0).on_click(cx.listener(|this, _, _, cx| {
-                this.web_run("取消任务", web::job_cancel_script(), OpTag::Plain, cx);
+            right = right.child(crate::node_form::ctl_btn("web-job-cancel", None, tr("取消", "Cancel"), 28.0).on_click(cx.listener(|this, _, _, cx| {
+                this.web_run(tr("取消任务", "Cancel task"), web::job_cancel_script(), OpTag::Plain, cx);
             })));
         } else {
-            right = right.child(crate::node_form::ctl_btn("web-job-close", None, "关闭", 28.0).on_click(cx.listener(|this, _, _, cx| this.web_job_close(cx))));
+            right = right.child(crate::node_form::ctl_btn("web-job-close", None, tr("关闭", "Close"), 28.0).on_click(cx.listener(|this, _, _, cx| this.web_job_close(cx))));
         }
         let hint = match (j.done, &j.cert) {
-            (Some(0), Some(n)) => format!("证书「{n}」已签发,到「站点」里编辑站点并选择它即可启用 HTTPS"),
-            (None, _) => format!("已运行 {} 秒;任务在服务器上独立运行,关掉 Otter 也不会中断", j.started.elapsed().as_secs()),
+            (Some(0), Some(n)) => if is_en() {
+                format!("Certificate \"{n}\" issued. Edit a site in Sites and select it to enable HTTPS")
+            } else {
+                format!("证书「{n}」已签发,到「站点」里编辑站点并选择它即可启用 HTTPS")
+            },
+            (None, _) => if is_en() {
+                format!("Elapsed {}s; task runs independently on the server and won't stop if Otter is closed", j.started.elapsed().as_secs())
+            } else {
+                format!("已运行 {} 秒;任务在服务器上独立运行,关掉 Otter 也不会中断", j.started.elapsed().as_secs())
+            },
             _ => String::new(),
         };
         Some(
@@ -2150,11 +2287,11 @@ impl Home {
 
     fn web_sites(&self, st: &WebState, cx: &mut Context<Self>) -> AnyElement {
         if st.sites.is_empty() {
-            return empty_state(IconName::Globe, "还没有站点", "点右上角「新建站点」,添加反向代理、静态站点或跳转").into_any_element();
+            return empty_state(IconName::Globe, tr("还没有站点", "No sites yet"), tr("点右上角「新建站点」,添加反向代理、静态站点或跳转", "Click \"New site\" in the top right to add a reverse proxy, static site, or redirect")).into_any_element();
         }
         let now = now_secs();
         let narrow = self.dock.view_w < 980.0;
-        let mut header = div().child(head("域名").w(px(COL_SITE_DOMAIN))).child(head("类型").w(px(COL_SITE_KIND)));
+        let mut header = div().child(head(tr("域名", "Domain")).w(px(COL_SITE_DOMAIN))).child(head(tr("类型", "Type")).w(px(COL_SITE_KIND)));
         if !narrow {
             header = header.child(head("HTTPS").flex_1().min_w_0());
         }
@@ -2168,17 +2305,17 @@ impl Home {
                     SiteKind::Static { spa, index } => (
                         match (spa, index) {
                             (true, _) => format!("{} · SPA", sp.kind.label()),
-                            (false, true) => format!("{} · 目录列表", sp.kind.label()),
+                            (false, true) => format!("{} · {}", sp.kind.label(), tr("目录列表", "Directory listing")),
                             _ => sp.kind.label().to_string(),
                         },
                         format!("/opt/otter/websites/sites/{}", sp.name),
                     ),
                     SiteKind::Redirect { to, code } => (format!("{}({code})", sp.kind.label()), to.clone()),
                 },
-                None => ("外部配置".to_string(), s.file.clone()),
+                None => (tr("外部配置", "External config").to_string(), s.file.clone()),
             };
             let (https, https_color) = match s.spec.as_ref().filter(|sp| !sp.certs().is_empty()) {
-                None => ("仅 HTTP".to_string(), c::ghost()),
+                None => (tr("仅 HTTP", "HTTP only").to_string(), c::ghost()),
                 Some(sp) => {
                     let mut missing: Option<&str> = None;
                     let mut uncovered = false;
@@ -2196,10 +2333,16 @@ impl Home {
                         }
                     }
                     let certs = sp.certs();
-                    let label = if certs.len() == 1 { crate::srvdata::display_name(certs[0]) } else { format!("{} 张证书", certs.len()) };
+                    let label = if certs.len() == 1 {
+                        crate::srvdata::display_name(certs[0])
+                    } else if is_en() {
+                        format!("{} certs", certs.len())
+                    } else {
+                        format!("{} 张证书", certs.len())
+                    };
                     match (missing, min_days) {
-                        (Some(m), _) => (format!("证书「{}」不存在", crate::srvdata::display_name(m)), c::danger()),
-                        (None, Some(d)) if uncovered => (format!("证书不覆盖全部域名 · {}", fmt_days(d)), c::warn()),
+                        (Some(m), _) => (if is_en() { format!("Certificate \"{}\" not found", crate::srvdata::display_name(m)) } else { format!("证书「{}」不存在", crate::srvdata::display_name(m)) }, c::danger()),
+                        (None, Some(d)) if uncovered => (if is_en() { format!("Cert doesn't cover all domains · {}", fmt_days(d)) } else { format!("证书不覆盖全部域名 · {}", fmt_days(d)) }, c::warn()),
                         (None, Some(d)) => (format!("{label} · {}", fmt_days(d)), days_color(d)),
                         (None, None) => (label, c::muted()),
                     }
@@ -2207,7 +2350,7 @@ impl Home {
             };
             let all_domains = s.spec.as_ref().map(SiteSpec::domains).unwrap_or_default();
             let domains = match &s.spec {
-                Some(_) if all_domains.len() > 1 => format!("{} 等 {} 个", all_domains[0], all_domains.len()),
+                Some(_) if all_domains.len() > 1 => if is_en() { format!("{} (+{})", all_domains[0], all_domains.len() - 1) } else { format!("{} 等 {} 个", all_domains[0], all_domains.len()) },
                 _ => s.title(),
             };
             // 不是只有默认 HTTP/HTTPS 端口时,在域名下面列出监听端口
@@ -2222,25 +2365,25 @@ impl Home {
             let mut tags: Vec<&'static str> = Vec::new();
             if let Some(sp) = &s.spec {
                 if sp.adv.default_server {
-                    tags.push("默认站点");
+                    tags.push(tr("默认站点", "Default site"));
                 }
                 if sp.listeners.iter().any(|l| l.force_https) {
-                    tags.push("强制 HTTPS");
+                    tags.push(tr("强制 HTTPS", "Force HTTPS"));
                 }
                 if sp.adv.http3 {
                     tags.push("HTTP/3");
                 }
                 if sp.adv.limits.active() {
-                    tags.push("已限流");
+                    tags.push(tr("已限流", "Rate limited"));
                 }
             }
             // 操作按钮区的点击不要冒泡到整行(整行点击 = 打开抽屉)
             let mut act = div().id(("ws-act", i)).w(px(COL_SITE_ACT)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0)).on_click(|_, _, cx| cx.stop_propagation());
             let file = s.file.clone();
             let enabled = s.enabled;
-            act = act.child(tip(icon_btn(("ws-pw", i), IconName::Power, if enabled { c::online() } else { c::ghost() }), if enabled { "停用" } else { "启用" }).on_click(cx.listener(move |this, _, _, cx| {
+            act = act.child(tip(icon_btn(("ws-pw", i), IconName::Power, if enabled { c::online() } else { c::ghost() }), if enabled { tr("停用", "Disable") } else { tr("启用", "Enable") }).on_click(cx.listener(move |this, _, _, cx| {
                 if let Ok(sc) = web::site_toggle_script(&file, !enabled) {
-                    this.web_run(if enabled { "停用站点" } else { "启用站点" }, sc, OpTag::Plain, cx);
+                    this.web_run(if enabled { tr("停用站点", "Disable site") } else { tr("启用站点", "Enable site") }, sc, OpTag::Plain, cx);
                 }
             })));
             let app_owner = crate::apps::parse_app_site_name(&s.file, &self.dock.apps.snap.apps);
@@ -2248,22 +2391,26 @@ impl Home {
             let entry_row = s.clone();
             let owner_btn = app_owner.clone();
             let owner_row = app_owner.clone();
-            act = act.child(tip(icon_btn(("ws-ed", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| {
+            act = act.child(tip(icon_btn(("ws-ed", i), IconName::Pencil, c::secondary()), tr("编辑", "Edit")).on_click(cx.listener(move |this, _, window, cx| {
                 this.web_open_drawer_or_upgrade(&entry, owner_btn.as_ref(), window, cx)
             })));
             if let Some(sp) = &s.spec {
                 let name = sp.name.clone();
-                act = act.child(tip(icon_btn(("ws-lg", i), IconName::ScrollText, c::secondary()), "访问日志").on_click(cx.listener(move |this, _, _, cx| this.web_open_logs(Some(name.clone()), false, cx))));
+                act = act.child(tip(icon_btn(("ws-lg", i), IconName::ScrollText, c::secondary()), tr("访问日志", "Access log")).on_click(cx.listener(move |this, _, _, cx| this.web_open_logs(Some(name.clone()), false, cx))));
             }
             let (f2, t2) = (s.file.clone(), s.title());
-            act = act.child(tip(icon_btn(("ws-dl", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+            act = act.child(tip(icon_btn(("ws-dl", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                 this.web_ask(
                     WebConfirm {
-                        title: "删除站点",
+                        title: tr("删除站点", "Delete site"),
                         name: t2.clone(),
-                        detail: "OpenResty 站点".into(),
-                        points: vec![(IconName::Trash, c::danger(), "删除站点配置,域名将不再由这台服务器响应".into()), (IconName::Check, c::online(), "证书和静态站点目录里的文件不会删除".into()), (IconName::FileText, c::muted(), "配置会先备份到 websites/conf/backup/".into())],
-                        label: "删除站点",
+                        detail: tr("OpenResty 站点", "OpenResty site").into(),
+                        points: vec![
+                            (IconName::Trash, c::danger(), tr("删除站点配置,域名将不再由这台服务器响应", "Delete site config; domains will no longer be served by this server").into()),
+                            (IconName::Check, c::online(), tr("证书和静态站点目录里的文件不会删除", "Certificates and files in the static site directory will not be deleted").into()),
+                            (IconName::FileText, c::muted(), tr("配置会先备份到 websites/conf/backup/", "Config will be backed up to websites/conf/backup/ first").into()),
+                        ],
+                        label: tr("删除站点", "Delete site"),
                         danger: true,
                         act: Pending::DeleteSite(f2.clone()),
                     },
@@ -2290,7 +2437,7 @@ impl Home {
                                 .text_color(if enabled { c::text() } else { c::ghost() })
                                 .child(SharedString::from(domains)),
                         )
-                        .when_some(ports, |d, p| d.child(div().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(format!("端口 {p}")))))
+                        .when_some(ports, |d, p| d.child(div().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(if is_en() { format!("Port {p}") } else { format!("端口 {p}") }))))
                         .when(app_owner.is_some() || !tags.is_empty(), |d| {
                             d.child(
                                 div()
@@ -2300,15 +2447,15 @@ impl Home {
                                     .gap(px(4.0))
                                     .mt(px(3.0))
                                     .when_some(app_owner, |r, (aid, sname, _)| {
-                                        let lbl = if aid == sname { format!("应用 · {aid}") } else { format!("应用 · {aid}/{sname}") };
+                                        let lbl = if aid == sname { format!("{} · {aid}", tr("应用", "App")) } else { format!("{} · {aid}/{sname}", tr("应用", "App")) };
                                         r.child(pill(lbl, c::accent(), c::accent_soft()))
                                     })
                                     .children(tags.iter().map(|t| pill(*t, c::secondary(), c::idle_soft()))),
                             )
                         })
-                        .when(!enabled, |d| d.child(small("已停用", c::warn())))
-                        .when(s.modified && !s.from_conf, |d| d.child(small("配置被手工改过,Otter 读不懂", c::warn())))
-                        .when(s.modified && s.from_conf && !s.lost.is_empty(), |d| d.child(small(format!("含 {} 项 Otter 不管理的内容", s.lost.len()), c::ghost()))),
+                        .when(!enabled, |d| d.child(small(tr("已停用", "Disabled"), c::warn())))
+                        .when(s.modified && !s.from_conf, |d| d.child(small(tr("配置被手工改过,Otter 读不懂", "Config was manually edited and cannot be parsed by Otter"), c::warn())))
+                        .when(s.modified && s.from_conf && !s.lost.is_empty(), |d| d.child(small(if is_en() { format!("Contains {} unmanaged items", s.lost.len()) } else { format!("含 {} 项 Otter 不管理的内容", s.lost.len()) }, c::ghost()))),
                 )
                 .child(div().w(px(COL_SITE_KIND)).flex_shrink_0().flex().flex_col().child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(SharedString::from(kind_text))).child(div().truncate().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::ghost()).child(SharedString::from(target))));
             if !narrow {
@@ -2324,42 +2471,46 @@ impl Home {
 
     fn web_certs(&self, st: &WebState, cx: &mut Context<Self>) -> AnyElement {
         if st.certs.is_empty() {
-            return empty_state(IconName::ShieldCheck, "还没有证书", "点右上角「申请证书」向 Let's Encrypt 免费申请,或上传/自签").into_any_element();
+            return empty_state(IconName::ShieldCheck, tr("还没有证书", "No certificates yet"), tr("点右上角「申请证书」向 Let's Encrypt 免费申请,或上传/自签", "Click \"Issue cert\" in the top right to request a free Let's Encrypt cert, or upload/self-sign")).into_any_element();
         }
         let now = now_secs();
-        let header = div().child(head("证书").w(px(COL_CERT_NAME))).child(head("域名").flex_1().min_w_0()).child(head("来源").w(px(COL_CERT_SRC))).child(head("到期").w(px(COL_CERT_EXP))).child(head("使用").w(px(COL_CERT_USE))).child(div().w(px(COL_CERT_ACT)));
+        let header = div().child(head(tr("证书", "Certificate")).w(px(COL_CERT_NAME))).child(head(tr("域名", "Domains")).flex_1().min_w_0()).child(head(tr("来源", "Source")).w(px(COL_CERT_SRC))).child(head(tr("到期", "Expires")).w(px(COL_CERT_EXP))).child(head(tr("使用", "Used by")).w(px(COL_CERT_USE))).child(div().w(px(COL_CERT_ACT)));
         let mut rows = Vec::new();
         for (i, ce) in st.certs.iter().enumerate() {
             let src = match ce.meta.source.as_str() {
-                "acme" => format!("{}{}", ce.issuer, if ce.meta.auto { " · 自动续期" } else { " · 手动" }),
-                "self" => "自签".to_string(),
-                "upload" => format!("上传 · {}", ce.issuer),
+                "acme" => format!("{}{}", ce.issuer, if ce.meta.auto { tr(" · 自动续期", " · Auto-renew") } else { tr(" · 手动", " · Manual") }),
+                "self" => tr("自签", "Self-signed").to_string(),
+                "upload" => format!("{} · {}", tr("上传", "Uploaded"), ce.issuer),
                 _ => ce.issuer.clone(),
             };
             let (exp, color) = match ce.days_left(now) {
                 Some(d) => (fmt_days(d), days_color(d)),
-                None => ("读取不了".into(), c::muted()),
+                None => (tr("读取不了", "Unreadable").into(), c::muted()),
             };
             let users = st.cert_users(&ce.name);
             let name = ce.name.clone();
             let mut act = div().w(px(COL_CERT_ACT)).flex_shrink_0().flex().flex_row().justify_end().gap(px(2.0));
             if ce.meta.source == "acme" && ce.meta.auto {
-                act = act.child(tip(icon_btn(("wc-rn", i), IconName::RefreshCw, c::secondary()), "立即检查续期").on_click(cx.listener(|this, _, _, cx| this.web_run("检查续期", web::renew_now_script(), OpTag::Plain, cx))));
+                act = act.child(tip(icon_btn(("wc-rn", i), IconName::RefreshCw, c::secondary()), tr("立即检查续期", "Check renewal now")).on_click(cx.listener(|this, _, _, cx| this.web_run(tr("检查续期", "Check renewal"), web::renew_now_script(), OpTag::Plain, cx))));
             }
             let n_edit = ce.name.clone();
-            act = act.child(tip(icon_btn(("wc-ed", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.web_open_cert_edit(&n_edit, window, cx))));
+            act = act.child(tip(icon_btn(("wc-ed", i), IconName::Pencil, c::secondary()), tr("编辑", "Edit")).on_click(cx.listener(move |this, _, window, cx| this.web_open_cert_edit(&n_edit, window, cx))));
             let (n2, u2) = (ce.name.clone(), users.clone());
-            act = act.child(tip(icon_btn(("wc-dl", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+            act = act.child(tip(icon_btn(("wc-dl", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                 if !u2.is_empty() {
-                    return this.web_notice(format!("还有站点在用这个证书:{}", u2.join("、")), cx);
+                    let msg = if is_en() { format!("Still used by sites: {}", u2.join(", ")) } else { format!("还有站点在用这个证书:{}", u2.join("、")) };
+                    return this.web_notice(msg, cx);
                 }
                 this.web_ask(
                     WebConfirm {
-                        title: "删除证书",
+                        title: tr("删除证书", "Delete certificate"),
                         name: n2.clone(),
-                        detail: "证书".into(),
-                        points: vec![(IconName::Trash, c::danger(), "删除证书和私钥文件,无法恢复".into()), (IconName::Info, c::muted(), "ACME 证书之后需要重新申请(受 Let's Encrypt 频率限制)".into())],
-                        label: "删除证书",
+                        detail: tr("证书", "Certificate").into(),
+                        points: vec![
+                            (IconName::Trash, c::danger(), tr("删除证书和私钥文件,无法恢复", "Delete certificate and private key files permanently").into()),
+                            (IconName::Info, c::muted(), tr("ACME 证书之后需要重新申请(受 Let's Encrypt 频率限制)", "ACME certificates must be re-issued later (subject to Let's Encrypt rate limits)").into()),
+                        ],
+                        label: tr("删除证书", "Delete certificate"),
                         danger: true,
                         act: Pending::DeleteCert(n2.clone()),
                     },
@@ -2373,7 +2524,7 @@ impl Home {
                     .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(SharedString::from(ce.domains.join("  "))))
                     .child(div().w(px(COL_CERT_SRC)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(src)))
                     .child(div().w(px(COL_CERT_EXP)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(color).child(SharedString::from(exp)))
-                    .child(div().w(px(COL_CERT_USE)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(if users.is_empty() { "未使用".to_string() } else { format!("{} 个站点", users.len()) })))
+                    .child(div().w(px(COL_CERT_USE)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(if users.is_empty() { tr("未使用", "Unused").to_string() } else if is_en() { format!("{} sites", users.len()) } else { format!("{} 个站点", users.len()) })))
                     .child(act),
             );
         }
@@ -2387,7 +2538,7 @@ impl Home {
         let busy = self.web_ui().busy.is_some();
         // 页头上的图标按钮,文字放在悬停提示里;卸载是红色纯文字按钮(和数据库页的卸载一样,悬停才有底色)
         let btn = |id: &'static str, ic: IconName, label: &'static str| {
-            let b = if label == "卸载" {
+            let b = if id == "web-uninstall" {
                 div().id(id).h(px(30.0)).px(px(12.0)).flex().items_center().rounded(px(t::RADIUS_MD)).cursor_pointer().text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).hover(|s| s.bg(c::field_hover())).child(label)
             } else {
                 super::syspages::tip(super::dockerpages::icon_btn((id, 0), ic, c::muted()).size(px(30.0)), label)
@@ -2396,16 +2547,19 @@ impl Home {
         };
         let running = st.running();
         let mut ctl: Vec<AnyElement> = Vec::new();
-        ctl.push(btn("web-restart", IconName::RotateCcw, "重启").on_click(cx.listener(|this, _, _, cx| this.web_ctl("重启 OpenResty", "restart", cx))).into_any_element());
+        ctl.push(btn("web-restart", IconName::RotateCcw, tr("重启", "Restart")).on_click(cx.listener(|this, _, _, cx| this.web_ctl(tr("重启 OpenResty", "Restart OpenResty"), "restart", cx))).into_any_element());
         if running {
-            ctl.push(btn("web-stop", IconName::Square, "停止").on_click(cx.listener(|this, _, _, cx| {
+            ctl.push(btn("web-stop", IconName::Square, tr("停止", "Stop")).on_click(cx.listener(|this, _, _, cx| {
                 this.web_ask(
                     WebConfirm {
-                        title: "停止 OpenResty",
+                        title: tr("停止 OpenResty", "Stop OpenResty"),
                         name: this.web_target().container,
-                        detail: "容器".into(),
-                        points: vec![(IconName::TriangleAlert, c::danger(), "所有站点会立刻无法访问".into()), (IconName::Check, c::online(), "配置、站点和证书都保留,可以随时启动".into())],
-                        label: "停止",
+                        detail: tr("容器", "Container").into(),
+                        points: vec![
+                            (IconName::TriangleAlert, c::danger(), tr("所有站点会立刻无法访问", "All sites will immediately become unreachable").into()),
+                            (IconName::Check, c::online(), tr("配置、站点和证书都保留,可以随时启动", "Configs, sites, and certificates are preserved; you can start it anytime").into()),
+                        ],
+                        label: tr("停止", "Stop"),
                         danger: true,
                         act: Pending::Act(ConfAct::Stop),
                     },
@@ -2414,22 +2568,22 @@ impl Home {
             }))
             .into_any_element());
         } else {
-            ctl.push(btn("web-start", IconName::Play, "启动").on_click(cx.listener(|this, _, _, cx| this.web_ctl("启动 OpenResty", "start", cx))).into_any_element());
+            ctl.push(btn("web-start", IconName::Play, tr("启动", "Start")).on_click(cx.listener(|this, _, _, cx| this.web_ctl(tr("启动 OpenResty", "Start OpenResty"), "start", cx))).into_any_element());
         }
-        ctl.push(btn("web-log-err", IconName::ScrollText, "错误日志").on_click(cx.listener(|this, _, _, cx| this.web_open_logs(None, true, cx))).into_any_element());
+        ctl.push(btn("web-log-err", IconName::ScrollText, tr("错误日志", "Error log")).on_click(cx.listener(|this, _, _, cx| this.web_open_logs(None, true, cx))).into_any_element());
         if st.target.adopted {
-            ctl.push(btn("web-uninstall", IconName::Trash, "卸载").on_click(cx.listener(|this, _, _, cx| {
+            ctl.push(btn("web-uninstall", IconName::Trash, tr("卸载", "Uninstall")).on_click(cx.listener(|this, _, _, cx| {
                 this.web_ask(
                     WebConfirm {
-                        title: "卸载 OpenResty",
+                        title: tr("卸载 OpenResty", "Uninstall OpenResty"),
                         name: this.web_target().container,
-                        detail: "面板创建的容器".into(),
+                        detail: tr("面板创建的容器", "Panel-created container").into(),
                         points: vec![
-                            (IconName::Trash, c::danger(), "删除这个容器,它上面的所有站点会立刻无法访问".into()),
-                            (IconName::TriangleAlert, c::warn(), "面板里这个应用会显示异常;面板里的站点、证书、配置文件都不会删除".into()),
-                            (IconName::Check, c::online(), "卸载后可以用 Otter 重新安装,再在 Otter 里新建站点,完整管理".into()),
+                            (IconName::Trash, c::danger(), tr("删除这个容器,它上面的所有站点会立刻无法访问", "Delete this container; all sites on it will immediately become unreachable").into()),
+                            (IconName::TriangleAlert, c::warn(), tr("面板里这个应用会显示异常;面板里的站点、证书、配置文件都不会删除", "This app will show as abnormal in the panel; panel sites, certificates, and config files will not be deleted").into()),
+                            (IconName::Check, c::online(), tr("卸载后可以用 Otter 重新安装,再在 Otter 里新建站点,完整管理", "After uninstalling, you can reinstall with Otter and recreate sites for full management").into()),
                         ],
-                        label: "卸载",
+                        label: tr("卸载", "Uninstall"),
                         danger: true,
                         act: Pending::Act(ConfAct::Uninstall),
                     },
@@ -2438,20 +2592,23 @@ impl Home {
             }))
             .into_any_element());
         } else {
-        ctl.push(btn("web-uninstall", IconName::Trash, "卸载").on_click(cx.listener(|this, _, _, cx| {
-            this.web_ask(
-                WebConfirm {
-                    title: "卸载 OpenResty",
-                    name: "otter-openresty".into(),
-                    detail: "容器".into(),
-                    points: vec![(IconName::Trash, c::danger(), "删除容器,站点停止服务".into()), (IconName::Check, c::online(), "/opt/otter/websites/ 里的配置、站点文件和证书不会删除,重新安装后恢复".into())],
-                    label: "卸载",
-                    danger: true,
-                    act: Pending::Act(ConfAct::Uninstall),
-                },
-                cx,
-            );
-        }))
+            ctl.push(btn("web-uninstall", IconName::Trash, tr("卸载", "Uninstall")).on_click(cx.listener(|this, _, _, cx| {
+                this.web_ask(
+                    WebConfirm {
+                        title: tr("卸载 OpenResty", "Uninstall OpenResty"),
+                        name: "otter-openresty".into(),
+                        detail: tr("容器", "Container").into(),
+                        points: vec![
+                            (IconName::Trash, c::danger(), tr("删除容器,站点停止服务", "Delete the container; sites will stop serving").into()),
+                            (IconName::Check, c::online(), tr("/opt/otter/websites/ 里的配置、站点文件和证书不会删除,重新安装后恢复", "Configs, site files, and certificates in /opt/otter/websites/ will not be deleted and will be restored on reinstall").into()),
+                        ],
+                        label: tr("卸载", "Uninstall"),
+                        danger: true,
+                        act: Pending::Act(ConfAct::Uninstall),
+                    },
+                    cx,
+                );
+            }))
             .into_any_element());
         }
         // 卸载只在「设置」页签里出现,别的页签不放这么危险的按钮
@@ -2466,18 +2623,18 @@ impl Home {
     fn web_perf(&self, st: &WebState, cx: &mut Context<Self>) -> AnyElement {
         let note = |t: &'static str| div().flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(t);
         if st.target.adopted || st.nginx_conf.is_none() {
-            return card("性能调整", "全局默认值", None, note("只能调整 Otter 自己安装的 OpenResty;接管的 nginx 请直接改它的配置。")).into_any_element();
+            return card(tr("性能调整", "Performance"), tr("全局默认值", "Global defaults"), None, note(tr("只能调整 Otter 自己安装的 OpenResty;接管的 nginx 请直接改它的配置。", "Only OpenResty installed by Otter can be tuned here; edit the config directly for adopted nginx."))).into_any_element();
         }
         let w = self.web_ui();
         if w.perf.is_empty() {
-            return card("性能调整", "全局默认值", None, note("正在读取…")).into_any_element();
+            return card(tr("性能调整", "Performance"), tr("全局默认值", "Global defaults"), None, note(tr("正在读取…", "Loading…"))).into_any_element();
         }
         let mut cells: Vec<AnyElement> = Vec::new();
         for (i, it) in web::global::ITEMS.iter().enumerate() {
             if it.name == "gzip" {
                 let mut ch = div().flex().flex_row().gap(px(4.0));
                 // 没写这条指令时 nginx 实际是关;选「关」不写任何东西,保持原样
-                for (k, (v, l)) in [(Some(true), "开"), (Some(false), "关")].into_iter().enumerate() {
+                for (k, (v, l)) in [(Some(true), tr("开", "On")), (Some(false), tr("关", "Off"))].into_iter().enumerate() {
                     let on = w.g_gzip.unwrap_or(false) == v.unwrap_or(false);
                     ch = ch.child(opt_chip(("wg-gz", k), l, on).on_click(cx.listener(move |this, _, _, cx| {
                         let was_none = this.web_ui().g_gzip.is_none();
@@ -2502,23 +2659,23 @@ impl Home {
         let bad = web::global::ITEMS.iter().zip(&vals).find_map(|(it, v)| v.as_deref().and_then(|v| web::global::check_value(it, v).err()));
         let busy = w.busy.is_some();
         let conf = st.nginx_conf.clone().unwrap_or_default();
-        let save = button("web-perf-save", IconName::Check, "保存并重载").on_click(cx.listener(move |this, _, _, cx| {
+        let save = button("web-perf-save", IconName::Check, tr("保存并重载", "Save & reload")).on_click(cx.listener(move |this, _, _, cx| {
             let vals = this.web_perf_vals(cx);
             let tg = this.web_target();
             match web::global::save_script(&conf, &vals, &tg) {
-                Ok(sc) => this.web_run("保存性能设置", sc, OpTag::Plain, cx),
+                Ok(sc) => this.web_run(tr("保存性能设置", "Save performance settings"), sc, OpTag::Plain, cx),
                 Err(e) => this.web_notice(&e, cx),
             }
         }));
         let mut foot = div().flex().flex_row().items_center().gap(px(12.0));
         match &bad {
             Some(e) => foot = foot.child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(SharedString::from(e.clone()))),
-            None => foot = foot.child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("留空 = 不写这一条,用 nginx 自己的默认值;改完先用 nginx -t 检查,不通过自动还原")),
+            None => foot = foot.child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("留空 = 不写这一条,用 nginx 自己的默认值;改完先用 nginx -t 检查,不通过自动还原", "Leave blank to omit and use nginx default; validated with nginx -t before reload, auto-reverted on failure"))),
         }
         if bad.is_none() && !busy {
             foot = foot.child(save);
         }
-        card("性能调整", "所有站点的默认值,写在服务器 nginx.conf 的 http 块里;站点设置里可以单独覆盖", None, div().flex().flex_col().gap(px(16.0)).child(grid).child(foot)).into_any_element()
+        card(tr("性能调整", "Performance"), tr("所有站点的默认值,写在服务器 nginx.conf 的 http 块里;站点设置里可以单独覆盖", "Global defaults written to the http block in nginx.conf; can be overridden per site"), None, div().flex().flex_col().gap(px(16.0)).child(grid).child(foot)).into_any_element()
     }
 
     /// 默认站点与 HTTPS 安全:HTTPS 防窜站、拒绝默认 SSL 握手(只对 Otter 装的 OpenResty)
@@ -2537,27 +2694,27 @@ impl Home {
         };
         let a2 = apply.clone();
         let mut body = div().flex().flex_col().gap(px(14.0)).child(
-            toggle("web-guard", "HTTPS 防窜站", "给默认站点加一个 HTTPS 兜底:用没绑定的域名或 IP 访问 HTTPS 时断开连接,不会落到别的站点上看到它的内容", guard).on_click(cx.listener(move |this, _, _, cx| {
-                apply(this, !guard, reject, if guard { "关闭防窜站" } else { "开启防窜站" }, cx)
+            toggle("web-guard", tr("HTTPS 防窜站", "HTTPS anti-cross-site"), tr("给默认站点加一个 HTTPS 兜底:用没绑定的域名或 IP 访问 HTTPS 时断开连接,不会落到别的站点上看到它的内容", "Add an HTTPS fallback to the default server: drop HTTPS connections for unbound domains or IPs instead of falling through to another site"), guard).on_click(cx.listener(move |this, _, _, cx| {
+                apply(this, !guard, reject, if guard { tr("关闭防窜站", "Disable HTTPS guard") } else { tr("开启防窜站", "Enable HTTPS guard") }, cx)
             })),
         );
         let (rej_hint, rej_on) = if !guard {
-            ("需要先开启 HTTPS 防窜站", false)
+            (tr("需要先开启 HTTPS 防窜站", "Requires HTTPS anti-cross-site to be enabled first"), false)
         } else if https_default {
-            ("已经设置了默认站点,这个设置不生效;取消默认站点后可用", reject)
+            (tr("已经设置了默认站点,这个设置不生效;取消默认站点后可用", "Inactive while a default site is set; clear the default site to enable"), reject)
         } else {
-            ("防窜站的 HTTPS 兜底直接拒绝握手,不暴露任何证书;关闭后用一张自签证书接住再断开", reject)
+            (tr("防窜站的 HTTPS 兜底直接拒绝握手,不暴露任何证书;关闭后用一张自签证书接住再断开", "Reject the TLS handshake directly without exposing any certificate; when off, uses a self-signed cert before closing"), reject)
         };
-        let t = toggle("web-reject", "拒绝默认 SSL 握手", rej_hint, rej_on);
+        let t = toggle("web-reject", tr("拒绝默认 SSL 握手", "Reject default SSL handshake"), rej_hint, rej_on);
         body = body.child(if guard && !https_default {
-            t.on_click(cx.listener(move |this, _, _, cx| a2(this, guard, !reject, if reject { "关闭拒绝默认握手" } else { "开启拒绝默认握手" }, cx)))
+            t.on_click(cx.listener(move |this, _, _, cx| a2(this, guard, !reject, if reject { tr("关闭拒绝默认握手", "Disable reject default handshake") } else { tr("开启拒绝默认握手", "Enable reject default handshake") }, cx)))
         } else {
             t.opacity(0.5)
         });
         // 默认站点:没匹配到域名的请求交给哪个站点
         let cur = web::default_site(&st.sites).and_then(|e| e.spec.as_ref()).map(|s| s.name.clone());
         let mut ch = div().flex().flex_row().flex_wrap().gap(px(8.0));
-        let mut opts: Vec<(Option<String>, String)> = vec![(None, "无".into())];
+        let mut opts: Vec<(Option<String>, String)> = vec![(None, tr("无", "None").into())];
         for e in st.sites.iter().filter(|e| e.enabled) {
             if let Some(sp) = &e.spec {
                 opts.push((Some(sp.name.clone()), sp.name.clone()));
@@ -2571,13 +2728,13 @@ impl Home {
                 }
                 let Some(st) = this.web_state() else { return };
                 match web::default_site_script(&st.sites, val.as_deref(), http, https, guard, reject, &this.web_target()) {
-                    Ok(sc) => this.web_run(if val.is_some() { "设置默认站点" } else { "取消默认站点" }, sc, OpTag::Plain, cx),
+                    Ok(sc) => this.web_run(if val.is_some() { tr("设置默认站点", "Set default site") } else { tr("取消默认站点", "Clear default site") }, sc, OpTag::Plain, cx),
                     Err(e) => this.web_notice(&e, cx),
                 }
             })));
         }
-        body = body.child(labeled("默认站点", "没匹配到域名的请求交给它,不设置就由兜底配置断开连接", ch));
-        Some(card("默认站点与 HTTPS 安全", "没匹配到域名的请求怎么处理;只对 Otter 安装的 OpenResty 生效", None, body))
+        body = body.child(labeled(tr("默认站点", "Default site"), tr("没匹配到域名的请求交给它,不设置就由兜底配置断开连接", "Handles requests with unmatched domains; if unset, the fallback closes the connection"), ch));
+        Some(card(tr("默认站点与 HTTPS 安全", "Default site & HTTPS security"), tr("没匹配到域名的请求怎么处理;只对 Otter 安装的 OpenResty 生效", "How to handle requests with unmatched domains; applies only to Otter-installed OpenResty"), None, body))
     }
 
     fn web_settings(&self, st: &WebState, cx: &mut Context<Self>) -> AnyElement {
@@ -2587,10 +2744,10 @@ impl Home {
             if busy { b.opacity(0.5) } else { b }
         };
         let (state_text, state_color) = match st.container.as_ref().map(|c| c.0.as_str()) {
-            Some("running") => ("运行中", c::online()),
-            Some(s) if s == "exited" || s == "created" => ("已停止", c::warn()),
-            Some(_) => ("异常", c::danger()),
-            None => ("未安装", c::ghost()),
+            Some("running") => (tr("运行中", "Running"), c::online()),
+            Some(s) if s == "exited" || s == "created" => (tr("已停止", "Stopped"), c::warn()),
+            Some(_) => (tr("异常", "Error"), c::danger()),
+            None => (tr("未安装", "Not installed"), c::ghost()),
         };
         let engine = card(
             "OpenResty",
@@ -2601,21 +2758,21 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .children((!st.target.adopted && st.nginx_conf.is_some()).then(|| btn("web-conf-edit", IconName::FileText, "配置修改").on_click(cx.listener(|this, _, window, cx| this.web_conf_open(window, cx)))))
+                    .children((!st.target.adopted && st.nginx_conf.is_some()).then(|| btn("web-conf-edit", IconName::FileText, tr("配置修改", "Edit config")).on_click(cx.listener(|this, _, window, cx| this.web_conf_open(window, cx)))))
                     .child(pill(state_text, state_color, state_color.opacity(0.14)))
                     .into_any_element(),
             ),
-            div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(format!("站点配置目录 {}", st.target.conf))),
+            div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(if is_en() { format!("Site config dir {}", st.target.conf) } else { format!("站点配置目录 {}", st.target.conf) })),
         );
 
         // DNS 账号
         let mut dns = div().flex().flex_col().gap(px(8.0));
         if st.dns.is_empty() {
-            dns = dns.child(small("还没有 DNS 账号。申请泛域名证书(*.example.com)需要它", c::ghost()));
+            dns = dns.child(small(tr("还没有 DNS 账号。申请泛域名证书(*.example.com)需要它", "No DNS accounts yet. Required for wildcard certificates (*.example.com)"), c::ghost()));
         }
         for (i, d) in st.dns.iter().enumerate() {
             let (id, nm) = (d.id.clone(), d.name.clone());
-            let prov = web::dns_providers().into_iter().find(|p| p.0 == d.provider).map(|p| p.1).unwrap_or("未知");
+            let prov = web::dns_providers().into_iter().find(|p| p.0 == d.provider).map(|p| p.1).unwrap_or_else(|| tr("未知", "Unknown"));
             dns = dns.child(
                 div()
                     .flex()
@@ -2626,15 +2783,18 @@ impl Home {
                     .child(icon(IconName::Key, 14.0, c::ghost()))
                     .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(SharedString::from(d.name.clone())))
                     .child(pill(prov, c::secondary(), c::idle_soft()))
-                    .child(div().flex_1().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("密钥已保存在服务器上"))
-                    .child(tip(icon_btn(("wd-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(div().flex_1().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("密钥已保存在服务器上", "Credentials saved on server")))
+                    .child(tip(icon_btn(("wd-del", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                         this.web_ask(
                             WebConfirm {
-                                title: "删除 DNS 账号",
+                                title: tr("删除 DNS 账号", "Delete DNS account"),
                                 name: nm.clone(),
-                                detail: "DNS 账号".into(),
-                                points: vec![(IconName::Trash, c::danger(), "从服务器删除保存的 API 密钥".into()), (IconName::TriangleAlert, c::warn(), "用到它的泛域名证书之后无法自动续期".into())],
-                                label: "删除账号",
+                                detail: tr("DNS 账号", "DNS account").into(),
+                                points: vec![
+                                    (IconName::Trash, c::danger(), tr("从服务器删除保存的 API 密钥", "Delete saved API credentials from the server").into()),
+                                    (IconName::TriangleAlert, c::warn(), tr("用到它的泛域名证书之后无法自动续期", "Wildcard certificates using it will no longer auto-renew").into()),
+                                ],
+                                label: tr("删除账号", "Delete account"),
                                 danger: true,
                                 act: Pending::DeleteDns(id.clone()),
                             },
@@ -2644,16 +2804,16 @@ impl Home {
             );
         }
         let dns_card = card(
-            "DNS 账号",
-            "用于 DNS 验证和泛域名证书",
-            Some(btn("web-dns-add", IconName::Plus, "添加").on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx))).into_any_element()),
+            tr("DNS 账号", "DNS accounts"),
+            tr("用于 DNS 验证和泛域名证书", "For DNS verification and wildcard certificates"),
+            Some(btn("web-dns-add", IconName::Plus, tr("添加", "Add")).on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx))).into_any_element()),
             dns,
         );
 
         // ACME 账号
         let mut ac = div().flex().flex_col().gap(px(6.0));
         if st.acme.is_empty() {
-            ac = ac.child(small("第一次申请证书时自动创建", c::ghost()));
+            ac = ac.child(small(tr("第一次申请证书时自动创建", "Created automatically on first certificate issuance"), c::ghost()));
         }
         for (i, a) in st.acme.iter().enumerate() {
             let (id, em) = (a.id.clone(), a.email.clone());
@@ -2668,14 +2828,17 @@ impl Home {
                     .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).child(SharedString::from(a.email.clone())))
                     .child(pill(if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" }, c::secondary(), c::idle_soft()))
                     .child(div().flex_1())
-                    .child(tip(icon_btn(("wa-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(tip(icon_btn(("wa-del", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                         this.web_ask(
                             WebConfirm {
-                                title: "删除证书账号",
+                                title: tr("删除证书账号", "Delete certificate account"),
                                 name: em.clone(),
-                                detail: "证书账号".into(),
-                                points: vec![(IconName::Trash, c::danger(), "从服务器删除账号私钥".into()), (IconName::TriangleAlert, c::warn(), "还有证书在用它时不能删除;删除后再申请要重新注册".into())],
-                                label: "删除账号",
+                                detail: tr("证书账号", "Certificate account").into(),
+                                points: vec![
+                                    (IconName::Trash, c::danger(), tr("从服务器删除账号私钥", "Delete account private key from the server").into()),
+                                    (IconName::TriangleAlert, c::warn(), tr("还有证书在用它时不能删除;删除后再申请要重新注册", "Cannot delete while certificates use it; must re-register to issue again after deletion").into()),
+                                ],
+                                label: tr("删除账号", "Delete account"),
                                 danger: true,
                                 act: Pending::DeleteAcme(id.clone()),
                             },
@@ -2685,29 +2848,29 @@ impl Home {
             );
         }
         let acme = card(
-            "证书账号",
-            "ACME 账号,私钥在服务器 secrets/ 里(权限 700)",
-            Some(btn("web-acme-add", IconName::Plus, "添加").on_click(cx.listener(|this, _, window, cx| this.web_open_acme(window, cx))).into_any_element()),
+            tr("证书账号", "Certificate accounts"),
+            tr("ACME 账号,私钥在服务器 secrets/ 里(权限 700)", "ACME accounts; private keys stored in server secrets/ (mode 700)"),
+            Some(btn("web-acme-add", IconName::Plus, tr("添加", "Add")).on_click(cx.listener(|this, _, window, cx| this.web_open_acme(window, cx))).into_any_element()),
             ac,
         );
 
         // 数据目录:标题一行(检查结果/修复按钮在右上角),路径一行;有问题时问题列在路径下面
         let mut dir = div().flex().flex_col().gap(px(8.0)).child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(crate::srvdata::WEB));
         let status: AnyElement = if st.health.is_empty() {
-            small("权限检查通过", c::online()).into_any_element()
+            small(tr("权限检查通过", "Permissions OK"), c::online()).into_any_element()
         } else {
             for h in &st.health {
                 dir = dir.child(small(h.clone(), c::warn()));
             }
-            btn("web-fix", IconName::ShieldCheck, "修复权限")
+            btn("web-fix", IconName::ShieldCheck, tr("修复权限", "Fix permissions"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.web_ask(
                         WebConfirm {
-                            title: "修复权限",
-                            name: "websites/secrets、私钥".into(),
-                            detail: "权限".into(),
-                            points: vec![(IconName::Lock, c::online(), "密钥目录改为 700,私钥和密钥文件改为 600".into())],
-                            label: "修复",
+                            title: tr("修复权限", "Fix permissions"),
+                            name: tr("websites/secrets、私钥", "websites/secrets, private keys").into(),
+                            detail: tr("权限", "Permissions").into(),
+                            points: vec![(IconName::Lock, c::online(), tr("密钥目录改为 700,私钥和密钥文件改为 600", "Set secrets directory to 700, private keys and credential files to 600").into())],
+                            label: tr("修复", "Fix"),
                             danger: false,
                             act: Pending::Act(ConfAct::FixPerms),
                         },
@@ -2716,7 +2879,7 @@ impl Home {
                 }))
                 .into_any_element()
         };
-        let data = card("数据目录", "配置、证书、账号都在这里;整目录可以打包迁到另一台服务器", Some(status), dir);
+        let data = card(tr("数据目录", "Data directory"), tr("配置、证书、账号都在这里;整目录可以打包迁到另一台服务器", "Configs, certificates, and accounts live here; archive this directory to migrate to another server"), Some(status), dir);
         let security = self.web_security(st, cx);
         // 并排放得下就并排(卡片最小宽度见 card.set.min-w),放不下自动换行
         let cell = |d: Div| d.flex_1().min_w(px(crate::ui::SET_CARD_MIN_W));
@@ -2736,7 +2899,7 @@ impl Home {
     /// 取消 + 主按钮(忙时主按钮转圈)
     fn web_btns(&self, ok_label: &'static str, can: bool, cx: &mut Context<Self>) -> (Stateful<Div>, Stateful<Div>) {
         let busy = self.web_ui().busy;
-        let cancel = crate::node_form::ctl_btn("wd-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
+        let cancel = crate::node_form::ctl_btn("wd-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
         let ok = crate::ui::pri_btn("wd-ok", ok_label, can, busy.map(SharedString::from)).on_click(cx.listener(|this, _, _, cx| this.web_submit(cx)));
         (cancel, ok)
     }
@@ -2882,7 +3045,11 @@ impl Home {
         let kind = w.s_kind;
         // 类型:三张选项卡片
         let mut types: Vec<Stateful<Div>> = Vec::new();
-        for (i, (ic, l, d)) in [(IconName::ArrowRightLeft, "反向代理", "把请求转发到后端服务"), (IconName::FileText, "静态站点", "托管服务器上的网站文件"), (IconName::CornerUpRight, "跳转", "把访问跳到另一个地址")].into_iter().enumerate() {
+        for (i, (ic, l, d)) in [
+            (IconName::ArrowRightLeft, tr("反向代理", "Reverse proxy"), tr("把请求转发到后端服务", "Forward requests to a backend service")),
+            (IconName::FileText, tr("静态站点", "Static site"), tr("托管服务器上的网站文件", "Serve static website files from the server")),
+            (IconName::CornerUpRight, tr("跳转", "Redirect"), tr("把访问跳到另一个地址", "Redirect visitors to another URL")),
+        ].into_iter().enumerate() {
             types.push(crate::ui::option_card(("ws-kind", i), ic, l, d, kind == i as u8).on_click(cx.listener(move |this, _, _, cx| {
                 this.web_mut().s_kind = i as u8;
                 cx.notify();
@@ -2951,7 +3118,7 @@ impl Home {
                         w.s_ls.remove(i);
                     }
                     cx.notify();
-                })), "删除这组监听"));
+                })), tr("删除这组监听", "Remove this listener")));
             }
             let mut line2 = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
             let mut has2 = false;
@@ -2976,15 +3143,17 @@ impl Home {
                     })));
                 }
                 if ordered.is_empty() {
-                    line2 = line2.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child("还没有证书,先到「证书」页申请或上传"));
+                    line2 = line2.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(tr("还没有证书,先到「证书」页申请或上传", "No certificates yet; issue or upload one in the Certificates tab")));
                 } else if let Some(sel) = f.cert.as_deref().and_then(|n| certs.iter().find(|c| c.name == n)) {
                     let missing: Vec<&str> = doms.iter().filter(|d| !sel.covers(d)).map(String::as_str).collect();
                     if !missing.is_empty() {
+                        let sep = if is_en() { ", " } else { "、" };
+                        let joined = missing.into_iter().take(3).collect::<Vec<_>>().join(sep);
                         line2 = line2.child(
                             div()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::warn())
-                                .child(SharedString::from(format!("未覆盖 {}", missing.into_iter().take(3).collect::<Vec<_>>().join("、")))),
+                                .child(SharedString::from(if is_en() { format!("Not covered: {joined}") } else { format!("未覆盖 {joined}") })),
                         );
                     }
                 }
@@ -2992,7 +3161,7 @@ impl Home {
                 has2 = true;
                 let on = f.force;
                 line2 = line2.child(
-                    opt_chip(("ws-l-force", i), "跳转到 HTTPS", on).on_click(cx.listener(move |this, _, _, cx| {
+                    opt_chip(("ws-l-force", i), tr("跳转到 HTTPS", "Redirect to HTTPS"), on).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(m) = this.web_mut().s_ls.get_mut(i) {
                             m.force = !m.force;
                         }
@@ -3002,7 +3171,7 @@ impl Home {
             }
             lcards = lcards.child(div().flex().flex_col().gap(px(8.0)).child(line1).when(has2, |d| d.child(line2)));
         }
-        let add_ls = crate::ui::form_link("ws-l-add", Some(IconName::Plus), "添加监听")
+        let add_ls = crate::ui::form_link("ws-l-add", Some(IconName::Plus), tr("添加监听", "Add listener"))
             .on_click(cx.listener(|this, _, window, cx| {
                 let used: Vec<u16> = this.web_ui().s_ls.iter().filter_map(|f| f.port.read(cx).value().trim().parse().ok()).collect();
                 let (hp, sp) = this.web_target().ports;
@@ -3064,10 +3233,10 @@ impl Home {
         let check = |id: &'static str, on: bool, title: &'static str, desc: &'static str| crate::ui::form_check(id, on, title, desc);
 
         let mut form = crate::ui::form_body();
-        form = form.child(crate::ui::form_field("类型").child(crate::ui::option_cards(types)));
-        form = form.child(crate::ui::form_field("监听").required().action(add_ls).hint("域名和端口;同一组里的域名共用一张证书").child(lcards));
+        form = form.child(crate::ui::form_field(tr("类型", "Type")).child(crate::ui::option_cards(types)));
+        form = form.child(crate::ui::form_field(tr("监听", "Listeners")).required().action(add_ls).hint(tr("域名和端口;同一组里的域名共用一张证书", "Domains and port; domains in the same group share one certificate")).child(lcards));
         if !editing {
-            form = form.child(crate::ui::form_field("站点名").note("可不填").hint("只用于配置文件名,默认用第一个域名").child(crate::ui::text_field(&ins[0])));
+            form = form.child(crate::ui::form_field(tr("站点名", "Site name")).note(tr("可不填", "Optional")).hint(tr("只用于配置文件名,默认用第一个域名", "Used only for the config filename; defaults to the first domain")).child(crate::ui::text_field(&ins[0])));
         }
         match kind {
             0 => {
@@ -3087,7 +3256,11 @@ impl Home {
                     let selected = cur_up == target_addr;
                     let tid = rt.id;
                     let up_in = ins[1].clone();
-                    let label = format!("{} (127.0.0.1:{} ← 本机:{})", rt.name, rt.remote_port, rt.local_port);
+                    let label = if is_en() {
+                        format!("{} (127.0.0.1:{} ← local:{})", rt.name, rt.remote_port, rt.local_port)
+                    } else {
+                        format!("{} (127.0.0.1:{} ← 本机:{})", rt.name, rt.remote_port, rt.local_port)
+                    };
                     rchips = rchips.child(
                         div()
                             .id(("ws-rtun", ri))
@@ -3136,9 +3309,9 @@ impl Home {
                         .text_color(c::accent())
                         .hover(|s| s.bg(c::accent()).text_color(c::on_accent()))
                         .child(icon(IconName::ArrowRightLeft, 11.0, c::accent()))
-                        .child("新建远程转发 (-R)")
+                        .child(tr("新建远程转发 (-R)", "New remote forward (-R)"))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.tunnel_open_remote_preset(nid, "本地联调 Webhook".into(), 3000, 18080, window, cx);
+                            this.tunnel_open_remote_preset(nid, tr("本地联调 Webhook", "Local dev Webhook").into(), 3000, 18080, window, cx);
                         })),
                 );
                 form = form.child(
@@ -3146,25 +3319,25 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(url_row("后端地址", "例:127.0.0.1:8080 或内网地址;也可直接选用下方远程转发(-R)联调本机服务"))
+                        .child(url_row(tr("后端地址", "Backend address"), tr("例:127.0.0.1:8080 或内网地址;也可直接选用下方远程转发(-R)联调本机服务", "e.g. 127.0.0.1:8080 or LAN address; or pick a remote forward (-R) below to test a local service")))
                         .child(rchips),
                 );
             }
             1 => {
                 form = form.child(
-                    crate::ui::form_field("网站文件")
-                        .hint("放在服务器的 /opt/otter/websites/sites/<站点名>/,新建时会放一个占位首页")
+                    crate::ui::form_field(tr("网站文件", "Site files"))
+                        .hint(tr("放在服务器的 /opt/otter/websites/sites/<站点名>/,新建时会放一个占位首页", "Stored in /opt/otter/websites/sites/<site>/ on the server; a placeholder index page is created initially"))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.0))
-                                .child(check("ws-spa", w.s_spa, "单页应用", "找不到的路径回到首页").on_click(cx.listener(|this, _, _, cx| {
+                                .child(check("ws-spa", w.s_spa, tr("单页应用", "Single-page app (SPA)"), tr("找不到的路径回到首页", "Fallback unmatched paths to index")).on_click(cx.listener(|this, _, _, cx| {
                                     let v = &mut this.web_mut().s_spa;
                                     *v = !*v;
                                     cx.notify();
                                 })))
-                                .child(check("ws-idx", w.s_index, "目录列表", "没有首页时列出文件").on_click(cx.listener(|this, _, _, cx| {
+                                .child(check("ws-idx", w.s_index, tr("目录列表", "Directory listing"), tr("没有首页时列出文件", "List files when no index file exists")).on_click(cx.listener(|this, _, _, cx| {
                                     let v = &mut this.web_mut().s_index;
                                     *v = !*v;
                                     cx.notify();
@@ -3173,19 +3346,22 @@ impl Home {
                 );
             }
             _ => {
-                form = form.child(url_row("跳转到", "例:new.example.com(保留原路径)"));
+                form = form.child(url_row(tr("跳转到", "Redirect to"), tr("例:new.example.com(保留原路径)", "e.g. new.example.com (preserves path)")));
                 let mut codes: Vec<Stateful<Div>> = Vec::new();
-                for (i, (code, l, d)) in [(301u16, "301 永久", "浏览器和搜索引擎会记住新地址"), (302, "302 临时", "以后可能换回来,不会被缓存")].into_iter().enumerate() {
+                for (i, (code, l, d)) in [
+                    (301u16, tr("301 永久", "301 Permanent"), tr("浏览器和搜索引擎会记住新地址", "Browsers and search engines cache the new URL")),
+                    (302, tr("302 临时", "302 Temporary"), tr("以后可能换回来,不会被缓存", "Not cached; easy to revert later")),
+                ].into_iter().enumerate() {
                     codes.push(crate::ui::option_card(("ws-code", i), IconName::CornerUpRight, l, d, w.s_code == code).on_click(cx.listener(move |this, _, _, cx| {
                         this.web_mut().s_code = code;
                         cx.notify();
                     })));
                 }
-                form = form.child(crate::ui::form_field("跳转方式").child(crate::ui::option_cards(codes)));
+                form = form.child(crate::ui::form_field(tr("跳转方式", "Redirect type")).child(crate::ui::option_cards(codes)));
             }
         }
         // ---- 高级(默认收起)
-        form = form.child(crate::ui::form_more("ws-adv", w.s_adv, "高级选项").on_click(cx.listener(|this, _, _, cx| {
+        form = form.child(crate::ui::form_more("ws-adv", w.s_adv, tr("高级选项", "Advanced options")).on_click(cx.listener(|this, _, _, cx| {
             let v = &mut this.web_mut().s_adv;
             *v = !*v;
             cx.notify();
@@ -3193,36 +3369,36 @@ impl Home {
         if w.s_adv {
             let mut checks = div().flex().flex_col().gap(px(12.0));
             if kind == 0 {
-                checks = checks.child(check("ws-ws", w.s_ws, "WebSocket", "转发升级请求").on_click(cx.listener(|this, _, _, cx| {
+                checks = checks.child(check("ws-ws", w.s_ws, "WebSocket", tr("转发升级请求", "Forward WebSocket upgrade headers")).on_click(cx.listener(|this, _, _, cx| {
                     let v = &mut this.web_mut().s_ws;
                     *v = !*v;
                     cx.notify();
                 })));
             }
-            checks = checks.child(check("ws-ipv6", w.s_ipv6, "监听 IPv6", "每个端口同时监听 [::]").on_click(cx.listener(|this, _, _, cx| {
+            checks = checks.child(check("ws-ipv6", w.s_ipv6, tr("监听 IPv6", "Listen on IPv6"), tr("每个端口同时监听 [::]", "Also listen on [::] for each port")).on_click(cx.listener(|this, _, _, cx| {
                 let v = &mut this.web_mut().s_ipv6;
                 *v = !*v;
                 cx.notify();
             })));
             if any_ssl {
-                checks = checks.child(check("ws-hsts", w.s_hsts, "HSTS", "浏览器长期只走 HTTPS").on_click(cx.listener(|this, _, _, cx| {
+                checks = checks.child(check("ws-hsts", w.s_hsts, "HSTS", tr("浏览器长期只走 HTTPS", "Instruct browsers to always use HTTPS")).on_click(cx.listener(|this, _, _, cx| {
                     let v = &mut this.web_mut().s_hsts;
                     *v = !*v;
                     cx.notify();
                 })));
             }
             form = form.child(checks);
-            let size = crate::ui::form_field("上传大小上限").hint("如 100m,留空沿用全局").child(crate::ui::text_field(&ins[2]));
+            let size = crate::ui::form_field(tr("上传大小上限", "Max upload size")).hint(tr("如 100m,留空沿用全局", "e.g. 100m, leave blank for global default")).child(crate::ui::text_field(&ins[2]));
             if kind == 0 {
-                form = form.child(crate::ui::form_pair(size, crate::ui::form_field("读取超时(秒)").hint("留空沿用全局").child(crate::ui::text_field(&ins[3]))));
+                form = form.child(crate::ui::form_pair(size, crate::ui::form_field(tr("读取超时(秒)", "Read timeout (s)")).hint(tr("留空沿用全局", "Leave blank for global default")).child(crate::ui::text_field(&ins[3]))));
             } else {
                 form = form.child(size);
             }
         }
         let scroll = div().id("ws-site-scroll").flex_1().min_h_0().max_h(px(600.0)).overflow_y_scroll().child(form);
         let err = w.err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err.or(Some(("保存前会用 nginx -t 检查,不通过自动还原".into(), c::ghost()))), "保存", all_ok, cx);
-        let head = self.web_title(if editing { "编辑站点" } else { "新建站点" }, "反向代理、静态站点或跳转;更多设置在站点管理里", cx);
+        let foot = self.web_footer(err.or(Some((tr("保存前会用 nginx -t 检查,不通过自动还原", "Validated with nginx -t before saving; auto-reverted on failure").into(), c::ghost()))), tr("保存", "Save"), all_ok, cx);
+        let head = self.web_title(if editing { tr("编辑站点", "Edit site") } else { tr("新建站点", "New site") }, tr("反向代理、静态站点或跳转;更多设置在站点管理里", "Reverse proxy, static site, or redirect; more options in site settings"), cx);
         crate::ui::modal(
             "web-dlg-site",
             DLG_W_SITE_FORM,
@@ -3291,15 +3467,15 @@ impl Home {
                     .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(c::accent_soft()).border_color(c::accent()))
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.web_drop_certs(paths.paths(), window, cx)))
                     .child(icon(IconName::FileUp, 22.0, c::muted()))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("把证书和私钥文件拖到这里"))
-                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(".pem / .crt / .cer / .key,会按内容自动分辨;也可以直接粘贴到下面")),
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(tr("把证书和私钥文件拖到这里", "Drop certificate and private key files here")))
+                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr(".pem / .crt / .cer / .key,会按内容自动分辨;也可以直接粘贴到下面", ".pem / .crt / .cer / .key, auto-detected by content; or paste below"))),
             )
-            .child(crate::ui::form_field("证书名").required().hint("小写字母、数字、点和短横线").child(self.web_in(0, false, true)))
-            .child(crate::ui::form_field("证书").note("含中间证书链").child(area(w.area.first(), 120.0)))
-            .child(crate::ui::form_field("私钥").hint("上传后不再显示").child(area(w.area.get(1), 120.0)));
+            .child(crate::ui::form_field(tr("证书名", "Certificate name")).required().hint(tr("小写字母、数字、点和短横线", "Lowercase letters, digits, dots, and hyphens")).child(self.web_in(0, false, true)))
+            .child(crate::ui::form_field(tr("证书", "Certificate")).note(tr("含中间证书链", "Include intermediate chain")).child(area(w.area.first(), 120.0)))
+            .child(crate::ui::form_field(tr("私钥", "Private key")).hint(tr("上传后不再显示", "Not shown again after upload")).child(area(w.area.get(1), 120.0)));
         let err = w.err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err.or(Some(("会检查证书格式、私钥是否匹配、是否过期".into(), c::ghost()))), "上传", !self.web_val(0, cx).is_empty(), cx);
-        self.web_modal("web-dlg-up", DLG_W_SITE, [self.web_title("上传证书", "已有的证书文件", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let foot = self.web_footer(err.or(Some((tr("会检查证书格式、私钥是否匹配、是否过期", "Validates certificate format, key match, and expiration").into(), c::ghost()))), tr("上传", "Upload"), !self.web_val(0, cx).is_empty(), cx);
+        self.web_modal("web-dlg-up", DLG_W_SITE, [self.web_title(tr("上传证书", "Upload certificate"), tr("已有的证书文件", "Existing certificate files"), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     fn web_dlg_cert_edit(&self, old: &str, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3310,10 +3486,16 @@ impl Home {
         }
         let new_name = self.web_val(0, cx);
         let renamed = new_name != old;
-        let name_err = (!new_name.is_empty() && !crate::srvdata::valid_name(&new_name)).then_some("只能用小写字母、数字、点、下划线和短横线");
+        let name_err = (!new_name.is_empty() && !crate::srvdata::valid_name(&new_name)).then_some(tr("只能用小写字母、数字、点、下划线和短横线", "Only lowercase letters, digits, dots, underscores, and hyphens are allowed"));
         let users = self.web_state().map(|s| s.cert_users(old)).unwrap_or_default();
-        let mut name_field = crate::ui::form_field("证书名").required().err(name_err).child(self.web_in(0, name_err.is_some(), true));
-        name_field = name_field.hint(if users.is_empty() { "没有站点在用它".to_string() } else { format!("{} 会同步改成新名字", users.join("、")) });
+        let mut name_field = crate::ui::form_field(tr("证书名", "Certificate name")).required().err(name_err).child(self.web_in(0, name_err.is_some(), true));
+        name_field = name_field.hint(if users.is_empty() {
+            tr("没有站点在用它", "Not used by any site").to_string()
+        } else if is_en() {
+            format!("{} will be updated to the new name", users.join(", "))
+        } else {
+            format!("{} 会同步改成新名字", users.join("、"))
+        });
         let mut body = self.web_body().child(name_field);
         let area = |e: Option<&Entity<TextareaState>>, h: f32| {
             div()
@@ -3345,11 +3527,11 @@ impl Home {
                         .collect();
                     crate::ui::option_cards(v)
                 };
-                let auto = cards(["wce-a0", "wce-a1"], [(IconName::RefreshCw, "自动续期", "到期前由服务器上的定时任务续期", true), (IconName::Hand, "手动续期", "只在你点续期时更新", false)], [w.c_auto, !w.c_auto], |w, v| w.c_auto = v);
-                let method = cards(["wce-m0", "wce-m1"], [(IconName::Globe, "HTTP 验证", "80 端口能从外网访问", false), (IconName::Server, "DNS 验证", "在 DNS 里加临时记录,泛域名必须用它", true)], [!w.i_dns, w.i_dns], |w, v| w.i_dns = v);
-                body = body.child(crate::ui::form_field("续期").child(auto)).child(crate::ui::form_field("验证方式").child(method));
+                let auto = cards(["wce-a0", "wce-a1"], [(IconName::RefreshCw, tr("自动续期", "Auto-renew"), tr("到期前由服务器上的定时任务续期", "Renewed automatically by server cron before expiry"), true), (IconName::Hand, tr("手动续期", "Manual renewal"), tr("只在你点续期时更新", "Renew only when triggered manually"), false)], [w.c_auto, !w.c_auto], |w, v| w.c_auto = v);
+                let method = cards(["wce-m0", "wce-m1"], [(IconName::Globe, tr("HTTP 验证", "HTTP verification"), tr("80 端口能从外网访问", "Port 80 reachable from the internet"), false), (IconName::Server, tr("DNS 验证", "DNS verification"), tr("在 DNS 里加临时记录,泛域名必须用它", "Add a temporary DNS record; required for wildcards"), true)], [!w.i_dns, w.i_dns], |w, v| w.i_dns = v);
+                body = body.child(crate::ui::form_field(tr("续期", "Renewal")).child(auto)).child(crate::ui::form_field(tr("验证方式", "Verification method")).child(method));
                 let ca_pick: AnyElement = if acme_list.is_empty() {
-                    Self::web_empty_pick(IconName::Mail, "还没有证书账号").into_any_element()
+                    Self::web_empty_pick(IconName::Mail, tr("还没有证书账号", "No certificate accounts yet")).into_any_element()
                 } else {
                     let items: Vec<crate::ui::MenuItem> = acme_list.iter().map(|a| crate::ui::MenuItem::new(a.email.clone()).sub(if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })).collect();
                     let sel = w.i_ca.as_ref().and_then(|id| acme_list.iter().position(|a| &a.id == id)).unwrap_or(0);
@@ -3381,10 +3563,10 @@ impl Home {
                     )
                     .into_any_element()
                 };
-                body = body.child(crate::ui::form_field("证书账号").hint("在哪个颁发机构、用哪个邮箱续期").child(ca_pick));
+                body = body.child(crate::ui::form_field(tr("证书账号", "Certificate account")).hint(tr("在哪个颁发机构、用哪个邮箱续期", "CA and email used for renewal")).child(ca_pick));
                 if w.i_dns {
                     let pick: AnyElement = if dns_list.is_empty() {
-                        Self::web_empty_pick(IconName::Cloud, "还没有 DNS 账号").into_any_element()
+                        Self::web_empty_pick(IconName::Cloud, tr("还没有 DNS 账号", "No DNS accounts yet")).into_any_element()
                     } else {
                         let provs = web::dns_providers();
                         let items: Vec<crate::ui::MenuItem> = dns_list.iter().map(|d| crate::ui::MenuItem::new(d.name.clone()).sub(provs.iter().find(|p| p.0 == d.provider).map_or(d.provider.clone(), |p| p.1.to_string()))).collect();
@@ -3417,24 +3599,30 @@ impl Home {
                         )
                         .into_any_element()
                     };
-                    body = body.child(crate::ui::form_field("DNS 账号").hint("在哪个 DNS 服务商里添加验证记录").child(pick));
+                    body = body.child(crate::ui::form_field(tr("DNS 账号", "DNS account")).hint(tr("在哪个 DNS 服务商里添加验证记录", "DNS provider for verification records")).child(pick));
                 }
             }
             "upload" => {
                 body = body
-                    .child(crate::ui::form_field("替换证书").note("含中间证书链;不换就留空").child(area(w.area.first(), 120.0)))
-                    .child(crate::ui::form_field("替换私钥").hint("上传后不再显示").child(area(w.area.get(1), 120.0)));
+                    .child(crate::ui::form_field(tr("替换证书", "Replace certificate")).note(tr("含中间证书链;不换就留空", "Include intermediate chain; leave blank to keep")).child(area(w.area.first(), 120.0)))
+                    .child(crate::ui::form_field(tr("替换私钥", "Replace private key")).hint(tr("上传后不再显示", "Not shown again after upload")).child(area(w.area.get(1), 120.0)));
             }
             _ => {}
         }
         let replacing = !self.web_area_val(0, cx).trim().is_empty() || !self.web_area_val(1, cx).trim().is_empty();
-        let hint = if renamed { "改名会同步改站点配置,nginx -t 不通过自动还原;请单独保存".to_string() } else if replacing { "会检查证书格式、私钥是否匹配、是否过期".to_string() } else { "改完点保存".to_string() };
+        let hint = if renamed {
+            tr("改名会同步改站点配置,nginx -t 不通过自动还原;请单独保存", "Renaming updates site configs and auto-reverts if nginx -t fails; save rename separately").to_string()
+        } else if replacing {
+            tr("会检查证书格式、私钥是否匹配、是否过期", "Validates certificate format, key match, and expiration").to_string()
+        } else {
+            tr("改完点保存", "Click Save when done").to_string()
+        };
         let left = match &w.err {
             Some(e) => Some((e.clone(), c::danger())),
             None => Some((hint, c::ghost())),
         };
-        let foot = self.web_footer(left, "保存", !new_name.is_empty() && name_err.is_none(), cx);
-        self.web_modal("web-dlg-cert-edit", DLG_W_SITE, [self.web_title("编辑证书", SharedString::from(format!("{} · {}", crate::srvdata::display_name(old), ce.domains.join(" "))), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let foot = self.web_footer(left, tr("保存", "Save"), !new_name.is_empty() && name_err.is_none(), cx);
+        self.web_modal("web-dlg-cert-edit", DLG_W_SITE, [self.web_title(tr("编辑证书", "Edit certificate"), SharedString::from(format!("{} · {}", crate::srvdata::display_name(old), ce.domains.join(" "))), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     fn web_dlg_issue(&self, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3449,7 +3637,10 @@ impl Home {
 
         // ---- 验证方式:两张选项卡片
         let mut methods: Vec<Stateful<Div>> = Vec::new();
-        for (i, (d, ic, title, desc)) in [(false, IconName::Globe, "HTTP 验证", "域名已解析到这台服务器,80 端口能从外网访问"), (true, IconName::Server, "DNS 验证", "在 DNS 里加一条临时记录,可申请泛域名")].into_iter().enumerate() {
+        for (i, (d, ic, title, desc)) in [
+            (false, IconName::Globe, tr("HTTP 验证", "HTTP verification"), tr("域名已解析到这台服务器,80 端口能从外网访问", "Domain points to this server and port 80 is publicly reachable")),
+            (true, IconName::Server, tr("DNS 验证", "DNS verification"), tr("在 DNS 里加一条临时记录,可申请泛域名", "Add a temporary DNS record; supports wildcard domains")),
+        ].into_iter().enumerate() {
             methods.push(crate::ui::option_card(("wi-m", i), ic, title, desc, w.i_dns == d).on_click(cx.listener(move |this, _, _, cx| {
                 let w = this.web_mut();
                 w.i_dns = d;
@@ -3459,9 +3650,9 @@ impl Home {
         }
 
         // ---- 证书账号:下拉
-        let add_ca = crate::ui::form_link("wi-ca-add", Some(IconName::Plus), "添加账号").on_click(cx.listener(|this, _, window, cx| this.web_open_acme(window, cx)));
+        let add_ca = crate::ui::form_link("wi-ca-add", Some(IconName::Plus), tr("添加账号", "Add account")).on_click(cx.listener(|this, _, window, cx| this.web_open_acme(window, cx)));
         let ca_pick: AnyElement = if acme_list.is_empty() {
-            Self::web_empty_pick(IconName::Mail, "还没有证书账号,先添加一个").into_any_element()
+            Self::web_empty_pick(IconName::Mail, tr("还没有证书账号,先添加一个", "No certificate accounts yet; add one first")).into_any_element()
         } else {
             let items: Vec<crate::ui::MenuItem> = acme_list.iter().map(|a| crate::ui::MenuItem::new(a.email.clone()).sub(if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" })).collect();
             let sel = w.i_ca.as_ref().and_then(|id| acme_list.iter().position(|a| &a.id == id)).unwrap_or(0);
@@ -3503,21 +3694,21 @@ impl Home {
         let mut body = self
             .web_body()
             .child(
-                crate::ui::form_field("域名")
+                crate::ui::form_field(tr("域名", "Domains"))
                     .required()
-                    .hint("多个域名用空格分隔;泛域名写 *.example.com,只能用 DNS 验证")
-                    .err(wild_err.then_some("泛域名只能用 DNS 验证,请把验证方式换成 DNS"))
+                    .hint(tr("多个域名用空格分隔;泛域名写 *.example.com,只能用 DNS 验证", "Separate multiple domains with spaces; wildcards (*.example.com) require DNS verification"))
+                    .err(wild_err.then_some(tr("泛域名只能用 DNS 验证,请把验证方式换成 DNS", "Wildcard domains require DNS verification; switch method to DNS")))
                     .child(self.web_in(0, wild_err, true)),
             )
-            .child(crate::ui::form_field("证书名").note("可不填,默认用第一个域名").child(self.web_in(1, false, true)))
-            .child(crate::ui::form_field("验证方式").child(crate::ui::option_cards(methods)))
-            .child(crate::ui::form_field("证书账号").action(add_ca).hint("在哪个颁发机构、用哪个邮箱申请;邮箱用于接收到期通知").child(ca_pick));
+            .child(crate::ui::form_field(tr("证书名", "Certificate name")).note(tr("可不填,默认用第一个域名", "Optional; defaults to the first domain")).child(self.web_in(1, false, true)))
+            .child(crate::ui::form_field(tr("验证方式", "Verification method")).child(crate::ui::option_cards(methods)))
+            .child(crate::ui::form_field(tr("证书账号", "Certificate account")).action(add_ca).hint(tr("在哪个颁发机构、用哪个邮箱申请;邮箱用于接收到期通知", "CA and email for issuance; email receives expiry notices")).child(ca_pick));
 
         // ---- DNS 账号(DNS 验证时)
         if w.i_dns {
-            let add_dns = crate::ui::form_link("wi-d-add", Some(IconName::Plus), "添加账号").on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx)));
+            let add_dns = crate::ui::form_link("wi-d-add", Some(IconName::Plus), tr("添加账号", "Add account")).on_click(cx.listener(|this, _, window, cx| this.web_open_dns(window, cx)));
             let pick: AnyElement = if dns_list.is_empty() {
-                Self::web_empty_pick(IconName::Cloud, "还没有 DNS 账号,先添加一个").into_any_element()
+                Self::web_empty_pick(IconName::Cloud, tr("还没有 DNS 账号,先添加一个", "No DNS accounts yet; add one first")).into_any_element()
             } else {
                 let provs = web::dns_providers();
                 let items: Vec<crate::ui::MenuItem> = dns_list.iter().map(|d| crate::ui::MenuItem::new(d.name.clone()).sub(provs.iter().find(|p| p.0 == d.provider).map_or(d.provider.clone(), |p| p.1.to_string()))).collect();
@@ -3556,7 +3747,7 @@ impl Home {
                 )
                 .into_any_element()
             };
-            body = body.child(crate::ui::form_field("DNS 账号").action(add_dns).hint("在哪个 DNS 服务商里添加验证记录").child(pick));
+            body = body.child(crate::ui::form_field(tr("DNS 账号", "DNS account")).action(add_dns).hint(tr("在哪个 DNS 服务商里添加验证记录", "DNS provider for verification records")).child(pick));
         }
 
         // ---- 预检提醒(HTTP 验证)
@@ -3571,11 +3762,11 @@ impl Home {
         let can = !self.web_val(0, cx).is_empty() && w.i_ca.is_some() && !wild_err;
         let left = match &w.err {
             Some(e) => Some((e.clone(), c::danger())),
-            None if self.web_val(0, cx).is_empty() => Some(("填好域名就可以申请".to_string(), c::ghost())),
-            None => Some(("成功后自动装上续期任务".to_string(), c::ghost())),
+            None if self.web_val(0, cx).is_empty() => Some((tr("填好域名就可以申请", "Enter domains to issue").to_string(), c::ghost())),
+            None => Some((tr("成功后自动装上续期任务", "Auto-renewal task is installed automatically on success").to_string(), c::ghost())),
         };
-        let foot = self.web_footer(left, if warned { "仍然申请" } else { "申请" }, can, cx);
-        self.web_modal("web-dlg-issue", DLG_W_ISSUE, [self.web_title("申请证书", "免费证书,由服务器上的 otter-helper 直接向证书颁发机构申请", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let foot = self.web_footer(left, if warned { tr("仍然申请", "Issue anyway") } else { tr("申请", "Issue") }, can, cx);
+        self.web_modal("web-dlg-issue", DLG_W_ISSUE, [self.web_title(tr("申请证书", "Issue certificate"), tr("免费证书,由服务器上的 otter-helper 直接向证书颁发机构申请", "Free certificate issued directly from the CA by otter-helper on the server"), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     fn web_dlg_dns(&self, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3647,28 +3838,28 @@ impl Home {
         };
         let mut body = self
             .web_body()
-            .child(crate::ui::form_field("服务商").child(if editing { div().h(px(crate::ui::FIELD_H)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(provs[cur].1).into_any_element() } else { prov.into_any_element() }))
-            .child(crate::ui::form_field("账号名").required().hint("申请证书时用它区分账号").child(self.web_in(0, false, false)))
+            .child(crate::ui::form_field(tr("服务商", "Provider")).child(if editing { div().h(px(crate::ui::FIELD_H)).flex().items_center().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(provs[cur].1).into_any_element() } else { prov.into_any_element() }))
+            .child(crate::ui::form_field(tr("账号名", "Account name")).required().hint(tr("申请证书时用它区分账号", "Used to identify this account when issuing certificates")).child(self.web_in(0, false, false)))
             .child(crate::ui::form_field(keys[0]).required().hint(hints[0]).child(secret_in(1)));
         if !keys[1].is_empty() {
             body = body.child(crate::ui::form_field(keys[1]).required().hint(hints[1]).child(secret_in(2)));
         }
-        let hint = if editing { "密钥默认隐藏,点右侧的眼睛查看;改了就会整体重写" } else { "密钥存在服务器上(权限 600),之后不再显示" };
+        let hint = if editing { tr("密钥默认隐藏,点右侧的眼睛查看;改了就会整体重写", "Credentials are hidden by default; click the eye icon to reveal. Any change overwrites the file") } else { tr("密钥存在服务器上(权限 600),之后不再显示", "Credentials are saved on the server (mode 600) and won't be shown again") };
         let left: (SharedString, Rgba) = match (&w.err, &w.d_test_res, w.d_testing) {
             (Some(e), _, _) => (e.clone().into(), c::danger()),
-            (_, _, true) => ("正在本机直连测试…".into(), c::muted()),
+            (_, _, true) => (tr("正在本机直连测试…", "Testing connection from this machine…").into(), c::muted()),
             (_, Some(Ok(msg)), _) => (msg.clone().into(), c::online()),
             (_, Some(Err(e)), _) => (e.clone().into(), c::danger()),
             _ => (hint.into(), c::ghost()),
         };
         let can_test = !w.d_testing && !w.d_loading && w.busy.is_none() && !self.web_val(1, cx).is_empty() && (keys[1].is_empty() || !self.web_val(2, cx).is_empty());
-        let test = crate::node_form::ctl_btn("wd-test", Some(IconName::Zap), if w.d_testing { "测试中…" } else { "测试连接" }, 34.0)
+        let test = crate::node_form::ctl_btn("wd-test", Some(IconName::Zap), if w.d_testing { tr("测试中…", "Testing…") } else { tr("测试连接", "Test connection") }, 34.0)
             .when(!can_test, |d| d.opacity(0.45))
             .when(can_test, |d| d.on_click(cx.listener(|this, _, _, cx| this.web_test_dns(cx))));
         let can_save = !self.web_val(0, cx).is_empty() && (editing || !self.web_val(1, cx).is_empty());
-        let (cancel, ok) = self.web_btns("保存", can_save, cx);
+        let (cancel, ok) = self.web_btns(tr("保存", "Save"), can_save, cx);
         let foot = crate::ui::form_foot(Some(left), [test.into_any_element(), cancel.into_any_element(), ok.into_any_element()]);
-        self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title(if editing { "编辑 DNS 账号" } else { "添加 DNS 账号" }, "用于 DNS 验证和泛域名证书。密钥保存在服务器 /opt/otter/websites/secrets/dns/,Otter 不开着服务器也能自动续期", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        self.web_modal("web-dlg-dns", DLG_W_DNS, [self.web_title(if editing { tr("编辑 DNS 账号", "Edit DNS account") } else { tr("添加 DNS 账号", "Add DNS account") }, tr("用于 DNS 验证和泛域名证书。密钥保存在服务器 /opt/otter/websites/secrets/dns/,Otter 不开着服务器也能自动续期", "For DNS verification and wildcard certs. Credentials are stored in /opt/otter/websites/secrets/dns/ on the server so auto-renewal works even when Otter is closed"), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     /// 账号列表窗口(只读内容版式:只换头尾):DNS 账号可编辑、删除,证书账号可删除;标签行右侧「添加账号」
@@ -3690,23 +3881,26 @@ impl Home {
             let items = st.map(|s| s.dns.clone()).unwrap_or_default();
             count = items.len();
             if items.is_empty() {
-                empty = Some(Self::web_empty_pick(IconName::Cloud, "还没有 DNS 账号"));
+                empty = Some(Self::web_empty_pick(IconName::Cloud, tr("还没有 DNS 账号", "No DNS accounts yet")));
             }
             for (i, d) in items.iter().enumerate() {
                 let (id, id2, nm) = (d.id.clone(), d.id.clone(), d.name.clone());
-                let prov = web::dns_providers().into_iter().find(|p| p.0 == d.provider).map(|p| p.1).unwrap_or("未知");
+                let prov = web::dns_providers().into_iter().find(|p| p.0 == d.provider).map(|p| p.1).unwrap_or_else(|| tr("未知", "Unknown"));
                 rows.push(
                     cell(d.name.clone(), prov.to_string(), i).child(
                         act()
-                        .child(tip(icon_btn(("wad-ed", i), IconName::Pencil, c::secondary()), "编辑").on_click(cx.listener(move |this, _, window, cx| this.web_open_dns_edit(&id2, window, cx))))
-                        .child(tip(icon_btn(("wad-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                        .child(tip(icon_btn(("wad-ed", i), IconName::Pencil, c::secondary()), tr("编辑", "Edit")).on_click(cx.listener(move |this, _, window, cx| this.web_open_dns_edit(&id2, window, cx))))
+                        .child(tip(icon_btn(("wad-del", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                             this.web_ask(
                                 WebConfirm {
-                                    title: "删除 DNS 账号",
+                                    title: tr("删除 DNS 账号", "Delete DNS account"),
                                     name: nm.clone(),
-                                    detail: "DNS 账号".into(),
-                                    points: vec![(IconName::Trash, c::danger(), "从服务器删除保存的 API 密钥".into()), (IconName::TriangleAlert, c::warn(), "用到它的泛域名证书之后无法自动续期".into())],
-                                    label: "删除账号",
+                                    detail: tr("DNS 账号", "DNS account").into(),
+                                    points: vec![
+                                        (IconName::Trash, c::danger(), tr("从服务器删除保存的 API 密钥", "Delete saved API credentials from the server").into()),
+                                        (IconName::TriangleAlert, c::warn(), tr("用到它的泛域名证书之后无法自动续期", "Wildcard certificates using it will no longer auto-renew").into()),
+                                    ],
+                                    label: tr("删除账号", "Delete account"),
                                     danger: true,
                                     act: Pending::DeleteDns(id.clone()),
                                 },
@@ -3720,19 +3914,22 @@ impl Home {
             let items = st.map(|s| s.acme.clone()).unwrap_or_default();
             count = items.len();
             if items.is_empty() {
-                empty = Some(Self::web_empty_pick(IconName::Mail, "还没有证书账号"));
+                empty = Some(Self::web_empty_pick(IconName::Mail, tr("还没有证书账号", "No certificate accounts yet")));
             }
             for (i, a) in items.iter().enumerate() {
                 let (id, em) = (a.id.clone(), a.email.clone());
                 rows.push(
-                    cell(a.email.clone(), (if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" }).to_string(), i).child(act().child(tip(icon_btn(("waa-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                    cell(a.email.clone(), (if a.ca == "zerossl" { "ZeroSSL" } else { "Let's Encrypt" }).to_string(), i).child(act().child(tip(icon_btn(("waa-del", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                         this.web_ask(
                             WebConfirm {
-                                title: "删除证书账号",
+                                title: tr("删除证书账号", "Delete certificate account"),
                                 name: em.clone(),
-                                detail: "证书账号".into(),
-                                points: vec![(IconName::Trash, c::danger(), "从服务器删除账号私钥".into()), (IconName::TriangleAlert, c::warn(), "还有证书在用它时不能删除;删除后再申请要重新注册".into())],
-                                label: "删除账号",
+                                detail: tr("证书账号", "Certificate account").into(),
+                                points: vec![
+                                    (IconName::Trash, c::danger(), tr("从服务器删除账号私钥", "Delete account private key from the server").into()),
+                                    (IconName::TriangleAlert, c::warn(), tr("还有证书在用它时不能删除;删除后再申请要重新注册", "Cannot delete while certificates use it; must re-register to issue again after deletion").into()),
+                                ],
+                                label: tr("删除账号", "Delete account"),
                                 danger: true,
                                 act: Pending::DeleteAcme(id.clone()),
                             },
@@ -3744,15 +3941,16 @@ impl Home {
         }
         let list = match empty {
             Some(e) => e,
-            None => table_flow(header(if dns { "账号名" } else { "邮箱" }, if dns { "服务商" } else { "颁发机构" }), rows, true),
+            None => table_flow(header(if dns { tr("账号名", "Account") } else { tr("邮箱", "Email") }, if dns { tr("服务商", "Provider") } else { tr("颁发机构", "CA") }), rows, true),
         };
-        let add = crate::ui::form_link("wa-add", Some(IconName::Plus), "添加账号").on_click(cx.listener(move |this, _, window, cx| if dns { this.web_open_dns(window, cx) } else { this.web_open_acme(window, cx) }));
-        let body = self.web_body().child(crate::ui::form_field("已有账号").note(format!("{count} 个")).action(add).child(list));
-        let close = crate::node_form::ctl_btn("wa-close", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
+        let add = crate::ui::form_link("wa-add", Some(IconName::Plus), tr("添加账号", "Add account")).on_click(cx.listener(move |this, _, window, cx| if dns { this.web_open_dns(window, cx) } else { this.web_open_acme(window, cx) }));
+        let count_note = if is_en() { format!("{count}") } else { format!("{count} 个") };
+        let body = self.web_body().child(crate::ui::form_field(tr("已有账号", "Existing accounts")).note(count_note).action(add).child(list));
+        let close = crate::node_form::ctl_btn("wa-close", None, tr("关闭", "Close"), 34.0).on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
         let (title, sub, hint) = if dns {
-            ("DNS 账号", "DNS 验证和泛域名证书用的服务商账号", "密钥保存在服务器上,不回显;编辑时留空就保持原密钥")
+            (tr("DNS 账号", "DNS accounts"), tr("DNS 验证和泛域名证书用的服务商账号", "DNS provider accounts for DNS verification and wildcard certificates"), tr("密钥保存在服务器上,不回显;编辑时留空就保持原密钥", "Credentials are stored on the server; leave blank when editing to keep existing keys"))
         } else {
-            ("证书账号", "向证书颁发机构注册的 ACME 账号", "邮箱和颁发机构注册后不能改,要换就删掉重新添加")
+            (tr("证书账号", "Certificate accounts"), tr("向证书颁发机构注册的 ACME 账号", "ACME accounts registered with a certificate authority"), tr("邮箱和颁发机构注册后不能改,要换就删掉重新添加", "Email and CA cannot be changed after registration; delete and re-add to change"))
         };
         let foot = crate::ui::form_foot(Some((hint.into(), c::ghost())), [close.into_any_element()]);
         self.web_modal("web-dlg-accounts", DLG_W_DNS, [self.web_title(title, sub, cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
@@ -3764,7 +3962,7 @@ impl Home {
             return div().id("web-dlg-empty");
         }
         let mut cas: Vec<Stateful<Div>> = Vec::new();
-        for (i, (z, l, d)) in [(false, "Let's Encrypt", "免费,最常用"), (true, "ZeroSSL", "免费,备选的颁发机构")].into_iter().enumerate() {
+        for (i, (z, l, d)) in [(false, "Let's Encrypt", tr("免费,最常用", "Free, most popular")), (true, "ZeroSSL", tr("免费,备选的颁发机构", "Free alternative CA"))].into_iter().enumerate() {
             cas.push(crate::ui::option_card(("wa-ca", i), IconName::ShieldCheck, l, d, w.i_zero == z).on_click(cx.listener(move |this, _, _, cx| {
                 this.web_mut().i_zero = z;
                 cx.notify();
@@ -3774,11 +3972,11 @@ impl Home {
         let bad = !email.is_empty() && !email.contains('@');
         let body = self
             .web_body()
-            .child(crate::ui::form_field("颁发机构").child(crate::ui::option_cards(cas)))
-            .child(crate::ui::form_field("邮箱").required().hint("颁发机构用它发送到期提醒;申请证书时选同一个邮箱就复用这个账号").err(bad.then_some("邮箱格式不对")).child(self.web_in(0, bad, true)));
+            .child(crate::ui::form_field(tr("颁发机构", "Certificate authority")).child(crate::ui::option_cards(cas)))
+            .child(crate::ui::form_field(tr("邮箱", "Email")).required().hint(tr("颁发机构用它发送到期提醒;申请证书时选同一个邮箱就复用这个账号", "Used by the CA for expiry reminders; select the same email to reuse this account")).err(bad.then_some(tr("邮箱格式不对", "Invalid email format"))).child(self.web_in(0, bad, true)));
         let err = w.err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err.or(Some(("账号私钥保存在服务器上,只有 root 能读".into(), c::ghost()))), "注册", email.contains('@'), cx);
-        self.web_modal("web-dlg-acme", DLG_W_DNS, [self.web_title("添加证书账号", "在服务器上向颁发机构注册 ACME 账号,申请证书时使用", cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
+        let foot = self.web_footer(err.or(Some((tr("账号私钥保存在服务器上,只有 root 能读", "Account private key is stored on the server, readable only by root").into(), c::ghost()))), tr("注册", "Register"), email.contains('@'), cx);
+        self.web_modal("web-dlg-acme", DLG_W_DNS, [self.web_title(tr("添加证书账号", "Add certificate account"), tr("在服务器上向颁发机构注册 ACME 账号,申请证书时使用", "Register an ACME account with the CA on the server for issuing certificates"), cx).into_any_element(), body.into_any_element(), foot.into_any_element()], cx)
     }
 
     /// 整体配置抽屉:直接编辑 nginx.conf,保存走「原地写入 → nginx -t → reload,失败还原」
@@ -3794,13 +3992,13 @@ impl Home {
             .border_b_1()
             .border_color(c::border())
             .child(icon(IconName::FileText, 16.0, c::secondary()))
-            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child("配置修改 · nginx.conf"))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("保存前会用 nginx -t 检查,不通过自动还原"))
-            .child(tip(icon_btn(("web-conf-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))), "关闭"));
+            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(tr("配置修改 · nginx.conf", "Edit config · nginx.conf")))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("保存前会用 nginx -t 检查,不通过自动还原", "Validated with nginx -t before saving; auto-reverted on failure")))
+            .child(tip(icon_btn(("web-conf-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.web_close(cx))), tr("关闭", "Close")));
         let ed = self.web_ui().conf_ed.clone();
         let body = div().flex_1().min_h_0().overflow_hidden().children(ed.map(|e| gpui_kit::component::input::Editor::new(&e).appearance(false).h_full()));
         let err = self.web_ui().err.clone().map(|e| (e, c::danger()));
-        let foot = self.web_footer(err, "保存", true, cx);
+        let foot = self.web_footer(err, tr("保存", "Save"), true, cx);
         crate::ui::drawer("web-conf", 860.0, false, |_, _, _| {}, [head.into_any_element(), body.into_any_element(), foot.into_any_element()]).into_any_element()
     }
 
@@ -3821,8 +4019,8 @@ impl Home {
     fn web_log_drawer(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let w = self.web_ui();
         let name = w.log_site.clone().unwrap_or_else(|| "OpenResty".to_string());
-        let sub = div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if w.log_site.is_some() { "站点日志" } else { "全局日志" });
-        let tabs = [("访问日志", false), ("错误日志", true)].map(|(label, err)| {
+        let sub = div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if w.log_site.is_some() { tr("站点日志", "Site log") } else { tr("全局日志", "Global log") });
+        let tabs = [(tr("访问日志", "Access log"), false), (tr("错误日志", "Error log"), true)].map(|(label, err)| {
             crate::ui::page_tab(("web-log-tab", err as usize), label, None, w.log_err == err)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.web_ui().log_err != err {
@@ -3834,7 +4032,7 @@ impl Home {
         });
         let close = drawer_close("web-log-close").on_click(cx.listener(|this, _, _, cx| this.web_close(cx)));
         let head = drawer_head(IconName::ScrollText, name, sub, tabs, close);
-        let body = self.log_pane("web-log", &w.logs, |h| &mut h.web_mut().logs, "这份日志是空的", cx);
+        let body = self.log_pane("web-log", &w.logs, |h| &mut h.web_mut().logs, tr("这份日志是空的", "This log is empty"), cx);
         crate::ui::drawer("web-log-drawer", drawer_width(window), true, cx.listener(|this, _, _, cx| this.web_close(cx)), [head.into_any_element(), body]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.web_close(cx);

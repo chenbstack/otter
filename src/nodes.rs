@@ -3,6 +3,7 @@
 use gpui_kit::component::input::InputState;
 
 use super::*;
+use crate::i18n::{is_en, tr};
 use crate::node_form::NodeForm;
 use crate::workspace::NodeMode;
 
@@ -54,13 +55,13 @@ impl NodesView {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            NodesView::Hosts => "主机",
-            NodesView::Tunnels => "隧道",
-            NodesView::Keychain => "钥匙串",
-            NodesView::BackupStores => "备份存储",
-            NodesView::KnownHosts => "信任",
-            NodesView::Logs => "日志",
-            NodesView::Settings => "设置",
+            NodesView::Hosts => tr("主机", "Hosts"),
+            NodesView::Tunnels => tr("隧道", "Tunnels"),
+            NodesView::Keychain => tr("钥匙串", "Keychain"),
+            NodesView::BackupStores => tr("备份存储", "Backup Storage"),
+            NodesView::KnownHosts => tr("信任", "Trust"),
+            NodesView::Logs => tr("日志", "Logs"),
+            NodesView::Settings => tr("设置", "Settings"),
         }
     }
 
@@ -81,7 +82,7 @@ impl Home {
     /// 创建搜索输入框(需要 window 和 cx,所以不放在 `new` 里)
     pub(crate) fn init_node_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.node_search.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("搜索节点"));
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索节点", "Search nodes")));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();
             self.node_search = Some(s);
         }
@@ -142,7 +143,7 @@ impl Home {
             .cursor_pointer()
             .hover(|s| s.bg(c::hover()).text_color(c::text()))
             .child(icon(IconName::Plus, 13.0, c::muted()))
-            .child("新建节点")
+            .child(tr("新建节点", "New Node"))
             .on_click(cx.listener(|this, _, window, cx| this.open_add_node(window, cx)));
         let add_more = div()
             .id("add-node-more")
@@ -173,7 +174,7 @@ impl Home {
             .when(self.add_menu, |d| {
                 d.child(div().absolute().top(px(split_h + 4.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
                     "add-node-menu",
-                    vec![crate::ui::MenuItem::new("新建分组").icon(IconName::FolderPlus), crate::ui::MenuItem::new("导入").icon(IconName::FileUp)],
+                    vec![crate::ui::MenuItem::new(tr("新建分组", "New Group")).icon(IconName::FolderPlus), crate::ui::MenuItem::new(tr("导入", "Import")).icon(IconName::FileUp)],
                     None,
                     crate::ui::MenuSide::Below,
                     0.0,
@@ -265,7 +266,7 @@ impl Home {
                 d.text_color(c::muted()).cursor_pointer().hover(|s| s.bg(c::hover()).text_color(c::text()))
             })
             .when(self.node_group.is_none(), |d| d.text_color(c::text()))
-            .child("全部节点")
+            .child(tr("全部节点", "All Nodes"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.node_group = None;
                 cx.notify();
@@ -320,7 +321,7 @@ impl Home {
         let mut first = true;
         if self.node_group.is_none() && !searching {
             let folders: Vec<_> = self.groups.iter().enumerate().map(|(gi, g)| self.folder_card(gi, g, card_w, cx)).collect();
-            list = list.child(section("分组", true)).child(grid(folders));
+            list = list.child(section(tr("分组", "Groups"), true)).child(grid(folders));
             first = false;
         }
 
@@ -340,12 +341,12 @@ impl Home {
         }
         if nodes.is_empty() {
             if self.all_nodes().next().is_none() {
-                list = list.child(empty_state(IconName::Server, "还没有节点", "点右上角「新建节点」添加第一台服务器"));
+                list = list.child(empty_state(IconName::Server, tr("还没有节点", "No Nodes Yet"), tr("点右上角「新建节点」添加第一台服务器", "Click New Node in the top-right to add your first server")));
             } else {
-                list = list.child(empty_state(IconName::Search, "没有匹配的节点", "换个关键词或筛选条件"));
+                list = list.child(empty_state(IconName::Search, tr("没有匹配的节点", "No Matching Nodes"), tr("换个关键词或筛选条件", "Try a different keyword or filter")));
             }
         } else {
-            let label = if searching { "搜索结果" } else { "节点" };
+            let label = if searching { tr("搜索结果", "Search Results") } else { tr("节点", "Nodes") };
             let cards: Vec<_> = nodes.into_iter().map(|n| self.node_card(n, card_w, cx)).collect();
             list = list.child(section(label, first)).child(grid(cards));
         }
@@ -421,7 +422,11 @@ impl Home {
                         div()
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::muted())
-                            .child(format!("{} 个节点", g.nodes.len())),
+                            .child(if is_en() {
+                                if g.nodes.len() == 1 { "1 node".to_string() } else { format!("{} nodes", g.nodes.len()) }
+                            } else {
+                                format!("{} 个节点", g.nodes.len())
+                            }),
                     ),
             )
             .child(icon(IconName::ChevronRight, 14.0, c::ghost()))
@@ -486,9 +491,9 @@ impl Home {
                     }
                 };
                 for (id, ic, label, mode) in [
-                    ("nm-term", NodeMode::Terminal.icon(), "打开终端", NodeMode::Terminal),
-                    ("nm-sftp", NodeMode::Files.icon(), "打开 SFTP", NodeMode::Files),
-                    ("nm-docker", NodeMode::Containers.icon(), "打开容器", NodeMode::Containers),
+                    ("nm-term", NodeMode::Terminal.icon(), tr("打开终端", "Open Terminal"), NodeMode::Terminal),
+                    ("nm-sftp", NodeMode::Files.icon(), tr("打开 SFTP", "Open SFTP"), NodeMode::Files),
+                    ("nm-docker", NodeMode::Containers.icon(), tr("打开容器", "Open Containers"), NodeMode::Containers),
                 ] {
                     panel = panel.child(item(id.into(), ic, label.into()).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, window, cx| {
                         this.node_menu = None;
@@ -497,12 +502,12 @@ impl Home {
                 }
                 panel = panel
                     .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(c::border()))
-                    .child(item("nm-edit".into(), IconName::Pencil, "编辑".into()).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, window, cx| {
+                    .child(item("nm-edit".into(), IconName::Pencil, tr("编辑", "Edit").into()).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, window, cx| {
                         this.node_menu = None;
                         this.open_edit_node(nid, window, cx);
                     })));
                 if self.groups.len() > 1 {
-                    panel = panel.child(item("nm-move".into(), IconName::Folder, "移动到分组".into()).child(div().flex_1()).child(icon(IconName::ChevronRight, 12.0, c::ghost())).when(target == NodeMenuTarget::MoveNode(nid), |d| d.bg(c::hover()).text_color(c::text())).on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                    panel = panel.child(item("nm-move".into(), IconName::Folder, tr("移动到分组", "Move to Group").into()).child(div().flex_1()).child(icon(IconName::ChevronRight, 12.0, c::ghost())).when(target == NodeMenuTarget::MoveNode(nid), |d| d.bg(c::hover()).text_color(c::text())).on_hover(cx.listener(move |this, h: &bool, _, cx| {
                         if *h {
                             this.node_menu = Some((NodeMenuTarget::MoveNode(nid), pos));
                             cx.notify();
@@ -514,7 +519,7 @@ impl Home {
                 }
                 panel = panel
                     .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(c::border()))
-                    .child(danger_item("nm-del".into(), IconName::Trash, "删除".into()).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(danger_item("nm-del".into(), IconName::Trash, tr("删除", "Delete").into()).on_hover(cx.listener(move |this, h: &bool, _, cx| collapse(this, h, cx, nid))).on_click(cx.listener(move |this, _, _, cx| {
                         this.node_menu = None;
                         this.node_delete = Some(nid);
                         cx.notify();
@@ -522,17 +527,17 @@ impl Home {
             }
             NodeMenuTarget::Group(gi) => {
                 panel = panel
-                    .child(item("nm-open".into(), IconName::FolderOpen, "打开".into()).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(item("nm-open".into(), IconName::FolderOpen, tr("打开", "Open").into()).on_click(cx.listener(move |this, _, _, cx| {
                         this.node_menu = None;
                         this.node_group = Some(gi);
                         cx.notify();
                     })))
-                    .child(item("nm-new".into(), IconName::Plus, "在此分组新建节点".into()).on_click(cx.listener(move |this, _, window, cx| {
+                    .child(item("nm-new".into(), IconName::Plus, tr("在此分组新建节点", "New Node Here").into()).on_click(cx.listener(move |this, _, window, cx| {
                         this.node_menu = None;
                         this.form = Some(NodeForm::new(gi, window, cx));
                         cx.notify();
                     })))
-                    .child(item("nm-edit-group".into(), IconName::Pencil, "编辑".into()).on_click(cx.listener(move |this, _, window, cx| {
+                    .child(item("nm-edit-group".into(), IconName::Pencil, tr("编辑", "Edit").into()).on_click(cx.listener(move |this, _, window, cx| {
                         this.node_menu = None;
                         this.open_edit_group(gi, window, cx);
                     })));
@@ -540,7 +545,7 @@ impl Home {
                 if self.groups.len() > 1 {
                     panel = panel
                         .child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(c::border()))
-                        .child(danger_item("nm-del-group".into(), IconName::Trash, "删除分组".into()).on_click(cx.listener(move |this, _, _, cx| {
+                        .child(danger_item("nm-del-group".into(), IconName::Trash, tr("删除分组", "Delete Group").into()).on_click(cx.listener(move |this, _, _, cx| {
                             this.node_menu = None;
                             this.request_delete_group(gi, cx);
                         })));
@@ -660,16 +665,30 @@ impl Home {
         let fg = rgb(g.color);
         let spec = crate::confirm::Confirm {
             ids: ["gd-cancel", "gd-ok"],
-            title: "删除分组",
+            title: tr("删除分组", "Delete Group"),
             tile: Self::icon_tile(IconName::Folder, fg, fg.opacity(0.18)).into_any_element(),
             name: g.name.clone().into(),
-            detail: format!("{} 个节点", g.nodes.len()).into(),
+            detail: if is_en() {
+                if g.nodes.len() == 1 { "1 node".to_string() } else { format!("{} nodes", g.nodes.len()) }
+            } else {
+                format!("{} 个节点", g.nodes.len())
+            }
+            .into(),
             points: vec![
-                (IconName::Server, c::danger(), format!("分组里的 {} 个节点会一起删除", g.nodes.len()).into()),
-                (IconName::KeyRound, c::danger(), "包括它们保存的密码和私钥".into()),
-                (IconName::ShieldCheck, c::online(), "服务器上的内容不受影响".into()),
+                (
+                    IconName::Server,
+                    c::danger(),
+                    if is_en() {
+                        format!("All {} nodes in this group will be deleted", g.nodes.len())
+                    } else {
+                        format!("分组里的 {} 个节点会一起删除", g.nodes.len())
+                    }
+                    .into(),
+                ),
+                (IconName::KeyRound, c::danger(), tr("包括它们保存的密码和私钥", "Including their saved passwords and private keys").into()),
+                (IconName::ShieldCheck, c::online(), tr("服务器上的内容不受影响", "Data on the servers will not be affected").into()),
             ],
-            ok_label: "删除分组",
+            ok_label: tr("删除分组", "Delete Group"),
             kind: crate::confirm::ConfirmKind::Danger,
             extra: None,
         };
@@ -682,16 +701,16 @@ impl Home {
         let n = self.groups.iter().flat_map(|g| &g.nodes).find(|n| n.id == id)?;
         let spec = crate::confirm::Confirm {
             ids: ["nd-cancel", "nd-ok"],
-            title: "删除节点",
+            title: tr("删除节点", "Delete Node"),
             tile: Self::os_tile(n.os).into_any_element(),
             name: n.name.clone().into(),
             detail: n.user_host.clone().into(),
             points: vec![
-                (IconName::KeyRound, c::danger(), "删除保存的密码和私钥".into()),
-                (IconName::PanelTop, c::danger(), "关闭它已打开的标签".into()),
-                (IconName::ShieldCheck, c::online(), "服务器上的内容不受影响".into()),
+                (IconName::KeyRound, c::danger(), tr("删除保存的密码和私钥", "Delete saved passwords and private keys").into()),
+                (IconName::PanelTop, c::danger(), tr("关闭它已打开的标签", "Close any open tabs for this node").into()),
+                (IconName::ShieldCheck, c::online(), tr("服务器上的内容不受影响", "Data on the server will not be affected").into()),
             ],
-            ok_label: "删除节点",
+            ok_label: tr("删除节点", "Delete Node"),
             kind: crate::confirm::ConfirmKind::Danger,
             extra: None,
         };
@@ -808,9 +827,9 @@ impl NodeSort {
     pub(crate) const ALL: [NodeSort; 3] = [NodeSort::Manual, NodeSort::Added, NodeSort::Connected];
     pub(crate) fn label(self) -> &'static str {
         match self {
-            NodeSort::Manual => "默认顺序",
-            NodeSort::Added => "最近添加",
-            NodeSort::Connected => "最近连接",
+            NodeSort::Manual => tr("默认顺序", "Default"),
+            NodeSort::Added => tr("最近添加", "Recently Added"),
+            NodeSort::Connected => tr("最近连接", "Recently Connected"),
         }
     }
     pub(crate) fn icon(self) -> IconName {

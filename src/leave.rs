@@ -106,17 +106,37 @@ impl Home {
         let (title, sub, rows, ok_label) = match ask {
             LeaveAsk::Tab(id) => {
                 let name = self.workspace.tabs.iter().find(|t| t.id == id).and_then(|t| t.node()).map(|n| self.node_name(Some(n))).unwrap_or_default();
-                (format!("关闭「{name}」的标签?"), "终端连接还开着", vec![(IconName::TriangleAlert, c::warn(), "关闭后连接会断开,正在运行的命令会被中断".to_string())], "关闭标签")
+                let title = if crate::i18n::is_en() { format!("Close tab \"{name}\"?") } else { format!("关闭「{name}」的标签?") };
+                (
+                    title,
+                    crate::i18n::tr("终端连接还开着", "Terminal connection is still open"),
+                    vec![(IconName::TriangleAlert, c::warn(), crate::i18n::tr("关闭后连接会断开,正在运行的命令会被中断", "Closing will disconnect and interrupt running commands").to_string())],
+                    crate::i18n::tr("关闭标签", "Close Tab"),
+                )
             }
             LeaveAsk::Quit => {
                 let n = self.live_terms();
-                (format!("退出 Otter?"), "还有终端连接开着", vec![(IconName::TriangleAlert, c::warn(), format!("{n} 个终端连接会断开,正在运行的命令会被中断"))], "退出")
+                let desc = if crate::i18n::is_en() {
+                    if n == 1 {
+                        "1 terminal connection will be disconnected and running commands interrupted".to_string()
+                    } else {
+                        format!("{n} terminal connections will be disconnected and running commands interrupted")
+                    }
+                } else {
+                    format!("{n} 个终端连接会断开,正在运行的命令会被中断")
+                };
+                (
+                    crate::i18n::tr("退出 Otter?", "Quit Otter?").to_string(),
+                    crate::i18n::tr("还有终端连接开着", "Terminal connections are still open"),
+                    vec![(IconName::TriangleAlert, c::warn(), desc)],
+                    crate::i18n::tr("退出", "Quit"),
+                )
             }
         };
         let hero = crate::ui::alert_hero(IconName::TriangleAlert, c::warn(), title, sub);
         let rows = crate::ui::alert_rows(rows);
         let btn_w = crate::ui::alert_btn_w(2);
-        let cancel = crate::node_form::ctl_btn("leave-cancel", None, "取消", 38.0).w(px(btn_w)).flex_none().justify_center().on_click(cx.listener(|this, _, window, cx| this.resolve_leave(false, window, cx)));
+        let cancel = crate::node_form::ctl_btn("leave-cancel", None, crate::i18n::tr("取消", "Cancel"), 38.0).w(px(btn_w)).flex_none().justify_center().on_click(cx.listener(|this, _, window, cx| this.resolve_leave(false, window, cx)));
         let ok = crate::ui::alert_solid_btn("leave-ok", None, ok_label, Some(btn_w), c::danger()).on_click(cx.listener(|this, _, window, cx| this.resolve_leave(true, window, cx)));
         let buttons = div().w_full().flex().flex_row().gap(px(10.0)).child(cancel).child(ok);
         let body = crate::ui::alert_body(hero, None, rows, buttons);

@@ -1,5 +1,7 @@
 //! 首页用的 mock 数据。全部是确定性生成,没有任何真实连接。
 
+use crate::i18n::{is_en, tr};
+
 pub const SPARK_N: usize = 24;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -106,9 +108,11 @@ fn svc(r: &mut Rng, name: &str, image: &str, up: bool, ports: &[&str]) -> Servic
         image: image.into(),
         state: if up { Running::Up } else { Running::Down },
         uptime: if up {
-            format!("{}天 {}小时", 1 + r.next() % 60, r.next() % 24)
+            let d = 1 + r.next() % 60;
+            let h = r.next() % 24;
+            if is_en() { format!("{d}d {h}h") } else { format!("{d}天 {h}小时") }
         } else {
-            "已停止".into()
+            tr("已停止", "Stopped").into()
         },
         cpu: format!("{cpu:.1}%"),
         cpu_v: cpu,
@@ -198,13 +202,13 @@ pub fn groups() -> Vec<Group> {
     let mut groups = vec![
         Group {
             id: 0,
-            name: "开发分组".into(),
+            name: tr("开发分组", "Development").into(),
             color: 0x5DBBFF,
             nodes: vec![Node { id: NodeId(0), name: "dev-mac".into(), user_host: "dev@192.0.2.10".into(), note: String::new(), tags: vec![], stacks: test, os: crate::osinfo::OsKind::MacOs, created_at: 0, last_connected: 0 }],
         },
         Group {
             id: 0,
-            name: "生产分组".into(),
+            name: tr("生产分组", "Production").into(),
             color: 0xFF5C93,
             nodes: vec![
                 Node { id: NodeId(0), name: "media-server".into(), user_host: "deploy@192.0.2.21".into(), note: String::new(), tags: vec![], stacks: emby_stacks, os: crate::osinfo::OsKind::Debian, created_at: 0, last_connected: 0 },
@@ -215,7 +219,7 @@ pub fn groups() -> Vec<Group> {
         },
         Group {
             id: 0,
-            name: "未分组".into(),
+            name: tr("未分组", "Ungrouped").into(),
             color: 0x7d8ea6,
             nodes: vec![Node { id: NodeId(0), name: "gateway".into(), user_host: "ubuntu@203.0.113.2".into(), note: String::new(), tags: vec![], stacks: sg, os: crate::osinfo::OsKind::Ubuntu, created_at: 0, last_connected: 0 }],
         },
@@ -242,8 +246,8 @@ pub fn keys() -> Vec<crate::store::KeyRow> {
         used_by,
     };
     vec![
-        k(1, "默认私钥", "ssh-ed25519", "k3Qw0Zr8mYb1tqLx7VnE5uJdA2cHfGp9oSiUe4RyXaM", false, 4),
-        k(2, "生产环境私钥", "ssh-ed25519", "Pz9LmN2vBq7TcXaR4eWjH1sKfYd8UoGi5AtVn3E6bQw", true, 2),
-        k(3, "CI 部署私钥", "ssh-rsa", "d7HsJw3QxN0fLpZ8vRtYb2mCkU5eGa1oIiVn9AqXr4E", false, 0),
+        k(1, tr("默认私钥", "Default Key"), "ssh-ed25519", "k3Qw0Zr8mYb1tqLx7VnE5uJdA2cHfGp9oSiUe4RyXaM", false, 4),
+        k(2, tr("生产环境私钥", "Production Key"), "ssh-ed25519", "Pz9LmN2vBq7TcXaR4eWjH1sKfYd8UoGi5AtVn3E6bQw", true, 2),
+        k(3, tr("CI 部署私钥", "CI Deploy Key"), "ssh-rsa", "d7HsJw3QxN0fLpZ8vRtYb2mCkU5eGa1oIiVn9AqXr4E", false, 0),
     ]
 }

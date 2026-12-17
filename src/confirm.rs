@@ -190,7 +190,7 @@ impl Home {
             .children(points_card)
             .children(spec.extra);
 
-        let cancel = crate::node_form::ctl_btn(spec.ids[0], None, "取消", 32.0).on_click(cx.listener(move |this, _, _, cx| {
+        let cancel = crate::node_form::ctl_btn(spec.ids[0], None, crate::i18n::tr("取消", "Cancel"), 32.0).on_click(cx.listener(move |this, _, _, cx| {
             cancel_fn(this);
             cx.notify();
         }));
@@ -219,7 +219,7 @@ impl Home {
                             .text_size(px(t::TYPE_MICRO))
                             .text_color(c::danger())
                             .child(div().size(px(5.0)).rounded_full().bg(c::danger()))
-                            .child("此操作无法撤销")
+                            .child(crate::i18n::tr("此操作无法撤销", "This action cannot be undone"))
                     }),
             )
             .child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(cancel).child(ok));

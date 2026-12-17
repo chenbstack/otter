@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
+use crate::i18n::{is_en, tr};
 use crate::logs;
 use crate::store::{TunnelKind, TunnelRow};
 use crate::terminal::ssh::{Client, Conn, Io, open_authenticated_with_forward, runtime};
@@ -175,7 +176,7 @@ async fn run_tunnel_loop(row: TunnelRow, conn: Conn, slot: Arc<TunnelSlot>, mut 
         return;
     }
     if conn.auth.key.is_none() && !conn.auth.agent && conn.auth.password.is_none() {
-        let msg = "该主机未配置自动认证方式(私钥/密码/Agent),无法在后台开启隧道".to_string();
+        let msg = tr("该主机未配置自动认证方式(私钥/密码/Agent),无法在后台开启隧道", "No automatic auth (key/password/Agent) configured for this host; cannot start tunnel in background").to_string();
         slot.set_state(TunnelState::Error(msg.clone()));
         logs::push(logs::Level::Error, &label, msg);
         return;
@@ -200,7 +201,7 @@ async fn run_tunnel_loop(row: TunnelRow, conn: Conn, slot: Arc<TunnelSlot>, mut 
 
         if *stop_rx.borrow() {
             slot.set_state(TunnelState::Stopped);
-            logs::push(logs::Level::Info, &label, "隧道已停止");
+            logs::push(logs::Level::Info, &label, tr("隧道已停止", "Tunnel stopped"));
             return;
         }
 
@@ -208,7 +209,7 @@ async fn run_tunnel_loop(row: TunnelRow, conn: Conn, slot: Arc<TunnelSlot>, mut 
             Ok(()) => {
                 // 正常结束但非用户主动停止(如远端断开)
                 if !row.auto_reconnect {
-                    slot.set_state(TunnelState::Error("SSH 连接已断开".into()));
+                    slot.set_state(TunnelState::Error(tr("SSH 连接已断开", "SSH connection closed").into()));
                     return;
                 }
             }
@@ -252,7 +253,7 @@ async fn run_local_once(
     let bind_addr = format!("{}:{}", row.local_host, row.local_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
-        .map_err(|e| (true, format!("本地端口 {bind_addr} 监听失败:{e}")))?;
+        .map_err(|e| (true, if is_en() { format!("Failed to listen on local {bind_addr}: {e}") } else { format!("本地端口 {bind_addr} 监听失败:{e}") }))?;
 
     let io = Io::probe(Arc::new(Mutex::new(Vec::new())));
     let session = Arc::new(
@@ -265,10 +266,10 @@ async fn run_local_once(
     if let Some(cname) = &docker_cname {
         let ip = resolve_container_ip(&session, cname).await.map_err(|e| (false, e))?;
         slot.set_resolved_remote(Some(ip.clone()));
-        logs::push(logs::Level::Info, label, format!("本地转发已就绪 {bind_addr} -> 容器 {cname} ({ip}):{}", row.remote_port));
+        logs::push(logs::Level::Info, label, if is_en() { format!("Local forward ready {bind_addr} -> container {cname} ({ip}):{}", row.remote_port) } else { format!("本地转发已就绪 {bind_addr} -> 容器 {cname} ({ip}):{}", row.remote_port) });
     } else {
         slot.set_resolved_remote(None);
-        logs::push(logs::Level::Info, label, format!("本地转发已就绪 {bind_addr} -> {}:{}", row.remote_host, row.remote_port));
+        logs::push(logs::Level::Info, label, if is_en() { format!("Local forward ready {bind_addr} -> {}:{}", row.remote_host, row.remote_port) } else { format!("本地转发已就绪 {bind_addr} -> {}:{}", row.remote_host, row.remote_port) });
     }
 
     slot.set_state(TunnelState::Running);
@@ -284,13 +285,13 @@ async fn run_local_once(
             }
             _ = check_tick.tick() => {
                 if session.is_closed() {
-                    return Err((false, "SSH 会话已断开".into()));
+                    return Err((false, tr("SSH 会话已断开", "SSH session disconnected").into()));
                 }
             }
             accept_res = listener.accept() => {
                 let (tcp, peer) = match accept_res {
                     Ok(v) => v,
-                    Err(e) => return Err((false, format!("接受本地连接失败:{e}"))),
+                    Err(e) => return Err((false, if is_en() { format!("Failed to accept local connection: {e}") } else { format!("接受本地连接失败:{e}") })),
                 };
                 let _ = tcp.set_nodelay(true);
                 let session = session.clone();
@@ -318,14 +319,14 @@ async fn run_local_once(
                                 match resolve_container_ip(&session, cname).await {
                                     Ok(new_ip) if new_ip != target_ip => {
                                         slot.set_resolved_remote(Some(new_ip.clone()));
-                                        logs::push(logs::Level::Info, &lbl, format!("容器 {cname} 内网 IP 已更新为 {new_ip}，自动切换转发目标"));
+                                        logs::push(logs::Level::Info, &lbl, if is_en() { format!("Container {cname} internal IP changed to {new_ip}; switching target automatically") } else { format!("容器 {cname} 内网 IP 已更新为 {new_ip}，自动切换转发目标") });
                                         match session.channel_open_direct_tcpip(&new_ip, rport, &peer_ip, peer_port).await {
                                             Ok(c) => {
                                                 slot.set_last_err(None);
                                                 c
                                             }
                                             Err(e) => {
-                                                let msg = format!("容器 {cname} ({new_ip}:{rport}) 无法连接:{e}");
+                                                let msg = if is_en() { format!("Cannot connect to container {cname} ({new_ip}:{rport}): {e}") } else { format!("容器 {cname} ({new_ip}:{rport}) 无法连接:{e}") };
                                                 logs::push(logs::Level::Error, &lbl, msg.clone());
                                                 slot.set_last_err(Some(msg));
                                                 return;
@@ -333,7 +334,7 @@ async fn run_local_once(
                                         }
                                     }
                                     Ok(_) => {
-                                        let msg = format!("容器 {cname} ({target_ip}:{rport}) 无法连接:{first_err}");
+                                        let msg = if is_en() { format!("Cannot connect to container {cname} ({target_ip}:{rport}): {first_err}") } else { format!("容器 {cname} ({target_ip}:{rport}) 无法连接:{first_err}") };
                                         logs::push(logs::Level::Error, &lbl, msg.clone());
                                         slot.set_last_err(Some(msg));
                                         return;
@@ -345,7 +346,7 @@ async fn run_local_once(
                                     }
                                 }
                             } else {
-                                let msg = format!("远端目标 {target_ip}:{rport} 无法连接:{first_err}");
+                                let msg = if is_en() { format!("Cannot connect to remote target {target_ip}:{rport}: {first_err}") } else { format!("远端目标 {target_ip}:{rport} 无法连接:{first_err}") };
                                 logs::push(logs::Level::Error, &lbl, msg.clone());
                                 slot.set_last_err(Some(msg));
                                 return;
@@ -369,8 +370,8 @@ async fn resolve_container_ip(session: &russh::client::Handle<Client>, cname: &s
         "export LC_ALL=C; docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {q} 2>/dev/null || sudo -n docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {q} 2>&1"
     );
     let fut = async {
-        let mut ch = session.channel_open_session().await.map_err(|e| format!("打开解析通道失败:{e}"))?;
-        ch.exec(true, cmd).await.map_err(|e| format!("解析容器 {cname} 失败:{e}"))?;
+        let mut ch = session.channel_open_session().await.map_err(|e| if is_en() { format!("Failed to open resolve channel: {e}") } else { format!("打开解析通道失败:{e}") })?;
+        ch.exec(true, cmd).await.map_err(|e| if is_en() { format!("Failed to inspect container {cname}: {e}") } else { format!("解析容器 {cname} 失败:{e}") })?;
         let mut out = Vec::new();
         while let Some(msg) = ch.wait().await {
             match msg {
@@ -387,14 +388,14 @@ async fn resolve_container_ip(session: &russh::client::Handle<Client>, cname: &s
         }
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            Err(format!("容器 {cname} 未运行或没有分配内网 IP"))
+            Err(if is_en() { format!("Container {cname} is not running or has no internal IP") } else { format!("容器 {cname} 未运行或没有分配内网 IP") })
         } else {
-            Err(format!("无法解析容器 {cname} 内网 IP:{trimmed}"))
+            Err(if is_en() { format!("Cannot resolve internal IP for container {cname}: {trimmed}") } else { format!("无法解析容器 {cname} 内网 IP:{trimmed}") })
         }
     };
     tokio::time::timeout(Duration::from_secs(10), fut)
         .await
-        .map_err(|_| format!("解析容器 {cname} 内网 IP 超时"))?
+        .map_err(|_| if is_en() { format!("Timed out resolving internal IP for container {cname}") } else { format!("解析容器 {cname} 内网 IP 超时") })?
 }
 
 /// 远程转发(-R):在远程服务器监听 `remote_host:remote_port`,入站通道转发到本机 `local_host:local_port`。
@@ -414,10 +415,10 @@ async fn run_remote_once(
     session
         .tcpip_forward(&row.remote_host, row.remote_port as u32)
         .await
-        .map_err(|e| (true, format!("远程端口 {}:{} 监听失败:{e}(请检查端口是否被占用或 sshd AllowTcpForwarding 设置)", row.remote_host, row.remote_port)))?;
+        .map_err(|e| (true, if is_en() { format!("Failed to listen on remote {}:{}: {e} (check if port is in use or sshd AllowTcpForwarding)", row.remote_host, row.remote_port) } else { format!("远程端口 {}:{} 监听失败:{e}(请检查端口是否被占用或 sshd AllowTcpForwarding 设置)", row.remote_host, row.remote_port) }))?;
 
     slot.set_state(TunnelState::Running);
-    logs::push(logs::Level::Info, label, format!("远程转发已就绪 {}:{} -> {}:{}", row.remote_host, row.remote_port, row.local_host, row.local_port));
+    logs::push(logs::Level::Info, label, if is_en() { format!("Remote forward ready {}:{} -> {}:{}", row.remote_host, row.remote_port, row.local_host, row.local_port) } else { format!("远程转发已就绪 {}:{} -> {}:{}", row.remote_host, row.remote_port, row.local_host, row.local_port) });
 
     let mut check_tick = tokio::time::interval(Duration::from_secs(2));
     check_tick.tick().await;
@@ -431,12 +432,12 @@ async fn run_remote_once(
             }
             _ = check_tick.tick() => {
                 if session.is_closed() {
-                    return Err((false, "SSH 会话已断开".into()));
+                    return Err((false, tr("SSH 会话已断开", "SSH session disconnected").into()));
                 }
             }
             maybe_ch = fwd_rx.recv() => {
                 let Some(ch) = maybe_ch else {
-                    return Err((false, "SSH 转发通道已关闭".into()));
+                    return Err((false, tr("SSH 转发通道已关闭", "SSH forwarding channel closed").into()));
                 };
                 let slot = slot.clone();
                 let lhost = row.local_host.clone();
@@ -449,7 +450,7 @@ async fn run_remote_once(
                             s
                         }
                         Err(e) => {
-                            let msg = format!("本机目标 {lhost}:{lport} 无法连接:{e}");
+                            let msg = if is_en() { format!("Cannot connect to local target {lhost}:{lport}: {e}") } else { format!("本机目标 {lhost}:{lport} 无法连接:{e}") };
                             logs::push(logs::Level::Error, &lbl, msg.clone());
                             slot.set_last_err(Some(msg));
                             return;
@@ -467,7 +468,15 @@ async fn run_remote_once(
 }
 
 fn is_fatal_ssh_err(msg: &str) -> bool {
-    msg.contains("认证失败") || msg.contains("主机密钥") || msg.contains("私钥") || msg.contains("未被接受")
+    msg.contains("认证失败")
+        || msg.contains("主机密钥")
+        || msg.contains("私钥")
+        || msg.contains("未被接受")
+        || msg.contains("Authentication failed")
+        || msg.contains("host key")
+        || msg.contains("Host key")
+        || msg.contains("private key")
+        || msg.contains("rejected")
 }
 
 /// 双向透传并实时统计 `up`(local -> remote)与 `down`(remote -> local)字节数

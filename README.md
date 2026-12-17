@@ -9,8 +9,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/screenshots/stacks.png" alt="堆栈"><br>
-      <b>堆栈与容器</b><br>Compose 堆栈和容器的实时 CPU、内存、网络、磁盘曲线；一键启停、编辑部署、流式上传镜像包与 SemVer 自动更新。
+      <img src="assets/screenshots/topo.png" alt="实时服务拓扑"><br>
+      <b>实时服务拓扑</b><br>4 泳道自动布局（入口 / 业务 / 后台 / 数据），光纤光束密度实时映射流量，一键看清服务依赖与健康状态。
     </td>
     <td width="50%" valign="top">
       <img src="assets/screenshots/store.png" alt="应用商店"><br>

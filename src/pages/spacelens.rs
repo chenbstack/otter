@@ -15,6 +15,7 @@ use ::gpui::{MouseButton, anchored, canvas, deferred, hsla, relative};
 
 use super::super::*;
 use super::dockerpages::{icon_btn, small};
+use crate::i18n::{is_en, tr};
 use crate::sysops::{LensEv, LineKind, fmt_kb};
 
 /// 目录树的一个节点(KiB)
@@ -228,7 +229,7 @@ impl LensStore {
                 self.rebuild();
                 // 扫完起点下面一个子目录也没读到:多半是没有读取权限(NFS/CIFS 按用户映射时常见),也可能真是空的
                 if self.err.is_none() && !stopped && base == self.root && self.tree.kids.iter().all(|k| k.mount) {
-                    self.err = Some("没有读到任何子目录:登录用户可能没有读取权限(网络存储常见),也可能这里本来就是空的".into());
+                    self.err = Some(tr("没有读到任何子目录:登录用户可能没有读取权限(网络存储常见),也可能这里本来就是空的", "No subdirectories read: login user may lack read permission (common on network storage), or the directory is empty").into());
                 }
                 true
             }
@@ -256,22 +257,22 @@ impl LensStore {
     /// 这个路径为什么不能在透镜里删(挂载点、系统目录、扫描起点、面板管理的资源……);能删就是 None
     pub fn protected(&self, path: &str) -> Option<&'static str> {
         if path.contains("\u{2026}其他") {
-            return Some("这是合并显示的多个小项,不能整体删除");
+            return Some(tr("这是合并显示的多个小项,不能整体删除", "Grouped small items cannot be deleted together"));
         }
         if path == self.root {
-            return Some("这是扫描起点");
+            return Some(tr("这是扫描起点", "Scan root"));
         }
         if self.mounts.iter().any(|(m, _)| m == path) {
-            return Some("这是挂载点");
+            return Some(tr("这是挂载点", "Mount point"));
         }
         if self.mounts.iter().any(|(m, _)| is_under(m, path)) {
-            return Some("里面挂载了其他存储");
+            return Some(tr("里面挂载了其他存储", "Contains mounted storage"));
         }
         if is_system_dir(path) {
-            return Some("系统目录");
+            return Some(tr("系统目录", "System directory"));
         }
         if is_panel_path(path) {
-            return Some("面板管理的资源,只读");
+            return Some(tr("面板管理的资源,只读", "Panel-managed resource (read-only)"));
         }
         None
     }
@@ -341,7 +342,8 @@ impl LensStore {
         if !extra.is_empty() {
             let sum: u64 = extra.iter().map(|x| x.1).sum();
             let base = path.trim_end_matches('/');
-            out.push(Node { name: format!("其他 {} 项", extra.len()), path: format!("{base}/\u{2026}其他"), kb: sum, kids: vec![], lazy: false, file: false, mount: false, pending: false });
+            let name = if is_en() { format!("{} other items", extra.len()) } else { format!("其他 {} 项", extra.len()) };
+            out.push(Node { name, path: format!("{base}/\u{2026}其他"), kb: sum, kids: vec![], lazy: false, file: false, mount: false, pending: false });
         }
         if let Some(ps) = pend.get(path) {
             for p in ps {
@@ -570,8 +572,8 @@ impl Home {
         };
         // 登录用户这一路就能定论的
         match lp {
-            Some(Probe::Missing) => return block(self, "这个目录不存在,或者不是目录", cx),
-            Some(Probe::Timeout) => return block(self, "存储 5 秒内没有响应,可能已断开或网络不通", cx),
+            Some(Probe::Missing) => return block(self, tr("这个目录不存在,或者不是目录", "Directory does not exist or is not a directory"), cx),
+            Some(Probe::Timeout) => return block(self, tr("存储 5 秒内没有响应,可能已断开或网络不通", "Storage did not respond within 5s; it may be disconnected or unreachable"), cx),
             _ => {}
         }
         // 网络存储:登录用户读得了就直接扫(网络存储常有 root squash,且 sudo 遍历更慢);读不了才去问 root
@@ -596,10 +598,10 @@ impl Home {
             return self.lens_after_probe(path, used_kb, network, false, cx);
         }
         let msg = match (&rres, rp) {
-            (Err(_), _) => "登录用户没有读取权限,而且没法用 sudo 提权(需要免密 sudo,或在节点里保存了密码)",
-            (_, Some(Probe::Missing)) => "这个目录不存在,或者不是目录",
-            (_, Some(Probe::Timeout)) => "存储 5 秒内没有响应,可能已断开或网络不通",
-            _ => "连 root 也读不了这个目录(网络存储常见:服务器端把 root 映射成了普通用户,即 root squash)",
+            (Err(_), _) => tr("登录用户没有读取权限,而且没法用 sudo 提权(需要免密 sudo,或在节点里保存了密码)", "Login user lacks read permission and cannot elevate via sudo (requires passwordless sudo or saved password)"),
+            (_, Some(Probe::Missing)) => tr("这个目录不存在,或者不是目录", "Directory does not exist or is not a directory"),
+            (_, Some(Probe::Timeout)) => tr("存储 5 秒内没有响应,可能已断开或网络不通", "Storage did not respond within 5s; it may be disconnected or unreachable"),
+            _ => tr("连 root 也读不了这个目录(网络存储常见:服务器端把 root 映射成了普通用户,即 root squash)", "Even root cannot read this directory (common on network shares with root squash)"),
         };
         block(self, msg, cx);
     }
@@ -623,21 +625,26 @@ impl Home {
             return None;
         }
         let (path, kb, network) = self.dock.sys.lens_ask.clone()?;
-        let mut points = vec![(IconName::Clock, c::warn(), SharedString::from(if network { "统计要经网络遍历整个共享,目录多的话可能要几分钟到几十分钟,期间会给存储服务器加负担" } else { "统计要遍历里面所有目录,数据量大,可能要几分钟甚至更久" }))];
+        let mut points = vec![(IconName::Clock, c::warn(), SharedString::from(if network { tr("统计要经网络遍历整个共享,目录多的话可能要几分钟到几十分钟,期间会给存储服务器加负担", "Scanning traverses the entire share over the network; may take minutes and add load to the storage server") } else { tr("统计要遍历里面所有目录,数据量大,可能要几分钟甚至更久", "Scanning traverses all directories; large datasets may take several minutes") }))];
         let by_root = self.dock.sys.lens.as_ref().is_some_and(|l| l.as_root);
-        points.push((IconName::Check, if by_root { c::warn() } else { c::muted() }, if by_root { "登录用户读不了这个目录,将用 root(sudo)统计,只读" } else { "已检查:登录用户能读这个目录" }.into()));
-        points.push((IconName::Eye, c::muted(), "只读,不会修改任何文件;结果边读边显示,随时可以点 × 停止".into()));
+        points.push((IconName::Check, if by_root { c::warn() } else { c::muted() }, if by_root { tr("登录用户读不了这个目录,将用 root(sudo)统计,只读", "Login user cannot read this directory; will scan read-only as root (sudo)") } else { tr("已检查:登录用户能读这个目录", "Verified: login user can read this directory") }.into()));
+        points.push((IconName::Eye, c::muted(), tr("只读,不会修改任何文件;结果边读边显示,随时可以点 × 停止", "Read-only — modifies no files; results stream in live and you can stop anytime with ×").into()));
         if network {
-            points.push((IconName::Info, c::muted(), "不会跑额外的大文件查找,只做目录大小统计".into()));
+            points.push((IconName::Info, c::muted(), tr("不会跑额外的大文件查找,只做目录大小统计", "Skips extra large-file search; only computes directory sizes").into()));
         }
         let spec = crate::confirm::Confirm {
             ids: ["lens-cancel", "lens-ok"],
-            title: "统计目录占用",
+            title: tr("统计目录占用", "Scan Directory Usage"),
             tile: Self::icon_tile(IconName::HardDrive, c::accent(), c::accent_soft()).into_any_element(),
             name: path.clone().into(),
-            detail: format!("已用 {}{}", fmt_kb(kb), if network { " · 网络存储" } else { "" }).into(),
+            detail: if is_en() {
+                format!("Used {}{}", fmt_kb(kb), if network { " · Network Storage" } else { "" })
+            } else {
+                format!("已用 {}{}", fmt_kb(kb), if network { " · 网络存储" } else { "" })
+            }
+            .into(),
             points,
-            ok_label: "开始统计",
+            ok_label: tr("开始统计", "Start Scan"),
             kind: crate::confirm::ConfirmKind::Action,
             extra: None,
         };
@@ -900,7 +907,13 @@ impl Home {
                                 .when((is_file || is_mount) && bw >= 70.0, |e| e.child(div().h(px(15.0)).flex_shrink_0().flex().items_center().child(crate::ui::icon(if is_mount { IconName::HardDrive } else { IconName::File }, t::TYPE_CAPTION, hsla(h, 0.85, 0.9, if dim { 0.6 } else { 1.0 }).into()))))
                                 .child(div().min_w_0().line_clamp(name_lines).line_height(px(15.0)).text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(hl(if dim { 0.6 } else { 1.0 })).child(SharedString::from(breakable(&shown_name)))),
                         ).when(two, |e| {
-                            e.child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(hsla(h, 0.5, 0.85, if dim { 0.45 } else { 0.7 })).child(SharedString::from(if is_file { format!("文件·{}", fmt_kb(node.kb)) } else if is_mount { format!("挂载点·{}", fmt_kb(node.kb)) } else { fmt_kb(node.kb) })))
+                            e.child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(hsla(h, 0.5, 0.85, if dim { 0.45 } else { 0.7 })).child(SharedString::from(if is_file {
+                                if is_en() { format!("File · {}", fmt_kb(node.kb)) } else { format!("文件·{}", fmt_kb(node.kb)) }
+                            } else if is_mount {
+                                if is_en() { format!("Mount · {}", fmt_kb(node.kb)) } else { format!("挂载点·{}", fmt_kb(node.kb)) }
+                            } else {
+                                fmt_kb(node.kb)
+                            })))
                         })
                     }),
             )
@@ -936,12 +949,28 @@ impl Home {
             .lens_hover
             .as_deref()
             .and_then(|p| find(root, p))
-            .map(|nd| if nd.pending { format!("{}/ · 统计中…", nd.path.trim_end_matches('/')) } else { format!("{}{} · {}{} · {}", nd.path.trim_end_matches('/'), if nd.file { "" } else { "/" }, if nd.file { "文件 · " } else if nd.mount { "挂载点,双击进入 · " } else { "" }, fmt_kb(nd.kb), if nd.mount { "不计入总量".to_string() } else { pct(nd.kb, total) }) })
+            .map(|nd| {
+                if nd.pending {
+                    if is_en() { format!("{}/ · Scanning…", nd.path.trim_end_matches('/')) } else { format!("{}/ · 统计中…", nd.path.trim_end_matches('/')) }
+                } else {
+                    let kind = if nd.file {
+                        tr("文件 · ", "File · ")
+                    } else if nd.mount {
+                        tr("挂载点,双击进入 · ", "Mount point, double-click to open · ")
+                    } else {
+                        ""
+                    };
+                    let share = if nd.mount { tr("不计入总量", "Excluded from total").to_string() } else { pct(nd.kb, total) };
+                    format!("{}{} · {kind}{} · {share}", nd.path.trim_end_matches('/'), if nd.file { "" } else { "/" }, fmt_kb(nd.kb))
+                }
+            })
             .unwrap_or_else(|| {
                 if let Some(e) = &err {
                     e.clone()
                 } else if scanning {
-                    format!("{base} 统计中,已读 {seen} 个目录…")
+                    if is_en() { format!("Scanning {base}, {seen} dirs read…") } else { format!("{base} 统计中,已读 {seen} 个目录…") }
+                } else if is_en() {
+                    format!("{base} total {} · Click to expand, double-click to zoom", fmt_kb(root.kb))
                 } else {
                     format!("{base} 共 {} · 点小块就地展开,双击放大", fmt_kb(root.kb))
                 }
@@ -972,7 +1001,7 @@ impl Home {
                             .bg(hsla(0.0, 0.0, 1.0, 0.03))
                             .px(px(8.0))
                             .py(px(4.0))
-                            .when(r[2] >= 60.0 && r[3] >= 24.0, |d| d.child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("散落文件和读不到的部分 · {}", fmt_kb(rest)))))),
+                            .when(r[2] >= 60.0 && r[3] >= 24.0, |d| d.child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(if is_en() { format!("Loose files & unreadable · {}", fmt_kb(rest)) } else { format!("散落文件和读不到的部分 · {}", fmt_kb(rest)) })))),
                     )
                     .into_any_element(),
             );
@@ -1000,9 +1029,9 @@ impl Home {
                     .border_b_1()
                     .border_color(c::border())
                     .when(zoomed, |d| d.child(icon_btn(("lens-back", 0), IconName::ArrowLeft, c::muted()).on_click(cx.listener(|this, _, _, cx| this.lens_zoom_out(cx)))))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).child("空间透镜"))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).child(tr("空间透镜", "Space Lens")))
                     .child(div().text_size(px(t::TYPE_MICRO)).font_family(MONO).text_color(c::accent()).child("SPACE·LENS"))
-                    .child(small(if as_root { "以 root(sudo)统计,只读" } else if network { "网络存储:要遍历整个共享,可能很慢,可随时停止" } else { "只统计登录用户能读到的部分(没有 root 权限,结果可能偏小)" }, if network && !as_root { c::warn() } else { c::ghost() }))
+                    .child(small(if as_root { tr("以 root(sudo)统计,只读", "Scanning read-only as root (sudo)") } else if network { tr("网络存储:要遍历整个共享,可能很慢,可随时停止", "Network storage: scanning whole share may be slow, stop anytime") } else { tr("只统计登录用户能读到的部分(没有 root 权限,结果可能偏小)", "Only includes paths readable by login user (no root access, totals may be lower)") }, if network && !as_root { c::warn() } else { c::ghost() }))
                     .when(scanning, |d| d.child(crate::ui::dot_spinner(("lens-scan", 0), c::accent())))
                     .child(div().flex_1())
                     .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(SharedString::from(info)))
@@ -1062,7 +1091,7 @@ impl Home {
                                     .justify_center()
                                     .gap(px(16.0))
                                     .child(crate::ui::dot_spinner_scaled(("lens-loading", 0), c::accent(), 2.5))
-                                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(SharedString::from(format!("正在统计 {base} 的目录占用…")))),
+                                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(SharedString::from(if is_en() { format!("Scanning directory usage of {base}…") } else { format!("正在统计 {base} 的目录占用…") }))),
                             )
                         }),
                 )
@@ -1102,10 +1131,10 @@ impl Home {
         let (path, pos) = self.dock.sys.lens_menu.clone()?;
         let st = self.dock.sys.lens.as_ref()?;
         let reason = st.protected(&path);
-        let mut items = vec![MenuItem::new("复制路径").icon(IconName::Copy)];
+        let mut items = vec![MenuItem::new(tr("复制路径", "Copy Path")).icon(IconName::Copy)];
         items.push(match reason {
-            Some(r) => MenuItem::new("不能删除").sub(r).icon(IconName::Lock),
-            None => MenuItem::new("删除").icon(IconName::Trash),
+            Some(r) => MenuItem::new(tr("不能删除", "Protected")).sub(r).icon(IconName::Lock),
+            None => MenuItem::new(tr("删除", "Delete")).icon(IconName::Trash),
         });
         let (t1, t2) = (cx.entity(), cx.entity());
         let p2 = path.clone();
@@ -1190,7 +1219,7 @@ impl Home {
                 self.lens_del_done(&path, kb);
             }
             Removed::Denied(m) if !d.as_root => d.denied = Some(m),
-            Removed::Denied(m) => d.fail = Some(format!("root 也没有权限删除:{m}")),
+            Removed::Denied(m) => d.fail = Some(if is_en() { format!("Permission denied even as root: {m}") } else { format!("root 也没有权限删除:{m}") }),
             Removed::Failed(m) => d.fail = Some(m),
         }
         cx.notify();
@@ -1208,7 +1237,8 @@ impl Home {
         s.lens_hover = None;
         // 挂载点的已用量变了,下次渲染重读
         s.asked.remove(&crate::sysops::Kind::Storage);
-        self.dock.notice = Some((format!("已删除 {name},释放 {}", fmt_kb(kb)).into(), Instant::now()));
+        let msg = if is_en() { format!("Deleted {name}, freed {}", fmt_kb(kb)) } else { format!("已删除 {name},释放 {}", fmt_kb(kb)) };
+        self.dock.notice = Some((msg.into(), Instant::now()));
     }
 
     /// 删除确认框(文件一次,文件夹两次;第二次倒数后才能点)
@@ -1224,35 +1254,51 @@ impl Home {
         let mut points: Vec<(IconName, Rgba, SharedString)> = Vec::new();
         let (title, ok_label, kind): (&'static str, &'static str, ConfirmKind);
         if let Some(m) = &d.fail {
-            title = "删除失败";
-            ok_label = "知道了";
+            title = tr("删除失败", "Delete Failed");
+            ok_label = tr("知道了", "OK");
             kind = ConfirmKind::Action;
             points.push((IconName::TriangleAlert, c::danger(), m.clone().into()));
         } else if let Some(m) = &d.denied {
-            title = "没有权限删除";
-            ok_label = "用 root(sudo)删除";
+            title = tr("没有权限删除", "Permission Denied");
+            ok_label = tr("用 root(sudo)删除", "Delete as root (sudo)");
             kind = ConfirmKind::Danger;
-            points.push((IconName::Lock, c::warn(), format!("登录用户没有权限:{m}").into()));
-            points.push((IconName::Info, c::muted(), "改用 root(sudo)执行需要免密 sudo,或在节点里保存了密码;不会自动提权".into()));
+            points.push((IconName::Lock, c::warn(), if is_en() { format!("Login user lacks permission: {m}") } else { format!("登录用户没有权限:{m}") }.into()));
+            points.push((IconName::Info, c::muted(), tr("改用 root(sudo)执行需要免密 sudo,或在节点里保存了密码;不会自动提权", "Requires passwordless sudo or a saved password on this node; will not auto-elevate").into()));
         } else if d.busy {
-            title = "删除";
-            ok_label = "删除中…";
+            title = tr("删除", "Delete");
+            ok_label = tr("删除中…", "Deleting…");
             kind = ConfirmKind::DangerWait;
-            points.push((IconName::Clock, c::warn(), if d.file { "正在删除…".into() } else { "正在删除,目录大的话可能要一会儿…".into() }));
+            points.push((IconName::Clock, c::warn(), if d.file { tr("正在删除…", "Deleting…").into() } else { tr("正在删除,目录大的话可能要一会儿…", "Deleting; large directories may take a while…").into() }));
         } else if d.step == 1 {
-            title = if d.file { "删除文件" } else { "删除目录" };
-            ok_label = if d.file { "删除" } else { "下一步" };
+            title = if d.file { tr("删除文件", "Delete File") } else { tr("删除目录", "Delete Directory") };
+            ok_label = if d.file { tr("删除", "Delete") } else { tr("下一步", "Next") };
             kind = ConfirmKind::Danger;
-            points.push((IconName::Trash, c::danger(), "从服务器上永久删除,不经回收站,无法恢复".into()));
-            points.push((if d.file { IconName::File } else { IconName::Folder }, c::muted(), if d.file { format!("文件大小 {size}") } else { format!("目录及里面所有内容,约 {size}") }.into()));
+            points.push((IconName::Trash, c::danger(), tr("从服务器上永久删除,不经回收站,无法恢复", "Permanently deleted from the server with no trash or recovery").into()));
+            points.push((
+                if d.file { IconName::File } else { IconName::Folder },
+                c::muted(),
+                if d.file {
+                    if is_en() { format!("File size {size}") } else { format!("文件大小 {size}") }
+                } else if is_en() {
+                    format!("Directory and all contents, approx. {size}")
+                } else {
+                    format!("目录及里面所有内容,约 {size}")
+                }
+                .into(),
+            ));
             if !d.file {
-                points.push((IconName::ShieldAlert, c::warn(), "目录需要再确认一次".into()));
+                points.push((IconName::ShieldAlert, c::warn(), tr("目录需要再确认一次", "Directories require a second confirmation").into()));
             }
         } else {
-            title = "再次确认删除目录";
-            ok_label = ["确认删除", "1 秒后可点", "2 秒后可点", "3 秒后可点"][wait_left as usize];
+            title = tr("再次确认删除目录", "Confirm Directory Deletion");
+            ok_label = [
+                tr("确认删除", "Confirm Delete"),
+                tr("1 秒后可点", "Wait 1s"),
+                tr("2 秒后可点", "Wait 2s"),
+                tr("3 秒后可点", "Wait 3s"),
+            ][wait_left as usize];
             kind = if wait_left > 0 { ConfirmKind::DangerWait } else { ConfirmKind::Danger };
-            points.push((IconName::TriangleAlert, c::danger(), format!("整个目录和里面所有文件都会被永久删除,约 {size}").into()));
+            points.push((IconName::TriangleAlert, c::danger(), if is_en() { format!("The entire directory and all files inside (~{size}) will be permanently deleted") } else { format!("整个目录和里面所有文件都会被永久删除,约 {size}") }.into()));
             points.push((IconName::Folder, c::muted(), d.path.clone().into()));
         }
         let spec = Confirm {

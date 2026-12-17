@@ -6,6 +6,7 @@ use gpui_kit::*;
 use zeroize::Zeroizing;
 
 use crate::backupstore as bs;
+use crate::i18n::{is_en, tr};
 use crate::pages::dockerpages::{head, icon_btn_c, row};
 use crate::store::BackupStoreRow;
 use crate::ui::empty_state;
@@ -111,14 +112,21 @@ impl Home {
         let dir = directories::UserDirs::new().and_then(|d| d.download_dir().map(|p| p.to_path_buf())).unwrap_or_else(|| crate::platform::home_dir().join("Downloads"));
         let _ = std::fs::create_dir_all(&dir);
         let dest = unique_path(&dir, leaf(&key));
-        b.notice = Some((true, format!("正在下载 {} …", leaf(&key))));
+        b.notice = Some((true, if is_en() { format!("Downloading {}...", leaf(&key)) } else { format!("正在下载 {} …", leaf(&key)) }));
         let (row, sk) = (b.row.clone(), b.secret.clone());
         let shown = dest.clone();
         Self::net_spawn(cx, move || bs::local_client(&row, &sk).download(&key, &dest).map_err(|e| e.msg), move |h, r, cx| {
             let Some(b) = &mut h.bs_browse else { return };
             b.notice = Some(match r {
-                Ok(n) => (true, format!("已下载 {}({})→ {}", leaf(&shown.to_string_lossy()), crate::dbinst::fmt_size(n), shown.display())),
-                Err(m) => (false, format!("下载失败:{m}")),
+                Ok(n) => (
+                    true,
+                    if is_en() {
+                        format!("Downloaded {} ({}) → {}", leaf(&shown.to_string_lossy()), crate::dbinst::fmt_size(n), shown.display())
+                    } else {
+                        format!("已下载 {}({})→ {}", leaf(&shown.to_string_lossy()), crate::dbinst::fmt_size(n), shown.display())
+                    },
+                ),
+                Err(m) => (false, if is_en() { format!("Download failed: {m}") } else { format!("下载失败:{m}") }),
             });
             cx.notify();
         });
@@ -127,7 +135,7 @@ impl Home {
 
     pub(crate) fn bs_browse_view(&self, cx: &mut Context<Self>) -> Div {
         let Some(b) = &self.bs_browse else { return div() };
-        let back = crate::ui::button("bsb-back", IconName::ArrowLeft, "返回").on_click(cx.listener(|this, _, _, cx| {
+        let back = crate::ui::button("bsb-back", IconName::ArrowLeft, tr("返回", "Back")).on_click(cx.listener(|this, _, _, cx| {
             this.bs_browse = None;
             cx.notify();
         }));
@@ -175,13 +183,18 @@ impl Home {
                     .child(icon_btn_c(("bsb-dl", i), IconName::Download, c::muted()).on_click(cx.listener(move |this, _, _, cx| this.bs_browse_download(k.clone(), cx)))),
             );
         }
-        let header = div().child(div().w(px(16.0)).flex_shrink_0()).child(head("名称").flex_1()).child(head("大小").w(px(90.0)).flex_shrink_0()).child(head("修改时间").w(px(130.0)).flex_shrink_0()).child(div().w(px(24.0)).flex_shrink_0());
+        let header = div()
+            .child(div().w(px(16.0)).flex_shrink_0())
+            .child(head(tr("名称", "Name")).flex_1())
+            .child(head(tr("大小", "Size")).w(px(90.0)).flex_shrink_0())
+            .child(head(tr("修改时间", "Modified")).w(px(130.0)).flex_shrink_0())
+            .child(div().w(px(24.0)).flex_shrink_0());
         let table: AnyElement = if let Some(e) = &b.error {
-            crate::ui::empty(IconName::CircleX, "读取失败").desc(e.clone()).into_any_element()
+            crate::ui::empty(IconName::CircleX, tr("读取失败", "Failed to load")).desc(e.clone()).into_any_element()
         } else if b.loading && rows.is_empty() {
-            div().flex_1().flex().items_center().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在读取…").into_any_element()
+            div().flex_1().flex().items_center().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("正在读取…", "Loading...")).into_any_element()
         } else if rows.is_empty() {
-            empty_state(IconName::FolderOpen, "这里是空的", "还没有文件").into_any_element()
+            empty_state(IconName::FolderOpen, tr("这里是空的", "Empty"), tr("还没有文件", "No files yet")).into_any_element()
         } else {
             Self::list_table("bsb-scroll", header, rows).into_any_element()
         };
@@ -190,6 +203,11 @@ impl Home {
             div().px(px(crate::CONTENT_PAD)).pb(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(col).truncate().child(m.clone())
         });
         let body = div().flex_1().min_h_0().flex().flex_col().child(crumbs).children(notice).child(table);
-        Self::side_view("浏览备份存储", "只读浏览,点文件右侧的按钮下载到本机「下载」目录", Some(back), body.into_any_element())
+        Self::side_view(
+            tr("浏览备份存储", "Browse Backup Storage"),
+            tr("只读浏览,点文件右侧的按钮下载到本机「下载」目录", "Read-only browser; click the button on the right to download to your Downloads folder"),
+            Some(back),
+            body.into_any_element(),
+        )
     }
 }

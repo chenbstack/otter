@@ -50,13 +50,21 @@ impl Home {
                         Ok(Ok(Some(u))) => {
                             // 下载中不打断;已经提示过同一版本也不重复改状态
                             if matches!(this.update, State::Idle) {
-                                logs::push(Level::Debug, "更新", format!("发现新版本 {}", u.version));
+                                logs::push(
+                                    Level::Debug,
+                                    crate::i18n::tr("更新", "Update"),
+                                    if crate::i18n::is_en() { format!("New version {} available", u.version) } else { format!("发现新版本 {}", u.version) },
+                                );
                                 this.update = State::Available(u);
                                 cx.notify();
                             }
                         }
                         Ok(Ok(None)) => {}
-                        Ok(Err(e)) => logs::push(Level::Debug, "更新", format!("检查更新失败: {e}")),
+                        Ok(Err(e)) => logs::push(
+                            Level::Debug,
+                            crate::i18n::tr("更新", "Update"),
+                            if crate::i18n::is_en() { format!("Update check failed: {e}") } else { format!("检查更新失败: {e}") },
+                        ),
                         Err(_) => {}
                     }
                 });
@@ -82,19 +90,19 @@ impl Home {
             let _ = tx.send(update::check());
         });
         cx.spawn(async move |this, cx| {
-            let res = rx.await.unwrap_or_else(|_| Err("检查线程异常退出".into()));
+            let res = rx.await.unwrap_or_else(|_| Err(crate::i18n::tr("检查线程异常退出", "Update check thread exited unexpectedly").into()));
             let _ = this.update(cx, |this, cx| {
                 this.settings.checking = false;
                 this.settings.update_msg = Some(match res {
                     Ok(Some(u)) => {
-                        let msg = format!("发现新版本 {}", u.version);
+                        let msg = if crate::i18n::is_en() { format!("New version {} available", u.version) } else { format!("发现新版本 {}", u.version) };
                         if matches!(this.update, State::Idle) {
                             this.update = State::Available(u);
                         }
                         msg
                     }
-                    Ok(None) => "已是最新版本".to_string(),
-                    Err(e) => format!("检查失败:{e}"),
+                    Ok(None) => crate::i18n::tr("已是最新版本", "Up to date").to_string(),
+                    Err(e) => if crate::i18n::is_en() { format!("Check failed: {e}") } else { format!("检查失败:{e}") },
                 });
                 cx.notify();
             });
@@ -109,7 +117,11 @@ impl Home {
             update::open_page(&u.page);
             return;
         };
-        logs::push(Level::Info, "更新", format!("开始下载 {}", asset.name));
+        logs::push(
+            Level::Info,
+            crate::i18n::tr("更新", "Update"),
+            if crate::i18n::is_en() { format!("Downloading {}", asset.name) } else { format!("开始下载 {}", asset.name) },
+        );
         self.update = State::Downloading(u.clone());
         cx.notify();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -117,14 +129,22 @@ impl Home {
             let _ = tx.send(update::download(&asset).and_then(|p| update::install(&p)));
         });
         cx.spawn(async move |this, cx| {
-            let res = rx.await.unwrap_or_else(|_| Err("更新线程异常退出".into()));
+            let res = rx.await.unwrap_or_else(|_| Err(crate::i18n::tr("更新线程异常退出", "Update thread exited unexpectedly").into()));
             let _ = this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    logs::push(Level::Info, "更新", "已交给安装程序,退出并重新打开");
+                    logs::push(
+                        Level::Info,
+                        crate::i18n::tr("更新", "Update"),
+                        crate::i18n::tr("已交给安装程序,退出并重新打开", "Handed off to installer, restarting"),
+                    );
                     cx.quit();
                 }
                 Err(e) => {
-                    logs::push(Level::Error, "更新", format!("更新失败: {e}"));
+                    logs::push(
+                        Level::Error,
+                        crate::i18n::tr("更新", "Update"),
+                        if crate::i18n::is_en() { format!("Update failed: {e}") } else { format!("更新失败: {e}") },
+                    );
                     this.update = State::Failed(u, e);
                     cx.notify();
                 }

@@ -15,6 +15,7 @@ use crate::apps::{
     MAX_REPLICAS,
 };
 use crate::crontasks::UpdateSchedule;
+use crate::i18n::{is_en, tr};
 use crate::ui::{Glass as _, GlassHover as _, GlassStyle};
 
 /// 解析 `docker image inspect --format '{{json .Config.Entrypoint}}\n{{json .Config.Cmd}}'` 输出
@@ -69,11 +70,13 @@ pub(crate) enum AppTab {
 }
 
 impl AppTab {
-    const ALL: [(Self, &'static str, IconName); 3] = [
-        (Self::Overview, "概览", IconName::Activity),
-        (Self::Logs, "日志与终端", IconName::ScrollText),
-        (Self::Deployments, "部署历史", IconName::RotateCw),
-    ];
+    fn all() -> [(Self, &'static str, IconName); 3] {
+        [
+            (Self::Overview, tr("概览", "Overview"), IconName::Activity),
+            (Self::Logs, tr("日志与终端", "Logs & Terminal"), IconName::ScrollText),
+            (Self::Deployments, tr("部署历史", "Deployments"), IconName::RotateCw),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -87,13 +90,15 @@ enum SettingsPart {
 }
 
 impl SettingsPart {
-    const ALL: [(Self, &'static str); 5] = [
-        (Self::All, "全部设置"),
-        (Self::Compute, "计算与镜像"),
-        (Self::AutoUpdate, "自动更新"),
-        (Self::Health, "健康检查"),
-        (Self::Storage, "存储挂载"),
-    ];
+    fn all() -> [(Self, &'static str); 5] {
+        [
+            (Self::All, tr("全部设置", "All Settings")),
+            (Self::Compute, tr("计算与镜像", "Compute & Image")),
+            (Self::AutoUpdate, tr("自动更新", "Auto-Update")),
+            (Self::Health, tr("健康检查", "Health Check")),
+            (Self::Storage, tr("存储挂载", "Storage Mounts")),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -105,11 +110,13 @@ enum AccessMode {
 }
 
 impl AccessMode {
-    const ALL: [(Self, &'static str, IconName); 3] = [
-        (Self::Domain, "域名访问", IconName::Globe),
-        (Self::HostPort, "IP + 端口", IconName::Network),
-        (Self::Internal, "仅内网", IconName::Lock),
-    ];
+    fn all() -> [(Self, &'static str, IconName); 3] {
+        [
+            (Self::Domain, tr("域名访问", "Domain"), IconName::Globe),
+            (Self::HostPort, tr("IP + 端口", "IP + Port"), IconName::Network),
+            (Self::Internal, tr("仅内网", "Internal Only"), IconName::Lock),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -503,11 +510,11 @@ impl Home {
             self.dock.apps.logd_busy = None;
             match res {
                 Ok(_) => {
-                    self.dock.notice = Some(("otter-logd 日志聚合服务已安装并启动".into(), Instant::now()));
+                    self.dock.notice = Some((tr("otter-logd 日志聚合服务已安装并启动", "otter-logd log aggregation service installed and started").into(), Instant::now()));
                     self.apps_logd_probe();
                 }
                 Err(e) => {
-                    self.dock.notice = Some((format!("安装 otter-logd 失败：{e}").into(), Instant::now()));
+                    self.dock.notice = Some(((if is_en() { format!("Failed to install otter-logd: {e}") } else { format!("安装 otter-logd 失败：{e}") }).into(), Instant::now()));
                 }
             }
             cx.notify();
@@ -515,7 +522,7 @@ impl Home {
         if let Some(res) = r_logd_dis {
             self.dock.apps.logd_busy = None;
             if res.is_ok() {
-                self.dock.notice = Some(("已停止 otter-logd 日志聚合服务（已有日志保留）".into(), Instant::now()));
+                self.dock.notice = Some((tr("已停止 otter-logd 日志聚合服务（已有日志保留）", "Stopped otter-logd log aggregation service (existing logs kept)").into(), Instant::now()));
                 self.apps_logd_probe();
             }
             cx.notify();
@@ -528,7 +535,7 @@ impl Home {
                 }
                 Err(e) => {
                     self.dock.apps.logd_result = crate::logd::ArchiveQueryResult {
-                        error: Some(format!("查询失败：{e}")),
+                        error: Some(if is_en() { format!("Query failed: {e}") } else { format!("查询失败：{e}") }),
                         ..Default::default()
                     };
                 }
@@ -545,12 +552,12 @@ impl Home {
                     } else {
                         self.dock.apps.acme_modal_err = None;
                         self.dock.apps.acme_modal_open = false;
-                        self.dock.notice = Some(("ACME 账号已注册并同步到「网站」".into(), Instant::now()));
+                        self.dock.notice = Some((tr("ACME 账号已注册并同步到「网站」", "ACME account registered and synced to Websites").into(), Instant::now()));
                         self.apps_load();
                     }
                 }
                 Err(e) => {
-                    self.dock.apps.acme_modal_err = Some(format!("注册失败：{e}"));
+                    self.dock.apps.acme_modal_err = Some(if is_en() { format!("Registration failed: {e}") } else { format!("注册失败：{e}") });
                 }
             }
             cx.notify();
@@ -561,11 +568,11 @@ impl Home {
                 Ok(_) => {
                     self.dock.apps.dns_modal_err = None;
                     self.dock.apps.dns_modal_open = false;
-                    self.dock.notice = Some(("DNS 账号已保存并同步到「网站」".into(), Instant::now()));
+                    self.dock.notice = Some((tr("DNS 账号已保存并同步到「网站」", "DNS account saved and synced to Websites").into(), Instant::now()));
                     self.apps_load();
                 }
                 Err(e) => {
-                    self.dock.apps.dns_modal_err = Some(format!("保存失败：{e}"));
+                    self.dock.apps.dns_modal_err = Some(if is_en() { format!("Save failed: {e}") } else { format!("保存失败：{e}") });
                 }
             }
             cx.notify();
@@ -583,7 +590,7 @@ impl Home {
                     self.dock.apps.snap.registries.dedup();
                     self.dock.apps.reg_modal_open = false;
                     self.dock.apps.reg_modal_err = None;
-                    self.dock.notice = Some(("镜像仓库登录成功，已与「镜像仓库」页同步".into(), Instant::now()));
+                    self.dock.notice = Some((tr("镜像仓库登录成功，已与「镜像仓库」页同步", "Registry login succeeded and synced with Registries page").into(), Instant::now()));
                 }
                 Err(e) => {
                     self.dock.apps.reg_modal_err = Some(e);
@@ -602,7 +609,7 @@ impl Home {
                         }
                     }
                 }
-                Err(e) => self.dock.apps.log_text = format!("读取日志失败：{e}"),
+                Err(e) => self.dock.apps.log_text = if is_en() { format!("Failed to read logs: {e}") } else { format!("读取日志失败：{e}") },
             }
             cx.notify();
         }
@@ -655,13 +662,13 @@ impl Home {
                     if let Some(d) = self.apps_docker() {
                         d.refresh();
                     }
-                    self.dock.notice = Some(("应用配置已部署生效".into(), Instant::now()));
+                    self.dock.notice = Some((tr("应用配置已部署生效", "App configuration deployed").into(), Instant::now()));
                 }
                 Err(e) => {
                     if self.dock.apps.create_open {
-                        self.dock.apps.create_err = Some(format!("部署失败：{e}"));
+                        self.dock.apps.create_err = Some(if is_en() { format!("Deployment failed: {e}") } else { format!("部署失败：{e}") });
                     }
-                    self.dock.notice = Some((format!("部署失败：{e}").into(), Instant::now()));
+                    self.dock.notice = Some(((if is_en() { format!("Deployment failed: {e}") } else { format!("部署失败：{e}") }).into(), Instant::now()));
                 }
             }
             cx.notify();
@@ -677,10 +684,10 @@ impl Home {
                     if let Some(d) = self.apps_docker() {
                         d.refresh();
                     }
-                    self.dock.notice = Some(("应用已删除".into(), Instant::now()));
+                    self.dock.notice = Some((tr("应用已删除", "App deleted").into(), Instant::now()));
                 }
                 Err(e) => {
-                    self.dock.notice = Some((format!("删除应用失败：{e}").into(), Instant::now()));
+                    self.dock.notice = Some(((if is_en() { format!("Failed to delete app: {e}") } else { format!("删除应用失败：{e}") }).into(), Instant::now()));
                 }
             }
             cx.notify();
@@ -693,10 +700,10 @@ impl Home {
                     if let Some(d) = self.apps_docker() {
                         d.refresh();
                     }
-                    self.dock.notice = Some(("OpenResty 已平滑迁移至 otter-edge 边缘网络".into(), Instant::now()));
+                    self.dock.notice = Some((tr("OpenResty 已平滑迁移至 otter-edge 边缘网络", "OpenResty smoothly migrated to otter-edge network").into(), Instant::now()));
                 }
                 Err(e) => {
-                    self.dock.notice = Some((format!("迁移失败：{e}").into(), Instant::now()));
+                    self.dock.notice = Some(((if is_en() { format!("Migration failed: {e}") } else { format!("迁移失败：{e}") }).into(), Instant::now()));
                 }
             }
             cx.notify();
@@ -734,14 +741,16 @@ impl Home {
                         if let Some(cand) = found {
                             self.apps_open_create_from_import(cand, window, cx);
                         } else {
-                            self.dock.apps.import_scan_err = Some(format!(
-                                "未在可迁入服务中找到「{norm}」（可能为受管应用或基础设施容器），请从下方列表选择"
-                            ));
+                            self.dock.apps.import_scan_err = Some(if is_en() {
+                                format!("Service \"{norm}\" not found in importable services (may be a managed app or infrastructure container); please select from the list below")
+                            } else {
+                                format!("未在可迁入服务中找到「{norm}」（可能为受管应用或基础设施容器），请从下方列表选择")
+                            });
                         }
                     }
                 }
                 Err(e) => {
-                    self.dock.apps.import_scan_err = Some(format!("扫描失败：{e}"));
+                    self.dock.apps.import_scan_err = Some(if is_en() { format!("Scan failed: {e}") } else { format!("扫描失败：{e}") });
                 }
             }
             cx.notify();
@@ -770,7 +779,7 @@ impl Home {
                     }
                     self.dock.sys.asked.remove(&crate::sysops::Kind::Web);
                     self.dock.notice = Some((
-                        "服务已迁入应用并生效；如服务器运行了 Watchtower，请将该旧服务移出监控".into(),
+                        tr("服务已迁入应用并生效；如服务器运行了 Watchtower，请将该旧服务移出监控", "Service imported and active; if Watchtower is running, remove the old container from its scope").into(),
                         Instant::now(),
                     ));
                 }
@@ -785,7 +794,7 @@ impl Home {
                         .last()
                         .unwrap_or(e.trim());
                     let clean = clean.strip_prefix("ERR ").unwrap_or(clean);
-                    let msg = format!("迁入失败（已触发自动回滚）：{clean}");
+                    let msg = if is_en() { format!("Import failed (auto-rolled back): {clean}") } else { format!("迁入失败（已触发自动回滚）：{clean}") };
                     self.dock.apps.import_err = Some(msg.clone());
                     self.dock.apps.create_err = Some(msg);
                 }
@@ -809,7 +818,7 @@ impl Home {
         }
 
         if self.dock.apps.logd_q_in.is_none() && self.dock.apps.tab == AppTab::Logs && self.dock.apps.log_archive_mode {
-            let qi = cx.new(|cx| InputState::new(window, cx).placeholder("搜索关键词（不区分大小写）"));
+            let qi = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索关键词（不区分大小写）", "Search keyword (case-insensitive)")));
             self.dock.apps.logd_q_in = Some(qi);
         }
 
@@ -857,39 +866,39 @@ impl Home {
     }
 
     fn apps_sync_svc_inputs(&mut self, svc: &AppService, window: &mut Window, cx: &mut Context<Self>) {
-        let img = cx.new(|cx| InputState::new(window, cx).placeholder("例如 nginx:alpine 或 ghcr.io/org/app:latest"));
+        let img = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 nginx:alpine 或 ghcr.io/org/app:latest", "e.g. nginx:alpine or ghcr.io/org/app:latest")));
         img.update(cx, |s, cx| s.set_value(&svc.image, window, cx));
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("例如 8080，0 表示无 HTTP 端口"));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 8080，0 表示无 HTTP 端口", "e.g. 8080, 0 if no HTTP port")));
         port.update(cx, |s, cx| s.set_value(&svc.container_port.to_string(), window, cx));
-        let hport = cx.new(|cx| InputState::new(window, cx).placeholder("留空或 0 表示不映射宿主机端口"));
+        let hport = cx.new(|cx| InputState::new(window, cx).placeholder(tr("留空或 0 表示不映射宿主机端口", "Blank or 0 for no host port mapping")));
         if svc.host_port > 0 {
             hport.update(cx, |s, cx| s.set_value(&svc.host_port.to_string(), window, cx));
         }
-        let cmd_i = cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 node dist/server.js 或 --appendonly yes"));
+        let cmd_i = cx.new(|cx| InputState::new(window, cx).placeholder(tr("可选，如 node dist/server.js 或 --appendonly yes", "Optional, e.g. node dist/server.js or --appendonly yes")));
         if !svc.command.is_empty() {
             cmd_i.update(cx, |s, cx| s.set_value(&svc.command, window, cx));
         }
-        let cpu = cx.new(|cx| InputState::new(window, cx).placeholder("不限制"));
+        let cpu = cx.new(|cx| InputState::new(window, cx).placeholder(tr("不限制", "Unlimited")));
         if let Some(v) = svc.cpu_limit {
             cpu.update(cx, |s, cx| s.set_value(&format!("{v}"), window, cx));
         }
-        let mem = cx.new(|cx| InputState::new(window, cx).placeholder("不限制（单位 MB）"));
+        let mem = cx.new(|cx| InputState::new(window, cx).placeholder(tr("不限制（单位 MB）", "Unlimited (MB)")));
         if let Some(v) = svc.memory_mb {
             mem.update(cx, |s, cx| s.set_value(&v.to_string(), window, cx));
         }
         let dh = cx.new(|cx| InputState::new(window, cx).placeholder("app.example.com"));
-        let dr = cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 example.com（301/302 跳转目标）"));
-        let da = cx.new(|cx| InputState::new(window, cx).placeholder("可选，格式 user:password（Basic Auth）"));
+        let dr = cx.new(|cx| InputState::new(window, cx).placeholder(tr("可选，如 example.com（301/302 跳转目标）", "Optional, e.g. example.com (301/302 redirect target)")));
+        let da = cx.new(|cx| InputState::new(window, cx).placeholder(tr("可选，格式 user:password（Basic Auth）", "Optional, format user:password (Basic Auth)")));
         let ek = cx.new(|cx| InputState::new(window, cx).placeholder("KEY"));
         let ev = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
-        let eraw = cx.new(|cx| TextareaState::new(window, cx).placeholder("每行一条 KEY=VALUE，支持 # 注释与 export 前缀").rows(8));
+        let eraw = cx.new(|cx| TextareaState::new(window, cx).placeholder(tr("每行一条 KEY=VALUE，支持 # 注释与 export 前缀", "One KEY=VALUE per line; supports # comments and export prefix")).rows(8));
         eraw.update(cx, |s, cx| s.set_value(&apps::format_dotenv(&svc.env), window, cx));
-        let ms = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机路径(./data、/data/app)或卷名"));
-        let mt = cx.new(|cx| InputState::new(window, cx).placeholder("容器内路径，如 /app/data"));
+        let ms = cx.new(|cx| InputState::new(window, cx).placeholder(tr("宿主机路径(./data、/data/app)或卷名", "Host path (./data, /data/app) or volume name")));
+        let mt = cx.new(|cx| InputState::new(window, cx).placeholder(tr("容器内路径，如 /app/data", "Container path, e.g. /app/data")));
 
-        let h_tgt = cx.new(|cx| InputState::new(window, cx).placeholder("/health 或自定义探测命令"));
+        let h_tgt = cx.new(|cx| InputState::new(window, cx).placeholder(tr("/health 或自定义探测命令", "/health or custom probe command")));
         h_tgt.update(cx, |s, cx| s.set_value(&svc.health.target, window, cx));
-        let h_port = cx.new(|cx| InputState::new(window, cx).placeholder("0 表示沿用容器端口"));
+        let h_port = cx.new(|cx| InputState::new(window, cx).placeholder(tr("0 表示沿用容器端口", "0 to use container port")));
         h_port.update(cx, |s, cx| s.set_value(&svc.health.port.to_string(), window, cx));
         let h_int = cx.new(|cx| InputState::new(window, cx).placeholder("15"));
         h_int.update(cx, |s, cx| s.set_value(&svc.health.interval_secs.to_string(), window, cx));
@@ -903,7 +912,7 @@ impl Home {
             UpdateSchedule::EveryHours(n) => (1, n.to_string()),
             UpdateSchedule::EveryMinutes(n) => (2, n.to_string()),
         };
-        let au_val = cx.new(|cx| InputState::new(window, cx).placeholder("例如 03:00 或 6"));
+        let au_val = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 03:00 或 6", "e.g. 03:00 or 6")));
         au_val.update(cx, |s, cx| s.set_value(&au_val_str, window, cx));
 
         let a = &mut self.dock.apps;
@@ -978,7 +987,7 @@ impl Home {
         self.dock.apps.log_replica = Some(cname.clone());
         self.dock.apps.log_last_asked = Some(Instant::now());
         if self.demo {
-            self.dock.apps.log_text = format!("[demo] {cname} 正在运行中…\n2026-12-10T15:30:00Z listening on :80");
+            self.dock.apps.log_text = if is_en() { format!("[demo] {cname} is running…\n2026-12-10T15:30:00Z listening on :80") } else { format!("[demo] {cname} 正在运行中…\n2026-12-10T15:30:00Z listening on :80") };
             cx.notify();
             return;
         }
@@ -1150,7 +1159,7 @@ impl Home {
     /// 一键为整个应用开启日志归档：若服务器未启用 otter-logd 则自动安装启动，并将该应用下所有服务开启 stdout/stderr 采集。
     fn apps_enable_log_archive_for_app(&mut self, app_id: String, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会修改服务器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会修改服务器", "Demo mode: server will not be modified").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -1194,13 +1203,13 @@ impl Home {
                 .unwrap_or_else(|| "x86_64".into())
         };
         let Some(b64) = crate::logd::logd_base64(&arch) else {
-            self.dock.notice = Some((format!("当前版本未内嵌 {arch} 架构的 otter-logd 二进制").into(), Instant::now()));
+            self.dock.notice = Some(((if is_en() { format!("This build does not bundle an otter-logd binary for {arch}") } else { format!("当前版本未内嵌 {arch} 架构的 otter-logd 二进制") }).into(), Instant::now()));
             cx.notify();
             return;
         };
         let Some(d) = self.apps_docker() else { return };
         d.root_run_in(TAG_LOGD_INSTALL, crate::logd::install_script(14, 2048), b64, 90);
-        self.dock.apps.logd_busy = Some("正在安装并启动 otter-logd…");
+        self.dock.apps.logd_busy = Some(tr("正在安装并启动 otter-logd…", "Installing & starting otter-logd…"));
         cx.notify();
     }
 
@@ -1210,7 +1219,7 @@ impl Home {
         }
         let Some(d) = self.apps_docker() else { return };
         d.root_run(TAG_LOGD_DISABLE, crate::logd::disable_script(), 20);
-        self.dock.apps.logd_busy = Some("正在停止 otter-logd…");
+        self.dock.apps.logd_busy = Some(tr("正在停止 otter-logd…", "Stopping otter-logd…"));
         cx.notify();
     }
 
@@ -1316,22 +1325,22 @@ impl Home {
     }
 
     pub(crate) fn apps_open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = cx.new(|cx| InputState::new(window, cx).placeholder("例如 shop（小写字母、数字、-）"));
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 商城系统"));
-        let svc = cx.new(|cx| InputState::new(window, cx).placeholder("例如 web 或 api"));
-        let img = cx.new(|cx| InputState::new(window, cx).placeholder("例如 nginx:alpine 或 ghcr.io/org/app:latest"));
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("例如 80 或 8080"));
-        let hport = cx.new(|cx| InputState::new(window, cx).placeholder("例如 8080"));
-        let cmd_i = cx.new(|cx| InputState::new(window, cx).placeholder("可选，如 node dist/server.js 或 --appendonly yes"));
-        let cpu = cx.new(|cx| InputState::new(window, cx).placeholder("不限制，例如 0.5 或 2"));
-        let mem = cx.new(|cx| InputState::new(window, cx).placeholder("不限制，例如 512"));
+        let id = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 shop（小写字母、数字、-）", "e.g. shop (lowercase letters, digits, -)")));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 商城系统", "e.g. Storefront")));
+        let svc = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 web 或 api", "e.g. web or api")));
+        let img = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 nginx:alpine 或 ghcr.io/org/app:latest", "e.g. nginx:alpine or ghcr.io/org/app:latest")));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 80 或 8080", "e.g. 80 or 8080")));
+        let hport = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 8080", "e.g. 8080")));
+        let cmd_i = cx.new(|cx| InputState::new(window, cx).placeholder(tr("可选，如 node dist/server.js 或 --appendonly yes", "Optional, e.g. node dist/server.js or --appendonly yes")));
+        let cpu = cx.new(|cx| InputState::new(window, cx).placeholder(tr("不限制，例如 0.5 或 2", "Unlimited, e.g. 0.5 or 2")));
+        let mem = cx.new(|cx| InputState::new(window, cx).placeholder(tr("不限制，例如 512", "Unlimited, e.g. 512")));
         let dh = cx.new(|cx| InputState::new(window, cx).placeholder("app.example.com"));
-        let eraw = cx.new(|cx| TextareaState::new(window, cx).placeholder("每行一条 KEY=VALUE，支持 # 注释（统一存为 0600 机密文件）").rows(5));
-        let au_val = cx.new(|cx| InputState::new(window, cx).placeholder("例如 03:00 或 6"));
+        let eraw = cx.new(|cx| TextareaState::new(window, cx).placeholder(tr("每行一条 KEY=VALUE，支持 # 注释（统一存为 0600 机密文件）", "One KEY=VALUE per line; supports # comments (stored in 0600 secret file)")).rows(5));
+        let au_val = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 03:00 或 6", "e.g. 03:00 or 6")));
         au_val.update(cx, |s, cx| s.set_value("03:00", window, cx));
-        let hc_tgt = cx.new(|cx| InputState::new(window, cx).placeholder("/health 或自定义探测命令"));
+        let hc_tgt = cx.new(|cx| InputState::new(window, cx).placeholder(tr("/health 或自定义探测命令", "/health or custom probe command")));
         hc_tgt.update(cx, |s, cx| s.set_value("/", window, cx));
-        let hc_port = cx.new(|cx| InputState::new(window, cx).placeholder("0 表示沿用容器端口"));
+        let hc_port = cx.new(|cx| InputState::new(window, cx).placeholder(tr("0 表示沿用容器端口", "0 to use container port")));
         hc_port.update(cx, |s, cx| s.set_value("0", window, cx));
         let hc_int = cx.new(|cx| InputState::new(window, cx).placeholder("15"));
         hc_int.update(cx, |s, cx| s.set_value("15", window, cx));
@@ -1339,11 +1348,11 @@ impl Home {
         hc_to.update(cx, |s, cx| s.set_value("5", window, cx));
         let hc_ret = cx.new(|cx| InputState::new(window, cx).placeholder("3"));
         hc_ret.update(cx, |s, cx| s.set_value("3", window, cx));
-        let ms = cx.new(|cx| InputState::new(window, cx).placeholder("宿主机路径(./data、/data/app)或卷名"));
-        let mt = cx.new(|cx| InputState::new(window, cx).placeholder("容器内路径，如 /app/data"));
+        let ms = cx.new(|cx| InputState::new(window, cx).placeholder(tr("宿主机路径(./data、/data/app)或卷名", "Host path (./data, /data/app) or volume name")));
+        let mt = cx.new(|cx| InputState::new(window, cx).placeholder(tr("容器内路径，如 /app/data", "Container path, e.g. /app/data")));
         let log_files = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("可选，每行一条容器内日志路径或通配符，例如：\n/data/logs/*.log\n/var/log/nginx/error.log")
+                .placeholder(tr("可选，每行一条容器内日志路径或通配符，例如：\n/data/logs/*.log\n/var/log/nginx/error.log", "Optional, one container log path or glob per line, e.g.:\n/data/logs/*.log\n/var/log/nginx/error.log"))
                 .rows(3)
         });
 
@@ -1437,7 +1446,7 @@ impl Home {
         else {
             return;
         };
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 商城系统"));
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 商城系统", "e.g. Storefront")));
         name_in.update(cx, |s, cx| s.set_value(&spec.name, window, cx));
         self.dock.apps.edit_app_id = Some(spec.id);
         self.dock.apps.edit_app_name_in = Some(name_in);
@@ -1469,7 +1478,7 @@ impl Home {
                 let mode_file = has_files && !s.log_collect.capture_stdout;
                 let ta = cx.new(|cx| {
                     TextareaState::new(window, cx)
-                        .placeholder("例如 /data/logs 或 /var/log/app/*.log")
+                        .placeholder(tr("例如 /data/logs 或 /var/log/app/*.log", "e.g. /data/logs or /var/log/app/*.log"))
                         .rows(2)
                 });
                 if has_files {
@@ -1650,26 +1659,26 @@ impl Home {
         let a = &self.dock.apps;
         let svc_name = a.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if svc_name.is_empty() {
-            return Err("请填写服务名称".into());
+            return Err(tr("请填写服务名称", "Please enter a service name").into());
         }
         if !crate::srvdata::valid_name(&svc_name) {
-            return Err(format!("服务名「{svc_name}」不合法（仅允许小写字母、数字、._-）"));
+            return Err(if is_en() { format!("Invalid service name \"{svc_name}\" (only lowercase letters, digits, ., _, - allowed)") } else { format!("服务名「{svc_name}」不合法（仅允许小写字母、数字、._-）") });
         }
         let img = a.create_img_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if img.is_empty() {
-            return Err("请填写容器镜像".into());
+            return Err(tr("请填写容器镜像", "Please enter a container image").into());
         }
         let port_raw = a.create_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         let port: u16 = if port_raw.is_empty() || port_raw == "0" {
             if a.create_access_mode == AccessMode::Internal {
                 0
             } else {
-                return Err("请填写有效的容器端口（1–65535），或切换为「仅内网」".into());
+                return Err(tr("请填写有效的容器端口（1–65535），或切换为「仅内网」", "Please enter a valid container port (1–65535), or switch to \"Internal Only\"").into());
             }
         } else {
             match port_raw.parse::<u16>() {
                 Ok(v) if v > 0 => v,
-                _ => return Err("请填写有效的容器端口（1–65535）".into()),
+                _ => return Err(tr("请填写有效的容器端口（1–65535）", "Please enter a valid container port (1–65535)").into()),
             }
         };
         let cmd_str = if a.create_cmd_custom {
@@ -1688,7 +1697,7 @@ impl Home {
         } else {
             match cpu_raw.parse::<f64>() {
                 Ok(v) if v > 0.0 => Some(v),
-                _ => return Err("CPU 上限需为大于 0 的数字".into()),
+                _ => return Err(tr("CPU 上限需为大于 0 的数字", "CPU limit must be a number greater than 0").into()),
             }
         };
         let memory_mb = if mem_raw.is_empty() {
@@ -1696,7 +1705,7 @@ impl Home {
         } else {
             match mem_raw.parse::<u64>() {
                 Ok(v) if v >= 16 => Some(v),
-                _ => return Err("内存上限需为 ≥ 16 的整数（MB）".into()),
+                _ => return Err(tr("内存上限需为 ≥ 16 的整数（MB）", "Memory limit must be an integer ≥ 16 (MB)").into()),
             }
         };
 
@@ -1724,11 +1733,11 @@ impl Home {
             match a.create_au_mode_idx {
                 1 => match au_val.parse::<u32>() {
                     Ok(n) if n >= 1 => UpdateSchedule::EveryHours(n),
-                    _ => return Err("自动更新间隔小时数需为正整数".into()),
+                    _ => return Err(tr("自动更新间隔小时数需为正整数", "Auto-update interval hours must be a positive integer").into()),
                 },
                 2 => match au_val.parse::<u32>() {
                     Ok(n) if n >= 1 => UpdateSchedule::EveryMinutes(n),
-                    _ => return Err("自动更新间隔分钟数需为正整数".into()),
+                    _ => return Err(tr("自动更新间隔分钟数需为正整数", "Auto-update interval minutes must be a positive integer").into()),
                 },
                 _ => match crate::crontasks::parse_daily_time(&au_val) {
                     Ok((hour, minute)) => UpdateSchedule::Daily { hour, minute },
@@ -1780,7 +1789,7 @@ impl Home {
                     });
                 }
                 if ds.is_empty() {
-                    return Err("域名访问模式下请至少填写一个域名，或切换为「IP + 端口」/「仅内网」".into());
+                    return Err(tr("域名访问模式下请至少填写一个域名，或切换为「IP + 端口」/「仅内网」", "Enter at least one domain in Domain mode, or switch to \"IP + Port\" / \"Internal Only\"").into());
                 }
                 (ds, 0u16)
             }
@@ -1788,7 +1797,7 @@ impl Home {
                 let hp_raw = a.create_host_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                 let hp = match hp_raw.parse::<u16>() {
                     Ok(v) if v > 0 => v,
-                    _ => return Err("请填写有效的宿主机端口（1–65535）".into()),
+                    _ => return Err(tr("请填写有效的宿主机端口（1–65535）", "Please enter a valid host port (1–65535)").into()),
                 };
                 (Vec::new(), hp)
             }
@@ -1848,7 +1857,7 @@ impl Home {
                     })
                     .unwrap_or_default();
                 if paths.is_empty() {
-                    return Err("已选择「容器内指定目录」日志获取方式，请至少填写一条目录或文件路径".into());
+                    return Err(tr("已选择「容器内指定目录」日志获取方式，请至少填写一条目录或文件路径", "Custom container path log mode selected; please enter at least one directory or file path").into());
                 }
                 apps::AppLogCollect {
                     capture_stdout: false,
@@ -2133,7 +2142,7 @@ impl Home {
                         has_custom_directives: false,
                     }],
                     legacy_conf_files: vec!["notes.example.com.conf".into()],
-                    warnings: vec!["挂载了可写存储卷，迁入默认采用「先停旧后启新」且不可开启零中断蓝绿升级".into()],
+                    warnings: vec![tr("挂载了可写存储卷，迁入默认采用「先停旧后启新」且不可开启零中断蓝绿升级", "Writable volume detected: import defaults to stop-old-first and zero-downtime blue/green upgrade is unavailable").into()],
                 },
             ];
             self.dock.apps.import_scanning = false;
@@ -2148,7 +2157,7 @@ impl Home {
             return;
         }
         let Some(d) = self.apps_docker() else {
-            self.dock.apps.import_scan_err = Some("SSH 连接未就绪，请稍后重试".into());
+            self.dock.apps.import_scan_err = Some(tr("SSH 连接未就绪，请稍后重试", "SSH connection not ready, please try again shortly").into());
             cx.notify();
             return;
         };
@@ -2174,19 +2183,19 @@ impl Home {
             return;
         };
         let svc = plan.spec.services.first();
-        let id_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 tally（小写字母、数字、-）"));
+        let id_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 tally（小写字母、数字、-）", "e.g. tally (lowercase letters, digits, -)")));
         id_in.update(cx, |s, cx| s.set_value(&plan.spec.id, window, cx));
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 Tally"));
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 Tally", "e.g. Tally")));
         name_in.update(cx, |s, cx| s.set_value(&plan.spec.name, window, cx));
-        let svc_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 web 或 api"));
+        let svc_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 web 或 api", "e.g. web or api")));
         if let Some(s0) = svc {
             svc_in.update(cx, |s, cx| s.set_value(&s0.name, window, cx));
         }
-        let port_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 3103（无 HTTP 端口填 0）"));
+        let port_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 3103（无 HTTP 端口填 0）", "e.g. 3103 (0 if no HTTP port)")));
         if let Some(s0) = svc {
             port_in.update(cx, |s, cx| s.set_value(&s0.container_port.to_string(), window, cx));
         }
-        let hc_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 /health（留空则不新增 HTTP 探针）"));
+        let hc_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 /health（留空则不新增 HTTP 探针）", "e.g. /health (leave blank to skip HTTP probe)")));
         if let Some(s0) = svc
             && s0.health.kind == HealthKind::Http
             && !s0.health.target.is_empty()
@@ -2199,7 +2208,7 @@ impl Home {
             Some(UpdateSchedule::Daily { hour, minute }) => (0, format!("{hour:02}:{minute:02}")),
             None => (0, "03:00".into()),
         };
-        let au_val_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 03:00 / 6 / 30"));
+        let au_val_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 03:00 / 6 / 30", "e.g. 03:00 / 6 / 30")));
         au_val_in.update(cx, |s, cx| s.set_value(&au_val_str, window, cx));
         let a = &mut self.dock.apps;
         a.import_id_in = Some(id_in);
@@ -2273,32 +2282,32 @@ impl Home {
             return;
         };
         if !matches!(self.dock.apps.snap.edge, EdgeStatus::Ready { .. }) {
-            self.dock.apps.import_err = Some("请先完成 OpenResty 边缘网络（otter-edge）迁移后再迁入服务".into());
+            self.dock.apps.import_err = Some(tr("请先完成 OpenResty 边缘网络（otter-edge）迁移后再迁入服务", "Please complete the OpenResty otter-edge migration before importing services").into());
             cx.notify();
             return;
         }
         if !crate::srvdata::valid_name(&plan.spec.id) {
-            self.dock.apps.import_err = Some("应用标识不合法（仅允许小写字母、数字、点、下划线和短横线）".into());
+            self.dock.apps.import_err = Some(tr("应用标识不合法（仅允许小写字母、数字、点、下划线和短横线）", "Invalid App ID (only lowercase letters, digits, ., _, - allowed)").into());
             cx.notify();
             return;
         }
         if self.dock.apps.snap.apps.iter().any(|r| r.spec.as_ref().is_some_and(|s| s.id == plan.spec.id)) {
-            self.dock.apps.import_err = Some(format!("应用标识「{}」已存在，请更换其他标识", plan.spec.id));
+            self.dock.apps.import_err = Some(if is_en() { format!("App ID \"{}\" already exists, please choose another", plan.spec.id) } else { format!("应用标识「{}」已存在，请更换其他标识", plan.spec.id) });
             cx.notify();
             return;
         }
         if plan.spec.name.trim().is_empty() {
-            self.dock.apps.import_err = Some("应用名称不能为空".into());
+            self.dock.apps.import_err = Some(tr("应用名称不能为空", "App name cannot be empty").into());
             cx.notify();
             return;
         }
         let Some(svc) = plan.spec.services.first() else {
-            self.dock.apps.import_err = Some("缺少待迁入服务定义".into());
+            self.dock.apps.import_err = Some(tr("缺少待迁入服务定义", "Missing service definition to import").into());
             cx.notify();
             return;
         };
         if !crate::srvdata::valid_name(&svc.name) {
-            self.dock.apps.import_err = Some("服务名称不合法".into());
+            self.dock.apps.import_err = Some(tr("服务名称不合法", "Invalid service name").into());
             cx.notify();
             return;
         }
@@ -2314,7 +2323,7 @@ impl Home {
                 1 => match au_val.parse::<u32>() {
                     Ok(n) if n >= 1 => UpdateSchedule::EveryHours(n),
                     _ => {
-                        self.dock.apps.import_err = Some("自动更新间隔小时数需为正整数".into());
+                        self.dock.apps.import_err = Some(tr("自动更新间隔小时数需为正整数", "Auto-update interval hours must be a positive integer").into());
                         cx.notify();
                         return;
                     }
@@ -2322,7 +2331,7 @@ impl Home {
                 2 => match au_val.parse::<u32>() {
                     Ok(n) if n >= 1 => UpdateSchedule::EveryMinutes(n),
                     _ => {
-                        self.dock.apps.import_err = Some("自动更新间隔分钟数需为正整数".into());
+                        self.dock.apps.import_err = Some(tr("自动更新间隔分钟数需为正整数", "Auto-update interval minutes must be a positive integer").into());
                         cx.notify();
                         return;
                     }
@@ -2342,7 +2351,7 @@ impl Home {
         }
         if self.demo {
             self.dock.apps.import_open = false;
-            self.dock.notice = Some(("演示数据，不会修改服务器容器与站点配置".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会修改服务器容器与站点配置", "Demo mode: server containers and site configs will not be modified").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2355,7 +2364,7 @@ impl Home {
             }
         };
         let Some(d) = self.apps_docker() else {
-            self.dock.apps.import_err = Some("SSH 连接未就绪，请稍后重试".into());
+            self.dock.apps.import_err = Some(tr("SSH 连接未就绪，请稍后重试", "SSH connection not ready, please try again shortly").into());
             cx.notify();
             return;
         };
@@ -2367,9 +2376,9 @@ impl Home {
     }
 
     fn apps_open_add_svc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 api 或 worker"));
-        let img = cx.new(|cx| InputState::new(window, cx).placeholder("例如 redis:7-alpine"));
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("8080（无端口填 0）"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 api 或 worker", "e.g. api or worker")));
+        let img = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 redis:7-alpine", "e.g. redis:7-alpine")));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder(tr("8080（无端口填 0）", "8080 (0 if none)")));
         port.update(cx, |s, cx| s.set_value("8080", window, cx));
         let a = &mut self.dock.apps;
         a.add_svc_name_in = Some(name);
@@ -2383,7 +2392,7 @@ impl Home {
     /// 乐观更新本地应用元数据并轻量原子写入服务器 `app.json`（不触碰容器/Nginx，点击即生效）。
     fn apps_save_metadata_only(&mut self, spec: AppSpec, notice: &'static str, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会写入服务器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会写入服务器", "Demo mode: changes will not be written to server").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2425,7 +2434,7 @@ impl Home {
 
     fn apps_submit_apply(&mut self, mut spec: AppSpec, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会写入服务器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会写入服务器", "Demo mode: changes will not be written to server").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2461,14 +2470,14 @@ impl Home {
         };
         let Some(d) = self.apps_docker() else { return };
         d.root_run(TAG_APPLY, script, 180);
-        self.dock.apps.busy = Some("正在部署应用…");
+        self.dock.apps.busy = Some(tr("正在部署应用…", "Deploying app…"));
         self.dock.apps.open_app = Some(spec.id.clone());
         cx.notify();
     }
 
     fn apps_rollback_image(&mut self, spec: AppSpec, svc_name: String, image: String, old_image: String, old_id: String, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会写入服务器".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会写入服务器", "Demo mode: changes will not be written to server").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2485,7 +2494,7 @@ impl Home {
         };
         let Some(d) = self.apps_docker() else { return };
         d.root_run(TAG_APPLY, script, 180);
-        self.dock.apps.busy = Some("正在回退镜像…");
+        self.dock.apps.busy = Some(tr("正在回退镜像…", "Rolling back image…"));
         self.dock.apps.open_app = Some(spec.id);
         cx.notify();
     }
@@ -2526,13 +2535,13 @@ impl Home {
             return;
         }
         svc.domains = new_domains;
-        self.apps_save_metadata_only(spec, "已同步网站配置到应用", cx);
+        self.apps_save_metadata_only(spec, tr("已同步网站配置到应用", "Website config synced to app"), cx);
     }
 
     fn apps_open_reg_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = cx.new(|cx| InputState::new(window, cx).placeholder("如 ghcr.io 或 registry.cn-hangzhou.aliyuncs.com（留空为 Docker Hub）"));
-        let user = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
-        let pass = cx.new(|cx| InputState::new(window, cx).placeholder("密码或访问令牌 (Token)").masked(true));
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder(tr("如 ghcr.io 或 registry.cn-hangzhou.aliyuncs.com（留空为 Docker Hub）", "e.g. ghcr.io or registry.cn-hangzhou.aliyuncs.com (blank for Docker Hub)")));
+        let user = cx.new(|cx| InputState::new(window, cx).placeholder(tr("用户名", "Username")));
+        let pass = cx.new(|cx| InputState::new(window, cx).placeholder(tr("密码或访问令牌 (Token)", "Password or Access Token")).masked(true));
         let a = &mut self.dock.apps;
         a.reg_host_in = Some(host);
         a.reg_user_in = Some(user);
@@ -2544,7 +2553,7 @@ impl Home {
 
     fn apps_submit_reg_login(&mut self, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会登录真实镜像仓库".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会登录真实镜像仓库", "Demo mode: will not sign in to real registry").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2555,7 +2564,7 @@ impl Home {
         let user = self.dock.apps.reg_user_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         let pass = self.dock.apps.reg_pass_in.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
         if user.is_empty() || pass.is_empty() {
-            self.dock.apps.reg_modal_err = Some("请填写用户名和密码/令牌".into());
+            self.dock.apps.reg_modal_err = Some(tr("请填写用户名和密码/令牌", "Please enter username and password/token").into());
             cx.notify();
             return;
         }
@@ -2567,8 +2576,8 @@ impl Home {
     }
 
     fn apps_open_route_modal(&mut self, target: RouteModalTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let p = cx.new(|cx| InputState::new(window, cx).placeholder("例如 /api/ 或 /ws"));
-        let u = cx.new(|cx| InputState::new(window, cx).placeholder("例如 http://host.docker.internal:9000"));
+        let p = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 /api/ 或 /ws", "e.g. /api/ or /ws")));
+        let u = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 http://host.docker.internal:9000", "e.g. http://host.docker.internal:9000")));
         let a = &mut self.dock.apps;
         a.route_path_in = Some(p);
         a.route_url_in = Some(u);
@@ -2584,7 +2593,7 @@ impl Home {
     }
 
     fn apps_open_acme_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let email = cx.new(|cx| InputState::new(window, cx).placeholder("例如 ops@example.com（用于证书到期通知）"));
+        let email = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 ops@example.com（用于证书到期通知）", "e.g. ops@example.com (for cert expiry notices)")));
         let a = &mut self.dock.apps;
         a.acme_modal_email_in = Some(email);
         a.acme_modal_err = None;
@@ -2595,7 +2604,7 @@ impl Home {
     fn apps_open_dns_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provs = crate::web::dns_providers();
         let (_, _, _, phs) = provs[0];
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 主域名 Cloudflare"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 主域名 Cloudflare", "e.g. Primary Cloudflare")));
         let v1 = cx.new(|cx| InputState::new(window, cx).placeholder(phs[0]));
         let v2 = cx.new(|cx| InputState::new(window, cx).placeholder(phs[1]));
         let a = &mut self.dock.apps;
@@ -2611,7 +2620,7 @@ impl Home {
 
     fn apps_register_acme_acct(&mut self, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会注册真实 ACME 账号".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会注册真实 ACME 账号", "Demo mode: no real ACME account will be registered").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2644,7 +2653,7 @@ impl Home {
 
     fn apps_submit_dns_acct(&mut self, cx: &mut Context<Self>) {
         if self.demo {
-            self.dock.notice = Some(("演示数据，不会保存 DNS 账号".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，不会保存 DNS 账号", "Demo mode: DNS account will not be saved").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2686,12 +2695,12 @@ impl Home {
         let is_dns = a.dom_acme_method_idx == 0;
         let email = match filtered.get(a.dom_acme_acct_idx).or_else(|| filtered.first()) {
             Some(acc) => acc.email.clone(),
-            None => return Err(format!("请先点击 ACME 账号右侧「+」新增一个 {ca_lbl} 账号")),
+            None => return Err(if is_en() { format!("Please click \"+\" next to ACME Account to add a {ca_lbl} account first") } else { format!("请先点击 ACME 账号右侧「+」新增一个 {ca_lbl} 账号") }),
         };
         let dns = if is_dns {
             match a.snap.dns_accts.get(a.dom_acme_dns_idx) {
                 Some(d) => d.id.clone(),
-                None => return Err("DNS 验证请先点击 DNS 账号右侧「+」添加一个 DNS 账号".into()),
+                None => return Err(tr("DNS 验证请先点击 DNS 账号右侧「+」添加一个 DNS 账号", "For DNS validation, click \"+\" next to DNS Account to add one first").into()),
             }
         } else {
             String::new()
@@ -2742,8 +2751,8 @@ impl Home {
         );
 
         let method_items = vec![
-            MenuItem::new("DNS 验证（推荐）"),
-            MenuItem::new("HTTP-01 验证"),
+            MenuItem::new(tr("DNS 验证（推荐）", "DNS-01 (Recommended)")),
+            MenuItem::new(tr("HTTP-01 验证", "HTTP-01 Validation")),
         ];
         let (me1, me2, me3) = (cx.entity(), cx.entity(), cx.entity());
         let id_method = if is_new { "app-new-acme-method" } else { "app-dom-acme-method" };
@@ -2788,8 +2797,8 @@ impl Home {
             .flex_col()
             .gap(px(10.0))
             .child(form_pair(
-                form_field("证书提供商").child(ca_sel),
-                form_field("证书验证方式").child(method_sel),
+                form_field(tr("证书提供商", "CA Provider")).child(ca_sel),
+                form_field(tr("证书验证方式", "Validation Method")).child(method_sel),
             ));
 
         if !is_dns {
@@ -2798,7 +2807,7 @@ impl Home {
                     div()
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::muted())
-                        .child(format!("将使用 HTTP-01 验证并复用 {ca_lbl} 账号（{}）", acc.email)),
+                        .child(if is_en() { format!("Will use HTTP-01 validation with {ca_lbl} account ({})", acc.email) } else { format!("将使用 HTTP-01 验证并复用 {ca_lbl} 账号（{}）", acc.email) }),
                 );
             } else {
                 box_el = box_el.child(
@@ -2807,9 +2816,9 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("尚未配置 {ca_lbl} 账号")))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if is_en() { format!("No {ca_lbl} account configured") } else { format!("尚未配置 {ca_lbl} 账号") }))
                         .child(
-                            crate::ui::button(id_reg, IconName::Plus, "新增 ACME 账号").on_click(cx.listener(|this, _, window, cx| {
+                            crate::ui::button(id_reg, IconName::Plus, tr("新增 ACME 账号", "Add ACME Account")).on_click(cx.listener(|this, _, window, cx| {
                                 this.apps_open_acme_modal(window, cx);
                             })),
                         ),
@@ -2852,7 +2861,7 @@ impl Home {
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(IconName::Shield, 13.0, c::muted()))
-                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("暂无 {ca_lbl} 账号")))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if is_en() { format!("No {ca_lbl} account") } else { format!("暂无 {ca_lbl} 账号") }))
                 .into_any_element()
         } else {
             let acct_items: Vec<MenuItem> = filtered_accts.iter().map(|x| MenuItem::new(x.email.clone())).collect();
@@ -2891,7 +2900,7 @@ impl Home {
                 ))
                 .into_any_element()
         };
-        let acct_field = form_field("ACME 账号（与「网站」共用）").child(
+        let acct_field = form_field(tr("ACME 账号（与「网站」共用）", "ACME Account (shared with Websites)")).child(
             div()
                 .flex()
                 .flex_row()
@@ -2920,7 +2929,7 @@ impl Home {
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(IconName::KeyRound, 13.0, c::muted()))
-                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("暂无 DNS 账号"))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("暂无 DNS 账号", "No DNS accounts")))
                 .into_any_element()
         } else {
             let dns_items: Vec<MenuItem> = a
@@ -2964,7 +2973,7 @@ impl Home {
                 ))
                 .into_any_element()
         };
-        let dns_field = form_field("DNS 账号（与「网站」共用）").child(
+        let dns_field = form_field(tr("DNS 账号（与「网站」共用）", "DNS Account (shared with Websites)")).child(
             div()
                 .flex()
                 .flex_row()
@@ -3064,7 +3073,7 @@ impl Home {
             FIELD_H,
             METHOD_IDS[slot],
             IconName::Globe,
-            vec![MenuItem::new("DNS 验证（推荐）"), MenuItem::new("HTTP-01 验证")],
+            vec![MenuItem::new(tr("DNS 验证（推荐）", "DNS-01 (Recommended)")), MenuItem::new(tr("HTTP-01 验证", "HTTP-01 Validation"))],
             method_idx,
             a.create_dom_acme_open == Some((di, 1)),
             move |_, cx| {
@@ -3133,7 +3142,7 @@ impl Home {
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(IconName::Shield, 13.0, c::muted()))
-                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("暂无 {ca_lbl} 账号")))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if is_en() { format!("No {ca_lbl} account") } else { format!("暂无 {ca_lbl} 账号") }))
                 .into_any_element()
         } else {
             let emails: Vec<String> = filtered_accts.iter().map(|x| x.email.clone()).collect();
@@ -3178,7 +3187,7 @@ impl Home {
                 ))
                 .into_any_element()
         };
-        let acct_field = form_field("ACME 账号").child(
+        let acct_field = form_field(tr("ACME 账号", "ACME Account")).child(
             div()
                 .flex()
                 .flex_row()
@@ -3205,7 +3214,7 @@ impl Home {
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(IconName::Globe, 13.0, c::muted()))
-                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("HTTP-01 无需 DNS 账号"))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("HTTP-01 无需 DNS 账号", "No DNS account needed for HTTP-01")))
                 .into_any_element()
         } else if a.snap.dns_accts.is_empty() {
             div()
@@ -3222,7 +3231,7 @@ impl Home {
                 .items_center()
                 .gap(px(8.0))
                 .child(icon(IconName::KeyRound, 13.0, c::muted()))
-                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("暂无 DNS 账号"))
+                .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("暂无 DNS 账号", "No DNS accounts")))
                 .into_any_element()
         } else {
             let dns_ids: Vec<String> = a.snap.dns_accts.iter().map(|x| x.id.clone()).collect();
@@ -3272,7 +3281,7 @@ impl Home {
                 ))
                 .into_any_element()
         };
-        let dns_field = form_field("DNS 账号").child(
+        let dns_field = form_field(tr("DNS 账号", "DNS Account")).child(
             div()
                 .flex()
                 .flex_row()
@@ -3296,8 +3305,8 @@ impl Home {
             .flex_col()
             .gap(px(8.0))
             .child(form_pair(
-                form_field("证书提供商").child(ca_sel),
-                form_field("证书验证方式").child(method_sel),
+                form_field(tr("证书提供商", "CA Provider")).child(ca_sel),
+                form_field(tr("证书验证方式", "Validation Method")).child(method_sel),
             ))
             .child(form_pair(acct_field, dns_field))
     }
@@ -3316,7 +3325,7 @@ impl Home {
         };
         let Some(d) = self.apps_docker() else { return };
         d.root_run(TAG_MIGRATE, script, 120);
-        self.dock.apps.busy = Some("正在平滑迁移 OpenResty…");
+        self.dock.apps.busy = Some(tr("正在平滑迁移 OpenResty…", "Migrating OpenResty…"));
         cx.notify();
     }
 
@@ -3348,7 +3357,7 @@ impl Home {
             c.name.starts_with(&prefix)
                 && (c.name.contains("-otter-new-") || c.name.ends_with("-new"))
         }) {
-            return Some("更新中 · 切换副本");
+            return Some(tr("更新中 · 切换副本", "Updating · Switching replicas"));
         }
         None
     }
@@ -3401,7 +3410,7 @@ impl Home {
                     name: cname.into(),
                     image: "demo:latest".into(),
                     state: "running".into(),
-                    status: "运行 3 天".into(),
+                    status: tr("运行 3 天", "Up 3 days").into(),
                     ..Default::default()
                 });
                 demo_snap.stats.insert(cid.into(), crate::docker::Stats { cpu, mem, ..Default::default() });
@@ -3446,7 +3455,7 @@ impl Home {
 
                 let app1 = AppSpec {
                     id: "billing-core".into(),
-                    name: "计费中心 API".into(),
+                    name: tr("计费中心 API", "Billing API").into(),
                     revision: 7,
                     updated_at: "2026-12-11T10:20:00Z".into(),
                     services: vec![
@@ -3474,7 +3483,7 @@ impl Home {
                 };
                 let app2 = AppSpec {
                     id: "portal-web".into(),
-                    name: "用户门户前端".into(),
+                    name: tr("用户门户前端", "User Portal Frontend").into(),
                     revision: 4,
                     updated_at: "2026-12-10T18:10:00Z".into(),
                     services: vec![AppService {
@@ -3489,7 +3498,7 @@ impl Home {
                 };
                 let app3 = AppSpec {
                     id: "metrics-collector".into(),
-                    name: "遥测采集网关".into(),
+                    name: tr("遥测采集网关", "Telemetry Gateway").into(),
                     revision: 2,
                     updated_at: "2026-12-09T09:00:00Z".into(),
                     services: vec![AppService {
@@ -3532,10 +3541,10 @@ impl Home {
             return None;
         }
         let (edge_txt, edge_col) = match &self.dock.apps.snap.edge {
-            EdgeStatus::Ready { .. } => ("边缘网关就绪", c::online()),
-            EdgeStatus::NeedsMigration { .. } => ("边缘网关待接入", c::warn()),
-            EdgeStatus::ExternalUnsupported { .. } => ("外部 Nginx 占用 80/443", c::danger()),
-            EdgeStatus::Missing => ("未安装 OpenResty", c::ghost()),
+            EdgeStatus::Ready { .. } => (tr("边缘网关就绪", "Edge Ready"), c::online()),
+            EdgeStatus::NeedsMigration { .. } => (tr("边缘网关待接入", "Edge Migration Needed"), c::warn()),
+            EdgeStatus::ExternalUnsupported { .. } => (tr("外部 Nginx 占用 80/443", "External Nginx on 80/443"), c::danger()),
+            EdgeStatus::Missing => (tr("未安装 OpenResty", "OpenResty Missing"), c::ghost()),
         };
         let dot = || div().text_color(c::ghost()).child("·");
         let mut row = div()
@@ -3562,7 +3571,7 @@ impl Home {
             row = row
                 .child(SharedString::from(self.node().name.clone()))
                 .child(dot())
-                .child("暂无单机应用");
+                .child(tr("暂无单机应用", "No apps yet"));
         } else {
             let mut desired = 0u32;
             let mut ready = 0u32;
@@ -3576,15 +3585,15 @@ impl Home {
             }
             let degraded = desired > 0 && ready < desired;
             row = row
-                .child(SharedString::from(format!("{} 个应用", specs.len())))
+                .child(SharedString::from(if is_en() { format!("{} apps", specs.len()) } else { format!("{} 个应用", specs.len()) }))
                 .child(dot())
                 .child(
                     div()
                         .text_color(if degraded { c::warn() } else { c::muted() })
-                        .child(SharedString::from(format!("{ready}/{desired} 副本运行中"))),
+                        .child(SharedString::from(if is_en() { format!("{ready}/{desired} replicas running") } else { format!("{ready}/{desired} 副本运行中") })),
                 );
             if doms > 0 {
-                row = row.child(dot()).child(SharedString::from(format!("{doms} 个域名")));
+                row = row.child(dot()).child(SharedString::from(if is_en() { format!("{doms} domains") } else { format!("{doms} 个域名") }));
             }
         }
         Some(row)
@@ -3601,7 +3610,7 @@ impl Home {
 
         if !self.dock.apps.snap.apps.is_empty() {
             v.push(
-                crate::ui::button("apps-head-topo", IconName::Network, "服务拓扑")
+                crate::ui::button("apps-head-topo", IconName::Network, tr("服务拓扑", "Service Topology"))
                     .h(px(split_h))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.page = Page::Topology;
@@ -3610,7 +3619,7 @@ impl Home {
                     .into_any_element(),
             );
             v.push(
-                crate::ui::button("apps-import", IconName::Download, "从现有服务迁入")
+                crate::ui::button("apps-import", IconName::Download, tr("从现有服务迁入", "Import Existing Service"))
                     .h(px(split_h))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.apps_open_import_for(None, cx);
@@ -3618,7 +3627,7 @@ impl Home {
                     .into_any_element(),
             );
             v.push(
-                crate::ui::button("apps-create", IconName::Plus, "新建应用")
+                crate::ui::button("apps-create", IconName::Plus, tr("新建应用", "New App"))
                     .h(px(split_h))
                     .on_click(cx.listener(|this, _, window, cx| this.apps_open_create(window, cx)))
                     .into_any_element(),
@@ -3648,7 +3657,7 @@ impl Home {
                         this.apps_load();
                         cx.notify();
                     })),
-                "重新扫描服务器应用与边缘网络状态",
+                tr("重新扫描服务器应用与边缘网络状态", "Rescan server apps and edge network status"),
             )
             .into_any_element(),
         );
@@ -3701,12 +3710,12 @@ impl Home {
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
-                                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("OpenResty 尚未接入 otter-edge 边缘网络"))
-                                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前为旧版 host 网络；平滑迁移后支持应用多副本一跳直达与零端口冲突路由，兼容已有站点且失败自动回滚")),
+                                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("OpenResty 尚未接入 otter-edge 边缘网络", "OpenResty is not connected to the otter-edge network")))
+                                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("当前为旧版 host 网络；平滑迁移后支持应用多副本一跳直达与零端口冲突路由，兼容已有站点且失败自动回滚", "Legacy host network; smooth migration enables direct multi-replica routing with zero port conflicts, preserving existing sites with auto-rollback on failure"))),
                                 ),
                         )
                         .child(
-                            crate::ui::button_busy("apps-mig-edge", IconName::Zap, if busy { "迁移中…" } else { "一键平滑迁移" }, busy).on_click(cx.listener(move |this, _, _, cx| {
+                            crate::ui::button_busy("apps-mig-edge", IconName::Zap, if busy { tr("迁移中…", "Migrating…") } else { tr("一键平滑迁移", "One-Click Migrate") }, busy).on_click(cx.listener(move |this, _, _, cx| {
                                 this.apps_submit_migrate(ct.clone(), pr.clone(), hp, hsp, cx);
                             })),
                         ),
@@ -3734,7 +3743,7 @@ impl Home {
                             .justify_center()
                             .child(icon(IconName::TriangleAlert, 14.0, c::danger())),
                     )
-                    .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(format!("检测到外部接管 Nginx（{container}）：多副本边缘域名路由仅支持 Otter 自装 OpenResty，当前仅支持内网或单副本宿主机端口访问"))),
+                    .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(if is_en() { format!("External Nginx detected ({container}): multi-replica edge domain routing requires Otter-managed OpenResty; only internal or single-replica host port access is available") } else { format!("检测到外部接管 Nginx（{container}）：多副本边缘域名路由仅支持 Otter 自装 OpenResty，当前仅支持内网或单副本宿主机端口访问") })),
             ),
             EdgeStatus::Missing => Some(
                 div()
@@ -3766,10 +3775,10 @@ impl Home {
                                     .justify_center()
                                     .child(icon(IconName::Globe, 14.0, c::muted())),
                             )
-                            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("服务器尚未安装 OpenResty；容器应用可正常部署运行，绑定域名与自动 HTTPS 需先安装网站引擎")),
+                            .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(tr("服务器尚未安装 OpenResty；容器应用可正常部署运行，绑定域名与自动 HTTPS 需先安装网站引擎", "OpenResty is not installed; container apps work normally, but binding domains and auto HTTPS require installing the web engine"))),
                     )
                     .child(
-                        crate::ui::button("apps-go-web", IconName::Globe, "前往安装 OpenResty").on_click(cx.listener(|this, _, _, cx| {
+                        crate::ui::button("apps-go-web", IconName::Globe, tr("前往安装 OpenResty", "Install OpenResty")).on_click(cx.listener(|this, _, _, cx| {
                             this.page = Page::Websites;
                             cx.notify();
                         })),
@@ -3829,12 +3838,12 @@ impl Home {
                                         .flex()
                                         .flex_col()
                                         .gap(px(1.5))
-                                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("OpenResty 尚未接入 otter-edge 边缘网络"))
-                                        .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前为旧版 host 网络，迁移后支持多副本零端口冲突直达（自动兼容已有站点，失败回滚）")),
+                                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("OpenResty 尚未接入 otter-edge 边缘网络", "OpenResty is not connected to the otter-edge network")))
+                                        .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("当前为旧版 host 网络，迁移后支持多副本零端口冲突直达（自动兼容已有站点，失败回滚）", "Legacy host network; migrating enables multi-replica zero-port-conflict routing (preserves existing sites, auto-rolls back on failure)"))),
                                 ),
                         )
                         .child(
-                            crate::ui::button_busy("apps-mig-edge", IconName::Zap, if busy { "迁移中…" } else { "一键平滑迁移" }, busy).on_click(cx.listener(move |this, _, _, cx| {
+                            crate::ui::button_busy("apps-mig-edge", IconName::Zap, if busy { tr("迁移中…", "Migrating…") } else { tr("一键平滑迁移", "One-Click Migrate") }, busy).on_click(cx.listener(move |this, _, _, cx| {
                                 this.apps_submit_migrate(ct.clone(), pr.clone(), hp, hsp, cx);
                             })),
                         ),
@@ -3852,7 +3861,7 @@ impl Home {
                             .items_center()
                             .gap(px(9.0))
                             .child(icon(IconName::TriangleAlert, 14.0, c::danger()))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(format!("检测到外部 Nginx（{container}）占用 80/443，应用仅支持容器内网或单副本宿主机端口映射"))),
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(if is_en() { format!("External Nginx ({container}) occupies 80/443; apps only support internal network or single-replica host port mapping") } else { format!("检测到外部 Nginx（{container}）占用 80/443，应用仅支持容器内网或单副本宿主机端口映射") })),
                     ),
             ),
             EdgeStatus::Missing => Some(
@@ -3883,12 +3892,12 @@ impl Home {
                                     .flex()
                                     .flex_col()
                                     .gap(px(1.5))
-                                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child("服务器尚未安装 OpenResty"))
-                                    .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("可先部署运行容器应用；绑定域名与 ACME 自动证书需安装 OpenResty")),
+                                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child(tr("服务器尚未安装 OpenResty", "OpenResty is not installed on this server")))
+                                    .child(div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("可先部署运行容器应用；绑定域名与 ACME 自动证书需安装 OpenResty", "Apps can run now; install OpenResty to bind domains and auto-issue ACME certs"))),
                             ),
                     )
                     .child(
-                        crate::ui::button("apps-go-web", IconName::Globe, "安装 OpenResty").on_click(cx.listener(|this, _, _, cx| {
+                        crate::ui::button("apps-go-web", IconName::Globe, tr("安装 OpenResty", "Install OpenResty")).on_click(cx.listener(|this, _, _, cx| {
                             this.page = Page::Websites;
                             cx.notify();
                         })),
@@ -3899,7 +3908,7 @@ impl Home {
 
     fn apps_list_view(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.dock.apps.loading && !self.dock.apps.loaded {
-            return crate::ui::loading("正在读取服务器应用…").into_any_element();
+            return crate::ui::loading(tr("正在读取服务器应用…", "Loading server apps…")).into_any_element();
         }
 
         let mut col = div().flex_1().min_w_0().pb(px(28.0)).flex().flex_col();
@@ -3992,11 +4001,11 @@ impl Home {
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .child(stage_node(IconName::Globe, c::online(), false, "域名与 HTTPS", "OpenResty / ACME 自动续期", false))
+                .child(stage_node(IconName::Globe, c::online(), false, tr("域名与 HTTPS", "Domains & HTTPS"), tr("OpenResty / ACME 自动续期", "OpenResty / ACME auto-renew"), false))
                 .child(stage_arrow())
-                .child(stage_node(IconName::Network, c::accent(), true, "边缘网关", "127.0.0.11 DNS / 零端口冲突", false))
+                .child(stage_node(IconName::Network, c::accent(), true, tr("边缘网关", "Edge Gateway"), tr("127.0.0.11 DNS / 零端口冲突", "127.0.0.11 DNS / zero port conflict"), false))
                 .child(stage_arrow())
-                .child(stage_node(IconName::Layers, c::secondary(), false, "多副本容器 0–16", "0600 机密变量 / 版本回滚", true));
+                .child(stage_node(IconName::Layers, c::secondary(), false, tr("多副本容器 0–16", "Multi-replica 0–16"), tr("0600 机密变量 / 版本回滚", "0600 secret env / rollback"), true));
 
             let body = div()
                 .flex()
@@ -4008,7 +4017,7 @@ impl Home {
                         .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c::text())
-                        .child("部署第一个单机应用"),
+                        .child(tr("部署第一个单机应用", "Deploy Your First App")),
                 )
                 .child(
                     div()
@@ -4017,7 +4026,7 @@ impl Home {
                         .text_size(px(t::TYPE_CONTROL))
                         .line_height(px(19.0))
                         .text_color(c::muted())
-                        .child("把容器镜像、多副本扩缩容、机密环境变量与域名证书收敛在同一应用视图管理；跨页签修改先汇总计划再原子生效，随时一键回退历史快照。"),
+                        .child(tr("把容器镜像、多副本扩缩容、机密环境变量与域名证书收敛在同一应用视图管理；跨页签修改先汇总计划再原子生效，随时一键回退历史快照。", "Manage container images, multi-replica scaling, secret env vars, and HTTPS domains in one unified view. Changes across tabs are staged, reviewed as a plan, applied atomically, and roll back in one click.")),
                 )
                 .child(
                     div()
@@ -4027,12 +4036,12 @@ impl Home {
                         .items_center()
                         .gap(px(10.0))
                         .child(
-                            apps_primary_btn("apps-empty-new", IconName::Plus, "新建应用", 32.0).on_click(cx.listener(|this, _, window, cx| {
+                            apps_primary_btn("apps-empty-new", IconName::Plus, tr("新建应用", "New App"), 32.0).on_click(cx.listener(|this, _, window, cx| {
                                 this.apps_open_create(window, cx);
                             })),
                         )
                         .child(
-                            crate::ui::button("apps-empty-import", IconName::Download, "从现有服务迁入")
+                            crate::ui::button("apps-empty-import", IconName::Download, tr("从现有服务迁入", "Import Existing Service"))
                                 .h(px(32.0))
                                 .px(px(13.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4040,7 +4049,7 @@ impl Home {
                                 })),
                         )
                         .child(
-                            crate::ui::button("apps-empty-topo", IconName::Network, "查看服务拓扑")
+                            crate::ui::button("apps-empty-topo", IconName::Network, tr("查看服务拓扑", "View Service Topology"))
                                 .h(px(32.0))
                                 .px(px(13.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4109,13 +4118,13 @@ impl Home {
             let (st_lbl, st_col) = if let Some(upd) = app_upd {
                 (upd.to_string(), c::accent())
             } else if desired == 0 {
-                ("已停止".to_string(), c::muted())
+                (tr("已停止", "Stopped").to_string(), c::muted())
             } else if ready >= desired {
-                (format!("{ready}/{desired} 运行中"), c::online())
+                (if is_en() { format!("{ready}/{desired} running") } else { format!("{ready}/{desired} 运行中") }, c::online())
             } else if ready == 0 {
-                (format!("0/{desired} 未就绪"), c::warn())
+                (if is_en() { format!("0/{desired} not ready") } else { format!("0/{desired} 未就绪") }, c::warn())
             } else {
-                (format!("{ready}/{desired} 部分就绪"), c::warn())
+                (if is_en() { format!("{ready}/{desired} partial") } else { format!("{ready}/{desired} 部分就绪") }, c::warn())
             };
             let app_id = spec.id.clone();
             let edit_app_id = spec.id.clone();
@@ -4224,7 +4233,7 @@ impl Home {
                         .justify_end()
                         .gap(px(5.0))
                         .child(icon(IconName::Network, 10.5, c::muted()))
-                        .child(div().truncate().font_family(MONO).text_size(px(11.0)).text_color(c::muted()).child(format!(":{} 宿主机直通", s.host_port)))
+                        .child(div().truncate().font_family(MONO).text_size(px(11.0)).text_color(c::muted()).child(if is_en() { format!(":{} host port", s.host_port) } else { format!(":{} 宿主机直通", s.host_port) }))
                 } else {
                     div()
                         .flex_1()
@@ -4239,7 +4248,7 @@ impl Home {
                                 .font_family(MONO)
                                 .text_size(px(11.0))
                                 .text_color(c::ghost())
-                                .child(format!("内网 · {img_port}")),
+                                .child(if is_en() { format!("Internal · {img_port}") } else { format!("内网 · {img_port}") }),
                         )
                 };
 
@@ -4286,7 +4295,7 @@ impl Home {
                         .font_family(MONO)
                         .text_size(px(10.5))
                         .text_color(c::ghost())
-                        .child(format!("+ 另有 {} 个服务", svc_count - MAX_SHOWN_SVCS)),
+                        .child(if is_en() { format!("+ {} more services", svc_count - MAX_SHOWN_SVCS) } else { format!("+ 另有 {} 个服务", svc_count - MAX_SHOWN_SVCS) }),
                 );
             }
 
@@ -4344,7 +4353,7 @@ impl Home {
                                 .items_baseline()
                                 .gap(px(7.0))
                                 .child(div().truncate().text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(spec.name.clone()))
-                                .child(div().flex_shrink_0().font_family(MONO).text_size(px(10.5)).text_color(c::ghost()).child(format!("v{} · {svc_count} 服务", spec.revision))),
+                                .child(div().flex_shrink_0().font_family(MONO).text_size(px(10.5)).text_color(c::ghost()).child(if is_en() { format!("v{} · {svc_count} svcs", spec.revision) } else { format!("v{} · {svc_count} 服务", spec.revision) })),
                         )
                         .child(
                             div()
@@ -4381,7 +4390,7 @@ impl Home {
                                             cx.stop_propagation();
                                             this.apps_open_edit_app(edit_app_id.clone(), window, cx);
                                         })),
-                                    "编辑应用信息",
+                                    tr("编辑应用信息", "Edit App Info"),
                                 )),
                         ),
                 )
@@ -4404,13 +4413,13 @@ impl Home {
                                 .gap(px(6.0))
                                 .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(foot_left_txt))
                                 .when(has_zdt, |d| {
-                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::online_soft()).text_size(px(10.0)).text_color(c::online()).child("零中断"))
+                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::online_soft()).text_size(px(10.0)).text_color(c::online()).child(tr("零中断", "Zero-Downtime")))
                                 })
                                 .when(has_au, |d| {
-                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child("自动更新"))
+                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child(tr("自动更新", "Auto-Update")))
                                 })
                                 .when(has_log, |d| {
-                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child("日志聚合"))
+                                    d.child(div().px(px(5.0)).py(px(1.0)).rounded(px(3.0)).bg(c::field()).text_size(px(10.0)).text_color(c::muted()).child(tr("日志聚合", "Log Aggregation")))
                                 }),
                         )
                         .child(
@@ -4422,7 +4431,7 @@ impl Home {
                                 .gap(px(2.0))
                                 .text_size(px(t::TYPE_MICRO))
                                 .text_color(c::ghost())
-                                .child("详情")
+                                .child(tr("详情", "Details"))
                                 .child(icon(IconName::ChevronRight, 12.0, c::ghost())),
                         ),
                 );
@@ -4468,11 +4477,11 @@ impl Home {
             total_ready += self.apps_service_containers(&draft.id, &s.name).iter().filter(|c| c.running()).count() as u32;
         }
         let (app_st_lbl, app_st_fg, app_st_bg) = if total_desired == 0 {
-            ("已停止".to_string(), c::muted(), c::idle_soft())
+            (tr("已停止", "Stopped").to_string(), c::muted(), c::idle_soft())
         } else if total_ready >= total_desired {
-            (format!("{total_ready}/{total_desired} 运行中"), c::online(), c::online_soft())
+            (if is_en() { format!("{total_ready}/{total_desired} running") } else { format!("{total_ready}/{total_desired} 运行中") }, c::online(), c::online_soft())
         } else {
-            (format!("{total_ready}/{total_desired} 部分就绪"), c::warn(), c::warn_soft())
+            (if is_en() { format!("{total_ready}/{total_desired} partial") } else { format!("{total_ready}/{total_desired} 部分就绪") }, c::warn(), c::warn_soft())
         };
 
         let fills_h = self.dock.apps.tab == AppTab::Logs;
@@ -4540,7 +4549,7 @@ impl Home {
                             .text_size(px(t::TYPE_CONTROL))
                             .text_color(c::muted())
                             .child(icon(IconName::ChevronLeft, 14.0, c::muted()))
-                            .child("应用")
+                            .child(tr("应用", "Apps"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dock.apps.open_app = None;
                                 this.dock.apps.draft = None;
@@ -4599,15 +4608,15 @@ impl Home {
                             .copied()
                             .unwrap_or(logd_st.disk_bytes);
                         let (dot_col, txt_col, bg_col, lbl, tip_txt): (Rgba, Rgba, Rgba, String, &'static str) = if logd_busy {
-                            (c::accent(), c::accent(), c::accent_soft(), "正在开启日志聚合…".to_string(), "正在服务器部署并启动 otter-logd")
+                            (c::accent(), c::accent(), c::accent_soft(), tr("正在开启日志聚合…", "Enabling log aggregation…").to_string(), tr("正在服务器部署并启动 otter-logd", "Deploying and starting otter-logd on server"))
                         } else if !logd_st.checked {
-                            (c::ghost(), c::ghost(), c::field(), "检测日志聚合…".to_string(), "正在检测服务器 otter-logd 状态")
+                            (c::ghost(), c::ghost(), c::field(), tr("检测日志聚合…", "Checking log aggregation…").to_string(), tr("正在检测服务器 otter-logd 状态", "Checking otter-logd status on server"))
                         } else if !logd_st.active {
-                            (c::ghost(), c::secondary(), c::field(), "日志聚合未开启 · 开启配置".to_string(), "点击为各服务选择采集方式并一键开启 otter-logd")
+                            (c::ghost(), c::secondary(), c::field(), tr("日志聚合未开启 · 开启配置", "Log Aggregation Off · Setup").to_string(), tr("点击为各服务选择采集方式并一键开启 otter-logd", "Click to choose log sources per service and enable otter-logd"))
                         } else if enabled_svcs == 0 {
-                            (c::ghost(), c::secondary(), c::field(), "日志聚合已关闭 · 去开启".to_string(), "otter-logd 已运行，点击为本应用服务开启采集")
+                            (c::ghost(), c::secondary(), c::field(), tr("日志聚合已关闭 · 去开启", "Log Aggregation Off · Enable").to_string(), tr("otter-logd 已运行，点击为本应用服务开启采集", "otter-logd is running; click to enable log collection for this app"))
                         } else if enabled_svcs < total_svcs {
-                            (c::warn(), c::warn(), c::warn_soft(), format!("日志聚合 {enabled_svcs}/{total_svcs} · 管理"), "点击独立配置各服务的日志聚合开关与空间上限")
+                            (c::warn(), c::warn(), c::warn_soft(), if is_en() { format!("Log Aggregation {enabled_svcs}/{total_svcs} · Manage") } else { format!("日志聚合 {enabled_svcs}/{total_svcs} · 管理") }, tr("点击独立配置各服务的日志聚合开关与空间上限", "Click to configure per-service log collection & storage cap"))
                         } else {
                             let usage_txt = if draft.log_max_mb > 0 {
                                 format!("{} / {}", docker::fmt_bytes(app_disk), apps::fmt_log_limit_mb(draft.log_max_mb))
@@ -4618,8 +4627,8 @@ impl Home {
                                 c::online(),
                                 c::online(),
                                 c::online_soft(),
-                                format!("日志聚合已开启 · {usage_txt}"),
-                                "点击查看聚合日志，右侧齿轮可调整空间上限与各服务采集方式",
+                                if is_en() { format!("Log Aggregation On · {usage_txt}") } else { format!("日志聚合已开启 · {usage_txt}") },
+                                tr("点击查看聚合日志，右侧齿轮可调整空间上限与各服务采集方式", "Click to view aggregated logs; use the gear icon to adjust storage cap & sources"),
                             )
                         };
                         let all_on = logd_st.active && enabled_svcs == total_svcs;
@@ -4677,7 +4686,7 @@ impl Home {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.apps_open_log_cfg(aid_cfg.clone(), window, cx);
                                         })),
-                                    "独立配置各服务的日志聚合开关、获取方式与空间上限",
+                                    tr("独立配置各服务的日志聚合开关、获取方式与空间上限", "Configure per-service log collection toggles, sources, and storage limit"),
                                 ))
                             })
                     })
@@ -4691,7 +4700,7 @@ impl Home {
                     .gap(px(6.0))
                     .child({
                         let draft_for_all_logs = draft.clone();
-                        crate::ui::button("app-global-logs", IconName::ScrollText, "全局日志")
+                        crate::ui::button("app-global-logs", IconName::ScrollText, tr("全局日志", "Global Logs"))
                             .h(px(30.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dock.apps.tab = AppTab::Logs;
@@ -4700,21 +4709,21 @@ impl Home {
                             }))
                     })
                     .child(
-                        crate::ui::button("app-edit-meta", IconName::Settings, "编辑应用")
+                        crate::ui::button("app-edit-meta", IconName::Settings, tr("编辑应用", "Edit App"))
                             .h(px(30.0))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.apps_open_edit_app(edit_app_id.clone(), window, cx);
                             })),
                     )
                     .child(
-                        crate::ui::button("app-imp-svc", IconName::Download, "迁入服务")
+                        crate::ui::button("app-imp-svc", IconName::Download, tr("迁入服务", "Import Service"))
                             .h(px(30.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.apps_open_import_into(import_into_id.clone(), cx);
                             })),
                     )
                     .child(
-                        crate::ui::button("app-add-svc", IconName::Plus, "添加服务")
+                        crate::ui::button("app-add-svc", IconName::Plus, tr("添加服务", "Add Service"))
                             .h(px(30.0))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.apps_open_add_svc_drawer(add_svc_app_id.clone(), window, cx);
@@ -4740,7 +4749,7 @@ impl Home {
                                 let Some(svc) = draft.services.get(svc_idx) else { return };
                                 let cts = this.apps_service_containers(&draft.id, &svc.name);
                                 let up = cts.iter().filter(|c| c.running()).count();
-                                let rep_text = format!("{up}/{} 运行中", svc.replicas);
+                                let rep_text = if is_en() { format!("{up}/{} running", svc.replicas) } else { format!("{up}/{} 运行中", svc.replicas) };
                                 let report = this.diag_report();
                                 let ct_names: Vec<&str> = cts.iter().map(|c| c.name.as_str()).collect();
                                 let svc_key = format!("{}/{}", draft.id, svc.name);
@@ -4760,10 +4769,10 @@ impl Home {
                                     &this.dock.apps.log_text,
                                 );
                                 cx.write_to_clipboard(ClipboardItem::new_string(md));
-                                this.dock.notice = Some(("已复制服务脱敏诊断包（Markdown）".into(), Instant::now()));
+                                this.dock.notice = Some((tr("已复制服务脱敏诊断包（Markdown）", "Copied redacted diagnostic bundle (Markdown)").into(), Instant::now()));
                                 cx.notify();
                             })),
-                        "复制脱敏诊断包",
+                        tr("复制脱敏诊断包", "Copy Redacted Diagnostic Bundle"),
                     ))
                     .child(super::syspages::tip(
                         div()
@@ -4787,17 +4796,17 @@ impl Home {
                                     Ok(script) => {
                                         if let Some(d) = this.apps_docker() {
                                             d.root_run(TAG_DEL, script, 60);
-                                            this.dock.apps.busy = Some("正在删除应用…");
+                                            this.dock.apps.busy = Some(tr("正在删除应用…", "Deleting app…"));
                                             cx.notify();
                                         }
                                     }
                                     Err(e) => {
-                                        this.dock.notice = Some((format!("删除「{del_name}」失败：{e}").into(), Instant::now()));
+                                        this.dock.notice = Some(((if is_en() { format!("Failed to delete \"{del_name}\": {e}") } else { format!("删除「{del_name}」失败：{e}") }).into(), Instant::now()));
                                         cx.notify();
                                     }
                                 }
                             })),
-                        "删除应用",
+                        tr("删除应用", "Delete App"),
                     )),
             );
         root = root.child(header_bar);
@@ -4878,7 +4887,7 @@ impl Home {
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c::accent())
-                                        .child("更新中"),
+                                        .child(tr("更新中", "Updating")),
                                 )
                             }),
                     )
@@ -4906,7 +4915,7 @@ impl Home {
                                         cx.stop_propagation();
                                         this.apps_open_edit_svc(edit_id_side.clone(), i, window, cx);
                                     })),
-                                "编辑此服务",
+                                tr("编辑此服务", "Edit this service"),
                             ))
                             .when(svcs_total > 1, |d| {
                                 d.child(super::syspages::tip(
@@ -4942,7 +4951,7 @@ impl Home {
                                             this.dock.apps.active_svc = this.dock.apps.active_svc.min(spec.services.len().saturating_sub(1));
                                             this.apps_submit_apply(spec, cx);
                                         })),
-                                    "删除此服务",
+                                    tr("删除此服务", "Delete Service"),
                                 ))
                             }),
                     ),
@@ -4965,7 +4974,7 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::muted())
                 .child(icon(IconName::Plus, 12.0, c::muted()))
-                .child("添加服务")
+                .child(tr("添加服务", "Add Service"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.apps_open_add_svc_drawer(add_svc_side_id.clone(), window, cx);
                 })),
@@ -4973,18 +4982,18 @@ impl Home {
 
         // 3. 标准下划线二级导航 Tab + 全宽内容区
         let rev_count = orig_rec.map(|r| r.revisions.len() + r.updates.len()).unwrap_or(0);
-        let tabs = AppTab::ALL.iter().enumerate().map(|(i, (tb, label, _ic))| {
-            let active = self.dock.apps.tab == *tb;
+        let tabs = AppTab::all().into_iter().enumerate().map(|(i, (tb, label, _ic))| {
+            let active = self.dock.apps.tab == tb;
             let count = match tb {
                 AppTab::Networking => (!svc.domains.is_empty()).then_some(svc.domains.len()),
                 AppTab::Env => (!svc.env.is_empty()).then_some(svc.env.len()),
                 AppTab::Deployments => (rev_count > 0).then_some(rev_count),
                 _ => None,
             };
-            crate::ui::page_tab(("app-tab", i), *label, count, active).on_click(cx.listener(move |this, _, _, cx| {
+            crate::ui::page_tab(("app-tab", i), label, count, active).on_click(cx.listener(move |this, _, _, cx| {
                 this.apps_flush_svc_inputs(cx);
-                this.dock.apps.tab = *tb;
-                if *tb == AppTab::Logs
+                this.dock.apps.tab = tb;
+                if tb == AppTab::Logs
                     && !this.dock.apps.log_archive_mode
                     && let Some(d) = this.dock.apps.draft.clone()
                 {
@@ -5042,8 +5051,8 @@ impl Home {
                         .items_center()
                         .gap(px(8.0))
                         .child(div().size(px(7.0)).rounded_full().bg(c::accent()))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("有 {} 项未部署的更改", plan.changes.len())))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if plan.reload_nginx { "将同步热重载 OpenResty 路由" } else { "仅更新容器服务配置" })),
+                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(if is_en() { format!("{} undeployed changes", plan.changes.len()) } else { format!("有 {} 项未部署的更改", plan.changes.len()) }))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if plan.reload_nginx { tr("将同步热重载 OpenResty 路由", "Will hot-reload OpenResty routes") } else { tr("仅更新容器服务配置", "Updates container service config only") })),
                 )
                 .child(
                     div()
@@ -5052,7 +5061,7 @@ impl Home {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            crate::ui::button("app-draft-discard", IconName::X, "放弃")
+                            crate::ui::button("app-draft-discard", IconName::X, tr("放弃", "Discard"))
                                 .h(px(32.0))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dock.apps.draft = orig_opt.clone();
@@ -5062,7 +5071,7 @@ impl Home {
                                 })),
                         )
                         .child(
-                            apps_primary_btn("app-draft-review", IconName::Check, if busy { "部署中…" } else { "审阅并应用" }, 32.0)
+                            apps_primary_btn("app-draft-review", IconName::Check, if busy { tr("部署中…", "Deploying…") } else { tr("审阅并应用", "Review & Apply") }, 32.0)
                                 .when(busy, |d| d.opacity(0.6))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !busy {
@@ -5136,18 +5145,18 @@ impl Home {
 
         // ======================== 1. 全宽服务总览 Hero 卡（身份、镜像、内网、实时配额与策略一目了然） ========================
         let (rep_col, rep_bg, rep_txt) = if svc.replicas == 0 {
-            (c::muted(), c::idle_soft(), "已停止".to_string())
+            (c::muted(), c::idle_soft(), tr("已停止", "Stopped").to_string())
         } else if ready >= svc.replicas as usize {
-            (c::online(), c::online_soft(), format!("{ready}/{} 运行中", svc.replicas))
+            (c::online(), c::online_soft(), if is_en() { format!("{ready}/{} running", svc.replicas) } else { format!("{ready}/{} 运行中", svc.replicas) })
         } else {
-            (c::warn(), c::warn_soft(), format!("{ready}/{} 部分就绪", svc.replicas))
+            (c::warn(), c::warn_soft(), if is_en() { format!("{ready}/{} partial", svc.replicas) } else { format!("{ready}/{} 部分就绪", svc.replicas) })
         };
         let deploy_mode = if svc.effective_zero_downtime() {
-            "零中断升级"
+            tr("零中断升级", "Zero-Downtime Upgrade")
         } else if svc.has_writable_mounts() {
-            "可写挂载 · 停旧启新"
+            tr("可写挂载 · 停旧启新", "Writable mount · Stop-old-first")
         } else {
-            "常规升级"
+            tr("常规升级", "Standard Upgrade")
         };
         let cpu_pct = svc.cpu_limit.filter(|&l| l > 0.0).map(|l| ((svc_cpu / ((l as f32) * 100.0)) * 100.0).clamp(0.0, 100.0)).unwrap_or(0.0);
         let mem_pct = svc.memory_mb.filter(|&l| l > 0).map(|l| ((svc_mem as f32 / (l as f32 * 1024.0 * 1024.0)) * 100.0).clamp(0.0, 100.0)).unwrap_or(0.0);
@@ -5159,20 +5168,20 @@ impl Home {
         };
         let dns_copy = dns_val.clone();
         let hc_txt = match svc.health.kind {
-            HealthKind::None => "跟随镜像健康检查".to_string(),
-            HealthKind::Disabled => "关闭健康检查".to_string(),
+            HealthKind::None => tr("跟随镜像健康检查", "Image Healthcheck").to_string(),
+            HealthKind::Disabled => tr("关闭健康检查", "Healthcheck Off").to_string(),
             HealthKind::Http => format!("HTTP {}", svc.health.target),
             HealthKind::Tcp => format!("TCP :{}", if svc.health.port > 0 { svc.health.port } else { svc.container_port }),
-            HealthKind::Cmd => "自定义命令探活".to_string(),
+            HealthKind::Cmd => tr("自定义命令探活", "Custom CMD Probe").to_string(),
         };
         let au_txt = if svc.auto_update.enabled {
             match svc.auto_update.schedule {
-                UpdateSchedule::Daily { hour, minute } => format!("自动更新 每日 {hour:02}:{minute:02}"),
-                UpdateSchedule::EveryHours(n) => format!("自动更新 每 {n}h"),
-                UpdateSchedule::EveryMinutes(n) => format!("自动更新 每 {n}m"),
+                UpdateSchedule::Daily { hour, minute } => if is_en() { format!("Auto-update daily {hour:02}:{minute:02}") } else { format!("自动更新 每日 {hour:02}:{minute:02}") },
+                UpdateSchedule::EveryHours(n) => if is_en() { format!("Auto-update every {n}h") } else { format!("自动更新 每 {n}h") },
+                UpdateSchedule::EveryMinutes(n) => if is_en() { format!("Auto-update every {n}m") } else { format!("自动更新 每 {n}m") },
             }
         } else {
-            "自动更新 未开启".to_string()
+            tr("自动更新 未开启", "Auto-update Off").to_string()
         };
         let edit_svc_app_id = spec.id.clone();
 
@@ -5301,7 +5310,7 @@ impl Home {
                                             .child(icon(IconName::Copy, 10.5, c::ghost()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(img_copy.clone()));
-                                                this.dock.notice = Some(("已复制容器镜像地址".into(), Instant::now()));
+                                                this.dock.notice = Some((tr("已复制容器镜像地址", "Copied container image").into(), Instant::now()));
                                                 cx.notify();
                                             })),
                                     )
@@ -5322,14 +5331,14 @@ impl Home {
                                             .child(icon(IconName::Copy, 10.5, c::ghost()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(dns_copy.clone()));
-                                                this.dock.notice = Some(("已复制服务内网地址".into(), Instant::now()));
+                                                this.dock.notice = Some((tr("已复制服务内网地址", "Copied service internal address").into(), Instant::now()));
                                                 cx.notify();
                                             })),
                                     ),
                             ),
                     )
                     .child(
-                        crate::ui::button("app-ov-edit-svc", IconName::Settings, "编辑服务")
+                        crate::ui::button("app-ov-edit-svc", IconName::Settings, tr("编辑服务", "Edit Service"))
                             .h(px(30.0))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.apps_open_edit_svc(edit_svc_app_id.clone(), svc_idx, window, cx);
@@ -5358,14 +5367,14 @@ impl Home {
                             .child(meter_cell(
                                 "CPU",
                                 if ready > 0 { format!("{svc_cpu:.1}%") } else { "—".into() },
-                                svc.cpu_limit.map(|v| format!("/ {v:.2} 核")).unwrap_or_else(|| "/ 不限".into()),
+                                svc.cpu_limit.map(|v| if is_en() { format!("/ {v:.2} cores") } else { format!("/ {v:.2} 核") }).unwrap_or_else(|| tr("/ 不限", "/ Unlimited").into()),
                                 cpu_pct,
                                 c::cpu(),
                             ))
                             .child(meter_cell(
-                                "内存",
+                                tr("内存", "Memory"),
                                 if ready > 0 { docker::fmt_bytes(svc_mem) } else { "—".into() },
-                                svc.memory_mb.map(|v| format!("/ {v} MB")).unwrap_or_else(|| "/ 不限".into()),
+                                svc.memory_mb.map(|v| format!("/ {v} MB")).unwrap_or_else(|| tr("/ 不限", "/ Unlimited").into()),
                                 mem_pct,
                                 c::mem(),
                             )),
@@ -5377,25 +5386,25 @@ impl Home {
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .child(policy_chip(format!("重启 {}", svc.restart_policy), true))
+                            .child(policy_chip(if is_en() { format!("Restart {}", svc.restart_policy) } else { format!("重启 {}", svc.restart_policy) }, true))
                             .child(policy_chip(hc_txt, false))
                             .child(policy_chip(au_txt, false))
                             .child(policy_chip(
                                 if !self.dock.apps.logd_status.active {
-                                    "日志聚合 未开启".to_string()
+                                    tr("日志聚合 未开启", "Logs Not Enabled").to_string()
                                 } else if svc.log_collect.capture_stdout && !svc.log_collect.file_paths.is_empty() {
-                                    format!("日志聚合 stdout + {} 文件", svc.log_collect.file_paths.len())
+                                    if is_en() { format!("Logs stdout + {} files", svc.log_collect.file_paths.len()) } else { format!("日志聚合 stdout + {} 文件", svc.log_collect.file_paths.len()) }
                                 } else if svc.log_collect.capture_stdout {
-                                    "日志聚合 stdout".to_string()
+                                    tr("日志聚合 stdout", "Logs stdout").to_string()
                                 } else if !svc.log_collect.file_paths.is_empty() {
-                                    format!("日志聚合 {} 文件", svc.log_collect.file_paths.len())
+                                    if is_en() { format!("Logs {} files", svc.log_collect.file_paths.len()) } else { format!("日志聚合 {} 文件", svc.log_collect.file_paths.len()) }
                                 } else {
-                                    "日志聚合 已关闭".to_string()
+                                    tr("日志聚合 已关闭", "Logs Off").to_string()
                                 },
                                 false,
                             ))
-                            .when(svc.ipv6, |d| d.child(policy_chip("IPv6 出网".to_string(), true)))
-                            .children(svc.extra_networks.iter().map(|n| policy_chip(format!("网络 {n}"), true))),
+                            .when(svc.ipv6, |d| d.child(policy_chip(tr("IPv6 出网", "IPv6 Egress").to_string(), true)))
+                            .children(svc.extra_networks.iter().map(|n| policy_chip(if is_en() { format!("Net {n}") } else { format!("网络 {n}") }, true))),
                     ),
             );
 
@@ -5405,17 +5414,17 @@ impl Home {
 
         // 左 1：访问入口（域名直接可点击在浏览器打开）
         let ep_summary = if !svc.domains.is_empty() {
-            format!("{} 个域名 · :{}", svc.domains.len(), svc.container_port)
+            if is_en() { format!("{} domains · :{}", svc.domains.len(), svc.container_port) } else { format!("{} 个域名 · :{}", svc.domains.len(), svc.container_port) }
         } else if svc.host_port > 0 {
-            format!("宿主机 :{} → :{}", svc.host_port, svc.container_port)
+            if is_en() { format!("Host :{} → :{}", svc.host_port, svc.container_port) } else { format!("宿主机 :{} → :{}", svc.host_port, svc.container_port) }
         } else if svc.container_port > 0 {
-            format!("仅内网 · :{}", svc.container_port)
+            if is_en() { format!("Internal · :{}", svc.container_port) } else { format!("仅内网 · :{}", svc.container_port) }
         } else {
-            "仅内网".to_string()
+            tr("仅内网", "Internal Only").to_string()
         };
         let can_open_site = matches!(self.dock.apps.snap.edge, EdgeStatus::Ready { .. });
         let mut ep_card = panel().child(panel_head(
-            "访问入口",
+            tr("访问入口", "Endpoints"),
             Some(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(ep_summary).into_any_element()),
         ));
         if !svc.domains.is_empty() {
@@ -5429,11 +5438,11 @@ impl Home {
                 let svc_for_dom = svc.clone();
                 let dom_for_site = d.clone();
                 let cert_lbl = if d.auto_cert {
-                    "ACME 自动".to_string()
+                    tr("ACME 自动", "ACME Auto").to_string()
                 } else if !d.cert.is_empty() {
                     d.cert.clone()
                 } else {
-                    "仅 HTTP".to_string()
+                    tr("仅 HTTP", "HTTP Only").to_string()
                 };
                 ep_card = ep_card.child(
                     div()
@@ -5488,16 +5497,16 @@ impl Home {
                                                 this.web_open_app_domain_site_drawer(&spec_for_dom, &svc_for_dom, &dom_for_site, window, cx);
                                             },
                                         )),
-                                        "网站配置（证书、限流、代理等）",
+                                        tr("网站配置（证书、限流、代理等）", "Website config (certs, rate limit, proxy, etc.)"),
                                     ))
                                 })
                                 .child(super::syspages::tip(
                                     super::dockerpages::icon_btn(("app-ov-dom-copy", di), IconName::Copy, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
-                                        this.dock.notice = Some((format!("已复制 {url_copy}").into(), Instant::now()));
+                                        this.dock.notice = Some(((if is_en() { format!("Copied {url_copy}") } else { format!("已复制 {url_copy}") }).into(), Instant::now()));
                                         cx.notify();
                                     })),
-                                    "复制访问地址",
+                                    tr("复制访问地址", "Copy URL"),
                                 )),
                         ),
                 );
@@ -5554,7 +5563,7 @@ impl Home {
                                     .font_family(MONO)
                                     .text_size(px(t::TYPE_CONTROL))
                                     .text_color(c::text())
-                                    .child(hp_url.unwrap_or_else(|| format!("宿主机 :{}", svc.host_port))),
+                                    .child(hp_url.unwrap_or_else(|| if is_en() { format!("Host :{}", svc.host_port) } else { format!("宿主机 :{}", svc.host_port) })),
                             )
                             .when(host_ip.is_some(), |d| d.child(div().text_size(px(11.0)).text_color(c::ghost()).child("↗"))),
                     )
@@ -5580,10 +5589,10 @@ impl Home {
                                 el.child(super::syspages::tip(
                                     super::dockerpages::icon_btn(("app-ov-hp-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
-                                        this.dock.notice = Some((format!("已复制 {u}").into(), Instant::now()));
+                                        this.dock.notice = Some(((if is_en() { format!("Copied {u}") } else { format!("已复制 {u}") }).into(), Instant::now()));
                                         cx.notify();
                                     })),
-                                    "复制访问地址",
+                                    tr("复制访问地址", "Copy URL"),
                                 ))
                             }),
                     ),
@@ -5607,16 +5616,16 @@ impl Home {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("仅应用内网可访问（不对外暴露）"))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("仅应用内网可访问（不对外暴露）", "Accessible only within the app private network (not exposed publicly)")))
                             .child(div().truncate().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::secondary()).child(internal_url)),
                     )
                     .child(super::syspages::tip(
                         super::dockerpages::icon_btn(("app-ov-int-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(internal_copy.clone()));
-                            this.dock.notice = Some((format!("已复制 {internal_copy}").into(), Instant::now()));
+                            this.dock.notice = Some(((if is_en() { format!("Copied {internal_copy}") } else { format!("已复制 {internal_copy}") }).into(), Instant::now()));
                             cx.notify();
                         })),
-                        "复制内网地址",
+                        tr("复制内网地址", "Copy Internal Address"),
                     )),
             );
         }
@@ -5624,8 +5633,8 @@ impl Home {
 
         // 左 2：运行实例
         let mut inst_card = panel().child(panel_head(
-            "运行实例",
-            Some(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{ready}/{} 副本", svc.replicas)).into_any_element()),
+            tr("运行实例", "Instances"),
+            Some(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if is_en() { format!("{ready}/{} replicas", svc.replicas) } else { format!("{ready}/{} 副本", svc.replicas) }).into_any_element()),
         ));
         if cts.is_empty() {
             inst_card = inst_card.child(
@@ -5635,7 +5644,7 @@ impl Home {
                     .text_center()
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::muted())
-                    .child("当前没有运行中的副本容器"),
+                    .child(tr("当前没有运行中的副本容器", "No running replica containers")),
             );
         } else {
             let total = cts.len();
@@ -5698,23 +5707,23 @@ impl Home {
                                 .items_center()
                                 .gap(px(2.0))
                                 .child(
-                                    inst_act(("app-rep-log", i), IconName::ScrollText, "日志").on_click(cx.listener(move |this, _, _, cx| {
+                                    inst_act(("app-rep-log", i), IconName::ScrollText, tr("日志", "Logs")).on_click(cx.listener(move |this, _, _, cx| {
                                         this.dock.apps.tab = AppTab::Logs;
                                         this.apps_fetch_logs(cn2.clone(), cx);
                                     })),
                                 )
                                 .child(
-                                    inst_act(("app-rep-term", i), IconName::SquareTerminal, "终端").on_click(cx.listener(move |this, _, window, cx| {
+                                    inst_act(("app-rep-term", i), IconName::SquareTerminal, tr("终端", "Terminal")).on_click(cx.listener(move |this, _, window, cx| {
                                         this.ct_open(cn3.clone(), up, super::ctpanel::CtTab::Term, window, cx);
                                     })),
                                 )
                                 .child(
-                                    inst_act(("app-rep-file", i), IconName::Folder, "文件").on_click(cx.listener(move |this, _, window, cx| {
+                                    inst_act(("app-rep-file", i), IconName::Folder, tr("文件", "Files")).on_click(cx.listener(move |this, _, window, cx| {
                                         this.ct_open(cn1.clone(), up, super::ctpanel::CtTab::Files, window, cx);
                                     })),
                                 )
                                 .child(
-                                    inst_act(("app-rep-rst", i), IconName::RotateCw, "重启").on_click(cx.listener(move |this, _, _, cx| {
+                                    inst_act(("app-rep-rst", i), IconName::RotateCw, tr("重启", "Restart")).on_click(cx.listener(move |this, _, _, cx| {
                                         this.dock_act(crate::docker::Action::Restart(cn4.clone()), cx);
                                     })),
                                 ),
@@ -5726,8 +5735,8 @@ impl Home {
 
         // 右 1：存储挂载
         let mut mnt_card = panel().child(panel_head(
-            "存储挂载",
-            Some(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{} 个挂载", svc.mounts.len())).into_any_element()),
+            tr("存储挂载", "Storage Mounts"),
+            Some(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if is_en() { format!("{} mounts", svc.mounts.len()) } else { format!("{} 个挂载", svc.mounts.len()) }).into_any_element()),
         ));
         if svc.mounts.is_empty() {
             mnt_card = mnt_card.child(
@@ -5736,7 +5745,7 @@ impl Home {
                     .py(px(12.0))
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::ghost())
-                    .child("无持久化挂载目录（无状态容器）"),
+                    .child(tr("无持久化挂载目录（无状态容器）", "No persistent mounts (stateless container)")),
             );
         } else {
             let mlen = svc.mounts.len();
@@ -5789,7 +5798,7 @@ impl Home {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{} 项", svc.env.len())))
+            .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if is_en() { format!("{} items", svc.env.len()) } else { format!("{} 项", svc.env.len()) }))
             .when(!svc.env.is_empty(), |d| {
                 d.child(
                     div()
@@ -5806,16 +5815,16 @@ impl Home {
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(c::muted())
                         .child(icon(IconName::Copy, 10.5, c::muted()))
-                        .child("复制 .env")
+                        .child(tr("复制 .env", "Copy .env"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(dotenv_all.clone()));
-                            this.dock.notice = Some(("已复制环境变量（.env 格式）".into(), Instant::now()));
+                            this.dock.notice = Some((tr("已复制环境变量（.env 格式）", "Copied env vars (.env format)").into(), Instant::now()));
                             cx.notify();
                         })),
                 )
             })
             .into_any_element();
-        let mut env_card = panel().child(panel_head("环境变量", Some(env_head_right)));
+        let mut env_card = panel().child(panel_head(tr("环境变量", "Environment Variables"), Some(env_head_right)));
         if svc.env.is_empty() {
             env_card = env_card.child(
                 div()
@@ -5823,7 +5832,7 @@ impl Home {
                     .py(px(12.0))
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::ghost())
-                    .child("暂无自定义环境变量"),
+                    .child(tr("暂无自定义环境变量", "No custom environment variables")),
             );
         } else {
             let elen = svc.env.len();
@@ -5837,7 +5846,7 @@ impl Home {
                 let val_disp = if !e.value.is_empty() {
                     e.value.clone()
                 } else if e.has_saved {
-                    "(已保存在服务器)".to_string()
+                    tr("(已保存在服务器)", "(saved on server)").to_string()
                 } else {
                     String::new()
                 };
@@ -5852,7 +5861,7 @@ impl Home {
                         .hover(|s| s.bg(c::hover().opacity(0.35)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(kv_copy.clone()));
-                            this.dock.notice = Some(("已复制环境变量条目".into(), Instant::now()));
+                            this.dock.notice = Some((tr("已复制环境变量条目", "Copied env var entry").into(), Instant::now()));
                             cx.notify();
                         }))
                         .flex()
@@ -5915,7 +5924,7 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .font_weight(if !archive_mode { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .text_color(if !archive_mode { c::text() } else { c::muted() })
-                    .child("实时日志")
+                    .child(tr("实时日志", "Live Logs"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dock.apps.log_archive_mode = false;
                         cx.notify();
@@ -5937,7 +5946,7 @@ impl Home {
                     .font_weight(if archive_mode { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .text_color(if archive_mode { c::text() } else { c::muted() })
                     .child(div().size(px(5.0)).rounded_full().bg(if logd_st.active { c::online() } else { c::ghost() }))
-                    .child("聚合日志")
+                    .child(tr("聚合日志", "Aggregated Logs"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dock.apps.log_archive_mode = true;
                         if this.dock.apps.log_all_services {
@@ -6010,9 +6019,9 @@ impl Home {
         // 1. 融合式控制台顶栏（模式切换 + 全局日志聚合 + 当前服务副本标签 + 右侧轻量工具组）
         let spec_for_all = spec.clone();
         let all_btn_lbl = if app_domain_count > 0 {
-            format!("全部服务 + 网站")
+            tr("全部服务 + 网站", "All Services + Sites").to_string()
         } else {
-            format!("全部服务 ({})", spec.services.len())
+            if is_en() { format!("All Services ({})", spec.services.len()) } else { format!("全部服务 ({})", spec.services.len()) }
         };
         let mut head = div()
             .h(px(46.0))
@@ -6120,7 +6129,7 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(if following { c::online() } else { c::muted() })
                 .child(div().size(px(5.5)).rounded_full().bg(if following { c::online() } else { c::ghost() }))
-                .child(if following { "跟随最新" } else { "已暂停" })
+                .child(if following { tr("跟随最新", "Following") } else { tr("已暂停", "Paused") })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dock.apps.log_follow_paused = !this.dock.apps.log_follow_paused;
                     if !this.dock.apps.log_follow_paused {
@@ -6131,9 +6140,9 @@ impl Home {
                     cx.notify();
                 })),
             if following {
-                "自动定时刷新并跟随最新日志（点击暂停）"
+                tr("自动定时刷新并跟随最新日志（点击暂停）", "Auto-refresh and follow latest logs (click to pause)")
             } else {
-                "已暂停自动刷新（点击恢复跟随最新）"
+                tr("已暂停自动刷新（点击恢复跟随最新）", "Auto-refresh paused (click to resume)")
             },
         );
         let select_btn = div()
@@ -6153,7 +6162,7 @@ impl Home {
             .text_size(px(t::TYPE_CAPTION))
             .text_color(if select_mode { c::text() } else { c::secondary() })
             .child(icon(IconName::FileText, 12.0, if select_mode { c::accent() } else { c::muted() }))
-            .child(if select_mode { "退出划选" } else { "划词复制" })
+            .child(if select_mode { tr("退出划选", "Exit Select") } else { tr("划词复制", "Select Text") })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.log_select_mode = !this.dock.apps.log_select_mode;
                 cx.notify();
@@ -6173,7 +6182,7 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::secondary())
                 .child(icon(IconName::RefreshCw, 12.5, c::muted()))
-                .child("刷新")
+                .child(tr("刷新", "Refresh"))
                 .child(div().size(px(5.0)).rounded_full().bg(if loading { c::online() } else { c::bg().opacity(0.0) }))
                 .on_click(cx.listener(move |this, ev, window, cx| {
                     on_click(this, ev, window, cx);
@@ -6206,13 +6215,13 @@ impl Home {
                     .child(refresh_btn(Box::new(move |this, _, _, cx| {
                         this.apps_fetch_logs(c_ref.clone(), cx);
                     })))
-                    .child(tool_btn("app-log-live", IconName::ScrollText, "实时流").on_click(cx.listener(move |this, _, window, cx| {
+                    .child(tool_btn("app-log-live", IconName::ScrollText, tr("实时流", "Stream")).on_click(cx.listener(move |this, _, window, cx| {
                         this.ct_open(c_live.clone(), cur_up, super::ctpanel::CtTab::Logs, window, cx);
                     })))
-                    .child(tool_btn("app-log-file", IconName::Folder, "文件").on_click(cx.listener(move |this, _, window, cx| {
+                    .child(tool_btn("app-log-file", IconName::Folder, tr("文件", "Files")).on_click(cx.listener(move |this, _, window, cx| {
                         this.ct_open(c_file.clone(), cur_up, super::ctpanel::CtTab::Files, window, cx);
                     })))
-                    .child(tool_btn("app-log-term", IconName::SquareTerminal, "终端").on_click(cx.listener(move |this, _, window, cx| {
+                    .child(tool_btn("app-log-term", IconName::SquareTerminal, tr("终端", "Terminal")).on_click(cx.listener(move |this, _, window, cx| {
                         this.ct_open(c_term.clone(), cur_up, super::ctpanel::CtTab::Term, window, cx);
                     }))),
             );
@@ -6232,7 +6241,7 @@ impl Home {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("筛选来源"))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("筛选来源", "Filter Source")))
                 .child(
                     div()
                         .id("app-log-flt-all")
@@ -6246,7 +6255,7 @@ impl Home {
                         .items_center()
                         .text_size(px(11.0))
                         .text_color(if active_filter.is_none() { c::text() } else { c::muted() })
-                        .child("全部")
+                        .child(tr("全部", "All"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.log_svc_filter = None;
                             cx.notify();
@@ -6371,9 +6380,9 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::muted())
                 .child(if all_svcs_mode {
-                    "当前应用还没有运行中的服务容器或网站域名"
+                    tr("当前应用还没有运行中的服务容器或网站域名", "No running service containers or website domains in this app")
                 } else {
-                    "当前服务还没有运行中的副本容器"
+                    tr("当前服务还没有运行中的副本容器", "No running replica containers for this service")
                 })
                 .into_any_element()
         } else if self.dock.apps.log_loading && self.dock.apps.log_text.is_empty() {
@@ -6388,9 +6397,9 @@ impl Home {
                 .text_color(c::muted())
                 .child(crate::ui::dot_spinner(("app-log-spin", 0), c::accent()))
                 .child(if all_svcs_mode {
-                    "正在聚合拉取应用内所有服务与网站日志…"
+                    tr("正在聚合拉取应用内所有服务与网站日志…", "Fetching logs from all services and sites…")
                 } else {
-                    "正在拉取最近 200 行容器日志…"
+                    tr("正在拉取最近 200 行容器日志…", "Fetching last 200 container log lines…")
                 })
                 .into_any_element()
         } else if filtered_lines.is_empty() {
@@ -6403,9 +6412,9 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::ghost())
                 .child(if active_filter.is_some() {
-                    "筛选的来源暂无日志输出"
+                    tr("筛选的来源暂无日志输出", "No log output for selected source")
                 } else {
-                    "暂无日志输出"
+                    tr("暂无日志输出", "No log output")
                 })
                 .into_any_element()
         } else if select_mode && let Some(v) = &self.dock.apps.log_select_view {
@@ -6485,7 +6494,7 @@ impl Home {
                         .hover(|s| s.bg(c::hover().opacity(0.35)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(line_copy.clone()));
-                            this.dock.notice = Some(("已复制该行日志".into(), Instant::now()));
+                            this.dock.notice = Some((tr("已复制该行日志", "Copied log line").into(), Instant::now()));
                             cx.notify();
                         }))
                         .flex()
@@ -6536,17 +6545,17 @@ impl Home {
         };
         let foot_label = if all_svcs_mode {
             let scope_info = if app_domain_count > 0 {
-                format!("{all_app_ct_count} 个容器 + {app_domain_count} 个域名")
+                if is_en() { format!("{all_app_ct_count} containers + {app_domain_count} domains") } else { format!("{all_app_ct_count} 个容器 + {app_domain_count} 个域名") }
             } else {
-                format!("{all_app_ct_count} 个容器")
+                if is_en() { format!("{all_app_ct_count} containers") } else { format!("{all_app_ct_count} 个容器") }
             };
             if let Some(ref flt) = active_filter {
-                format!("全局日志（{scope_info}） · 筛选 {flt} · {line_count}/{total_line_count} 行")
+                if is_en() { format!("Global Logs ({scope_info}) · Filter {flt} · {line_count}/{total_line_count} lines") } else { format!("全局日志（{scope_info}） · 筛选 {flt} · {line_count}/{total_line_count} 行") }
             } else {
-                format!("全局日志（{scope_info}） · {line_count} 行")
+                if is_en() { format!("Global Logs ({scope_info}) · {line_count} lines") } else { format!("全局日志（{scope_info}） · {line_count} 行") }
             }
         } else {
-            format!("{} · {} 行", cur_name.as_deref().unwrap_or("无实例"), line_count)
+            if is_en() { format!("{} · {} lines", cur_name.as_deref().unwrap_or("No instance"), line_count) } else { format!("{} · {} 行", cur_name.as_deref().unwrap_or("无实例"), line_count) }
         };
         let foot = div()
             .px(px(12.0))
@@ -6575,10 +6584,10 @@ impl Home {
                         .items_center()
                         .gap(px(4.0))
                         .child(icon(IconName::Copy, 11.0, c::muted()))
-                        .child("复制日志")
+                        .child(tr("复制日志", "Copy Logs"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_log_txt.clone()));
-                            this.dock.notice = Some(("已复制日志".into(), Instant::now()));
+                            this.dock.notice = Some((tr("已复制日志", "Copied logs").into(), Instant::now()));
                             cx.notify();
                         })),
                 )
@@ -6609,7 +6618,7 @@ impl Home {
         // 1. 未安装或未启动时展示简洁引导卡 + 一键安装开启
         if !st.active {
             let busy = a.logd_busy.is_some();
-            let btn_lbl = a.logd_busy.unwrap_or(if st.installed { "启动 otter-logd" } else { "一键安装并开启 otter-logd" });
+            let btn_lbl = a.logd_busy.unwrap_or(if st.installed { tr("启动 otter-logd", "Start otter-logd") } else { tr("一键安装并开启 otter-logd", "Install & Start otter-logd") });
             let head = div()
                 .h(px(46.0))
                 .px(px(12.0))
@@ -6626,7 +6635,7 @@ impl Home {
                         .font_family(MONO)
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(c::ghost())
-                        .child(if !st.checked { "正在检测服务器 otter-logd 状态…" } else { "未启用日志聚合服务" }),
+                        .child(if !st.checked { tr("正在检测服务器 otter-logd 状态…", "Checking otter-logd status on server…") } else { tr("未启用日志聚合服务", "Log aggregation is not enabled") }),
                 );
             let guide = div()
                 .flex_1()
@@ -6649,14 +6658,14 @@ impl Home {
                         .justify_center()
                         .child(icon(IconName::ScrollText, 19.0, c::secondary())),
                 )
-                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("启用独立轻量日志聚合（otter-logd）"))
+                .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("启用独立轻量日志聚合（otter-logd）", "Enable Lightweight Log Aggregation (otter-logd)")))
                 .child(
                     div()
                         .max_w(px(520.0))
                         .text_center()
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::muted())
-                        .child("独立 Rust 静态二进制（约 550 KB），常驻内存 < 15 MB（systemd 硬限 64 MB / 15% CPU），零监听端口、不破坏 docker logs。支持 stdout/stderr 与容器内日志文件双模式采集，容器重建或升级后历史日志不丢失，默认保留 14 天 / 上限 2 GB 自动淘汰。"),
+                        .child(tr("独立 Rust 静态二进制（约 550 KB），常驻内存 < 15 MB（systemd 硬限 64 MB / 15% CPU），零监听端口、不破坏 docker logs。支持 stdout/stderr 与容器内日志文件双模式采集，容器重建或升级后历史日志不丢失，默认保留 14 天 / 上限 2 GB 自动淘汰。", "Standalone static Rust binary (~550 KB), < 15 MB RSS (systemd hard cap 64 MB / 15% CPU), zero listening ports, preserves docker logs. Collects stdout/stderr and in-container log files across container rebuilds, retaining 14 days / 2 GB max by default.")),
                 )
                 .child(
                     div()
@@ -6673,7 +6682,7 @@ impl Home {
                                 })),
                         )
                         .child(
-                            crate::ui::button("app-logd-recheck", IconName::RefreshCw, "重新检测")
+                            crate::ui::button("app-logd-recheck", IconName::RefreshCw, tr("重新检测", "Recheck"))
                                 .h(px(32.0))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.apps_logd_probe();
@@ -6751,7 +6760,7 @@ impl Home {
                             .text_size(px(t::TYPE_CAPTION))
                             .font_weight(if all_on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                             .text_color(if all_on { c::text() } else { c::muted() })
-                            .child("全部服务"),
+                            .child(tr("全部服务", "All Services")),
                     ),
             );
         }
@@ -6781,7 +6790,7 @@ impl Home {
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(if select_mode { c::text() } else { c::secondary() })
                     .child(icon(IconName::FileText, 12.0, if select_mode { c::accent() } else { c::muted() }))
-                    .child(if select_mode { "退出划选" } else { "划词复制" })
+                    .child(if select_mode { tr("退出划选", "Exit Select") } else { tr("划词复制", "Select Text") })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dock.apps.log_select_mode = !this.dock.apps.log_select_mode;
                         cx.notify();
@@ -6802,7 +6811,7 @@ impl Home {
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::secondary())
                     .child(icon(IconName::Search, 12.5, c::muted()))
-                    .child("检索")
+                    .child(tr("检索", "Search"))
                     .child(div().size(px(5.0)).rounded_full().bg(if a.logd_query_loading { c::online() } else { c::bg().opacity(0.0) }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let sv = (!this.dock.apps.logd_all_services).then(|| q_sn.clone());
@@ -6823,7 +6832,7 @@ impl Home {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.apps_logd_disable(cx);
                     })),
-                "停止 otter-logd 日志聚合服务（保留已有数据）",
+                tr("停止 otter-logd 日志聚合服务（保留已有数据）", "Stop otter-logd log aggregation service (existing data kept)"),
             ));
 
         let head = div()
@@ -6847,7 +6856,7 @@ impl Home {
             .flex_wrap()
             .items_center()
             .gap(px(4.0));
-        for (ri, rlbl) in ["1h", "6h", "24h", "7d", "全部"].iter().enumerate() {
+        for (ri, rlbl) in ["1h", "6h", "24h", "7d", tr("全部", "All")].iter().enumerate() {
             let (aid, sn) = (app_id.clone(), svc_name.clone());
             filter_left = filter_left.child(pill(("app-logd-range", ri), rlbl, a.logd_range_idx == ri).on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.apps.logd_range_idx = ri;
@@ -6856,7 +6865,7 @@ impl Home {
             })));
         }
         filter_left = filter_left.child(div().mx(px(4.0)).w(px(1.0)).h(px(14.0)).bg(c::line()));
-        for (li, llbl) in ["全部", "ERROR", "WARN+"].iter().enumerate() {
+        for (li, llbl) in [tr("全部", "All"), "ERROR", "WARN+"].iter().enumerate() {
             let (aid, sn) = (app_id.clone(), svc_name.clone());
             filter_left = filter_left.child(pill(("app-logd-lvl", li), llbl, a.logd_level_idx == li).on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.apps.logd_level_idx = li;
@@ -6895,7 +6904,7 @@ impl Home {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("筛选来源"))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("筛选来源", "Filter Source")))
                 .child(
                     div()
                         .id("app-logd-flt-all")
@@ -6909,7 +6918,7 @@ impl Home {
                         .items_center()
                         .text_size(px(11.0))
                         .text_color(if active_src_filter.is_none() { c::text() } else { c::muted() })
-                        .child("全部")
+                        .child(tr("全部", "All"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.logd_source_filter = None;
                             cx.notify();
@@ -6965,7 +6974,7 @@ impl Home {
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::muted())
                 .child(crate::ui::dot_spinner(("app-logd-spin", 0), c::accent()))
-                .child("正在检索聚合日志…")
+                .child(tr("正在检索聚合日志…", "Searching aggregated logs…"))
                 .into_any_element()
         } else if let Some(ref err) = res.error {
             div()
@@ -6987,8 +6996,8 @@ impl Home {
                 .items_center()
                 .justify_center()
                 .gap(px(6.0))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("当前筛选条件下暂无聚合日志"))
-                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("若刚启用 otter-logd，新产生的日志会在 3 秒内自动刷盘入库；可在顶部「日志聚合」齿轮中添加容器内日志文件路径"))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("当前筛选条件下暂无聚合日志", "No aggregated logs match the current filter")))
+                .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("若刚启用 otter-logd，新产生的日志会在 3 秒内自动刷盘入库；可在顶部「日志聚合」齿轮中添加容器内日志文件路径", "If otter-logd was just enabled, new logs flush within 3s; add in-container log file paths via the Log Aggregation gear icon above")))
                 .into_any_element()
         } else if select_mode && let Some(v) = &a.log_select_view {
             div()
@@ -7028,7 +7037,7 @@ impl Home {
                         .hover(|s| s.bg(c::hover().opacity(0.35)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(line_copy.clone()));
-                            this.dock.notice = Some(("已复制该条聚合日志".into(), Instant::now()));
+                            this.dock.notice = Some((tr("已复制该条聚合日志", "Copied log entry").into(), Instant::now()));
                             cx.notify();
                         }))
                         .flex()
@@ -7080,35 +7089,64 @@ impl Home {
             .font_family(MONO)
             .text_size(px(t::TYPE_MICRO))
             .text_color(c::ghost())
-            .child(format!(
-                "otter-logd v{} · 命中 {} 条{} · 扫描 {} 块 · 本应用占用 {}（保留 {} 天 / 上限 {}）",
-                st.version,
-                filtered_entries.len(),
-                if res.has_more { "+" } else { "" },
-                res.scanned_blocks,
-                docker::fmt_bytes(st.app_bytes.get(&spec.id).copied().unwrap_or(st.disk_bytes)),
-                st.retention_days,
-                if spec.log_max_mb > 0 {
-                    apps::fmt_log_limit_mb(spec.log_max_mb)
-                } else {
-                    docker::fmt_bytes(st.max_bytes)
-                },
-            ))
+            .child(if is_en() {
+                format!(
+                    "otter-logd v{} · {} hits{} · {} blocks scanned · App usage {} (retain {}d / limit {})",
+                    st.version,
+                    filtered_entries.len(),
+                    if res.has_more { "+" } else { "" },
+                    res.scanned_blocks,
+                    docker::fmt_bytes(st.app_bytes.get(&spec.id).copied().unwrap_or(st.disk_bytes)),
+                    st.retention_days,
+                    if spec.log_max_mb > 0 {
+                        apps::fmt_log_limit_mb(spec.log_max_mb)
+                    } else {
+                        docker::fmt_bytes(st.max_bytes)
+                    },
+                )
+            } else {
+                format!(
+                    "otter-logd v{} · 命中 {} 条{} · 扫描 {} 块 · 本应用占用 {}（保留 {} 天 / 上限 {}）",
+                    st.version,
+                    filtered_entries.len(),
+                    if res.has_more { "+" } else { "" },
+                    res.scanned_blocks,
+                    docker::fmt_bytes(st.app_bytes.get(&spec.id).copied().unwrap_or(st.disk_bytes)),
+                    st.retention_days,
+                    if spec.log_max_mb > 0 {
+                        apps::fmt_log_limit_mb(spec.log_max_mb)
+                    } else {
+                        docker::fmt_bytes(st.max_bytes)
+                    },
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .child(format!(
-                        "采集：{}{}",
-                        if svc.log_collect.capture_stdout { "stdout/stderr" } else { "仅文件" },
-                        if svc.log_collect.file_paths.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" + {} 个文件路径", svc.log_collect.file_paths.len())
-                        }
-                    ))
+                    .child(if is_en() {
+                        format!(
+                            "Source: {}{}",
+                            if svc.log_collect.capture_stdout { "stdout/stderr" } else { "Files only" },
+                            if svc.log_collect.file_paths.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" + {} file paths", svc.log_collect.file_paths.len())
+                            }
+                        )
+                    } else {
+                        format!(
+                            "采集：{}{}",
+                            if svc.log_collect.capture_stdout { "stdout/stderr" } else { "仅文件" },
+                            if svc.log_collect.file_paths.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" + {} 个文件路径", svc.log_collect.file_paths.len())
+                            }
+                        )
+                    })
                     .when(!copy_archive_txt.trim().is_empty(), |d| {
                         d.child(
                             div()
@@ -7123,10 +7161,10 @@ impl Home {
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(icon(IconName::Copy, 11.0, c::muted()))
-                                .child("复制全部")
+                                .child(tr("复制全部", "Copy All"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy_archive_txt.clone()));
-                                    this.dock.notice = Some(("已复制全部聚合日志".into(), Instant::now()));
+                                    this.dock.notice = Some((tr("已复制全部聚合日志", "Copied all aggregated logs").into(), Instant::now()));
                                     cx.notify();
                                 })),
                         )
@@ -7165,7 +7203,7 @@ impl Home {
                 let h = n.user_host.rsplit_once('@').map(|(_, h)| h).unwrap_or(&n.user_host);
                 h.split(':').next().unwrap_or(h).to_string()
             })
-            .unwrap_or_else(|| "<服务器IP>".into());
+            .unwrap_or_else(|| tr("<服务器IP>", "<server-ip>").into());
         if let Some(hpi) = &self.dock.apps.host_port_in {
             let hp = svc.host_port;
             let mut port_card = div()
@@ -7180,11 +7218,11 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("IP + 端口访问（宿主机端口映射）"))
+                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("IP + 端口访问（宿主机端口映射）", "IP + Port Access (Host Port Mapping)")))
                         .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(if hp > 0 { c::accent() } else { c::muted() }).child(if hp > 0 {
                             format!("http://{host_ip}:{hp} → :{}", svc.container_port)
                         } else {
-                            "未映射（不占宿主机端口）".into()
+                            tr("未映射（不占宿主机端口）", "Unmapped (no host port used)").into()
                         })),
                 )
                 .child(
@@ -7194,10 +7232,10 @@ impl Home {
                         .items_center()
                         .gap(px(10.0))
                         .child(div().w(px(220.0)).child(text_field(hpi).mono(true)))
-                        .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("无域名时可通过 服务器IP:宿主机端口 直接访问；仅支持单副本，多副本请使用下方域名访问")),
+                        .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("无域名时可通过 服务器IP:宿主机端口 直接访问；仅支持单副本，多副本请使用下方域名访问", "Access via ServerIP:HostPort without a domain; single replica only (use Domain access for multiple replicas)"))),
                 );
             if hp > 0 && svc.replicas > 1 {
-                port_card = port_card.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child("当前副本数大于 1，无法直接映射同一宿主机端口；请将副本数调为 1 或清空宿主机端口改用域名访问"));
+                port_card = port_card.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(tr("当前副本数大于 1，无法直接映射同一宿主机端口；请将副本数调为 1 或清空宿主机端口改用域名访问", "Replicas > 1 cannot share a host port; set replicas to 1 or clear host port and use Domain access")));
             }
             col = col.child(port_card);
         }
@@ -7215,9 +7253,9 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("已绑定域名与 HTTPS 证书"))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("已绑定域名与 HTTPS 证书", "Bound Domains & HTTPS Certificates")))
                     .child(
-                        crate::ui::form_link("app-manage-certs", Some(IconName::Shield), "前往「网站」管理证书与续期").on_click(cx.listener(|this, _, _, cx| {
+                        crate::ui::form_link("app-manage-certs", Some(IconName::Shield), tr("前往「网站」管理证书与续期", "Manage certs & renewals in Websites")).on_click(cx.listener(|this, _, _, cx| {
                             this.page = Page::Websites;
                             cx.notify();
                         })),
@@ -7225,20 +7263,20 @@ impl Home {
             );
 
         if svc.domains.is_empty() {
-            list = list.child(div().py(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("尚未绑定域名，可在下方添加；证书直接复用「网站」模块中的证书并跟随自动续期"));
+            list = list.child(div().py(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("尚未绑定域名，可在下方添加；证书直接复用「网站」模块中的证书并跟随自动续期", "No domains bound yet. Add one below; certificates are shared with Websites and auto-renew")));
         } else {
             for (di, d) in svc.domains.iter().enumerate() {
                 let cert_lbl = if d.auto_cert {
-                    let via = if d.acme_dns.is_empty() { "HTTP 验证" } else { "DNS 验证" };
+                    let via = if d.acme_dns.is_empty() { tr("HTTP 验证", "HTTP-01") } else { tr("DNS 验证", "DNS-01") };
                     if d.force_https {
-                        format!("自动申请 HTTPS（{via} · 强制跳转）")
+                        if is_en() { format!("Auto HTTPS ({via} · Force redirect)") } else { format!("自动申请 HTTPS（{via} · 强制跳转）") }
                     } else {
-                        format!("自动申请 HTTPS（{via}）")
+                        if is_en() { format!("Auto HTTPS ({via})") } else { format!("自动申请 HTTPS（{via}）") }
                     }
                 } else if d.cert.is_empty() {
-                    "仅 HTTP".to_string()
+                    tr("仅 HTTP", "HTTP Only").to_string()
                 } else if d.force_https {
-                    format!("HTTPS · {}（强制跳转）", d.cert)
+                    if is_en() { format!("HTTPS · {} (Force redirect)", d.cert) } else { format!("HTTPS · {}（强制跳转）", d.cert) }
                 } else {
                     format!("HTTPS · {}", d.cert)
                 };
@@ -7318,13 +7356,13 @@ impl Home {
                                     .gap(px(6.0))
                                     .when(d.redirect_to.is_empty(), |el| {
                                         el.child(
-                                            row_btn(("app-dom-add-rt", di), IconName::Plus, "添加反代").on_click(cx.listener(move |this, _, window, cx| {
+                                            row_btn(("app-dom-add-rt", di), IconName::Plus, tr("添加反代", "Add Proxy")).on_click(cx.listener(move |this, _, window, cx| {
                                                 this.apps_open_route_modal(RouteModalTarget::Detail { svc_idx, dom_idx: di }, window, cx);
                                             })),
                                         )
                                     })
                                     .child(
-                                        row_btn(("app-dom-rm", di), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
+                                        row_btn(("app-dom-rm", di), IconName::Trash, tr("移除", "Remove")).on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx))
                                                 && di < s.domains.len()
                                             {
@@ -7354,7 +7392,7 @@ impl Home {
                             r.target_url.clone()
                         } else {
                             let sname = if r.target_service.is_empty() { svc.name.as_str() } else { r.target_service.as_str() };
-                            format!("服务 {sname}")
+                            if is_en() { format!("Service {sname}") } else { format!("服务 {sname}") }
                         };
                         let can_rm = d.routes.len() > 1;
                         rt_box = rt_box.child(
@@ -7380,12 +7418,12 @@ impl Home {
                                         .child(div().text_color(c::ghost()).child("→"))
                                         .child(div().text_color(c::secondary()).child(tgt_lbl))
                                         .when(r.strip_prefix, |el| {
-                                            el.child(div().px(px(5.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::bg()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("去前缀"))
+                                            el.child(div().px(px(5.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::bg()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("去前缀", "Strip Prefix")))
                                         }),
                                 )
                                 .when(can_rm, |el| {
                                     el.child(
-                                        row_btn(("app-dom-rt-rm", di * 100 + ri), IconName::X, "删除").on_click(cx.listener(move |this, _, _, cx| {
+                                        row_btn(("app-dom-rt-rm", di * 100 + ri), IconName::X, tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(dom) = this
                                                 .dock
                                                 .apps
@@ -7413,10 +7451,10 @@ impl Home {
         // 添加域名表单（0=仅 HTTP, 1=自动申请证书, 2..=复用已有证书）
         let avail_certs = self.apps_available_certs();
         let mut cert_opts: Vec<String> = vec![
-            "不使用证书（仅 HTTP）".into(),
-            "自动申请 HTTPS 证书（ACME）".into(),
+            tr("不使用证书（仅 HTTP）", "No certificate (HTTP only)").into(),
+            tr("自动申请 HTTPS 证书（ACME）", "Auto-issue HTTPS certificate (ACME)").into(),
         ];
-        cert_opts.extend(avail_certs.iter().map(|c| format!("复用证书：{}", crate::srvdata::display_name(c))));
+        cert_opts.extend(avail_certs.iter().map(|c| if is_en() { format!("Reuse cert: {}", crate::srvdata::display_name(c)) } else { format!("复用证书：{}", crate::srvdata::display_name(c)) }));
         let cert_items: Vec<MenuItem> = cert_opts.iter().map(|s| MenuItem::new(s.clone())).collect();
         let c_idx = self.dock.apps.dom_cert_idx.min(cert_opts.len().saturating_sub(1));
         let is_auto_cert = c_idx == 1;
@@ -7457,7 +7495,7 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("添加域名绑定"));
+            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("添加域名绑定", "Add Domain Binding")));
 
         if let (Some(hi), Some(ri), Some(ai)) = (
             &self.dock.apps.dom_host_in,
@@ -7470,8 +7508,8 @@ impl Home {
                         .flex()
                         .flex_row()
                         .gap(px(8.0))
-                        .child(div().flex_1().child(form_field("域名").child(text_field(hi).mono(true))))
-                        .child(div().w(px(260.0)).child(form_field("HTTPS 证书").child(cert_sel))),
+                        .child(div().flex_1().child(form_field(tr("域名", "Domain")).child(text_field(hi).mono(true))))
+                        .child(div().w(px(260.0)).child(form_field(tr("HTTPS 证书", "HTTPS Certificate")).child(cert_sel))),
                 );
             if is_auto_cert {
                 add_box = add_box.child(self.apps_auto_cert_fields("app-dom-acme-acct", "app-dom-acme-ca", "app-dom-acme-reg", "app-dom-dns", cx));
@@ -7501,24 +7539,24 @@ impl Home {
                                 .gap(px(14.0))
                                 .when(has_https_opt, |d| {
                                     d.child(
-                                        form_check("app-dom-fhttps", self.dock.apps.dom_force_https, "HTTP 强制跳转 HTTPS", "80 → 443 并保留 ACME 续期路径").on_click(cx.listener(|this, _, _, cx| {
+                                        form_check("app-dom-fhttps", self.dock.apps.dom_force_https, tr("HTTP 强制跳转 HTTPS", "Force HTTP to HTTPS"), tr("80 → 443 并保留 ACME 续期路径", "80 → 443 while preserving ACME challenge path")).on_click(cx.listener(|this, _, _, cx| {
                                             this.dock.apps.dom_force_https = !this.dock.apps.dom_force_https;
                                             cx.notify();
                                         })),
                                     )
                                 })
                                 .child(
-                                    form_check("app-dom-rperm", self.dock.apps.dom_redir_perm, "永久重定向 (301)", "取消勾选则使用 302 临时跳转").on_click(cx.listener(|this, _, _, cx| {
+                                    form_check("app-dom-rperm", self.dock.apps.dom_redir_perm, tr("永久重定向 (301)", "Permanent Redirect (301)"), tr("取消勾选则使用 302 临时跳转", "Uncheck to use 302 temporary redirect")).on_click(cx.listener(|this, _, _, cx| {
                                         this.dock.apps.dom_redir_perm = !this.dock.apps.dom_redir_perm;
                                         cx.notify();
                                     })),
                                 ),
                         )
                         .child(
-                            crate::ui::button("app-dom-add", IconName::Plus, "加入草稿").on_click(cx.listener(move |this, _, window, cx| {
+                            crate::ui::button("app-dom-add", IconName::Plus, tr("加入草稿", "Add to Draft")).on_click(cx.listener(move |this, _, window, cx| {
                                 let host = this.dock.apps.dom_host_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                 if host.is_empty() {
-                                    this.dock.notice = Some(("请输入域名".into(), Instant::now()));
+                                    this.dock.notice = Some((tr("请输入域名", "Please enter a domain").into(), Instant::now()));
                                     cx.notify();
                                     return;
                                 }
@@ -7588,8 +7626,8 @@ impl Home {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .children(SettingsPart::ALL.iter().enumerate().map(|(i, (p, lbl))| {
-                let active = part == *p;
+            .children(SettingsPart::all().into_iter().enumerate().map(|(i, (p, lbl))| {
+                let active = part == p;
                 div()
                     .id(("app-set-part", i))
                     .h(px(28.0))
@@ -7607,9 +7645,9 @@ impl Home {
                             .text_color(c::muted())
                             .hover(|s| s.bg(c::hover()).text_color(c::secondary()))
                     })
-                    .child(*lbl)
+                    .child(lbl)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dock.apps.settings_part = *p;
+                        this.dock.apps.settings_part = p;
                         cx.notify();
                     }))
             }));
@@ -7623,10 +7661,10 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("计算与镜像"));
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("计算与镜像", "Compute & Image")));
 
             if let Some(inp) = &a.image_in {
-                card = card.child(form_field("容器镜像").required().hint("修改标签或镜像地址后点击底部「审阅并应用」即可滚动更新").child(text_field(inp).mono(true)));
+                card = card.child(form_field(tr("容器镜像", "Container Image")).required().hint(tr("修改标签或镜像地址后点击底部「审阅并应用」即可滚动更新", "Edit tag or image and click \"Review & Apply\" below to roll out")).child(text_field(inp).mono(true)));
             }
 
             let cur_rep = svc.replicas;
@@ -7704,11 +7742,11 @@ impl Home {
                         })),
                 );
             let rep_hint = if svc.has_writable_mounts() {
-                "已挂载可写存储，仅支持单副本（0 停止 / 1 运行）".to_string()
+                tr("已挂载可写存储，仅支持单副本（0 停止 / 1 运行）", "Writable mount attached: single replica only (0 stopped / 1 running)").to_string()
             } else if svc.host_port > 0 {
-                "已启用 IP+端口直通，仅支持单副本（0 停止 / 1 运行）".to_string()
+                tr("已启用 IP+端口直通，仅支持单副本（0 停止 / 1 运行）", "IP+Port mapping enabled: single replica only (0 stopped / 1 running)").to_string()
             } else {
-                format!("0 停止，最多 {MAX_REPLICAS} 副本")
+                if is_en() { format!("0 to stop, up to {MAX_REPLICAS} replicas") } else { format!("0 停止，最多 {MAX_REPLICAS} 副本") }
             };
             let rep_ctrl = div()
                 .flex()
@@ -7721,28 +7759,28 @@ impl Home {
             let port_f = a
                 .port_in
                 .as_ref()
-                .map(|inp| form_field("容器端口").hint("服务在容器内监听的端口（不占宿主机端口）").child(text_field(inp).mono(true)).into_any_element())
+                .map(|inp| form_field(tr("容器端口", "Container Port")).hint(tr("服务在容器内监听的端口（不占宿主机端口）", "Port the service listens on inside the container (does not occupy host port)")).child(text_field(inp).mono(true)).into_any_element())
                 .unwrap_or_else(|| div().into_any_element());
 
-            card = card.child(form_pair(form_field("副本数 (Replicas)").child(rep_ctrl), port_f));
+            card = card.child(form_pair(form_field(tr("副本数 (Replicas)", "Replicas")).child(rep_ctrl), port_f));
 
             if let (Some(ci), Some(mi)) = (&a.cpu_in, &a.mem_in) {
                 card = card.child(form_pair(
-                    form_field("CPU 上限（核）").hint("例如 0.5 或 2，留空不限制").child(text_field(ci).mono(true)),
-                    form_field("内存上限（MB）").hint("例如 512 或 2048，留空不限制").child(text_field(mi).mono(true)),
+                    form_field(tr("CPU 上限（核）", "CPU Limit (cores)")).hint(tr("例如 0.5 或 2，留空不限制", "e.g. 0.5 or 2, blank for unlimited")).child(text_field(ci).mono(true)),
+                    form_field(tr("内存上限（MB）", "Memory Limit (MB)")).hint(tr("例如 512 或 2048，留空不限制", "e.g. 512 or 2048, blank for unlimited")).child(text_field(mi).mono(true)),
                 ));
             }
 
             if let Some(cmd_i) = &a.cmd_in {
-                card = card.child(form_field("启动命令（可选）").child(text_field(cmd_i).mono(true)));
+                card = card.child(form_field(tr("启动命令（可选）", "Start Command (optional)")).child(text_field(cmd_i).mono(true)));
             }
 
             let rst_vals = ["unless-stopped", "always", "on-failure", "no"];
             let rst_items = vec![
-                MenuItem::new("unless-stopped（默认）"),
-                MenuItem::new("always（始终重启）"),
-                MenuItem::new("on-failure（异常退出时重启）"),
-                MenuItem::new("no（不自动重启）"),
+                MenuItem::new(tr("unless-stopped（默认）", "unless-stopped (default)")),
+                MenuItem::new(tr("always（始终重启）", "always (always restart)")),
+                MenuItem::new(tr("on-failure（异常退出时重启）", "on-failure (restart on error)")),
+                MenuItem::new(tr("no（不自动重启）", "no (never restart)")),
             ];
             let rst_idx = rst_vals.iter().position(|v| *v == svc.restart_policy).unwrap_or(0);
             let (re1, re2, re3) = (cx.entity(), cx.entity(), cx.entity());
@@ -7779,8 +7817,8 @@ impl Home {
 
             let pull_vals = ["missing", "always"];
             let pull_items = vec![
-                MenuItem::new("本地无镜像时拉取 (missing)"),
-                MenuItem::new("部署前始终拉取最新 (always)"),
+                MenuItem::new(tr("本地无镜像时拉取 (missing)", "Pull if missing (missing)")),
+                MenuItem::new(tr("部署前始终拉取最新 (always)", "Always pull latest before deploy (always)")),
             ];
             let pull_idx = usize::from(svc.pull_policy == "always");
             let (pe1, pe2, pe3) = (cx.entity(), cx.entity(), cx.entity());
@@ -7814,13 +7852,13 @@ impl Home {
                 },
                 None,
             );
-            card = card.child(form_pair(form_field("重启策略").child(rst_sel), form_field("镜像拉取策略").child(pull_sel)));
+            card = card.child(form_pair(form_field(tr("重启策略", "Restart Policy")).child(rst_sel), form_field(tr("镜像拉取策略", "Image Pull Policy")).child(pull_sel)));
 
             // 私有镜像仓库状态 + 登录入口
             let reg_summary = if a.snap.registries.is_empty() {
-                "当前仅使用公共仓库（如需拉取私有镜像请先登录仓库）".to_string()
+                tr("当前仅使用公共仓库（如需拉取私有镜像请先登录仓库）", "Using public registries only (sign in to pull private images)").to_string()
             } else {
-                format!("已登录私有仓库：{}", a.snap.registries.join("、"))
+                if is_en() { format!("Signed-in registries: {}", a.snap.registries.join(", ")) } else { format!("已登录私有仓库：{}", a.snap.registries.join("、")) }
             };
             card = card.child(
                 div()
@@ -7837,7 +7875,7 @@ impl Home {
                     .gap(px(10.0))
                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(reg_summary))
                     .child(
-                        crate::ui::button("app-set-reg-add", IconName::KeyRound, "登录私有仓库").on_click(cx.listener(|this, _, window, cx| {
+                        crate::ui::button("app-set-reg-add", IconName::KeyRound, tr("登录私有仓库", "Sign In to Registry")).on_click(cx.listener(|this, _, window, cx| {
                             this.apps_open_reg_modal(window, cx);
                         })),
                     ),
@@ -7875,12 +7913,12 @@ impl Home {
                             })),
                     );
                 }
-                card = card.child(form_field("额外接入的 Docker 网络（直连已有数据库或微服务）").child(net_chips));
+                card = card.child(form_field(tr("额外接入的 Docker 网络（直连已有数据库或微服务）", "Extra Docker Networks (connect to existing DBs or services)")).child(net_chips));
             }
 
             card = card
                 .child(
-                    form_check("app-set-ipv6", svc.ipv6, "启用 IPv6 出网", "额外接入 otter-ipv6 双栈网络，容器内可直接发起 IPv6 请求").on_click(cx.listener(move |this, _, _, cx| {
+                    form_check("app-set-ipv6", svc.ipv6, tr("启用 IPv6 出网", "Enable IPv6 Egress"), tr("额外接入 otter-ipv6 双栈网络，容器内可直接发起 IPv6 请求", "Attaches otter-ipv6 dual-stack network so containers can make outbound IPv6 requests")).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
                             s.ipv6 = !s.ipv6;
                             cx.notify();
@@ -7888,7 +7926,7 @@ impl Home {
                     })),
                 )
                 .child(
-                    form_check("app-set-tz", svc.sync_timezone, "同步宿主机时区", "自动以只读挂载 /etc/localtime，避免容器日志时间差 8 小时").on_click(cx.listener(move |this, _, _, cx| {
+                    form_check("app-set-tz", svc.sync_timezone, tr("同步宿主机时区", "Sync Host Timezone"), tr("自动以只读挂载 /etc/localtime，避免容器日志时间差 8 小时", "Mounts /etc/localtime read-only so container log timestamps match the host")).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
                             s.sync_timezone = !s.sync_timezone;
                             cx.notify();
@@ -7913,11 +7951,11 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("镜像自动更新"))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("由服务器统一每分钟调度器按此服务频率独立检查")),
+                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("镜像自动更新", "Image Auto-Update")))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("由服务器统一每分钟调度器按此服务频率独立检查", "Checked independently on this service's schedule by the server's per-minute scheduler"))),
                 )
                 .child(
-                    form_check("app-au-en", au.enabled, "启用此服务镜像自动更新", "检测到远端新 Digest 时自动拉取并重建全部副本").on_click(cx.listener(move |this, _, _, cx| {
+                    form_check("app-au-en", au.enabled, tr("启用此服务镜像自动更新", "Enable image auto-update for this service"), tr("检测到远端新 Digest 时自动拉取并重建全部副本", "Automatically pulls and recreates all replicas when a new remote digest is detected")).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
                             s.auto_update.enabled = !s.auto_update.enabled;
                             cx.notify();
@@ -7926,10 +7964,10 @@ impl Home {
                 );
             if au.enabled {
                 let tp_items = vec![
-                    crate::ui::MenuItem::new("仅当前标签（浮动标签）"),
-                    crate::ui::MenuItem::new("补丁更新（Patch: 1.2.x）"),
-                    crate::ui::MenuItem::new("次版本更新（Minor: 1.x.x）"),
-                    crate::ui::MenuItem::new("全部正式版（Major: x.x.x）"),
+                    crate::ui::MenuItem::new(tr("仅当前标签（浮动标签）", "Current tag only (floating tag)")),
+                    crate::ui::MenuItem::new(tr("补丁更新（Patch: 1.2.x）", "Patch updates (Patch: 1.2.x)")),
+                    crate::ui::MenuItem::new(tr("次版本更新（Minor: 1.x.x）", "Minor updates (Minor: 1.x.x)")),
+                    crate::ui::MenuItem::new(tr("全部正式版（Major: x.x.x）", "All releases (Major: x.x.x)")),
                 ];
                 let (te1, te2, te3) = (cx.entity(), cx.entity(), cx.entity());
                 let tp_sel = select_sized(
@@ -7964,14 +8002,14 @@ impl Home {
                 );
                 let (tp_preview, tp_warn) = apps::tag_policy_preview(&svc.image, &au.tag_policy);
                 card = card.child(
-                    form_field("标签策略")
+                    form_field(tr("标签策略", "Tag Policy"))
                         .child(tp_sel)
                         .child(div().text_size(px(t::TYPE_MICRO)).text_color(if tp_warn { c::warn() } else { c::muted() }).child(tp_preview)),
                 );
                 let modes = [
-                    crate::ui::MenuItem::new("每天定时"),
-                    crate::ui::MenuItem::new("每 N 小时"),
-                    crate::ui::MenuItem::new("每 N 分钟"),
+                    crate::ui::MenuItem::new(tr("每天定时", "Daily at time")),
+                    crate::ui::MenuItem::new(tr("每 N 小时", "Every N hours")),
+                    crate::ui::MenuItem::new(tr("每 N 分钟", "Every N minutes")),
                 ];
                 let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
                 let mode_sel = select_sized(
@@ -8011,18 +8049,18 @@ impl Home {
                     None,
                 );
                 let val_hint = match a.au_mode_idx {
-                    1 => "每隔多少小时检查一次，例如 6",
-                    2 => "每隔多少分钟检查一次，例如 30",
-                    _ => "每天检查时刻（24 小时制），例如 03:00",
+                    1 => tr("每隔多少小时检查一次，例如 6", "Check every N hours, e.g. 6"),
+                    2 => tr("每隔多少分钟检查一次，例如 30", "Check every N minutes, e.g. 30"),
+                    _ => tr("每天检查时刻（24 小时制），例如 03:00", "Daily check time (24h), e.g. 03:00"),
                 };
                 if let Some(vi) = &a.au_val_in {
                     card = card.child(form_pair(
-                        form_field("检查频率").child(mode_sel),
-                        form_field("时间 / 间隔").hint(val_hint).child(text_field(vi).mono(true)),
+                        form_field(tr("检查频率", "Check Frequency")).child(mode_sel),
+                        form_field(tr("时间 / 间隔", "Time / Interval")).hint(val_hint).child(text_field(vi).mono(true)),
                     ));
                 }
                 card = card.child(
-                    form_check("app-au-prune", au.prune_old, "更新后自动清理旧镜像", "释放不再被引用的旧版本镜像层").on_click(cx.listener(move |this, _, _, cx| {
+                    form_check("app-au-prune", au.prune_old, tr("更新后自动清理旧镜像", "Auto-prune old images after update"), tr("释放不再被引用的旧版本镜像层", "Reclaim unused old image layers")).on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
                             s.auto_update.prune_old = !s.auto_update.prune_old;
                             cx.notify();
@@ -8034,17 +8072,17 @@ impl Home {
                 let has_rw_mount = svc.has_writable_mounts();
                 let zd_blocked = svc.host_port > 0;
                 let zd_hint = if svc.host_port > 0 {
-                    "当前启用了宿主机端口映射，无法双副本并行；清空宿主机端口改用域名访问后即可生效"
+                    tr("当前启用了宿主机端口映射，无法双副本并行；清空宿主机端口改用域名访问后即可生效", "Host port mapping prevents dual replicas; clear host port and use Domain access to enable")
                 } else if matches!(svc.health.kind, HealthKind::None | HealthKind::Disabled) {
-                    "更新或重新部署时先启动新副本，确认稳定运行后再接入流量并平滑停止旧副本（建议同时配置健康检查）"
+                    tr("更新或重新部署时先启动新副本，确认稳定运行后再接入流量并平滑停止旧副本（建议同时配置健康检查）", "Starts new replicas, verifies stability, then routes traffic and stops old ones (health check recommended)")
                 } else {
-                    "更新或重新部署时先启动新副本，待健康检查通过后再接入 otter-edge 流量并平滑停止旧副本"
+                    tr("更新或重新部署时先启动新副本，待健康检查通过后再接入 otter-edge 流量并平滑停止旧副本", "Starts new replicas and waits for health check before routing otter-edge traffic and stopping old ones")
                 };
                 if zd_blocked {
-                    card = card.child(disabled_form_check("零中断无缝升级（先启新副本）", "不可用", zd_hint));
+                    card = card.child(disabled_form_check(tr("零中断无缝升级（先启新副本）", "Zero-Downtime Upgrade (start new replicas first)"), tr("不可用", "Unavailable"), zd_hint));
                 } else {
                     card = card.child(
-                        form_check("app-au-zd", au.zero_downtime, "零中断无缝升级（先启新副本）", zd_hint).on_click(cx.listener(move |this, _, _, cx| {
+                        form_check("app-au-zd", au.zero_downtime, tr("零中断无缝升级（先启新副本）", "Zero-Downtime Upgrade (start new replicas first)"), zd_hint).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
                                 s.auto_update.zero_downtime = !s.auto_update.zero_downtime;
                                 cx.notify();
@@ -8061,7 +8099,7 @@ impl Home {
                             .bg(c::warn_soft())
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::warn())
-                            .child("检测到宿主机端口映射：实际更新时将自动降级为常规停旧启新；改用域名访问即可零中断切流"),
+                            .child(tr("检测到宿主机端口映射：实际更新时将自动降级为常规停旧启新；改用域名访问即可零中断切流", "Host port mapping detected: updates will fall back to stop-old-first; switch to Domain access for zero-downtime")),
                     );
                 } else if has_rw_mount {
                     card = card.child(
@@ -8073,9 +8111,9 @@ impl Home {
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::warn())
                             .child(if au.zero_downtime {
-                                "警告：当前挂载了可写存储卷，零中断切换期间新旧副本会短暂同时运行；若卷内含 SQLite 等独占文件锁数据可能产生写入冲突，请确认业务支持并发访问"
+                                tr("警告：当前挂载了可写存储卷，零中断切换期间新旧副本会短暂同时运行；若卷内含 SQLite 等独占文件锁数据可能产生写入冲突，请确认业务支持并发访问", "Warning: writable volume attached. New and old replicas run concurrently during zero-downtime switch, which may conflict on exclusive locks like SQLite. Ensure your app supports concurrent access")
                             } else {
-                                "提示：当前挂载了可写存储卷，开启零中断升级时新旧副本会短暂并行写入，若使用 SQLite 等独占锁文件请谨慎开启"
+                                tr("提示：当前挂载了可写存储卷，开启零中断升级时新旧副本会短暂并行写入，若使用 SQLite 等独占锁文件请谨慎开启", "Note: writable volume attached. New and old replicas briefly write in parallel during zero-downtime switch; use caution with exclusive locks like SQLite")
                             }),
                     );
                 }
@@ -8092,8 +8130,8 @@ impl Home {
                 .iter()
                 .map(|k| {
                     let lbl = match k {
-                        HealthKind::None => "跟随镜像内置（如有）",
-                        HealthKind::Disabled => "不启用（禁用健康检查）",
+                        HealthKind::None => tr("跟随镜像内置（如有）", "Image Built-in (if any)"),
+                        HealthKind::Disabled => tr("不启用（禁用健康检查）", "Disabled (no healthcheck)"),
                         other => other.label(),
                     };
                     MenuItem::new(lbl)
@@ -8143,10 +8181,10 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("健康检查（Docker Healthcheck）"))
+                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("健康检查（Docker Healthcheck）", "Health Check (Docker Healthcheck)")))
                         .when(matches!(hc.kind, HealthKind::None | HealthKind::Disabled) && preset_port > 0, |d| {
                             d.child(
-                                crate::ui::button("app-hc-preset", IconName::Zap, "一键填入 HTTP 探针").on_click(cx.listener(move |this, _, window, cx| {
+                                crate::ui::button("app-hc-preset", IconName::Zap, tr("一键填入 HTTP 探针", "Fill HTTP Probe Preset")).on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx)) {
                                         s.health.kind = HealthKind::Http;
                                         s.health.target = "/".into();
@@ -8163,7 +8201,7 @@ impl Home {
                             )
                         }),
                 )
-                .child(form_field("探测方式").child(kind_sel));
+                .child(form_field(tr("探测方式", "Probe Type")).child(kind_sel));
 
             if hc.kind == HealthKind::None {
                 card = card.child(
@@ -8185,7 +8223,7 @@ impl Home {
                                 .min_w_0()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::muted())
-                                .child("沿用镜像 Dockerfile 内置的 HEALTHCHECK（如有），不额外覆盖；迁入与升级时自动等待 healthy，未内置则按进程存活判断。"),
+                                .child(tr("沿用镜像 Dockerfile 内置的 HEALTHCHECK（如有），不额外覆盖；迁入与升级时自动等待 healthy，未内置则按进程存活判断。", "Uses the image Dockerfile built-in HEALTHCHECK if present; waits for healthy on import/upgrade, or falls back to process liveness.")),
                         ),
                 );
             } else if hc.kind == HealthKind::Disabled {
@@ -8208,7 +8246,7 @@ impl Home {
                                 .min_w_0()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::muted())
-                                .child("不启用健康检查（启动容器时传入 --no-healthcheck，禁用镜像内置探针）；部署与升级时仅按容器进程存活判断。"),
+                                .child(tr("不启用健康检查（启动容器时传入 --no-healthcheck，禁用镜像内置探针）；部署与升级时仅按容器进程存活判断。", "Disable health check (passes --no-healthcheck to override image built-in probe); deployment & upgrades check process liveness only.")),
                         ),
                 );
             } else {
@@ -8229,17 +8267,17 @@ impl Home {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(div().flex_1().child(form_field("HTTP 路径").child(text_field(ti).mono(true))))
-                            .child(div().w(px(130.0)).child(form_field("端口（0=容器端口）").child(text_field(pi).mono(true)))),
+                            .child(div().flex_1().child(form_field(tr("HTTP 路径", "HTTP Path")).child(text_field(ti).mono(true))))
+                            .child(div().w(px(130.0)).child(form_field(tr("端口（0=容器端口）", "Port (0=container)")).child(text_field(pi).mono(true)))),
                     );
                 } else if hc.kind == HealthKind::Tcp
                     && let Some(pi) = &a.hc_port_in
                 {
-                    hc_box = hc_box.child(form_field("TCP 探测端口（0 表示沿用容器端口）").child(text_field(pi).mono(true)));
+                    hc_box = hc_box.child(form_field(tr("TCP 探测端口（0 表示沿用容器端口）", "TCP Probe Port (0 = container port)")).child(text_field(pi).mono(true)));
                 } else if hc.kind == HealthKind::Cmd
                     && let Some(ti) = &a.hc_target_in
                 {
-                    hc_box = hc_box.child(form_field("自定义检测命令").child(text_field(ti).mono(true)));
+                    hc_box = hc_box.child(form_field(tr("自定义检测命令", "Custom Check Command")).child(text_field(ti).mono(true)));
                 }
                 if let (Some(ii), Some(toi), Some(ri)) = (&a.hc_interval_in, &a.hc_timeout_in, &a.hc_retries_in) {
                     hc_box = hc_box.child(
@@ -8247,9 +8285,9 @@ impl Home {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(div().flex_1().child(form_field("间隔（秒）").child(text_field(ii).mono(true))))
-                            .child(div().flex_1().child(form_field("超时（秒）").child(text_field(toi).mono(true))))
-                            .child(div().flex_1().child(form_field("重试次数").child(text_field(ri).mono(true)))),
+                            .child(div().flex_1().child(form_field(tr("间隔（秒）", "Interval (s)")).child(text_field(ii).mono(true))))
+                            .child(div().flex_1().child(form_field(tr("超时（秒）", "Timeout (s)")).child(text_field(toi).mono(true))))
+                            .child(div().flex_1().child(form_field(tr("重试次数", "Retries")).child(text_field(ri).mono(true)))),
                     );
                 }
                 card = card.child(hc_box);
@@ -8265,10 +8303,10 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("存储挂载（{}）", svc.mounts.len())));
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(if is_en() { format!("Storage Mounts ({})", svc.mounts.len()) } else { format!("存储挂载（{}）", svc.mounts.len()) }));
 
             if svc.mounts.is_empty() {
-                card = card.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("暂无持久化目录或卷挂载"));
+                card = card.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("暂无持久化目录或卷挂载", "No persistent directories or volume mounts")));
             } else {
                 for (mi, m) in svc.mounts.iter().enumerate() {
                     card = card.child(
@@ -8284,7 +8322,7 @@ impl Home {
                             .items_center()
                             .justify_between()
                             .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(format!("{} → {}{}", m.source, m.target, if m.read_only { " (ro)" } else { "" })))
-                            .child(row_btn(("app-mnt-rm", mi), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
+                            .child(row_btn(("app-mnt-rm", mi), IconName::Trash, tr("移除", "Remove")).on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx))
                                     && mi < s.mounts.len()
                                 {
@@ -8312,13 +8350,13 @@ impl Home {
                             .items_center()
                             .justify_between()
                             .child(
-                                form_check("app-mnt-ro", a.mnt_ro, "只读挂载 (:ro)", "容器内禁止写入").on_click(cx.listener(|this, _, _, cx| {
+                                form_check("app-mnt-ro", a.mnt_ro, tr("只读挂载 (:ro)", "Read-only mount (:ro)"), tr("容器内禁止写入", "Read-only inside container")).on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.mnt_ro = !this.dock.apps.mnt_ro;
                                     cx.notify();
                                 })),
                             )
                             .child(
-                                crate::ui::button("app-mnt-add", IconName::Plus, "加入草稿").on_click(cx.listener(move |this, _, window, cx| {
+                                crate::ui::button("app-mnt-add", IconName::Plus, tr("加入草稿", "Add to Draft")).on_click(cx.listener(move |this, _, window, cx| {
                                     let src = this.dock.apps.mnt_src_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                     let tgt = this.dock.apps.mnt_tgt_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                     let app_dir = this.dock.apps.draft.as_ref().map(|d| d.dir());
@@ -8365,7 +8403,7 @@ impl Home {
             .flex_row()
             .items_center()
             .justify_between()
-            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("环境变量（统一存放在 0600 机密文件，通过 --env-file 注入容器）"))
+            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("环境变量（统一存放在 0600 机密文件，通过 --env-file 注入容器）", "Environment Variables (stored in 0600 secret file, injected via --env-file)")))
             .child(
                 div()
                     .flex()
@@ -8384,7 +8422,7 @@ impl Home {
                             .cursor_pointer()
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(if !raw_mode { c::text() } else { c::secondary() })
-                            .child("表单模式")
+                            .child(tr("表单模式", "Form Mode"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dock.apps.env_raw_mode = false;
                                 cx.notify();
@@ -8402,7 +8440,7 @@ impl Home {
                             .cursor_pointer()
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(if raw_mode { c::text() } else { c::secondary() })
-                            .child(".env 批量编辑")
+                            .child(tr(".env 批量编辑", ".env Bulk Edit"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(s) = this.dock.apps.draft.as_ref().and_then(|d| d.services.get(svc_idx)) {
                                     let txt = apps::format_dotenv(&s.env);
@@ -8425,7 +8463,7 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("支持直接粘贴标准 .env 内容（支持 export 前缀、# 注释、引号）；全部统一存为 0600 机密文件，已保存变量保持 `***` 即保留服务器原值"));
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("支持直接粘贴标准 .env 内容（支持 export 前缀、# 注释、引号）；全部统一存为 0600 机密文件，已保存变量保持 `***` 即保留服务器原值", "Paste standard .env content (supports export, # comments, quotes). Stored in a 0600 secret file; keeping `***` preserves the existing server value")));
 
             if let Some(ta) = &self.dock.apps.env_raw_in {
                 raw_box = raw_box.child(
@@ -8444,7 +8482,7 @@ impl Home {
             }
             raw_box = raw_box.child(
                 div().flex().flex_row().justify_end().child(
-                    crate::ui::pri_btn("app-env-raw-apply", "解析并应用到草稿", true, None).on_click(cx.listener(move |this, _, _, cx| {
+                    crate::ui::pri_btn("app-env-raw-apply", tr("解析并应用到草稿", "Parse & Apply to Draft"), true, None).on_click(cx.listener(move |this, _, _, cx| {
                         let txt = this.dock.apps.env_raw_in.as_ref().map(|t| t.read(cx).value().to_string()).unwrap_or_default();
                         let existing = this
                             .dock
@@ -8480,11 +8518,11 @@ impl Home {
             .gap(px(6.0));
 
         if svc.env.is_empty() {
-            list = list.child(div().py(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("暂无环境变量"));
+            list = list.child(div().py(px(8.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("暂无环境变量", "No environment variables")));
         } else {
             for (ei, e) in svc.env.iter().enumerate() {
                 let val_disp = if e.secret {
-                    if e.value.is_empty() && e.has_saved { "••••••••（已保存在服务器）".into() } else { "••••••••（待写入机密文件）".into() }
+                    if e.value.is_empty() && e.has_saved { tr("••••••••（已保存在服务器）", "•••••••• (saved on server)").into() } else { tr("••••••••（待写入机密文件）", "•••••••• (pending write to secret file)").into() }
                 } else {
                     e.value.clone()
                 };
@@ -8516,7 +8554,7 @@ impl Home {
                                 .child(div().flex_1().min_w_0().truncate().text_color(if e.secret { c::warn() } else { c::secondary() }).child(val_disp)),
                         )
                         .child(
-                            row_btn(("app-env-rm", ei), IconName::Trash, "删除").on_click(cx.listener(move |this, _, _, cx| {
+                            row_btn(("app-env-rm", ei), IconName::Trash, tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(s) = this.dock.apps.draft.as_mut().and_then(|d| d.services.get_mut(svc_idx))
                                     && ei < s.env.len()
                                 {
@@ -8536,7 +8574,7 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("添加环境变量"));
+            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("添加环境变量", "Add Environment Variable")));
 
         if let (Some(ki), Some(vi)) = (&self.dock.apps.env_k_in, &self.dock.apps.env_v_in) {
             add_box = add_box
@@ -8554,9 +8592,9 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("固定写入 0600 机密 env 文件，不落盘到 app.json 明文"))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("固定写入 0600 机密 env 文件，不落盘到 app.json 明文", "Written to a 0600 secret env file, never stored in plaintext in app.json")))
                         .child(
-                            crate::ui::button("app-env-add", IconName::Plus, "加入草稿").on_click(cx.listener(move |this, _, window, cx| {
+                            crate::ui::button("app-env-add", IconName::Plus, tr("加入草稿", "Add to Draft")).on_click(cx.listener(move |this, _, window, cx| {
                                 let k = this.dock.apps.env_k_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                 if k.is_empty() {
                                     return;
@@ -8595,7 +8633,7 @@ impl Home {
                 .text_center()
                 .text_size(px(t::TYPE_CAPTION))
                 .text_color(c::muted())
-                .child("暂无部署或镜像更新记录");
+                .child(tr("暂无部署或镜像更新记录", "No deployment or image update history"));
         }
         let mut wrap = div().flex().flex_col().gap(px(14.0));
 
@@ -8643,11 +8681,11 @@ impl Home {
                     let oimg_c = u.old_image.clone();
                     let oid_c = u.old_id.clone();
                     let tip_txt = if is_tag_rb {
-                        format!("将 {} 回退到旧版本 {}{}", u.service, u.old_image, if old_exists { "（本地镜像秒切）" } else { "（将自动重新拉取）" })
+                        if is_en() { format!("Roll back {} to {}{}", u.service, u.old_image, if old_exists { " (instant local switch)" } else { " (will auto-pull)" }) } else { format!("将 {} 回退到旧版本 {}{}", u.service, u.old_image, if old_exists { "（本地镜像秒切）" } else { "（将自动重新拉取）" }) }
                     } else {
-                        format!("将 {} 一键回退到旧镜像 {}", u.service, u.old_id)
+                        if is_en() { format!("Roll back {} to previous image {}", u.service, u.old_id) } else { format!("将 {} 一键回退到旧镜像 {}", u.service, u.old_id) }
                     };
-                    row_btn(("app-img-rb", i), IconName::RotateCw, "回退")
+                    row_btn(("app-img-rb", i), IconName::RotateCw, tr("回退", "Revert"))
                         .tooltip(move |_, cx| cx.new(|_| crate::files::Tip(tip_txt.clone())).into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.apps_rollback_image(sp_c.clone(), svc_c.clone(), img_c.clone(), oimg_c.clone(), oid_c.clone(), cx);
@@ -8655,11 +8693,11 @@ impl Home {
                         .into_any_element()
                 } else {
                     let tip_txt = if u.old_id.trim().is_empty() {
-                        "该记录缺少旧镜像 ID，无法回退".to_string()
+                        tr("该记录缺少旧镜像 ID，无法回退", "Missing previous image ID, cannot roll back").to_string()
                     } else if !old_exists {
-                        format!("旧镜像 {} 已被清理，无法回退", u.old_id)
+                        if is_en() { format!("Previous image {} was pruned, cannot roll back", u.old_id) } else { format!("旧镜像 {} 已被清理，无法回退", u.old_id) }
                     } else {
-                        "应用中已不存在该服务，无法回退".to_string()
+                        tr("应用中已不存在该服务，无法回退", "Service no longer exists in app, cannot roll back").to_string()
                     };
                     div()
                         .id(("app-img-rb-dis", i))
@@ -8679,7 +8717,7 @@ impl Home {
                         .text_color(c::muted())
                         .tooltip(move |_, cx| cx.new(|_| crate::files::Tip(tip_txt.clone())).into())
                         .child(icon(IconName::RotateCw, 11.5, c::muted()))
-                        .child("回退")
+                        .child(tr("回退", "Revert"))
                         .into_any_element()
                 };
                 urows = urows.child(
@@ -8713,7 +8751,7 @@ impl Home {
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c::accent())
-                                        .child("自动更新"),
+                                        .child(tr("自动更新", "Auto-Update")),
                                 )
                                 .when(u.zero_downtime, |d| {
                                     d.child(
@@ -8725,7 +8763,7 @@ impl Home {
                                             .bg(c::online_soft())
                                             .text_size(px(10.5))
                                             .text_color(c::online())
-                                            .child("零中断"),
+                                            .child(tr("零中断", "Zero-Downtime")),
                                     )
                                 })
                                 .child(div().flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(u.service.clone()))
@@ -8766,8 +8804,8 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("镜像自动更新记录"))
-                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("最近 {} 次", upds.len()))),
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(tr("镜像自动更新记录", "Image Auto-Update History")))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if is_en() { format!("Last {}", upds.len()) } else { format!("最近 {} 次", upds.len()) })),
                 )
                 .child(urows);
             wrap = wrap.child(ulist);
@@ -8796,8 +8834,8 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("配置版本快照"))
-                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{} 个版本", revs.len()))),
+                        .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(tr("配置版本快照", "Config Revisions")))
+                        .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(if is_en() { format!("{} revisions", revs.len()) } else { format!("{} 个版本", revs.len()) })),
                 );
             }
 
@@ -8828,13 +8866,13 @@ impl Home {
                                 .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(if is_cur { c::online() } else { c::border_strong() }))
                                 .child(div().w(px(34.0)).flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(format!("v{}", r.rev)))
                                 .when(is_cur, |d| {
-                                    d.child(div().px(px(6.0)).py(px(1.5)).rounded(px(99.0)).bg(c::online_soft()).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child("当前生效"))
+                                    d.child(div().px(px(6.0)).py(px(1.5)).rounded(px(99.0)).bg(c::online_soft()).text_size(px(10.5)).font_weight(FontWeight::MEDIUM).text_color(c::online()).child(tr("当前生效", "Active")))
                                 })
                                 .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(summary)),
                         )
                         .when(!is_cur, |d| {
                             d.child(
-                                row_btn(("app-rb", i), IconName::RotateCw, "回滚").on_click(cx.listener(move |this, _, _, cx| {
+                                row_btn(("app-rb", i), IconName::RotateCw, tr("回滚", "Rollback")).on_click(cx.listener(move |this, _, _, cx| {
                                     this.dock.apps.draft = Some(target_spec.clone());
                                     this.dock.apps.form_synced_for = None;
                                     this.dock.apps.review_open = true;
@@ -8986,7 +9024,7 @@ impl Home {
                                     .text_size(px(t::TYPE_CAPTION))
                                     .font_weight(if step0_active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                     .text_color(if step0_active { c::text() } else { c::secondary() })
-                                    .child("应用信息"),
+                                    .child(tr("应用信息", "App Info")),
                             ),
                     )
                     .child(div().flex_1().h(px(1.0)).bg(if step1_active { c::accent().opacity(0.45) } else { c::line() }))
@@ -9015,7 +9053,7 @@ impl Home {
                                     .text_size(px(t::TYPE_CAPTION))
                                     .font_weight(if step1_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                     .text_color(if step1_active { c::text() } else { c::muted() })
-                                    .child("配置服务（可添加多个）"),
+                                    .child(tr("配置服务（可添加多个）", "Configure Services")),
                             ),
                     );
                 scroll_body = scroll_body.child(stepper_bar);
@@ -9027,16 +9065,16 @@ impl Home {
                     .as_ref()
                     .map(|i| i.read(cx).value().trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "<应用标识>".into());
+                    .unwrap_or_else(|| tr("<应用标识>", "<app-id>").into());
                 let mut step1_box = div()
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(sec_head(IconName::Layers, "应用基础信息", None));
+                    .child(sec_head(IconName::Layers, tr("应用基础信息", "App Basics"), None));
                 if let (Some(id_i), Some(name_i)) = (&a.create_id_in, &a.create_name_in) {
                     step1_box = step1_box.child(form_pair(
-                        form_field("应用标识").required().hint("仅小写字母、数字、._-，创建后不可修改").child(text_field(id_i).mono(true)),
-                        form_field("应用名称").required().hint("界面展示名称，随时可改").child(text_field(name_i)),
+                        form_field(tr("应用标识", "App ID")).required().hint(tr("仅小写字母、数字、._-，创建后不可修改", "Lowercase letters, digits, ., _, - only; immutable after creation")).child(text_field(id_i).mono(true)),
+                        form_field(tr("应用名称", "App Name")).required().hint(tr("界面展示名称，随时可改", "Display name in UI, editable anytime")).child(text_field(name_i)),
                     ));
                 }
                 step1_box = step1_box
@@ -9057,7 +9095,7 @@ impl Home {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("配置与机密目录"))
+                                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("配置与机密目录", "Config & Secrets Dir")))
                                     .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::secondary()).child(format!("/opt/otter/apps/{id_preview}"))),
                             )
                             .child(
@@ -9066,7 +9104,7 @@ impl Home {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("应用专属内网"))
+                                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("应用专属内网", "App Private Network")))
                                     .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::secondary()).child(format!("otter-app-{id_preview}"))),
                             ),
                     )
@@ -9082,8 +9120,8 @@ impl Home {
                                 form_check(
                                     "app-wiz-log-en",
                                     a.create_log_stdout,
-                                    "默认开启应用日志聚合（otter-logd）",
-                                    "下一步配置各服务时，可为每个服务独立开关并选择「容器日志」或「容器内指定目录」",
+                                    tr("默认开启应用日志聚合（otter-logd）", "Enable app log aggregation (otter-logd) by default"),
+                                    tr("下一步配置各服务时，可为每个服务独立开关并选择「容器日志」或「容器内指定目录」", "In the next step, toggle per service and choose \"Container Logs\" or \"Custom Path\""),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.create_log_stdout = !this.dock.apps.create_log_stdout;
@@ -9102,7 +9140,7 @@ impl Home {
                             .border_color(c::line())
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::muted())
-                            .child("一个应用可以包含 1 个或多个协作服务（例如前端 + API + Worker）。同应用内的服务会自动加入同一专属内网，可直接通过服务名互相访问；创建完成后仍可随时在应用详情中增删或独立编辑每个服务。"),
+                            .child(tr("一个应用可以包含 1 个或多个协作服务（例如前端 + API + Worker）。同应用内的服务会自动加入同一专属内网，可直接通过服务名互相访问；创建完成后仍可随时在应用详情中增删或独立编辑每个服务。", "An app can contain one or more cooperating services (e.g. Frontend + API + Worker). Services in the same app share a private network and reach each other by service name; you can add, remove, or edit services anytime after creation.")),
                     );
                 scroll_body = scroll_body.child(step1_box);
             } else {
@@ -9112,7 +9150,7 @@ impl Home {
                     .as_ref()
                     .map(|i| i.read(cx).value().trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "未命名应用".into());
+                    .unwrap_or_else(|| tr("未命名应用", "Untitled App").into());
                 let app_id_disp = a
                     .create_id_in
                     .as_ref()
@@ -9163,7 +9201,7 @@ impl Home {
                                     .text_size(px(t::TYPE_MICRO))
                                     .text_color(c::text())
                                     .child(icon(IconName::Plus, 11.5, c::accent()))
-                                    .child("暂存并添加另一个服务")
+                                    .child(tr("暂存并添加另一个服务", "Stage & Add Another Service"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let svc = match this.apps_read_service_form(cx) {
                                             Ok(s) => s,
@@ -9182,7 +9220,7 @@ impl Home {
                                             .enumerate()
                                             .any(|(i, s)| Some(i) != editing_idx && s.name == svc.name);
                                         if dup {
-                                            this.dock.apps.create_err = Some(format!("服务名「{}」已存在，请更换", svc.name));
+                                            this.dock.apps.create_err = Some(if is_en() { format!("Service name \"{}\" already exists, please choose another", svc.name) } else { format!("服务名「{}」已存在，请更换", svc.name) });
                                             cx.notify();
                                             return;
                                         }
@@ -9275,7 +9313,7 @@ impl Home {
                         .gap(px(4.0))
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(if adding_new { c::text() } else { c::muted() })
-                        .child(if a.create_wizard_services.is_empty() { "服务 #1（当前配置）" } else { "+ 新服务（当前配置）" })
+                        .child(if a.create_wizard_services.is_empty() { tr("服务 #1（当前配置）", "Service #1 (current)") } else { tr("+ 新服务（当前配置）", "+ New Service (current)") })
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.dock.apps.create_wizard_editing_idx.is_some() {
                                 this.dock.apps.create_wizard_editing_idx = None;
@@ -9324,7 +9362,7 @@ impl Home {
                                             .text_size(px(t::TYPE_BODY))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c::text())
-                                            .child(format!("迁入来源：{}", imp.source_container)),
+                                            .child(if is_en() { format!("Import source: {}", imp.source_container) } else { format!("迁入来源：{}", imp.source_container) }),
                                     ),
                             )
                             .child(
@@ -9336,14 +9374,14 @@ impl Home {
                                     .font_family(MONO)
                                     .text_size(px(t::TYPE_MICRO))
                                     .text_color(c::accent())
-                                    .child(format!("已读取 {} 个环境变量", imp.env_keys.len())),
+                                    .child(if is_en() { format!("Loaded {} env vars", imp.env_keys.len()) } else { format!("已读取 {} 个环境变量", imp.env_keys.len()) }),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::muted())
-                            .child("下方环境变量区已自动填充原容器值，可直接核对或修改（如将数据库连接地址改为容器名或 host.docker.internal），部署时统一存为 0600 机密文件。"),
+                            .child(tr("下方环境变量区已自动填充原容器值，可直接核对或修改（如将数据库连接地址改为容器名或 host.docker.internal），部署时统一存为 0600 机密文件。", "Env vars below are pre-filled from the original container. Review or edit them (e.g. update DB host to container name or host.docker.internal); saved as a 0600 secret file on deploy.")),
                     );
                 if !edge_ready {
                     imp_card = imp_card.child(
@@ -9356,7 +9394,7 @@ impl Home {
                             .border_color(c::warn().opacity(0.32))
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::warn())
-                            .child("OpenResty 尚未接入 otter-edge 边缘网络，请先关闭此抽屉并在应用页顶部完成一键平滑迁移后再迁入。"),
+                            .child(tr("OpenResty 尚未接入 otter-edge 边缘网络，请先关闭此抽屉并在应用页顶部完成一键平滑迁移后再迁入。", "OpenResty is not yet on the otter-edge network. Close this drawer and run One-Click Migration at the top of the Apps page first.")),
                     );
                 }
                 if !imp.warnings.is_empty() {
@@ -9385,7 +9423,7 @@ impl Home {
                                 div()
                                     .text_size(px(t::TYPE_MICRO))
                                     .text_color(c::muted())
-                                    .child(format!("切流时将自动归档以下 {} 个旧站点配置（失败自动还原）：", imp.legacy_conf_files.len())),
+                                    .child(if is_en() { format!("The following {} legacy site configs will be archived on cutover (auto-restored on failure):", imp.legacy_conf_files.len()) } else { format!("切流时将自动归档以下 {} 个旧站点配置（失败自动还原）：", imp.legacy_conf_files.len()) }),
                             )
                             .child(
                                 div()
@@ -9413,11 +9451,11 @@ impl Home {
                     form_check(
                         "app-imp-drawer-stop-first",
                         imp.stop_old_first,
-                        "切流前先停止旧容器（停旧启新）",
+                        tr("切流前先停止旧容器（停旧启新）", "Stop old container before cutover (stop-old-first)"),
                         if has_rw {
-                            "检测到可写存储卷，建议保持开启以避免新旧容器同时写入锁冲突（如 SQLite / 本地文件）"
+                            tr("检测到可写存储卷，建议保持开启以避免新旧容器同时写入锁冲突（如 SQLite / 本地文件）", "Writable volume detected; keep enabled to avoid concurrent write lock conflicts (e.g. SQLite / local files)")
                         } else {
-                            "无状态服务可关闭此项，先启动新容器通过检查后再切流并停止旧容器"
+                            tr("无状态服务可关闭此项，先启动新容器通过检查后再切流并停止旧容器", "Stateless services can disable this to start the new container, pass checks, switch traffic, then stop the old one")
                         },
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -9431,7 +9469,7 @@ impl Home {
             }
 
             // ---- 区块 1：基础信息与副本 ----
-            let mut s1 = sec_card(IconName::Box, "基础信息与副本", None);
+            let mut s1 = sec_card(IconName::Box, tr("基础信息与副本", "Basics & Replicas"), None);
             let existing_apps: Vec<(String, String, usize)> = a
                 .snap
                 .apps
@@ -9472,7 +9510,7 @@ impl Home {
                                 cx.notify();
                             }))
                             .child(icon(IconName::Plus, 12.5, if !is_append { c::text() } else { c::muted() }))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if !is_append { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if !is_append { c::text() } else { c::muted() }).child("新建独立应用")),
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if !is_append { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if !is_append { c::text() } else { c::muted() }).child(tr("新建独立应用", "New Standalone App"))),
                     )
                     .child(
                         div()
@@ -9500,23 +9538,23 @@ impl Home {
                                 cx.notify();
                             }))
                             .child(icon(IconName::Layers, 12.5, if is_append { c::text() } else { c::muted() }))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if is_append { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if is_append { c::text() } else { c::muted() }).child("加入已有应用")),
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if is_append { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if is_append { c::text() } else { c::muted() }).child(tr("加入已有应用", "Add to Existing App"))),
                     );
-                s1 = s1.child(form_field("迁入目标").child(mode_switch));
+                s1 = s1.child(form_field(tr("迁入目标", "Import Target")).child(mode_switch));
 
                 if let Some(ref tid) = append_target_id {
                     let picker_open = a.create_import.as_ref().is_some_and(|c| c.target_app_picker_open);
                     let cur_idx = existing_apps.iter().position(|(aid, _, _)| aid == tid).unwrap_or(0);
                     let items: Vec<MenuItem> = existing_apps
                         .iter()
-                        .map(|(aid, aname, n)| MenuItem::new(format!("{aname}（{aid} · {n} 个服务）")))
+                        .map(|(aid, aname, n)| MenuItem::new(if is_en() { format!("{aname} ({aid} · {n} services)") } else { format!("{aname}（{aid} · {n} 个服务）") }))
                         .collect();
                     let app_ids_for_pick: Vec<String> = existing_apps.iter().map(|(aid, _, _)| aid.clone()).collect();
                     let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
                     s1 = s1.child(
-                        form_field("选择目标应用")
+                        form_field(tr("选择目标应用", "Target App"))
                             .required()
-                            .hint(format!("将作为新服务加入应用内网 otter-app-{tid}，不会重启该应用内已有服务"))
+                            .hint(if is_en() { format!("Will join app network otter-app-{tid} as a new service without restarting existing services") } else { format!("将作为新服务加入应用内网 otter-app-{tid}，不会重启该应用内已有服务") })
                             .child(select_sized(
                                 FIELD_H,
                                 "app-imp-target-app",
@@ -9563,19 +9601,19 @@ impl Home {
                 && let (Some(id_i), Some(name_i)) = (&a.create_id_in, &a.create_name_in)
             {
                 s1 = s1.child(form_pair(
-                    form_field("应用标识").required().hint("/opt/otter/apps/<标识>").child(text_field(id_i).mono(true)),
-                    form_field("应用名称").required().hint("界面展示名称").child(text_field(name_i)),
+                    form_field(tr("应用标识", "App ID")).required().hint(tr("/opt/otter/apps/<标识>", "/opt/otter/apps/<id>")).child(text_field(id_i).mono(true)),
+                    form_field(tr("应用名称", "App Name")).required().hint(tr("界面展示名称", "Display name in UI")).child(text_field(name_i)),
                 ));
             }
             if let (Some(svc_i), Some(port_i)) = (&a.create_svc_in, &a.create_port_in) {
                 let port_hint = if a.create_access_mode == AccessMode::Internal {
-                    "容器内监听端口（无端口可留空）"
+                    tr("容器内监听端口（无端口可留空）", "Port listened inside container (blank if none)")
                 } else {
-                    "容器内监听端口"
+                    tr("容器内监听端口", "Port listened inside container")
                 };
                 s1 = s1.child(form_pair(
-                    form_field("服务名称").required().hint("如 web / api / worker").child(text_field(svc_i).mono(true)),
-                    form_field("容器端口").hint(port_hint).child(text_field(port_i).mono(true)),
+                    form_field(tr("服务名称", "Service Name")).required().hint(tr("如 web / api / worker", "e.g. web / api / worker")).child(text_field(svc_i).mono(true)),
+                    form_field(tr("容器端口", "Container Port")).hint(port_hint).child(text_field(port_i).mono(true)),
                 ));
             }
             if let Some(img_i) = &a.create_img_in {
@@ -9651,11 +9689,11 @@ impl Home {
                             })),
                     );
                 let rep_field = if a.create_mounts.iter().any(|m| !m.read_only) {
-                    form_field("初始副本数").hint("可写挂载仅支持单副本").child(stepper)
+                    form_field(tr("初始副本数", "Initial Replicas")).hint(tr("可写挂载仅支持单副本", "Writable mount supports 1 replica only")).child(stepper)
                 } else if a.create_access_mode == AccessMode::HostPort {
-                    form_field("初始副本数").hint("端口直通仅支持单副本").child(stepper)
+                    form_field(tr("初始副本数", "Initial Replicas")).hint(tr("端口直通仅支持单副本", "Host port mapping supports 1 replica only")).child(stepper)
                 } else {
-                    form_field("初始副本数").child(stepper)
+                    form_field(tr("初始副本数", "Initial Replicas")).child(stepper)
                 };
                 s1 = s1.child(
                     div()
@@ -9663,7 +9701,7 @@ impl Home {
                         .flex_row()
                         .items_start()
                         .gap(px(12.0))
-                        .child(div().flex_1().min_w_0().child(form_field("容器镜像").required().child(text_field(img_i).mono(true))))
+                        .child(div().flex_1().min_w_0().child(form_field(tr("容器镜像", "Container Image")).required().child(text_field(img_i).mono(true))))
                         .child(div().flex_shrink_0().child(rep_field)),
                 );
             }
@@ -9675,8 +9713,8 @@ impl Home {
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
-                .children(AccessMode::ALL.iter().enumerate().map(|(i, (m, lbl, ic))| {
-                    let active = mode == *m;
+                .children(AccessMode::all().into_iter().enumerate().map(|(i, (m, lbl, ic))| {
+                    let active = mode == m;
                     div()
                         .id(("app-new-access-mode", i))
                         .flex_1()
@@ -9694,28 +9732,28 @@ impl Home {
                         .justify_center()
                         .gap(px(6.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dock.apps.create_access_mode = *m;
+                            this.dock.apps.create_access_mode = m;
                             this.dock.apps.create_err = None;
                             cx.notify();
                         }))
-                        .child(icon(*ic, 13.0, if active { c::accent() } else { c::muted() }))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if active { c::text() } else { c::secondary() }).child(*lbl))
+                        .child(icon(ic, 13.0, if active { c::accent() } else { c::muted() }))
+                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if active { c::text() } else { c::secondary() }).child(lbl))
                 }));
 
             let badge = match mode {
                 AccessMode::Domain => Some(a.create_domains.len()),
                 _ => None,
             };
-            let mut s2 = sec_card(IconName::Globe, "对外访问方式", badge).child(mode_bar);
+            let mut s2 = sec_card(IconName::Globe, tr("对外访问方式", "Access Mode"), badge).child(mode_bar);
 
             match mode {
                 AccessMode::Domain => {
                     let avail_certs = self.apps_available_certs();
                     let mut cert_opts: Vec<String> = vec![
-                        "不使用证书（仅 HTTP）".into(),
-                        "自动申请 HTTPS 证书（ACME）".into(),
+                        tr("不使用证书（仅 HTTP）", "No certificate (HTTP only)").into(),
+                        tr("自动申请 HTTPS 证书（ACME）", "Auto-issue HTTPS certificate (ACME)").into(),
                     ];
-                    cert_opts.extend(avail_certs.iter().map(|c| format!("复用证书：{}", crate::srvdata::display_name(c))));
+                    cert_opts.extend(avail_certs.iter().map(|c| if is_en() { format!("Reuse cert: {}", crate::srvdata::display_name(c)) } else { format!("复用证书：{}", crate::srvdata::display_name(c)) }));
 
                     // 1. 已配置域名列表置顶：每个域名独立配置 HTTPS 证书、强制 HTTPS 与反代规则
                     if !a.create_domains.is_empty() {
@@ -9821,7 +9859,7 @@ impl Home {
 
                             let first_route = d.routes.first().map(|r| {
                                 let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { r.target_service.clone() };
-                                format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" })
+                                format!("{} → {}{}", r.path, tgt, if r.strip_prefix { tr(" [去前缀]", " [strip prefix]") } else { "" })
                             });
                             let mut dcard = div()
                                 .px(px(11.0))
@@ -9883,7 +9921,7 @@ impl Home {
                                                 .flex_row()
                                                 .items_center()
                                                 .gap(px(4.0))
-                                                .child(row_btn(("app-new-dom-rt", di), IconName::Plus, "反代").on_click(cx.listener(move |this, _, window, cx| {
+                                                .child(row_btn(("app-new-dom-rt", di), IconName::Plus, tr("反代", "Proxy")).on_click(cx.listener(move |this, _, window, cx| {
                                                     this.apps_open_route_modal(RouteModalTarget::CreateDomain(di), window, cx);
                                                 })))
                                                 .child(super::syspages::tip(
@@ -9896,7 +9934,7 @@ impl Home {
                                                             cx.notify();
                                                         }
                                                     })),
-                                                    "移除域名",
+                                                    tr("移除域名", "Remove domain"),
                                                 )),
                                         ),
                                 )
@@ -9925,7 +9963,7 @@ impl Home {
                                                     .text_size(px(t::TYPE_MICRO))
                                                     .text_color(if d.force_https { c::accent() } else { c::muted() })
                                                     .child(icon(IconName::Lock, 11.0, if d.force_https { c::accent() } else { c::muted() }))
-                                                    .child(if d.force_https { "强制 HTTPS" } else { "允许 HTTP" })
+                                                    .child(if d.force_https { tr("强制 HTTPS", "Force HTTPS") } else { tr("允许 HTTP", "Allow HTTP") })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
                                                             dom.force_https = !dom.force_https;
@@ -9942,7 +9980,7 @@ impl Home {
                                 let mut extra = div().flex().flex_row().flex_wrap().gap(px(4.0));
                                 for r in d.routes.iter().skip(1) {
                                     let tgt = if !r.target_url.is_empty() { r.target_url.clone() } else { r.target_service.clone() };
-                                    let rt_txt = format!("{} → {}{}", r.path, tgt, if r.strip_prefix { " [去前缀]" } else { "" });
+                                    let rt_txt = format!("{} → {}{}", r.path, tgt, if r.strip_prefix { tr(" [去前缀]", " [strip prefix]") } else { "" });
                                     extra = extra.child(
                                         div()
                                             .px(px(6.0))
@@ -9985,7 +10023,7 @@ impl Home {
                                 .text_size(px(t::TYPE_CONTROL))
                                 .text_color(c::secondary())
                                 .child(icon(IconName::Plus, 13.0, c::accent()))
-                                .child("添加更多域名（独立配置证书与反代规则）")
+                                .child(tr("添加更多域名（独立配置证书与反代规则）", "Add more domains (independent certs & proxy rules)"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.create_dom_add_open = true;
                                     cx.notify();
@@ -10052,9 +10090,9 @@ impl Home {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("添加新域名"))
+                                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(tr("添加新域名", "Add New Domain")))
                                     .child(
-                                        row_btn(("app-new-dom-collapse", 0), IconName::X, "收起").on_click(cx.listener(|this, _, _, cx| {
+                                        row_btn(("app-new-dom-collapse", 0), IconName::X, tr("收起", "Collapse")).on_click(cx.listener(|this, _, _, cx| {
                                             this.dock.apps.create_dom_add_open = false;
                                             cx.notify();
                                         })),
@@ -10062,8 +10100,8 @@ impl Home {
                             );
                         }
                         add_box = add_box
-                            .child(form_field("域名").child(text_field(hi).mono(true)))
-                            .child(form_field("HTTPS 证书").child(cert_sel));
+                            .child(form_field(tr("域名", "Domain")).child(text_field(hi).mono(true)))
+                            .child(form_field(tr("HTTPS 证书", "HTTPS Certificate")).child(cert_sel));
                         if is_auto_cert {
                             add_box = add_box.child(self.apps_auto_cert_fields("app-new-acme-acct", "app-new-acme-ca", "app-new-acme-reg", "app-new-dom-dns", cx));
                         }
@@ -10090,11 +10128,11 @@ impl Home {
                                             .flex_row()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("反向代理规则"))
-                                            .child(div().px(px(5.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::field()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(format!("{} 条", a.create_routes.len()))),
+                                            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(tr("反向代理规则", "Reverse Proxy Rules")))
+                                            .child(div().px(px(5.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::field()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(if is_en() { format!("{} rules", a.create_routes.len()) } else { format!("{} 条", a.create_routes.len()) })),
                                     )
                                     .child(
-                                        crate::ui::button("app-new-rt-add", IconName::Plus, "添加反代").on_click(cx.listener(|this, _, window, cx| {
+                                        crate::ui::button("app-new-rt-add", IconName::Plus, tr("添加反代", "Add Proxy")).on_click(cx.listener(|this, _, window, cx| {
                                             this.apps_open_route_modal(RouteModalTarget::CreateCurrent, window, cx);
                                         })),
                                     ),
@@ -10106,10 +10144,10 @@ impl Home {
                             } else {
                                 let sn = if r.target_service.is_empty() { cur_svc_name.as_str() } else { r.target_service.as_str() };
                                 match (sn.is_empty(), cur_port.is_empty()) {
-                                    (false, false) => format!("当前服务 {sn}:{cur_port}"),
-                                    (false, true) => format!("当前服务 {sn}"),
-                                    (true, false) => format!("当前服务 :{cur_port}"),
-                                    (true, true) => "当前服务".into(),
+                                    (false, false) => if is_en() { format!("Current service {sn}:{cur_port}") } else { format!("当前服务 {sn}:{cur_port}") },
+                                    (false, true) => if is_en() { format!("Current service {sn}") } else { format!("当前服务 {sn}") },
+                                    (true, false) => if is_en() { format!("Current service :{cur_port}") } else { format!("当前服务 :{cur_port}") },
+                                    (true, true) => tr("当前服务", "Current service").into(),
                                 }
                             };
                             rt_panel = rt_panel.child(
@@ -10135,11 +10173,11 @@ impl Home {
                                             .child(div().text_color(c::ghost()).child("→"))
                                             .child(div().text_color(c::secondary()).child(tgt_lbl))
                                             .when(r.strip_prefix, |el| {
-                                                el.child(div().px(px(5.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::bg()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("去前缀"))
+                                                el.child(div().px(px(5.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::bg()).text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("去前缀", "Strip Prefix")))
                                             }),
                                     )
                                     .when(can_rm_rt, |el| {
-                                        el.child(row_btn(("app-new-rt-rm", ri), IconName::X, "删除").on_click(cx.listener(move |this, _, _, cx| {
+                                        el.child(row_btn(("app-new-rt-rm", ri), IconName::X, tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                                             if ri < this.dock.apps.create_routes.len() && this.dock.apps.create_routes.len() > 1 {
                                                 this.dock.apps.create_routes.remove(ri);
                                                 cx.notify();
@@ -10157,17 +10195,17 @@ impl Home {
                                 .items_center()
                                 .justify_between()
                                 .child(if has_https_opt {
-                                    form_check("app-new-fhttps", a.dom_force_https, "HTTP 自动跳转 HTTPS", "证书统一存于「网站」目录并跟随自动续期")
+                                    form_check("app-new-fhttps", a.dom_force_https, tr("HTTP 自动跳转 HTTPS", "Auto-redirect HTTP to HTTPS"), tr("证书统一存于「网站」目录并跟随自动续期", "Certificates are stored in Websites and auto-renew"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dock.apps.dom_force_https = !this.dock.apps.dom_force_https;
                                             cx.notify();
                                         }))
                                         .into_any_element()
                                 } else {
-                                    div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("仅通过 HTTP 访问，如需 HTTPS 请选择自动申请或复用已有证书").into_any_element()
+                                    div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("仅通过 HTTP 访问，如需 HTTPS 请选择自动申请或复用已有证书", "HTTP only; choose Auto HTTPS or reuse a certificate to enable HTTPS")).into_any_element()
                                 })
                                 .child(
-                                    crate::ui::button("app-new-dom-add", IconName::Plus, "添加到域名列表").on_click(cx.listener(|this, _, window, cx| {
+                                    crate::ui::button("app-new-dom-add", IconName::Plus, tr("添加到域名列表", "Add to Domain List")).on_click(cx.listener(|this, _, window, cx| {
                                         let host = this.dock.apps.dom_host_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                         if host.is_empty() {
                                             return;
@@ -10244,22 +10282,22 @@ impl Home {
                             let h = n.user_host.rsplit_once('@').map(|(_, h)| h).unwrap_or(&n.user_host);
                             h.split(':').next().unwrap_or(h).to_string()
                         })
-                        .unwrap_or_else(|| "<服务器IP>".into());
+                        .unwrap_or_else(|| tr("<服务器IP>", "<server-ip>").into());
                     let hp_val = a
                         .create_host_port_in
                         .as_ref()
                         .map(|i| i.read(cx).value().trim().to_string())
                         .unwrap_or_default();
                     let preview = if hp_val.is_empty() {
-                        format!("http://{host_ip}:<端口>")
+                        if is_en() { format!("http://{host_ip}:<port>") } else { format!("http://{host_ip}:<端口>") }
                     } else {
                         format!("http://{host_ip}:{hp_val}")
                     };
                     if let Some(hpi) = &a.create_host_port_in {
                         s2 = s2.child(
-                            form_field("宿主机端口")
+                            form_field(tr("宿主机端口", "Host Port"))
                                 .required()
-                                .hint(format!("创建后可直接通过 {preview} 访问（单副本直通映射，不经过 OpenResty）"))
+                                .hint(if is_en() { format!("Accessible directly via {preview} after creation (single-replica direct mapping, bypasses OpenResty)") } else { format!("创建后可直接通过 {preview} 访问（单副本直通映射，不经过 OpenResty）") })
                                 .child(text_field(hpi).mono(true)),
                         );
                     }
@@ -10274,7 +10312,7 @@ impl Home {
                                 .bg(c::danger().opacity(0.08))
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::danger())
-                                .child("IP + 端口模式仅支持单副本（多个容器无法绑定同一宿主机端口）；请将上方副本数调为 1，或切换为「域名访问」"),
+                                .child(tr("IP + 端口模式仅支持单副本（多个容器无法绑定同一宿主机端口）；请将上方副本数调为 1，或切换为「域名访问」", "IP + Port mode only supports 1 replica (multiple containers cannot bind the same host port); set replicas to 1 above or switch to Domain mode")),
                         );
                     }
                 }
@@ -10284,7 +10322,7 @@ impl Home {
                         .clone()
                         .or_else(|| a.create_edit_target.as_ref().map(|(id, _)| id.clone()))
                         .or_else(|| a.create_id_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()))
-                        .unwrap_or_else(|| "<应用标识>".into());
+                        .unwrap_or_else(|| tr("<应用标识>", "<app-id>").into());
                     s2 = s2.child(
                         div()
                             .px(px(12.0))
@@ -10295,7 +10333,7 @@ impl Home {
                             .border_color(c::border())
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::muted())
-                            .child(format!("仅加入应用专属内网 otter-app-{net_id}，不暴露公网域名或宿主机端口；同应用内其他服务可直接通过服务名互相通信。")),
+                            .child(if is_en() { format!("Joins app-private network otter-app-{net_id} only, exposing no public domain or host port; peer services in the same app can communicate by service name.") } else { format!("仅加入应用专属内网 otter-app-{net_id}，不暴露公网域名或宿主机端口；同应用内其他服务可直接通过服务名互相通信。") }),
                     );
                 }
             }
@@ -10338,17 +10376,17 @@ impl Home {
                         .items_center()
                         .gap(px(8.0))
                         .child(icon(if more_open { IconName::ChevronDown } else { IconName::ChevronRight }, 13.0, c::accent()))
-                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("高级配置"))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("环境变量 / 挂载 / 启动命令 / 网络 / 仓库 / 自动更新 / 健康检查 / 资源")),
+                        .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(tr("高级配置", "Advanced Settings")))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("环境变量 / 挂载 / 启动命令 / 网络 / 仓库 / 自动更新 / 健康检查 / 资源", "Env / Mounts / Command / Networks / Registry / Auto-Update / Health / Resources"))),
                 )
                 .when(adv_count > 0, |d| {
-                    d.child(div().px(px(6.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(format!("已配 {adv_count} 项")))
+                    d.child(div().px(px(6.0)).py(px(1.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(if is_en() { format!("{adv_count} configured") } else { format!("已配 {adv_count} 项") }))
                 });
             scroll_body = scroll_body.child(more_toggle);
 
             if more_open {
                 // ---- 区块 3：环境变量（固定 .env 多行输入框，统一 0600 机密存储） ----
-                let mut s3 = sec_card(IconName::FileCog, "环境变量（.env）", Some(env_lines));
+                let mut s3 = sec_card(IconName::FileCog, tr("环境变量（.env）", "Environment Variables (.env)"), Some(env_lines));
                 if let Some(ta) = &a.create_env_raw_in {
                     s3 = s3.child(
                         div()
@@ -10395,10 +10433,17 @@ impl Home {
                                         .min_w_0()
                                         .text_size(px(t::TYPE_CAPTION))
                                         .text_color(c::warn())
-                                        .child(format!(
-                                            "变量 {} 包含 127.0.0.1 / localhost：应用容器运行在独立桥接网络中，访问宿主机请改为 host.docker.internal，访问同机数据库容器请改为容器名并添加对应附加网络。",
-                                            loopback_keys.join("、"),
-                                        )),
+                                        .child(if is_en() {
+                                            format!(
+                                                "Variables {} contain 127.0.0.1 / localhost: app containers run in an isolated bridge network. Use host.docker.internal for the host, or the container name + extra network for co-located databases.",
+                                                loopback_keys.join(", "),
+                                            )
+                                        } else {
+                                            format!(
+                                                "变量 {} 包含 127.0.0.1 / localhost：应用容器运行在独立桥接网络中，访问宿主机请改为 host.docker.internal，访问同机数据库容器请改为容器名并添加对应附加网络。",
+                                                loopback_keys.join("、"),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -10417,7 +10462,7 @@ impl Home {
                                         .text_size(px(t::TYPE_MICRO))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c::warn())
-                                        .child("一键替换为 host.docker.internal")
+                                        .child(tr("一键替换为 host.docker.internal", "Replace with host.docker.internal"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let Some(ta) = this.dock.apps.create_env_raw_in.clone() else { return };
                                             let raw = ta.read(cx).value().to_string();
@@ -10442,7 +10487,7 @@ impl Home {
                                                 .collect::<Vec<_>>()
                                                 .join("\n");
                                             ta.update(cx, |s, cx| s.set_value(&replaced, window, cx));
-                                            this.dock.notice = Some(("已将环境变量中的 127.0.0.1 / localhost 替换为 host.docker.internal".into(), Instant::now()));
+                                            this.dock.notice = Some((tr("已将环境变量中的 127.0.0.1 / localhost 替换为 host.docker.internal", "Replaced 127.0.0.1 / localhost with host.docker.internal in env vars").into(), Instant::now()));
                                             cx.notify();
                                         })),
                                 ),
@@ -10452,7 +10497,7 @@ impl Home {
                 scroll_body = scroll_body.child(s3);
 
                 // ---- 区块 4：存储挂载 ----
-                let mut s4 = sec_card(IconName::HardDrive, "存储挂载", Some(a.create_mounts.len()));
+                let mut s4 = sec_card(IconName::HardDrive, tr("存储挂载", "Storage Mounts"), Some(a.create_mounts.len()));
                 if let (Some(si), Some(ti)) = (&a.mnt_src_in, &a.mnt_tgt_in) {
                     s4 = s4
                         .child(
@@ -10470,13 +10515,13 @@ impl Home {
                                 .items_center()
                                 .justify_between()
                                 .child(
-                                    form_check("app-new-mnt-ro", a.mnt_ro, "只读挂载 (:ro)", "容器内禁止写入").on_click(cx.listener(|this, _, _, cx| {
+                                    form_check("app-new-mnt-ro", a.mnt_ro, tr("只读挂载 (:ro)", "Read-only mount (:ro)"), tr("容器内禁止写入", "Read-only inside container")).on_click(cx.listener(|this, _, _, cx| {
                                         this.dock.apps.mnt_ro = !this.dock.apps.mnt_ro;
                                         cx.notify();
                                     })),
                                 )
                                 .child(
-                                    crate::ui::button("app-new-mnt-add", IconName::Plus, "添加挂载").on_click(cx.listener(|this, _, window, cx| {
+                                    crate::ui::button("app-new-mnt-add", IconName::Plus, tr("添加挂载", "Add Mount")).on_click(cx.listener(|this, _, window, cx| {
                                         let src = this.dock.apps.mnt_src_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                         let tgt = this.dock.apps.mnt_tgt_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                                         let app_id = this
@@ -10572,7 +10617,7 @@ impl Home {
                                             .font_family(MONO)
                                             .text_size(px(t::TYPE_MICRO))
                                             .text_color(if ro { c::online() } else { c::warn() })
-                                            .child(if ro { "只读 (ro)" } else { "可写 (rw)" })
+                                            .child(if ro { tr("只读 (ro)", "Read-only (ro)") } else { tr("可写 (rw)", "Writable (rw)") })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(item) = this.dock.apps.create_mounts.get_mut(mi) {
                                                     item.read_only = !item.read_only;
@@ -10586,7 +10631,7 @@ impl Home {
                                                 }
                                             })),
                                     )
-                                    .child(row_btn(("app-new-mnt-rm", mi), IconName::Trash, "移除").on_click(cx.listener(move |this, _, _, cx| {
+                                    .child(row_btn(("app-new-mnt-rm", mi), IconName::Trash, tr("移除", "Remove")).on_click(cx.listener(move |this, _, _, cx| {
                                         if mi < this.dock.apps.create_mounts.len() {
                                             this.dock.apps.create_mounts.remove(mi);
                                             cx.notify();
@@ -10598,7 +10643,7 @@ impl Home {
                 scroll_body = scroll_body.child(s4);
 
                 // ---- 区块 5A：启动命令与镜像仓库 ----
-                let mut s5 = sec_card(IconName::Terminal, "启动命令与镜像仓库", None);
+                let mut s5 = sec_card(IconName::Terminal, tr("启动命令与镜像仓库", "Command & Registry"), None);
 
                 if let Some(cmd_i) = &a.create_cmd_in {
                     let custom_cmd = a.create_cmd_custom;
@@ -10627,7 +10672,7 @@ impl Home {
                                 .text_size(px(t::TYPE_CONTROL))
                                 .when(!custom_cmd, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::MEDIUM))
                                 .when(custom_cmd, |d| d.text_color(c::ghost()).hover(|s| s.text_color(c::text())))
-                                .child("使用镜像内置命令")
+                                .child(tr("使用镜像内置命令", "Use Image Default"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.create_cmd_custom = false;
                                     cx.notify();
@@ -10647,7 +10692,7 @@ impl Home {
                                 .text_size(px(t::TYPE_CONTROL))
                                 .when(custom_cmd, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::MEDIUM))
                                 .when(!custom_cmd, |d| d.text_color(c::ghost()).hover(|s| s.text_color(c::text())))
-                                .child("自定义")
+                                .child(tr("自定义", "Custom"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.create_cmd_custom = true;
                                     cx.notify();
@@ -10661,7 +10706,7 @@ impl Home {
                             div()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::ghost())
-                                .child("正在读取镜像内置命令…"),
+                                .child(tr("正在读取镜像内置命令…", "Inspecting image default command…")),
                         );
                     } else if let Some(ref bcmd) = a.create_builtin_cmd {
                         cmd_body = cmd_body
@@ -10682,24 +10727,24 @@ impl Home {
                                 div()
                                     .text_size(px(t::TYPE_CAPTION))
                                     .text_color(c::ghost())
-                                    .child("镜像内置 ENTRYPOINT / CMD，镜像升级后自动跟随"),
+                                    .child(tr("镜像内置 ENTRYPOINT / CMD，镜像升级后自动跟随", "Image built-in ENTRYPOINT / CMD; follows image updates automatically")),
                             );
                     } else {
                         cmd_body = cmd_body.child(
                             div()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::ghost())
-                                .child("跟随镜像内置 ENTRYPOINT / CMD 启动，镜像升级后自动生效"),
+                                .child(tr("跟随镜像内置 ENTRYPOINT / CMD 启动，镜像升级后自动生效", "Uses the image's built-in ENTRYPOINT / CMD; updates automatically with new images")),
                         );
                     }
-                    s5 = s5.child(form_field("启动命令").child(cmd_body));
+                    s5 = s5.child(form_field(tr("启动命令", "Start Command")).child(cmd_body));
                 }
 
                 let rst_items = vec![
-                    MenuItem::new("unless-stopped（默认）"),
-                    MenuItem::new("always（始终重启）"),
-                    MenuItem::new("on-failure（异常重启）"),
-                    MenuItem::new("no（不自动重启）"),
+                    MenuItem::new(tr("unless-stopped（默认）", "unless-stopped (default)")),
+                    MenuItem::new(tr("always（始终重启）", "always (always restart)")),
+                    MenuItem::new(tr("on-failure（异常重启）", "on-failure (restart on error)")),
+                    MenuItem::new(tr("no（不自动重启）", "no (never restart)")),
                 ];
                 let (re1, re2, re3) = (cx.entity(), cx.entity(), cx.entity());
                 let rst_sel = select_sized(
@@ -10731,8 +10776,8 @@ impl Home {
                     None,
                 );
                 let pull_items = vec![
-                    MenuItem::new("本地缺失时拉取 (missing)"),
-                    MenuItem::new("部署前拉取最新 (always)"),
+                    MenuItem::new(tr("本地缺失时拉取 (missing)", "Pull if missing (missing)")),
+                    MenuItem::new(tr("部署前拉取最新 (always)", "Always pull latest (always)")),
                 ];
                 let (pe1, pe2, pe3) = (cx.entity(), cx.entity(), cx.entity());
                 let pull_sel = select_sized(
@@ -10763,13 +10808,13 @@ impl Home {
                     },
                     None,
                 );
-                s5 = s5.child(form_pair(form_field("重启策略").child(rst_sel), form_field("镜像拉取策略").child(pull_sel)));
+                s5 = s5.child(form_pair(form_field(tr("重启策略", "Restart Policy")).child(rst_sel), form_field(tr("镜像拉取策略", "Image Pull Policy")).child(pull_sel)));
 
                 // 私有镜像仓库状态 + 登录入口
                 let reg_summary = if a.snap.registries.is_empty() {
-                    "仅公共仓库（拉取私有镜像请先登录）".to_string()
+                    tr("仅公共仓库（拉取私有镜像请先登录）", "Public registries only (sign in to pull private images)").to_string()
                 } else {
-                    format!("已登录仓库：{}", a.snap.registries.join("、"))
+                    if is_en() { format!("Signed-in registries: {}", a.snap.registries.join(", ")) } else { format!("已登录仓库：{}", a.snap.registries.join("、")) }
                 };
                 s5 = s5.child(
                     div()
@@ -10786,7 +10831,7 @@ impl Home {
                         .gap(px(8.0))
                         .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(reg_summary))
                         .child(
-                            crate::ui::button("app-new-reg-add", IconName::KeyRound, "登录私有仓库").on_click(cx.listener(|this, _, window, cx| {
+                            crate::ui::button("app-new-reg-add", IconName::KeyRound, tr("登录私有仓库", "Sign In to Registry")).on_click(cx.listener(|this, _, window, cx| {
                                 this.apps_open_reg_modal(window, cx);
                             })),
                         ),
@@ -10794,7 +10839,7 @@ impl Home {
                 scroll_body = scroll_body.child(s5);
 
                 // ---- 区块 5B：网络与升级策略 ----
-                let mut s5 = sec_card(IconName::RefreshCw, "网络与升级策略", None);
+                let mut s5 = sec_card(IconName::RefreshCw, tr("网络与升级策略", "Networking & Upgrade Policy"), None);
 
                 // 额外接入 Docker 网络（连接已有数据库/Redis 等）
                 if !a.snap.networks.is_empty() {
@@ -10827,7 +10872,7 @@ impl Home {
                                 })),
                         );
                     }
-                    s5 = s5.child(form_field("额外接入的 Docker 网络（直连已有数据库/容器）").child(net_chips));
+                    s5 = s5.child(form_field(tr("额外接入的 Docker 网络（直连已有数据库/容器）", "Extra Docker Networks (connect to existing DBs/containers)")).child(net_chips));
                 }
 
                 s5 = s5
@@ -10842,30 +10887,30 @@ impl Home {
                             .flex_col()
                             .gap(px(10.0))
                             .child(
-                                form_check("app-new-ipv6", a.create_ipv6, "启用 IPv6 出网", "额外接入 otter-ipv6 双栈网络并自动保障 NAT66，容器内可直接发起 IPv6 请求").on_click(cx.listener(|this, _, _, cx| {
+                                form_check("app-new-ipv6", a.create_ipv6, tr("启用 IPv6 出网", "Enable IPv6 Egress"), tr("额外接入 otter-ipv6 双栈网络并自动保障 NAT66，容器内可直接发起 IPv6 请求", "Attaches otter-ipv6 dual-stack network with NAT66 so containers can make outbound IPv6 requests")).on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.create_ipv6 = !this.dock.apps.create_ipv6;
                                     cx.notify();
                                 })),
                             )
                             .child(div().h(px(1.0)).w_full().bg(c::line()))
                             .child(
-                                form_check("app-new-tz", a.create_sync_tz, "同步宿主机时区", "自动挂载 /etc/localtime:ro，容器日志时间与宿主机一致").on_click(cx.listener(|this, _, _, cx| {
+                                form_check("app-new-tz", a.create_sync_tz, tr("同步宿主机时区", "Sync Host Timezone"), tr("自动挂载 /etc/localtime:ro，容器日志时间与宿主机一致", "Mounts /etc/localtime:ro so container log time matches the host")).on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.create_sync_tz = !this.dock.apps.create_sync_tz;
                                     cx.notify();
                                 })),
                             ),
                     )
                     .child(
-                        form_check("app-new-au", a.create_auto_update, "启用镜像自动更新", "由服务器统一每分钟调度器按下方频率独立检查").on_click(cx.listener(|this, _, _, cx| {
+                        form_check("app-new-au", a.create_auto_update, tr("启用镜像自动更新", "Enable Image Auto-Update"), tr("由服务器统一每分钟调度器按下方频率独立检查", "Checked independently on the schedule below by the server's per-minute scheduler")).on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_auto_update = !this.dock.apps.create_auto_update;
                             cx.notify();
                         })),
                     );
                 if a.create_auto_update {
                     let modes = [
-                    crate::ui::MenuItem::new("每天定时"),
-                    crate::ui::MenuItem::new("每 N 小时"),
-                    crate::ui::MenuItem::new("每 N 分钟"),
+                    crate::ui::MenuItem::new(tr("每天定时", "Daily at time")),
+                    crate::ui::MenuItem::new(tr("每 N 小时", "Every N hours")),
+                    crate::ui::MenuItem::new(tr("每 N 分钟", "Every N minutes")),
                 ];
                     let (ae1, ae2, ae3) = (cx.entity(), cx.entity(), cx.entity());
                     let au_sel = select_sized(
@@ -10905,15 +10950,15 @@ impl Home {
                         None,
                     );
                     let val_hint = match a.create_au_mode_idx {
-                        1 => "每隔多少小时，例如 6",
-                        2 => "每隔多少分钟，例如 30",
-                        _ => "每天检查时刻，例如 03:00",
+                        1 => tr("每隔多少小时，例如 6", "Every N hours, e.g. 6"),
+                        2 => tr("每隔多少分钟，例如 30", "Every N minutes, e.g. 30"),
+                        _ => tr("每天检查时刻，例如 03:00", "Daily check time, e.g. 03:00"),
                     };
                     let tp_items = vec![
-                        MenuItem::new("仅当前标签（浮动标签）"),
-                        MenuItem::new("补丁更新（Patch: 1.2.x）"),
-                        MenuItem::new("次版本更新（Minor: 1.x.x）"),
-                        MenuItem::new("全部正式版（Major: x.x.x）"),
+                        MenuItem::new(tr("仅当前标签（浮动标签）", "Current tag only (floating tag)")),
+                        MenuItem::new(tr("补丁更新（Patch: 1.2.x）", "Patch updates (Patch: 1.2.x)")),
+                        MenuItem::new(tr("次版本更新（Minor: 1.x.x）", "Minor updates (Minor: 1.x.x)")),
+                        MenuItem::new(tr("全部正式版（Major: x.x.x）", "All releases (Major: x.x.x)")),
                     ];
                     let (tpe1, tpe2, tpe3) = (cx.entity(), cx.entity(), cx.entity());
                     let tp_sel = select_sized(
@@ -10956,18 +11001,18 @@ impl Home {
                         .flex_col()
                         .gap(px(10.0))
                         .child(
-                            form_field("标签策略")
+                            form_field(tr("标签策略", "Tag Policy"))
                                 .child(tp_sel)
                                 .child(div().text_size(px(t::TYPE_MICRO)).text_color(if tp_warn { c::warn() } else { c::muted() }).child(tp_preview)),
                         );
                     if let Some(vi) = &a.create_au_val_in {
                         au_box = au_box.child(form_pair(
-                            form_field("更新频率").child(au_sel),
-                            form_field("时间 / 间隔").hint(val_hint).child(text_field(vi).mono(true)),
+                            form_field(tr("更新频率", "Check Frequency")).child(au_sel),
+                            form_field(tr("时间 / 间隔", "Time / Interval")).hint(val_hint).child(text_field(vi).mono(true)),
                         ));
                     }
                     au_box = au_box.child(
-                        form_check("app-new-au-prune", a.create_au_prune, "更新后自动清理旧镜像", "释放不再被引用的旧版本镜像层").on_click(cx.listener(|this, _, _, cx| {
+                        form_check("app-new-au-prune", a.create_au_prune, tr("更新后自动清理旧镜像", "Auto-prune old images after update"), tr("释放不再被引用的旧版本镜像层", "Reclaim unused old image layers")).on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_au_prune = !this.dock.apps.create_au_prune;
                             cx.notify();
                         })),
@@ -10978,15 +11023,15 @@ impl Home {
                     let create_has_rw = a.create_mounts.iter().any(|m| !m.read_only);
                     let create_zd_blocked = a.create_access_mode == AccessMode::HostPort;
                     let zd_hint = if a.create_access_mode == AccessMode::HostPort {
-                        "当前为 IP+端口直通模式，无法双实例并行；切换为域名访问后即可零中断切流"
+                        tr("当前为 IP+端口直通模式，无法双实例并行；切换为域名访问后即可零中断切流", "IP+Port mode cannot run dual replicas; switch to Domain mode for zero-downtime cutover")
                     } else {
-                        "更新或重新部署时先启动新副本，确认正常后再切入 otter-edge 流量并平滑停旧副本"
+                        tr("更新或重新部署时先启动新副本，确认正常后再切入 otter-edge 流量并平滑停旧副本", "Starts new replicas, verifies readiness, then switches otter-edge traffic and stops old ones")
                     };
                     if create_zd_blocked {
-                        s5 = s5.child(disabled_form_check("零中断无缝升级（先启新副本）", "不可用", zd_hint));
+                        s5 = s5.child(disabled_form_check(tr("零中断无缝升级（先启新副本）", "Zero-Downtime Upgrade (start new replicas first)"), tr("不可用", "Unavailable"), zd_hint));
                     } else {
                         s5 = s5.child(
-                            form_check("app-new-au-zd", a.create_au_zero_downtime, "零中断无缝升级（先启新副本）", zd_hint).on_click(cx.listener(|this, _, _, cx| {
+                            form_check("app-new-au-zd", a.create_au_zero_downtime, tr("零中断无缝升级（先启新副本）", "Zero-Downtime Upgrade (start new replicas first)"), zd_hint).on_click(cx.listener(|this, _, _, cx| {
                                 this.dock.apps.create_au_zero_downtime = !this.dock.apps.create_au_zero_downtime;
                                 cx.notify();
                             })),
@@ -11001,9 +11046,9 @@ impl Home {
                                     .text_size(px(t::TYPE_CAPTION))
                                     .text_color(c::warn())
                                     .child(if a.create_au_zero_downtime {
-                                        "警告：当前挂载了可写存储卷，零中断切换期间新旧副本会短暂同时运行；若卷内含 SQLite 等独占文件锁数据可能产生写入冲突，请确认业务支持并发访问"
+                                        tr("警告：当前挂载了可写存储卷，零中断切换期间新旧副本会短暂同时运行；若卷内含 SQLite 等独占文件锁数据可能产生写入冲突，请确认业务支持并发访问", "Warning: writable volume attached. New and old replicas run concurrently during zero-downtime switch, which may conflict on exclusive locks like SQLite. Ensure your app supports concurrent access")
                                     } else {
-                                        "提示：当前挂载了可写存储卷，开启零中断升级时新旧副本会短暂并行写入，若使用 SQLite 等独占锁文件请谨慎开启"
+                                        tr("提示：当前挂载了可写存储卷，开启零中断升级时新旧副本会短暂并行写入，若使用 SQLite 等独占锁文件请谨慎开启", "Note: writable volume attached. New and old replicas briefly write in parallel during zero-downtime switch; use caution with exclusive locks like SQLite")
                                     }),
                             );
                         }
@@ -11012,7 +11057,7 @@ impl Home {
                 scroll_body = scroll_body.child(s5);
 
                 // ---- 区块 5C：健康检查、资源与日志 ----
-                let mut s5 = sec_card(IconName::Activity, "健康检查、资源与日志", None);
+                let mut s5 = sec_card(IconName::Activity, tr("健康检查、资源与日志", "Health Check, Resources & Logs"), None);
 
                 // 健康检查：迁入时仅当镜像确有内置 HEALTHCHECK 才显示「跟随镜像内置」；新建时镜像未拉取，保留「跟随镜像内置（如有）」与「不启用」
                 let is_import = a.create_import.is_some();
@@ -11028,15 +11073,15 @@ impl Home {
                     .map(|k| {
                         let lbl = match k {
                             HealthKind::None => {
-                                if is_import { "跟随镜像内置" } else { "跟随镜像内置（如有）" }
+                                if is_import { tr("跟随镜像内置", "Image Built-in") } else { tr("跟随镜像内置（如有）", "Image Built-in (if any)") }
                             }
                             HealthKind::Disabled => {
                                 if !is_import {
-                                    "不启用（禁用健康检查）"
+                                    tr("不启用（禁用健康检查）", "Disabled (no healthcheck)")
                                 } else if has_builtin {
-                                    "不启用（禁用内置）"
+                                    tr("不启用（禁用内置）", "Disabled (override built-in)")
                                 } else {
-                                    "不启用"
+                                    tr("不启用", "Disabled")
                                 }
                             }
                             other => other.label(),
@@ -11083,7 +11128,7 @@ impl Home {
                     },
                     None,
                 );
-                s5 = s5.child(form_field("健康检查方式").child(hc_sel));
+                s5 = s5.child(form_field(tr("健康检查方式", "Health Check Mode")).child(hc_sel));
                 if a.create_hc_kind == HealthKind::None && (!is_import || has_builtin) {
                     let mut hc_note = div()
                         .px(px(12.0))
@@ -11108,7 +11153,7 @@ impl Home {
                                         .min_w_0()
                                         .text_size(px(t::TYPE_CAPTION))
                                         .text_color(c::muted())
-                                        .child("沿用镜像 Dockerfile 内置的 HEALTHCHECK（如有），不额外覆盖；迁入与升级时自动等待 healthy，未内置则按进程存活判断。"),
+                                        .child(tr("沿用镜像 Dockerfile 内置的 HEALTHCHECK（如有），不额外覆盖；迁入与升级时自动等待 healthy，未内置则按进程存活判断。", "Uses the image Dockerfile built-in HEALTHCHECK if present; waits for healthy on import/upgrade, or falls back to process liveness.")),
                                 ),
                         );
                     if let Some(bh) = a.create_import.as_ref().and_then(|imp| imp.builtin_health.as_ref()) {
@@ -11120,15 +11165,15 @@ impl Home {
                                 .font_family(MONO)
                                 .text_size(px(t::TYPE_MICRO))
                                 .text_color(c::online())
-                                .child(format!("镜像内置健康检查：{bh}")),
+                                .child(if is_en() { format!("Image built-in healthcheck: {bh}") } else { format!("镜像内置健康检查：{bh}") }),
                         );
                     }
                     s5 = s5.child(hc_note);
                 } else if a.create_hc_kind == HealthKind::Disabled || (a.create_hc_kind == HealthKind::None && is_import && !has_builtin) {
                     let msg = if is_import && !has_builtin {
-                        "该镜像未内置健康检查，启动时传入 --no-healthcheck；迁入与升级时将按容器进程存活及端口探活判断。"
+                        tr("该镜像未内置健康检查，启动时传入 --no-healthcheck；迁入与升级时将按容器进程存活及端口探活判断。", "Image has no built-in healthcheck (--no-healthcheck passed); import & upgrades check process liveness and port readiness.")
                     } else {
-                        "不启用健康检查（启动时传入 --no-healthcheck，禁用镜像内置探针）；部署与升级时仅按容器进程存活判断。"
+                        tr("不启用健康检查（启动时传入 --no-healthcheck，禁用镜像内置探针）；部署与升级时仅按容器进程存活判断。", "Disable health check (passes --no-healthcheck to override image built-in probe); deployment & upgrades check process liveness only.")
                     };
                     s5 = s5.child(
                         div()
@@ -11170,17 +11215,17 @@ impl Home {
                                 .flex()
                                 .flex_row()
                                 .gap(px(8.0))
-                                .child(div().flex_1().child(form_field("HTTP 探测路径").child(text_field(ti).mono(true))))
-                                .child(div().w(px(130.0)).child(form_field("端口（0=容器端口）").child(text_field(pi).mono(true)))),
+                                .child(div().flex_1().child(form_field(tr("HTTP 探测路径", "HTTP Probe Path")).child(text_field(ti).mono(true))))
+                                .child(div().w(px(130.0)).child(form_field(tr("端口（0=容器端口）", "Port (0=container)")).child(text_field(pi).mono(true)))),
                         );
                     } else if a.create_hc_kind == HealthKind::Tcp
                         && let Some(pi) = &a.create_hc_port_in
                     {
-                        hc_box = hc_box.child(form_field("TCP 探测端口（0 表示沿用容器端口）").child(text_field(pi).mono(true)));
+                        hc_box = hc_box.child(form_field(tr("TCP 探测端口（0 表示沿用容器端口）", "TCP Probe Port (0 = container port)")).child(text_field(pi).mono(true)));
                     } else if a.create_hc_kind == HealthKind::Cmd
                         && let Some(ti) = &a.create_hc_target_in
                     {
-                        hc_box = hc_box.child(form_field("自定义检测命令").child(text_field(ti).mono(true)));
+                        hc_box = hc_box.child(form_field(tr("自定义检测命令", "Custom Check Command")).child(text_field(ti).mono(true)));
                     }
                     if let (Some(ii), Some(toi), Some(ri)) = (&a.create_hc_interval_in, &a.create_hc_timeout_in, &a.create_hc_retries_in) {
                         hc_box = hc_box.child(
@@ -11188,25 +11233,25 @@ impl Home {
                                 .flex()
                                 .flex_row()
                                 .gap(px(8.0))
-                                .child(div().flex_1().child(form_field("间隔（秒）").child(text_field(ii).mono(true))))
-                                .child(div().flex_1().child(form_field("超时（秒）").child(text_field(toi).mono(true))))
-                                .child(div().flex_1().child(form_field("重试次数").child(text_field(ri).mono(true)))),
+                                .child(div().flex_1().child(form_field(tr("间隔（秒）", "Interval (s)")).child(text_field(ii).mono(true))))
+                                .child(div().flex_1().child(form_field(tr("超时（秒）", "Timeout (s)")).child(text_field(toi).mono(true))))
+                                .child(div().flex_1().child(form_field(tr("重试次数", "Retries")).child(text_field(ri).mono(true)))),
                         );
                     }
                     s5 = s5.child(hc_box);
                 }
                 if let (Some(ci), Some(mi)) = (&a.create_cpu_in, &a.create_mem_in) {
                     s5 = s5.child(form_pair(
-                        form_field("CPU 上限（核）").child(text_field(ci).mono(true)),
-                        form_field("内存上限（MB）").child(text_field(mi).mono(true)),
+                        form_field(tr("CPU 上限（核）", "CPU Limit (cores)")).child(text_field(ci).mono(true)),
+                        form_field(tr("内存上限（MB）", "Memory Limit (MB)")).child(text_field(mi).mono(true)),
                     ));
                 }
                 s5 = s5.child(
                     form_check(
                         "app-new-log-stdout",
                         a.create_log_stdout,
-                        "开启日志聚合（otter-logd）",
-                        "保留容器重启与升级前的历史日志，不破坏 docker logs",
+                        tr("开启日志聚合（otter-logd）", "Enable Log Aggregation (otter-logd)"),
+                        tr("保留容器重启与升级前的历史日志，不破坏 docker logs", "Retains historical logs across restarts and upgrades without affecting docker logs"),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dock.apps.create_log_stdout = !this.dock.apps.create_log_stdout;
@@ -11237,7 +11282,7 @@ impl Home {
                                     .text_size(px(t::TYPE_CAPTION))
                                     .font_weight(if !mode_file { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                     .text_color(if !mode_file { c::text() } else { c::muted() })
-                                    .child("容器日志（stdout / stderr）")
+                                    .child(tr("容器日志（stdout / stderr）", "Container Logs (stdout / stderr)"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dock.apps.create_log_mode_file = false;
                                         cx.notify();
@@ -11260,7 +11305,7 @@ impl Home {
                                     .text_size(px(t::TYPE_CAPTION))
                                     .font_weight(if mode_file { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                     .text_color(if mode_file { c::text() } else { c::muted() })
-                                    .child("容器内指定目录")
+                                    .child(tr("容器内指定目录", "Custom Container Path"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.dock.apps.create_log_mode_file = true;
                                         cx.notify();
@@ -11271,9 +11316,9 @@ impl Home {
                         && let Some(lfi) = &a.create_log_files_in
                     {
                         s5 = s5.child(
-                            form_field("容器内日志目录 / 文件路径")
+                            form_field(tr("容器内日志目录 / 文件路径", "Container Log Directory / File Paths"))
                                 .required()
-                                .hint("每行一条容器内目录或文件路径（如 /data/logs 或 /data/logs/*.log），优先映射宿主机卷，未挂载文件自动从 /proc/<pid>/root 无侵入直读")
+                                .hint(tr("每行一条容器内目录或文件路径（如 /data/logs 或 /data/logs/*.log），优先映射宿主机卷，未挂载文件自动从 /proc/<pid>/root 无侵入直读", "One container dir or file path per line (e.g. /data/logs or /data/logs/*.log). Prefers host-mounted volumes; unmounted files are read non-invasively via /proc/<pid>/root"))
                                 .child(
                                     div()
                                         .rounded(px(t::RADIUS_MD))
@@ -11291,7 +11336,7 @@ impl Home {
             } // end if !(is_wizard_mode && wizard_step == 0)
 
             let head_title = if let Some(imp) = &a.create_import {
-                format!("迁入为应用 · {}", imp.source_container)
+                if is_en() { format!("Import as App · {}", imp.source_container) } else { format!("迁入为应用 · {}", imp.source_container) }
             } else if let Some((ref eid, _)) = a.create_edit_target {
                 let sname = a.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                 let aname = a
@@ -11301,9 +11346,9 @@ impl Home {
                     .find_map(|r| r.spec.as_ref().filter(|s| &s.id == eid).map(|s| s.name.clone()))
                     .unwrap_or_else(|| eid.clone());
                 if sname.is_empty() {
-                    format!("编辑服务 · {aname}")
+                    if is_en() { format!("Edit Service · {aname}") } else { format!("编辑服务 · {aname}") }
                 } else {
-                    format!("编辑服务 · {aname} / {sname}")
+                    if is_en() { format!("Edit Service · {aname} / {sname}") } else { format!("编辑服务 · {aname} / {sname}") }
                 }
             } else if let Some(ref aid) = a.create_add_to_app {
                 let aname = a
@@ -11312,22 +11357,22 @@ impl Home {
                     .iter()
                     .find_map(|r| r.spec.as_ref().filter(|s| &s.id == aid).map(|s| s.name.clone()))
                     .unwrap_or_else(|| aid.clone());
-                format!("添加服务 · {aname}")
+                if is_en() { format!("Add Service · {aname}") } else { format!("添加服务 · {aname}") }
             } else if wizard_step == 0 {
-                "新建应用 · 第 1 步（应用信息）".into()
+                tr("新建应用 · 第 1 步（应用信息）", "New App · Step 1 (App Info)").into()
             } else {
-                "新建应用 · 第 2 步（配置服务）".into()
+                tr("新建应用 · 第 2 步（配置服务）", "New App · Step 2 (Services)").into()
             };
             let head_sub = if is_import_mode {
-                "已自动继承原容器配置，支持新建独立应用或加入已有应用；旧容器仅停止不删除，失败自动回滚"
+                tr("已自动继承原容器配置，支持新建独立应用或加入已有应用；旧容器仅停止不删除，失败自动回滚", "Inherits original container config; create a new app or join an existing one. Old container is stopped (not deleted) and auto-restored on failure")
             } else if is_edit_mode {
-                "仅编辑当前服务配置；修改后自动对比变更并原子部署，随时可在「部署历史」回滚"
+                tr("仅编辑当前服务配置；修改后自动对比变更并原子部署，随时可在「部署历史」回滚", "Edits current service only; diffs changes and deploys atomically, with rollback in Deployments")
             } else if is_add_svc_mode {
-                "新服务将加入该应用专属内网并原子部署，不会重启应用内其他已有服务"
+                tr("新服务将加入该应用专属内网并原子部署，不会重启应用内其他已有服务", "New service will join the app private network and deploy atomically without restarting existing services")
             } else if wizard_step == 0 {
-                "先确定应用名称与内网标识，下一步可为该应用配置 1 个或多个服务"
+                tr("先确定应用名称与内网标识，下一步可为该应用配置 1 个或多个服务", "Choose an app name and internal ID first, then configure one or more services")
             } else {
-                "可在此配置多个服务，或先创建首个服务后在应用详情中继续添加"
+                tr("可在此配置多个服务，或先创建首个服务后在应用详情中继续添加", "Configure multiple services here, or create the first and add more in App Details")
             };
             let head = div()
                 .px(px(18.0))
@@ -11390,33 +11435,33 @@ impl Home {
                         })),
                 );
             let access_summary = match a.create_access_mode {
-                AccessMode::Domain => format!("{} 域名", a.create_domains.len()),
+                AccessMode::Domain => if is_en() { format!("{} domains", a.create_domains.len()) } else { format!("{} 域名", a.create_domains.len()) },
                 AccessMode::HostPort => {
                     let hp = a.create_host_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
-                    if hp.is_empty() { "IP+端口（未填）".into() } else { format!("IP:{hp}") }
+                    if hp.is_empty() { tr("IP+端口（未填）", "IP+Port (unset)").into() } else { format!("IP:{hp}") }
                 }
-                AccessMode::Internal => "仅内网".into(),
+                AccessMode::Internal => tr("仅内网", "Internal Only").into(),
             };
             let status = if let Some(e) = &a.create_err {
                 Some((e.clone().into(), c::danger()))
             } else if imp_running {
-                Some(("正在服务器执行迁入与切流，请稍候…".into(), c::accent()))
+                Some((tr("正在服务器执行迁入与切流，请稍候…", "Importing and cutting over traffic on server…").into(), c::accent()))
             } else if is_wizard_mode && wizard_step == 0 {
-                Some(("第 1/2 步 · 填写应用名称与标识".into(), c::muted()))
+                Some((tr("第 1/2 步 · 填写应用名称与标识", "Step 1/2 · Enter app name & ID").into(), c::muted()))
             } else if is_wizard_mode {
                 let saved_n = a.create_wizard_services.len();
-                let prefix = if saved_n > 0 { format!("已暂存 {saved_n} 个服务 · ") } else { String::new() };
+                let prefix = if saved_n > 0 { if is_en() { format!("{saved_n} services staged · ") } else { format!("已暂存 {saved_n} 个服务 · ") } } else { String::new() };
                 Some((
-                    format!("{prefix}{} 副本 · {access_summary} · {} 变量 · {} 挂载", a.create_replicas, env_lines, a.create_mounts.len()).into(),
+                    (if is_en() { format!("{prefix}{} replicas · {access_summary} · {} env · {} mounts", a.create_replicas, env_lines, a.create_mounts.len()) } else { format!("{prefix}{} 副本 · {access_summary} · {} 变量 · {} 挂载", a.create_replicas, env_lines, a.create_mounts.len()) }).into(),
                     c::muted(),
                 ))
             } else {
                 Some((
-                    format!("{} 副本 · {access_summary} · {} 变量 · {} 挂载", a.create_replicas, env_lines, a.create_mounts.len()).into(),
+                    (if is_en() { format!("{} replicas · {access_summary} · {} env · {} mounts", a.create_replicas, env_lines, a.create_mounts.len()) } else { format!("{} 副本 · {access_summary} · {} 变量 · {} 挂载", a.create_replicas, env_lines, a.create_mounts.len()) }).into(),
                     c::muted(),
                 ))
             };
-            let cancel = crate::node_form::ctl_btn("app-new-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-new-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 if !this.dock.apps.import_running {
                     this.dock.apps.create_open = false;
                     this.dock.apps.create_import = None;
@@ -11440,17 +11485,17 @@ impl Home {
                 1
             };
             let ok_label: SharedString = if is_wizard_mode && wizard_step == 0 {
-                "下一步：配置服务 →".into()
+                tr("下一步：配置服务 →", "Next: Configure Services →").into()
             } else if is_import_mode {
-                if imp_running { "迁入中…".into() } else { "确认并迁入".into() }
+                if imp_running { tr("迁入中…", "Importing…").into() } else { tr("确认并迁入", "Confirm & Import").into() }
             } else if is_edit_mode {
-                "保存并部署".into()
+                tr("保存并部署", "Save & Deploy").into()
             } else if is_add_svc_mode {
-                "添加并部署".into()
+                tr("添加并部署", "Add & Deploy").into()
             } else if wiz_total_svcs > 1 {
-                format!("创建并部署（{wiz_total_svcs} 个服务）").into()
+                (if is_en() { format!("Create & Deploy ({wiz_total_svcs} services)") } else { format!("创建并部署（{wiz_total_svcs} 个服务）") }).into()
             } else {
-                "创建并部署".into()
+                tr("创建并部署", "Create & Deploy").into()
             };
             let apply_busy = self.dock.apps.busy.is_some();
             let ok = pri_btn(
@@ -11458,9 +11503,9 @@ impl Home {
                 ok_label,
                 can_submit_create,
                 if is_import_mode && imp_running {
-                    Some("迁入中…".into())
+                    Some(tr("迁入中…", "Importing…").into())
                 } else if apply_busy {
-                    Some("部署中…".into())
+                    Some(tr("部署中…", "Deploying…").into())
                 } else {
                     None
                 },
@@ -11477,17 +11522,17 @@ impl Home {
                 // 两步向导第 1 步：校验应用基础信息并进入第 2 步
                 if is_wizard_mode && this.dock.apps.create_step == 0 {
                     if !crate::srvdata::valid_name(&id) {
-                        this.dock.apps.create_err = Some("应用标识只允许小写字母、数字、点、下划线和短横线，且不能以 . 或 - 开头".into());
+                        this.dock.apps.create_err = Some(tr("应用标识只允许小写字母、数字、点、下划线和短横线，且不能以 . 或 - 开头", "App ID may only contain lowercase letters, digits, ., _, - and cannot start with . or -").into());
                         cx.notify();
                         return;
                     }
                     if this.dock.apps.snap.apps.iter().any(|r| r.spec.as_ref().is_some_and(|s| s.id == id)) {
-                        this.dock.apps.create_err = Some(format!("应用标识「{id}」已存在，请更换其他标识"));
+                        this.dock.apps.create_err = Some(if is_en() { format!("App ID \"{id}\" already exists, please choose another") } else { format!("应用标识「{id}」已存在，请更换其他标识") });
                         cx.notify();
                         return;
                     }
                     if name.is_empty() {
-                        this.dock.apps.create_err = Some("请填写应用名称".into());
+                        this.dock.apps.create_err = Some(tr("请填写应用名称", "Please enter an app name").into());
                         cx.notify();
                         return;
                     }
@@ -11515,7 +11560,7 @@ impl Home {
                         .iter()
                         .find_map(|r| r.spec.as_ref().filter(|s| &s.id == edit_app_id).cloned())
                     else {
-                        this.dock.apps.create_err = Some("原应用不存在或已被删除".into());
+                        this.dock.apps.create_err = Some(tr("原应用不存在或已被删除", "Original app does not exist or has been deleted").into());
                         cx.notify();
                         return;
                     };
@@ -11540,12 +11585,12 @@ impl Home {
                         .iter()
                         .find_map(|r| r.spec.as_ref().filter(|s| &s.id == add_app_id).cloned())
                     else {
-                        this.dock.apps.create_err = Some("目标应用不存在或已被删除".into());
+                        this.dock.apps.create_err = Some(tr("目标应用不存在或已被删除", "Target app does not exist or has been deleted").into());
                         cx.notify();
                         return;
                     };
                     if existing.services.iter().any(|s| s.name == new_svc.name) {
-                        this.dock.apps.create_err = Some(format!("应用「{}」中已存在名为「{}」的服务，请更换服务名称", existing.name, new_svc.name));
+                        this.dock.apps.create_err = Some(if is_en() { format!("Service \"{}\" already exists in app \"{}\", please choose another name", new_svc.name, existing.name) } else { format!("应用「{}」中已存在名为「{}」的服务，请更换服务名称", existing.name, new_svc.name) });
                         cx.notify();
                         return;
                     }
@@ -11569,12 +11614,12 @@ impl Home {
                         .iter()
                         .find_map(|r| r.spec.as_ref().filter(|s| &s.id == target_app_id).cloned())
                     else {
-                        this.dock.apps.create_err = Some(format!("目标应用「{target_app_id}」不存在或已被删除"));
+                        this.dock.apps.create_err = Some(if is_en() { format!("Target app \"{target_app_id}\" does not exist or has been deleted") } else { format!("目标应用「{target_app_id}」不存在或已被删除") });
                         cx.notify();
                         return;
                     };
                     if existing.services.iter().any(|s| s.name == new_svc.name) {
-                        this.dock.apps.create_err = Some(format!("目标应用「{}」中已存在名为「{}」的服务，请更换服务名称", existing.name, new_svc.name));
+                        this.dock.apps.create_err = Some(if is_en() { format!("Service \"{}\" already exists in target app \"{}\", please choose another name", new_svc.name, existing.name) } else { format!("目标应用「{}」中已存在名为「{}」的服务，请更换服务名称", existing.name, new_svc.name) });
                         cx.notify();
                         return;
                     }
@@ -11631,20 +11676,20 @@ impl Home {
                         return;
                     }
                     if !matches!(this.dock.apps.snap.edge, EdgeStatus::Ready { .. }) {
-                        this.dock.apps.create_err = Some("请先完成 OpenResty 边缘网络（otter-edge）迁移后再迁入服务".into());
+                        this.dock.apps.create_err = Some(tr("请先完成 OpenResty 边缘网络（otter-edge）迁移后再迁入服务", "Please complete the OpenResty otter-edge migration before importing services").into());
                         cx.notify();
                         return;
                     }
                     let is_append = imp.target_existing_app_id.is_some();
                     if !is_append && this.dock.apps.snap.apps.iter().any(|r| r.spec.as_ref().is_some_and(|s| s.id == spec.id)) {
-                        this.dock.apps.create_err = Some(format!("应用标识「{}」已存在，请更换其他标识", spec.id));
+                        this.dock.apps.create_err = Some(if is_en() { format!("App ID \"{}\" already exists, please choose another", spec.id) } else { format!("应用标识「{}」已存在，请更换其他标识", spec.id) });
                         cx.notify();
                         return;
                     }
                     if this.demo {
                         this.dock.apps.create_open = false;
                         this.dock.apps.create_import = None;
-                        this.dock.notice = Some(("演示数据，不会修改服务器容器与站点配置".into(), Instant::now()));
+                        this.dock.notice = Some((tr("演示数据，不会修改服务器容器与站点配置", "Demo mode: server containers and site configs will not be modified").into(), Instant::now()));
                         cx.notify();
                         return;
                     }
@@ -11664,7 +11709,7 @@ impl Home {
                         }
                     };
                     let Some(d) = this.apps_docker() else {
-                        this.dock.apps.create_err = Some("SSH 连接未就绪，请稍后重试".into());
+                        this.dock.apps.create_err = Some(tr("SSH 连接未就绪，请稍后重试", "SSH connection not ready, please try again shortly").into());
                         cx.notify();
                         return;
                     };
@@ -11688,7 +11733,7 @@ impl Home {
             let mut foot_btns: Vec<AnyElement> = Vec::new();
             if is_import_mode {
                 foot_btns.push(
-                    crate::node_form::ctl_btn("app-new-reselect", None, "重新选择", 34.0)
+                    crate::node_form::ctl_btn("app-new-reselect", None, tr("重新选择", "Reselect"), 34.0)
                         .on_click(cx.listener(|this, _, _, cx| {
                             if !this.dock.apps.import_running {
                                 this.dock.apps.create_open = false;
@@ -11702,7 +11747,7 @@ impl Home {
                 );
             } else if is_wizard_mode && wizard_step == 0 {
                 foot_btns.push(
-                    crate::node_form::ctl_btn("app-wiz-goto-import", Some(IconName::Download), "从容器迁入", 34.0)
+                    crate::node_form::ctl_btn("app-wiz-goto-import", Some(IconName::Download), tr("从容器迁入", "Import Container"), 34.0)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_open = false;
                             this.apps_open_import_for(None, cx);
@@ -11711,7 +11756,7 @@ impl Home {
                 );
             } else if is_wizard_mode && wizard_step == 1 {
                 foot_btns.push(
-                    crate::node_form::ctl_btn("app-wiz-prev", None, "← 上一步", 34.0)
+                    crate::node_form::ctl_btn("app-wiz-prev", None, tr("← 上一步", "← Back"), 34.0)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.create_step = 0;
                             this.dock.apps.create_err = None;
@@ -11740,8 +11785,8 @@ impl Home {
                                 form_check(
                                     "app-edit-force-pull",
                                     fp,
-                                    "本次同时拉取最新镜像",
-                                    "部署前执行 docker pull，不修改已保存的拉取策略",
+                                    tr("本次同时拉取最新镜像", "Pull latest image for this deploy"),
+                                    tr("部署前执行 docker pull，不修改已保存的拉取策略", "Runs docker pull before deploy without changing saved pull policy"),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dock.apps.force_pull_once = !this.dock.apps.force_pull_once;
@@ -11787,7 +11832,7 @@ impl Home {
                                                     super::dockerpages::icon_btn(("app-create-err-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| {
                                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_txt.clone()));
                                                     })),
-                                                    "复制完整错误信息",
+                                                    tr("复制完整错误信息", "Copy Full Error"),
                                                 ))
                                             }),
                                     )
@@ -11854,21 +11899,21 @@ impl Home {
                     .border_color(c::border())
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::secondary())
-                    .child(format!("证书提供商：{ca_lbl}（注册后自动保存并与「网站」共用）")),
+                    .child(if is_en() { format!("CA Provider: {ca_lbl} (auto-saved and shared with Websites)") } else { format!("证书提供商：{ca_lbl}（注册后自动保存并与「网站」共用）") }),
             );
             if let Some(ei) = &a.acme_modal_email_in {
-                body = body.child(form_field("邮箱地址").required().hint("用于接收证书到期提醒，每个提供商同一邮箱只需注册一次").child(text_field(ei).mono(true)));
+                body = body.child(form_field(tr("邮箱地址", "Email Address")).required().hint(tr("用于接收证书到期提醒，每个提供商同一邮箱只需注册一次", "For certificate expiry reminders; only needs to be registered once per CA")).child(text_field(ei).mono(true)));
             }
-            let head = form_head("新增 ACME 账号", "注册后自动选中该账号，无需重复配置", cx.listener(|this, _, _, cx| {
+            let head = form_head(tr("新增 ACME 账号", "Add ACME Account"), tr("注册后自动选中该账号，无需重复配置", "Automatically selected after registration"), cx.listener(|this, _, _, cx| {
                 this.dock.apps.acme_modal_open = false;
                 cx.notify();
             }));
             let err = a.acme_modal_err.clone().map(|e| (e.into(), c::danger()));
-            let cancel = crate::node_form::ctl_btn("app-acme-dlg-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-acme-dlg-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.acme_modal_open = false;
                 cx.notify();
             }));
-            let ok = pri_btn("app-acme-dlg-ok", if a.acme_adding { "注册中…" } else { "注册账号" }, !a.acme_adding, None).on_click(cx.listener(|this, _, _, cx| {
+            let ok = pri_btn("app-acme-dlg-ok", if a.acme_adding { tr("注册中…", "Registering…") } else { tr("注册账号", "Register Account") }, !a.acme_adding, None).on_click(cx.listener(|this, _, _, cx| {
                 this.apps_register_acme_acct(cx);
             }));
             let foot = form_foot(err, [cancel.into_any_element(), ok.into_any_element()]);
@@ -11929,9 +11974,9 @@ impl Home {
                 },
                 None,
             );
-            let mut body = form_body().child(form_field("DNS 服务商").required().child(prov_sel));
+            let mut body = form_body().child(form_field(tr("DNS 服务商", "DNS Provider")).required().child(prov_sel));
             if let Some(ni) = &a.dns_modal_name_in {
-                body = body.child(form_field("账号名称").required().hint("用于区分不同 DNS 凭据，如「主域 Cloudflare」").child(text_field(ni)));
+                body = body.child(form_field(tr("账号名称", "Account Name")).required().hint(tr("用于区分不同 DNS 凭据，如「主域 Cloudflare」", "Label to distinguish DNS credentials, e.g. \"Primary Cloudflare\"")).child(text_field(ni)));
             }
             if let Some(v1) = &a.dns_modal_v1_in {
                 body = body.child(form_field(keys[0]).required().hint(phs[0]).child(text_field(v1).mono(true)));
@@ -11941,16 +11986,16 @@ impl Home {
             {
                 body = body.child(form_field(keys[1]).required().hint(phs[1]).child(text_field(v2).mono(true)));
             }
-            let head = form_head("新增 DNS 账号", "密钥以 0600 存放在服务器并与「网站」共用，支持自动续期", cx.listener(|this, _, _, cx| {
+            let head = form_head(tr("新增 DNS 账号", "Add DNS Account"), tr("密钥以 0600 存放在服务器并与「网站」共用，支持自动续期", "Credentials stored at 0600 on server and shared with Websites for auto-renewal"), cx.listener(|this, _, _, cx| {
                 this.dock.apps.dns_modal_open = false;
                 cx.notify();
             }));
             let err = a.dns_modal_err.clone().map(|e| (e.into(), c::danger()));
-            let cancel = crate::node_form::ctl_btn("app-dns-dlg-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-dns-dlg-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.dns_modal_open = false;
                 cx.notify();
             }));
-            let ok = pri_btn("app-dns-dlg-ok", if a.dns_adding { "保存中…" } else { "保存账号" }, !a.dns_adding, None).on_click(cx.listener(|this, _, _, cx| {
+            let ok = pri_btn("app-dns-dlg-ok", if a.dns_adding { tr("保存中…", "Saving…") } else { tr("保存账号", "Save Account") }, !a.dns_adding, None).on_click(cx.listener(|this, _, _, cx| {
                 this.apps_submit_dns_acct(cx);
             }));
             let foot = form_foot(err, [cancel.into_any_element(), ok.into_any_element()]);
@@ -11975,24 +12020,24 @@ impl Home {
             let a = &self.dock.apps;
             let mut body = form_body();
             if let Some(hi) = &a.reg_host_in {
-                body = body.child(form_field("仓库地址").hint("例如 ghcr.io、registry.cn-hangzhou.aliyuncs.com，留空为 Docker Hub").child(text_field(hi).mono(true)));
+                body = body.child(form_field(tr("仓库地址", "Registry Host")).hint(tr("例如 ghcr.io、registry.cn-hangzhou.aliyuncs.com，留空为 Docker Hub", "e.g. ghcr.io or registry.cn-hangzhou.aliyuncs.com (blank for Docker Hub)")).child(text_field(hi).mono(true)));
             }
             if let Some(ui) = &a.reg_user_in {
-                body = body.child(form_field("用户名").required().child(text_field(ui).mono(true)));
+                body = body.child(form_field(tr("用户名", "Username")).required().child(text_field(ui).mono(true)));
             }
             if let Some(pi) = &a.reg_pass_in {
-                body = body.child(form_field("密码 / 访问令牌").required().hint("仅通过 stdin 传给 docker login，不进入命令行或日志").child(text_field(pi).mono(true)));
+                body = body.child(form_field(tr("密码 / 访问令牌", "Password / Access Token")).required().hint(tr("仅通过 stdin 传给 docker login，不进入命令行或日志", "Passed to docker login via stdin only; never appears in CLI args or logs")).child(text_field(pi).mono(true)));
             }
-            let head = form_head("登录私有镜像仓库", "登录状态写入服务器 Docker 配置，与「镜像仓库」页共用", cx.listener(|this, _, _, cx| {
+            let head = form_head(tr("登录私有镜像仓库", "Sign In to Private Registry"), tr("登录状态写入服务器 Docker 配置，与「镜像仓库」页共用", "Saved to server Docker config and shared with the Registries page"), cx.listener(|this, _, _, cx| {
                 this.dock.apps.reg_modal_open = false;
                 cx.notify();
             }));
             let err = a.reg_modal_err.clone().map(|e| (e.into(), c::danger()));
-            let cancel = crate::node_form::ctl_btn("app-reg-dlg-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-reg-dlg-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.reg_modal_open = false;
                 cx.notify();
             }));
-            let ok = pri_btn("app-reg-dlg-ok", if a.reg_logging_in { "登录中…" } else { "登录" }, !a.reg_logging_in, None).on_click(cx.listener(|this, _, _, cx| {
+            let ok = pri_btn("app-reg-dlg-ok", if a.reg_logging_in { tr("登录中…", "Signing in…") } else { tr("登录", "Sign In") }, !a.reg_logging_in, None).on_click(cx.listener(|this, _, _, cx| {
                 this.apps_submit_reg_login(cx);
             }));
             let foot = form_foot(err, [cancel.into_any_element(), ok.into_any_element()]);
@@ -12022,25 +12067,25 @@ impl Home {
                     let opts = draft
                         .services
                         .iter()
-                        .map(|s| (s.name.clone(), format!("应用内服务：{}（端口 {}）", s.name, s.container_port)))
+                        .map(|s| (s.name.clone(), if is_en() { format!("App service: {} (port {})", s.name, s.container_port) } else { format!("应用内服务：{}（端口 {}）", s.name, s.container_port) }))
                         .collect();
                     (dom.host.clone(), opts)
                 }
                 RouteModalTarget::CreateCurrent => {
-                    let host = a.dom_host_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "当前域名".into());
+                    let host = a.dom_host_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| tr("当前域名", "Current domain").into());
                     let sname = a.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "web".into());
                     let sport = a.create_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "80".into());
-                    (host, vec![(sname.clone(), format!("当前服务：{sname}（端口 {sport}）"))])
+                    (host, vec![(sname.clone(), if is_en() { format!("Current service: {sname} (port {sport})") } else { format!("当前服务：{sname}（端口 {sport}）") })])
                 }
                 RouteModalTarget::CreateDomain(di) => {
                     let Some(dom) = a.create_domains.get(di) else { return out };
                     let sname = a.create_svc_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "web".into());
                     let sport = a.create_port_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "80".into());
-                    (dom.host.clone(), vec![(sname.clone(), format!("当前服务：{sname}（端口 {sport}）"))])
+                    (dom.host.clone(), vec![(sname.clone(), if is_en() { format!("Current service: {sname} (port {sport})") } else { format!("当前服务：{sname}（端口 {sport}）") })])
                 }
             };
             let mut tgt_labels: Vec<String> = svc_opts.iter().map(|(_, lbl)| lbl.clone()).collect();
-            tgt_labels.push("自定义上游地址（http://...）".into());
+            tgt_labels.push(tr("自定义上游地址（http://...）", "Custom upstream URL (http://...)").into());
             let t_idx = a.route_target_idx.min(tgt_labels.len().saturating_sub(1));
             let is_custom = t_idx >= svc_opts.len();
             let t_items: Vec<MenuItem> = tgt_labels.iter().map(|s| MenuItem::new(s.clone())).collect();
@@ -12075,34 +12120,34 @@ impl Home {
             );
             let mut body = form_body();
             if let Some(pi) = &a.route_path_in {
-                body = body.child(form_field("路径前缀").required().hint("必须以 / 开头，例如 /api/ 或 /ws").child(text_field(pi).mono(true)));
+                body = body.child(form_field(tr("路径前缀", "Path Prefix")).required().hint(tr("必须以 / 开头，例如 /api/ 或 /ws", "Must start with /, e.g. /api/ or /ws")).child(text_field(pi).mono(true)));
             }
-            body = body.child(form_field("转发目标").required().child(tgt_sel));
+            body = body.child(form_field(tr("转发目标", "Forward Target")).required().child(tgt_sel));
             if is_custom
                 && let Some(ui) = &a.route_url_in
             {
-                body = body.child(form_field("上游地址").required().hint("例如 http://host.docker.internal:9000").child(text_field(ui).mono(true)));
+                body = body.child(form_field(tr("上游地址", "Upstream URL")).required().hint(tr("例如 http://host.docker.internal:9000", "e.g. http://host.docker.internal:9000")).child(text_field(ui).mono(true)));
             }
             body = body.child(
-                form_check("app-rt-strip", a.route_strip_prefix, "转发时去掉路径前缀", "例如 /api/users 转发到上游 /users").on_click(cx.listener(|this, _, _, cx| {
+                form_check("app-rt-strip", a.route_strip_prefix, tr("转发时去掉路径前缀", "Strip path prefix when forwarding"), tr("例如 /api/users 转发到上游 /users", "e.g. forwards /api/users to upstream /users")).on_click(cx.listener(|this, _, _, cx| {
                     this.dock.apps.route_strip_prefix = !this.dock.apps.route_strip_prefix;
                     cx.notify();
                 })),
             );
-            let head = form_head(format!("为 {host_label} 添加反向代理规则"), "同一域名下可挂载多条路径规则，共用该域名的 HTTPS 证书", cx.listener(|this, _, _, cx| {
+            let head = form_head(if is_en() { format!("Add Reverse Proxy Rule for {host_label}") } else { format!("为 {host_label} 添加反向代理规则") }, tr("同一域名下可挂载多条路径规则，共用该域名的 HTTPS 证书", "Multiple path rules can share the same domain and HTTPS certificate"), cx.listener(|this, _, _, cx| {
                 this.dock.apps.route_modal_for = None;
                 cx.notify();
             }));
             let err = a.route_modal_err.clone().map(|e| (e.into(), c::danger()));
-            let cancel = crate::node_form::ctl_btn("app-rt-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-rt-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.route_modal_for = None;
                 cx.notify();
             }));
             let svc_names_only: Vec<String> = svc_opts.into_iter().map(|(n, _)| n).collect();
-            let ok = pri_btn("app-rt-ok", "添加规则", true, None).on_click(cx.listener(move |this, _, _, cx| {
+            let ok = pri_btn("app-rt-ok", tr("添加规则", "Add Rule"), true, None).on_click(cx.listener(move |this, _, _, cx| {
                 let path = this.dock.apps.route_path_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                 if !path.starts_with('/') {
-                    this.dock.apps.route_modal_err = Some("路径前缀必须以 / 开头".into());
+                    this.dock.apps.route_modal_err = Some(tr("路径前缀必须以 / 开头", "Path prefix must start with /").into());
                     cx.notify();
                     return;
                 }
@@ -12113,7 +12158,7 @@ impl Home {
                 } else {
                     let u = this.dock.apps.route_url_in.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
                     if !(u.starts_with("http://") || u.starts_with("https://")) {
-                        this.dock.apps.route_modal_err = Some("上游地址需以 http:// 或 https:// 开头".into());
+                        this.dock.apps.route_modal_err = Some(tr("上游地址需以 http:// 或 https:// 开头", "Upstream URL must start with http:// or https://").into());
                         cx.notify();
                         return;
                     }
@@ -12131,7 +12176,7 @@ impl Home {
                             .and_then(|s| s.domains.get_mut(dom_idx))
                         {
                             if dom.routes.iter().any(|r| r.path == path) {
-                                this.dock.apps.route_modal_err = Some(format!("路径「{path}」已存在"));
+                                this.dock.apps.route_modal_err = Some(if is_en() { format!("Path \"{path}\" already exists") } else { format!("路径「{path}」已存在") });
                                 cx.notify();
                                 return;
                             }
@@ -12140,7 +12185,7 @@ impl Home {
                     }
                     RouteModalTarget::CreateCurrent => {
                         if this.dock.apps.create_routes.iter().any(|r| r.path == path) {
-                            this.dock.apps.route_modal_err = Some(format!("路径「{path}」已存在"));
+                            this.dock.apps.route_modal_err = Some(if is_en() { format!("Path \"{path}\" already exists") } else { format!("路径「{path}」已存在") });
                             cx.notify();
                             return;
                         }
@@ -12149,7 +12194,7 @@ impl Home {
                     RouteModalTarget::CreateDomain(di) => {
                         if let Some(dom) = this.dock.apps.create_domains.get_mut(di) {
                             if dom.routes.iter().any(|r| r.path == path) {
-                                this.dock.apps.route_modal_err = Some(format!("路径「{path}」已存在"));
+                                this.dock.apps.route_modal_err = Some(if is_en() { format!("Path \"{path}\" already exists") } else { format!("路径「{path}」已存在") });
                                 cx.notify();
                                 return;
                             }
@@ -12197,7 +12242,7 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("应用标识（只读）"))
+                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("应用标识（只读）", "App ID (read-only)")))
                             .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::text()).child(edit_id.clone())),
                     )
                     .child(
@@ -12206,15 +12251,15 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("应用专属内网"))
+                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("应用专属内网", "App Private Network")))
                             .child(div().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::secondary()).child(format!("otter-app-{edit_id}"))),
                     ),
             );
             if let Some(inp) = &self.dock.apps.edit_app_name_in {
                 body = body.child(
-                    form_field("应用名称")
+                    form_field(tr("应用名称", "App Name"))
                         .required()
-                        .hint("用于界面展示；修改单个服务请进入应用详情的服务列表")
+                        .hint(tr("用于界面展示；修改单个服务请进入应用详情的服务列表", "Display name in UI; edit individual services from App Details"))
                         .child(text_field(inp)),
                 );
             }
@@ -12239,11 +12284,11 @@ impl Home {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child("应用日志聚合配置"))
-                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child("按服务独立开关并选择容器日志或指定目录")),
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::text()).child(tr("应用日志聚合配置", "App Log Aggregation")))
+                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::muted()).child(tr("按服务独立开关并选择容器日志或指定目录", "Toggle per service and choose container logs or custom path"))),
                     )
                     .child(
-                        crate::ui::button("app-edit-open-logcfg", IconName::ScrollText, "去配置")
+                        crate::ui::button("app-edit-open-logcfg", IconName::ScrollText, tr("去配置", "Configure"))
                             .flex_shrink_0()
                             .h(px(28.0))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -12251,17 +12296,17 @@ impl Home {
                             })),
                     ),
             );
-            let head = form_head("编辑应用信息", "修改应用级名称；不重启应用内已有服务", cx.listener(|this, _, _, cx| {
+            let head = form_head(tr("编辑应用信息", "Edit App Info"), tr("修改应用级名称；不重启应用内已有服务", "Update app display name without restarting existing services"), cx.listener(|this, _, _, cx| {
                 this.dock.apps.edit_app_id = None;
                 cx.notify();
             }));
             let err = self.dock.apps.edit_app_err.clone().map(|e| (e.into(), c::danger()));
-            let cancel = crate::node_form::ctl_btn("app-edit-meta-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-edit-meta-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.edit_app_id = None;
                 cx.notify();
             }));
             let save_id = edit_id.clone();
-            let ok = pri_btn("app-edit-meta-ok", "保存", self.dock.apps.busy.is_none(), None).on_click(cx.listener(move |this, _, _, cx| {
+            let ok = pri_btn("app-edit-meta-ok", tr("保存", "Save"), self.dock.apps.busy.is_none(), None).on_click(cx.listener(move |this, _, _, cx| {
                 let new_name = this
                     .dock
                     .apps
@@ -12270,7 +12315,7 @@ impl Home {
                     .map(|i| i.read(cx).value().trim().to_string())
                     .unwrap_or_default();
                 if new_name.is_empty() {
-                    this.dock.apps.edit_app_err = Some("应用名称不能为空".into());
+                    this.dock.apps.edit_app_err = Some(tr("应用名称不能为空", "App name cannot be empty").into());
                     cx.notify();
                     return;
                 }
@@ -12282,7 +12327,7 @@ impl Home {
                     .iter()
                     .find_map(|r| r.spec.as_ref().filter(|s| s.id == save_id).cloned())
                 else {
-                    this.dock.apps.edit_app_err = Some("原应用不存在或已被删除".into());
+                    this.dock.apps.edit_app_err = Some(tr("原应用不存在或已被删除", "Original app does not exist or has been deleted").into());
                     cx.notify();
                     return;
                 };
@@ -12293,7 +12338,7 @@ impl Home {
                 }
                 spec.name = new_name;
                 this.dock.apps.edit_app_id = None;
-                this.apps_save_metadata_only(spec, "已保存应用名称", cx);
+                this.apps_save_metadata_only(spec, tr("已保存应用名称", "App name saved"), cx);
             }));
             let foot = form_foot(err, [cancel.into_any_element(), ok.into_any_element()]);
             out.push(
@@ -12340,9 +12385,9 @@ impl Home {
                 docker::fmt_bytes(logd_st.max_bytes)
             };
             let eff_limit_txt = if cur_max_mb > 0 {
-                format!("已用 {} / {} · 保留 {} 天", docker::fmt_bytes(app_used), apps::fmt_log_limit_mb(cur_max_mb), logd_st.retention_days)
+                if is_en() { format!("Used {} / {} · Retain {}d", docker::fmt_bytes(app_used), apps::fmt_log_limit_mb(cur_max_mb), logd_st.retention_days) } else { format!("已用 {} / {} · 保留 {} 天", docker::fmt_bytes(app_used), apps::fmt_log_limit_mb(cur_max_mb), logd_st.retention_days) }
             } else {
-                format!("已用 {} · 不单独限制 · 保留 {} 天", docker::fmt_bytes(app_used), logd_st.retention_days)
+                if is_en() { format!("Used {} · No per-app limit · Retain {}d", docker::fmt_bytes(app_used), logd_st.retention_days) } else { format!("已用 {} · 不单独限制 · 保留 {} 天", docker::fmt_bytes(app_used), logd_st.retention_days) }
             };
 
             let mut body = form_body();
@@ -12357,7 +12402,7 @@ impl Home {
                         .border_color(c::accent().opacity(0.28))
                         .text_size(px(t::TYPE_MICRO))
                         .text_color(c::secondary())
-                        .child("保存后将自动在服务器安装并启动 otter-logd（内存 < 15 MB，硬限 64 MB，零监听端口）。"),
+                        .child(tr("保存后将自动在服务器安装并启动 otter-logd（内存 < 15 MB，硬限 64 MB，零监听端口）。", "Saving will automatically install and start otter-logd on the server (< 15 MB RAM, 64 MB hard cap, zero listening ports).")),
                 );
             }
 
@@ -12373,7 +12418,7 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("存储空间上限"))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("存储空间上限", "Storage Limit")))
                             .child(
                                 div()
                                     .font_family(MONO)
@@ -12424,7 +12469,7 @@ impl Home {
                         div()
                             .text_size(px(t::TYPE_MICRO))
                             .text_color(c::ghost())
-                            .child(format!("选「不限」时仅受服务器总上限（{global_limit_txt}）与保留天数兜底；超出后自动淘汰最旧日志块。")),
+                            .child(if is_en() { format!("When set to Unlimited, only the global server cap ({global_limit_txt}) and retention days apply; oldest blocks are evicted when exceeded.") } else { format!("选「不限」时仅受服务器总上限（{global_limit_txt}）与保留天数兜底；超出后自动淘汰最旧日志块。") }),
                     ),
             );
 
@@ -12445,7 +12490,7 @@ impl Home {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("服务采集"))
+                                .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("服务采集", "Service Collection")))
                                 .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(format!("{enabled_rows}/{total_rows}"))),
                         )
                         .when(total_rows > 1, |d| {
@@ -12459,7 +12504,7 @@ impl Home {
                                     .hover(|s| s.bg(c::hover()).text_color(c::text()))
                                     .text_size(px(t::TYPE_MICRO))
                                     .text_color(c::muted())
-                                    .child(if all_enabled { "全部关闭" } else { "全部开启" })
+                                    .child(if all_enabled { tr("全部关闭", "Disable All") } else { tr("全部开启", "Enable All") })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let target = !all_enabled;
                                         for r in &mut this.dock.apps.log_cfg_rows {
@@ -12569,7 +12614,7 @@ impl Home {
                                             .text_size(px(11.0))
                                             .font_weight(if !mf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                             .text_color(if !mf { c::text() } else { c::muted() })
-                                            .child("容器日志")
+                                            .child(tr("容器日志", "Container Logs"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
                                                     r.mode_file = false;
@@ -12592,7 +12637,7 @@ impl Home {
                                             .text_size(px(11.0))
                                             .font_weight(if mf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                             .text_color(if mf { c::text() } else { c::muted() })
-                                            .child("指定目录")
+                                            .child(tr("指定目录", "Custom Path"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(r) = this.dock.apps.log_cfg_rows.get_mut(ri) {
                                                     r.mode_file = true;
@@ -12610,7 +12655,7 @@ impl Home {
                                     .rounded(px(t::RADIUS_XS))
                                     .text_size(px(11.0))
                                     .text_color(c::ghost())
-                                    .child("已关闭")
+                                    .child(tr("已关闭", "Off"))
                                     .into_any_element()
                             }),
                     );
@@ -12621,7 +12666,7 @@ impl Home {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(div().text_size(px(10.5)).text_color(c::ghost()).child("容器内日志目录或文件路径（每行一条）"))
+                            .child(div().text_size(px(10.5)).text_color(c::ghost()).child(tr("容器内日志目录或文件路径（每行一条）", "Container log directory or file paths (one per line)")))
                             .child(
                                 div()
                                     .rounded(px(t::RADIUS_SM))
@@ -12639,20 +12684,20 @@ impl Home {
             body = body.child(svc_section);
 
             let head = form_head(
-                format!("日志聚合设置 · {app_display_name}"),
-                "保存后即时生效，不重启运行中的容器",
+                if is_en() { format!("Log Aggregation Settings · {app_display_name}") } else { format!("日志聚合设置 · {app_display_name}") },
+                tr("保存后即时生效，不重启运行中的容器", "Takes effect immediately without restarting running containers"),
                 cx.listener(|this, _, _, cx| {
                     this.dock.apps.log_cfg_app_id = None;
                     cx.notify();
                 }),
             );
             let err = self.dock.apps.log_cfg_err.clone().map(|e| (e.into(), c::danger()));
-            let cancel = crate::node_form::ctl_btn("app-logcfg-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-logcfg-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.log_cfg_app_id = None;
                 cx.notify();
             }));
             let save_aid = cfg_app_id.clone();
-            let ok_txt = if !logd_active { "开启并保存" } else { "保存配置" };
+            let ok_txt = if !logd_active { tr("开启并保存", "Enable & Save") } else { tr("保存配置", "Save Config") };
             let ok = pri_btn("app-logcfg-ok", ok_txt, self.dock.apps.busy.is_none(), None).on_click(cx.listener(move |this, _, _, cx| {
                 let mut per_svc: Vec<(String, apps::AppLogCollect)> = Vec::new();
                 let mut any_on = false;
@@ -12672,7 +12717,7 @@ impl Home {
                             .filter(|l| !l.is_empty() && !l.starts_with('#'))
                             .collect();
                         if paths.is_empty() {
-                            this.dock.apps.log_cfg_err = Some(format!("服务「{}」选择了指定目录模式，请填写至少一条路径", r.service_name));
+                            this.dock.apps.log_cfg_err = Some(if is_en() { format!("Service \"{}\" uses custom directory mode; please enter at least one path", r.service_name) } else { format!("服务「{}」选择了指定目录模式，请填写至少一条路径", r.service_name) });
                             cx.notify();
                             return;
                         }
@@ -12698,7 +12743,7 @@ impl Home {
                     .iter()
                     .find_map(|r| r.spec.as_ref().filter(|s| s.id == save_aid).cloned())
                 else {
-                    this.dock.apps.log_cfg_err = Some("原应用不存在或已被删除".into());
+                    this.dock.apps.log_cfg_err = Some(tr("原应用不存在或已被删除", "Original app does not exist or has been deleted").into());
                     cx.notify();
                     return;
                 };
@@ -12721,7 +12766,7 @@ impl Home {
                     this.apps_logd_install(cx);
                 }
                 if changed {
-                    this.apps_save_metadata_only(spec, "已保存日志聚合配置", cx);
+                    this.apps_save_metadata_only(spec, tr("已保存日志聚合配置", "Log aggregation config saved"), cx);
                 } else {
                     cx.notify();
                 }
@@ -12768,7 +12813,7 @@ impl Home {
                     })),
             );
             if plan.reload_nginx {
-                body = body.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child("本次部署将同步写入 OpenResty 站点配置并执行 nginx -t 校验（失败自动回滚）"));
+                body = body.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child(tr("本次部署将同步写入 OpenResty 站点配置并执行 nginx -t 校验（失败自动回滚）", "This deploy will update OpenResty site configs and validate with nginx -t (auto-rollback on failure)")));
             }
             let fp = self.dock.apps.force_pull_once;
             body = body.child(
@@ -12778,8 +12823,8 @@ impl Home {
                         form_check(
                             "app-rev-force-pull",
                             fp,
-                            "本次同时拉取最新镜像",
-                            "部署前对所有服务执行 docker pull，不修改已保存的拉取策略",
+                            tr("本次同时拉取最新镜像", "Pull latest image for this deploy"),
+                            tr("部署前对所有服务执行 docker pull，不修改已保存的拉取策略", "Runs docker pull for all services before deploy without changing saved pull policy"),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.dock.apps.force_pull_once = !this.dock.apps.force_pull_once;
@@ -12787,15 +12832,15 @@ impl Home {
                         })),
                     ),
             );
-            let head = form_head("审阅变更计划", "确认以下更改后将原子写入服务器并执行部署", cx.listener(|this, _, _, cx| {
+            let head = form_head(tr("审阅变更计划", "Review Change Plan"), tr("确认以下更改后将原子写入服务器并执行部署", "Confirm changes below to write atomically to server and deploy"), cx.listener(|this, _, _, cx| {
                 this.dock.apps.review_open = false;
                 cx.notify();
             }));
-            let cancel = crate::node_form::ctl_btn("app-rev-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            let cancel = crate::node_form::ctl_btn("app-rev-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.apps.review_open = false;
                 cx.notify();
             }));
-            let ok = pri_btn("app-rev-ok", "确认并部署", self.dock.apps.busy.is_none(), None).on_click(cx.listener(move |this, _, _, cx| {
+            let ok = pri_btn("app-rev-ok", tr("确认并部署", "Confirm & Deploy"), self.dock.apps.busy.is_none(), None).on_click(cx.listener(move |this, _, _, cx| {
                 this.apps_submit_apply(draft.clone(), cx);
             }));
             let foot = form_foot(None, [cancel.into_any_element(), ok.into_any_element()]);
@@ -12835,13 +12880,13 @@ impl Home {
 
         let (title, subtitle) = if a.import_step == 0 {
             (
-                "从现有服务迁入",
-                "单次迁入 1 个业务服务，保留外部网络并自动归并同端口域名与证书",
+                tr("从现有服务迁入", "Import Existing Service"),
+                tr("单次迁入 1 个业务服务，保留外部网络并自动归并同端口域名与证书", "Import one service at a time, preserving external networks and merging domains & certs"),
             )
         } else {
             (
-                "核对配置并迁入",
-                "确认端口、网络、域名与切流策略；旧容器仅停止不删除，失败自动回滚",
+                tr("核对配置并迁入", "Review & Import"),
+                tr("确认端口、网络、域名与切流策略；旧容器仅停止不删除，失败自动回滚", "Verify ports, networks, domains, and cutover strategy; old container is stopped (not deleted) and auto-restored on failure"),
             )
         };
 
@@ -12955,9 +13000,9 @@ impl Home {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(step_pill("1", "选择服务", a.import_step == 0, a.import_step > 0))
+                            .child(step_pill("1", tr("选择服务", "Select Service"), a.import_step == 0, a.import_step > 0))
                             .child(icon(IconName::ChevronRight, 10.0, c::muted()))
-                            .child(step_pill("2", "核对迁入", a.import_step == 1, false)),
+                            .child(step_pill("2", tr("核对迁入", "Review Import"), a.import_step == 1, false)),
                     )
                     .child(
                         div()
@@ -13005,7 +13050,7 @@ impl Home {
                             .flex_1()
                             .text_size(px(t::TYPE_CONTROL))
                             .text_color(c::warn())
-                            .child("OpenResty 尚未接入 otter-edge 边缘网络，请先关闭此弹窗并在应用页顶部完成一键平滑迁移后再执行迁入。"),
+                            .child(tr("OpenResty 尚未接入 otter-edge 边缘网络，请先关闭此弹窗并在应用页顶部完成一键平滑迁移后再执行迁入。", "OpenResty is not yet on the otter-edge network. Close this dialog and run One-Click Migration at the top of the Apps page first.")),
                     ),
             );
         }
@@ -13039,14 +13084,14 @@ impl Home {
                             div()
                                 .text_size(px(t::TYPE_CONTROL))
                                 .text_color(c::muted())
-                                .child("正在扫描服务器上的运行中业务容器与站点配置…"),
+                                .child(tr("正在扫描服务器上的运行中业务容器与站点配置…", "Scanning running containers and site configs…")),
                         ),
                 );
             } else if a.import_candidates.is_empty() {
                 body = body.child(
                     div().py(px(28.0)).child(
-                        crate::ui::empty(IconName::Box, "未发现可迁入的业务容器")
-                            .desc("已自动排除 Otter 受管应用、OpenResty、Watchtower 及常见数据库/缓存组件"),
+                        crate::ui::empty(IconName::Box, tr("未发现可迁入的业务容器", "No importable service containers found"))
+                            .desc(tr("已自动排除 Otter 受管应用、OpenResty、Watchtower 及常见数据库/缓存组件", "Excludes Otter-managed apps, OpenResty, Watchtower, and common DB/cache containers")),
                     ),
                 );
             } else {
@@ -13062,13 +13107,13 @@ impl Home {
                             div()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::muted())
-                                .child(format!("发现 {} 个可迁入的运行中业务服务", a.import_candidates.len())),
+                                .child(if is_en() { format!("Found {} importable running services", a.import_candidates.len()) } else { format!("发现 {} 个可迁入的运行中业务服务", a.import_candidates.len()) }),
                         )
                         .child(
                             div()
                                 .text_size(px(t::TYPE_MICRO))
                                 .text_color(c::muted())
-                                .child("点击任意服务进入配置核对"),
+                                .child(tr("点击任意服务进入配置核对", "Click any service to review configuration")),
                         ),
                 );
                 for (idx, cand) in a.import_candidates.iter().enumerate() {
@@ -13083,7 +13128,7 @@ impl Home {
                             format!("{} → :{}", hps.join("/"), cand.container_port)
                         }
                     } else {
-                        "无 HTTP 端口".into()
+                        tr("无 HTTP 端口", "No HTTP port").into()
                     };
                     let mut tags = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
                     tags = tags.child(
@@ -13148,7 +13193,7 @@ impl Home {
                                 .font_family(MONO)
                                 .text_size(px(t::TYPE_MICRO))
                                 .text_color(c::muted())
-                                .child(format!("网络 {}", cand.extra_networks.join(", "))),
+                                .child(if is_en() { format!("Net {}", cand.extra_networks.join(", ")) } else { format!("网络 {}", cand.extra_networks.join(", ")) }),
                         );
                     }
                     if !cand.mounts.is_empty() {
@@ -13170,9 +13215,9 @@ impl Home {
                                         .text_size(px(t::TYPE_MICRO))
                                         .text_color(if has_rw { c::warn() } else { c::muted() })
                                         .child(if has_rw {
-                                            format!("{} 个可写挂载", cand.mounts.len())
+                                            if is_en() { format!("{} writable mounts", cand.mounts.len()) } else { format!("{} 个可写挂载", cand.mounts.len()) }
                                         } else {
-                                            format!("{} 个只读挂载", cand.mounts.len())
+                                            if is_en() { format!("{} read-only mounts", cand.mounts.len()) } else { format!("{} 个只读挂载", cand.mounts.len()) }
                                         }),
                                 ),
                         );
@@ -13185,7 +13230,7 @@ impl Home {
                             .bg(c::warn_soft())
                             .text_size(px(t::TYPE_MICRO))
                             .text_color(c::warn())
-                            .child("停旧启新")
+                            .child(tr("停旧启新", "Stop-Old-First"))
                     } else {
                         div()
                             .px(px(7.0))
@@ -13194,7 +13239,7 @@ impl Home {
                             .bg(c::online_soft())
                             .text_size(px(t::TYPE_MICRO))
                             .text_color(c::online())
-                            .child("支持零中断")
+                            .child(tr("支持零中断", "Zero-Downtime Ready"))
                     };
                     list = list.child(
                         div()
@@ -13298,7 +13343,7 @@ impl Home {
                                     .gap(px(4.0))
                                     .text_size(px(t::TYPE_CAPTION))
                                     .text_color(c::secondary())
-                                    .child("迁入")
+                                    .child(tr("迁入", "Import"))
                                     .child(icon(IconName::ChevronRight, 13.0, c::muted())),
                             ),
                     );
@@ -13357,10 +13402,17 @@ impl Home {
                         div()
                             .text_size(px(t::TYPE_CAPTION))
                             .text_color(c::muted())
-                            .child(format!(
-                                "已识别 {} 个环境变量，迁入时将在服务器本地直接提取写入 0600 机密文件，不经客户端回传明文；宿主机端口映射已默认移除（host_port=0）。",
-                                cand.env_keys.len()
-                            )),
+                            .child(if is_en() {
+                                format!(
+                                    "Detected {} env vars. They will be extracted directly on the server into a 0600 secret file without transmitting plaintext to the client; host port mapping is removed by default (host_port=0).",
+                                    cand.env_keys.len()
+                                )
+                            } else {
+                                format!(
+                                    "已识别 {} 个环境变量，迁入时将在服务器本地直接提取写入 0600 机密文件，不经客户端回传明文；宿主机端口映射已默认移除（host_port=0）。",
+                                    cand.env_keys.len()
+                                )
+                            }),
                     ),
             );
 
@@ -13391,23 +13443,23 @@ impl Home {
 
             if let (Some(id_i), Some(name_i)) = (&a.import_id_in, &a.import_name_in) {
                 body = body.child(form_pair(
-                    form_field("应用标识").required().hint("/opt/otter/apps/<标识>").child(text_field(id_i).mono(true)),
-                    form_field("应用名称").required().hint("界面展示名称").child(text_field(name_i)),
+                    form_field(tr("应用标识", "App ID")).required().hint(tr("/opt/otter/apps/<标识>", "/opt/otter/apps/<id>")).child(text_field(id_i).mono(true)),
+                    form_field(tr("应用名称", "App Name")).required().hint(tr("界面展示名称", "Display name in UI")).child(text_field(name_i)),
                 ));
             }
             if let (Some(svc_i), Some(port_i)) = (&a.import_svc_in, &a.import_port_in) {
                 body = body.child(form_pair(
-                    form_field("服务名称").required().hint("应用内服务标识").child(text_field(svc_i).mono(true)),
-                    form_field("容器端口").required().hint("容器内监听端口").child(text_field(port_i).mono(true)),
+                    form_field(tr("服务名称", "Service Name")).required().hint(tr("应用内服务标识", "Service identifier within app")).child(text_field(svc_i).mono(true)),
+                    form_field(tr("容器端口", "Container Port")).required().hint(tr("容器内监听端口", "Port listened inside container")).child(text_field(port_i).mono(true)),
                 ));
             }
             if let Some(hc_i) = &a.import_hc_path_in {
                 let hc_hint = match svc.map(|s| s.health.kind) {
-                    Some(HealthKind::Cmd) => "原容器已配置命令探针；如需改为 HTTP 探测可填写路径（如 /health）",
-                    Some(HealthKind::Tcp) => "原容器已配置 TCP 探针；如需改为 HTTP 探测可填写路径",
-                    _ => "填写 HTTP 路径（如 /health）用于就绪探针，留空则不新增 HTTP 探针",
+                    Some(HealthKind::Cmd) => tr("原容器已配置命令探针；如需改为 HTTP 探测可填写路径（如 /health）", "Original container has a CMD probe; enter a path (e.g. /health) to switch to HTTP probe"),
+                    Some(HealthKind::Tcp) => tr("原容器已配置 TCP 探针；如需改为 HTTP 探测可填写路径", "Original container has a TCP probe; enter a path to switch to HTTP probe"),
+                    _ => tr("填写 HTTP 路径（如 /health）用于就绪探针，留空则不新增 HTTP 探针", "Enter HTTP path (e.g. /health) for readiness probe; leave blank to skip"),
                 };
-                body = body.child(form_field("健康检查路径").hint(hc_hint).child(text_field(hc_i).mono(true)));
+                body = body.child(form_field(tr("健康检查路径", "Health Check Path")).hint(hc_hint).child(text_field(hc_i).mono(true)));
             }
 
             // 外部网络标签
@@ -13418,7 +13470,7 @@ impl Home {
                     div()
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::ghost())
-                        .child("无外部网络（仅接入 otter-edge 与应用内网）"),
+                        .child(tr("无外部网络（仅接入 otter-edge 与应用内网）", "No external networks (otter-edge & app network only)")),
                 );
             } else {
                 for (ni, net) in extra_nets.iter().enumerate() {
@@ -13467,8 +13519,8 @@ impl Home {
                 }
             }
             body = body.child(
-                form_field("保留的外部 Docker 网络")
-                    .hint("用于直连现有数据库/缓存（PostgreSQL / Redis 等），点击 × 可移除")
+                form_field(tr("保留的外部 Docker 网络", "Preserved External Docker Networks"))
+                    .hint(tr("用于直连现有数据库/缓存（PostgreSQL / Redis 等），点击 × 可移除", "Connect directly to existing databases/caches (PostgreSQL / Redis, etc.); click × to remove"))
                     .child(nets_row),
             );
 
@@ -13480,7 +13532,7 @@ impl Home {
                     div()
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::ghost())
-                        .child("无存储挂载（纯无状态服务，支持零中断蓝绿升级）"),
+                        .child(tr("无存储挂载（纯无状态服务，支持零中断蓝绿升级）", "No storage mounts (stateless, supports zero-downtime upgrades)")),
                 );
             } else {
                 for (mi, m) in mounts.iter().enumerate() {
@@ -13567,8 +13619,8 @@ impl Home {
                 }
             }
             body = body.child(
-                form_field("存储挂载卷")
-                    .hint("点击 RO/RW 可切换只读状态，或点击 × 移除不再需要的挂载（如日志目录）")
+                form_field(tr("存储挂载卷", "Storage Volumes"))
+                    .hint(tr("点击 RO/RW 可切换只读状态，或点击 × 移除不再需要的挂载（如日志目录）", "Click RO/RW to toggle read-only, or × to remove unwanted mounts (e.g. log dirs)"))
                     .child(mnts_col),
             );
 
@@ -13579,7 +13631,7 @@ impl Home {
                     div()
                         .text_size(px(t::TYPE_CAPTION))
                         .text_color(c::ghost())
-                        .child("未匹配到现有 OpenResty 站点域名（迁入后可在应用详情中随时绑定域名）"),
+                        .child(tr("未匹配到现有 OpenResty 站点域名（迁入后可在应用详情中随时绑定域名）", "No matching OpenResty site domains found (you can bind domains anytime in App Details)")),
                 );
             } else {
                 for d in &cand.domains {
@@ -13629,9 +13681,9 @@ impl Home {
                                             .text_size(px(t::TYPE_MICRO))
                                             .text_color(if d.cert.is_empty() { c::muted() } else { c::accent() })
                                             .child(if d.cert.is_empty() {
-                                                "仅 HTTP".to_string()
+                                                tr("仅 HTTP", "HTTP Only").to_string()
                                             } else {
-                                                format!("证书: {}", d.cert)
+                                                if is_en() { format!("Cert: {}", d.cert) } else { format!("证书: {}", d.cert) }
                                             }),
                                     )
                                     .when(d.force_https, |el| {
@@ -13643,7 +13695,7 @@ impl Home {
                                                 .bg(c::hover())
                                                 .text_size(px(t::TYPE_MICRO))
                                                 .text_color(c::secondary())
-                                                .child("强制 HTTPS"),
+                                                .child(tr("强制 HTTPS", "Force HTTPS")),
                                         )
                                     })
                                     .when(d.has_custom_directives, |el| {
@@ -13655,14 +13707,14 @@ impl Home {
                                                 .bg(c::warn_soft())
                                                 .text_size(px(t::TYPE_MICRO))
                                                 .text_color(c::warn())
-                                                .child("含自定义指令"),
+                                                .child(tr("含自定义指令", "Custom directives")),
                                         )
                                     }),
                             ),
                     );
                 }
             }
-            body = body.child(form_field("归并后的域名与证书").child(dom_col));
+            body = body.child(form_field(tr("归并后的域名与证书", "Merged Domains & Certificates")).child(dom_col));
 
             if !plan.legacy_conf_files.is_empty() {
                 let mut conf_row = div().flex().flex_row().flex_wrap().gap(px(6.0));
@@ -13682,8 +13734,8 @@ impl Home {
                     );
                 }
                 body = body.child(
-                    form_field("将被归档接管的旧站点配置")
-                        .hint("切流时将移至 /opt/otter/websites/conf/conf.d.migrated-app-<id>/ 备份，失败自动还原")
+                    form_field(tr("将被归档接管的旧站点配置", "Legacy Site Configs to Archive"))
+                        .hint(tr("切流时将移至 /opt/otter/websites/conf/conf.d.migrated-app-<id>/ 备份，失败自动还原", "Backed up to /opt/otter/websites/conf/conf.d.migrated-app-<id>/ on cutover; auto-restored on failure"))
                         .child(conf_row),
                 );
             }
@@ -13696,11 +13748,11 @@ impl Home {
                 form_check(
                     "app-imp-stop-first",
                     plan.stop_old_first,
-                    "先停旧容器再启新容器（适合有状态/可写卷）",
+                    tr("先停旧容器再启新容器（适合有状态/可写卷）", "Stop old container before starting new one (for stateful / writable volumes)"),
                     if has_rw {
-                        "检测到可写存储卷，强烈建议保持开启以避免双容器同时写入锁冲突"
+                        tr("检测到可写存储卷，强烈建议保持开启以避免双容器同时写入锁冲突", "Writable volume detected; strongly recommended to prevent concurrent write lock conflicts")
                     } else {
-                        "取消勾选则先启动新容器并等待就绪后再切流并停止旧容器（零中断热切换）"
+                        tr("取消勾选则先启动新容器并等待就绪后再切流并停止旧容器（零中断热切换）", "Uncheck to start new container until ready, then switch traffic and stop old container (zero-downtime)")
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -13714,8 +13766,8 @@ impl Home {
                 form_check(
                     "app-imp-au",
                     au_enabled,
-                    "开启镜像自动更新",
-                    "由服务器统一每分钟调度器按下方频率独立检查（替代 Watchtower）",
+                    tr("开启镜像自动更新", "Enable Image Auto-Update"),
+                    tr("由服务器统一每分钟调度器按下方频率独立检查（替代 Watchtower）", "Checked independently on the schedule below by the server's per-minute scheduler (replaces Watchtower)"),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(s) = this
@@ -13732,9 +13784,9 @@ impl Home {
             );
             if au_enabled {
                 let modes = [
-                    crate::ui::MenuItem::new("每天定时"),
-                    crate::ui::MenuItem::new("每 N 小时"),
-                    crate::ui::MenuItem::new("每 N 分钟"),
+                    crate::ui::MenuItem::new(tr("每天定时", "Daily at time")),
+                    crate::ui::MenuItem::new(tr("每 N 小时", "Every N hours")),
+                    crate::ui::MenuItem::new(tr("每 N 分钟", "Every N minutes")),
                 ];
                 let (ae1, ae2, ae3) = (cx.entity(), cx.entity(), cx.entity());
                 let au_sel = select_sized(
@@ -13774,9 +13826,9 @@ impl Home {
                     None,
                 );
                 let val_hint = match a.import_au_mode_idx {
-                    1 => "每隔多少小时，例如 6",
-                    2 => "每隔多少分钟，例如 30",
-                    _ => "每天检查时刻，例如 03:00",
+                    1 => tr("每隔多少小时，例如 6", "Every N hours, e.g. 6"),
+                    2 => tr("每隔多少分钟，例如 30", "Every N minutes, e.g. 30"),
+                    _ => tr("每天检查时刻，例如 03:00", "Daily check time, e.g. 03:00"),
                 };
                 let prune_old = svc.is_none_or(|s| s.auto_update.prune_old);
                 let mut au_box = div()
@@ -13792,16 +13844,16 @@ impl Home {
                     .gap(px(10.0));
                 if let Some(vi) = &a.import_au_val_in {
                     au_box = au_box.child(form_pair(
-                        form_field("更新频率").child(au_sel),
-                        form_field("时间 / 间隔").hint(val_hint).child(text_field(vi).mono(true)),
+                        form_field(tr("更新频率", "Check Frequency")).child(au_sel),
+                        form_field(tr("时间 / 间隔", "Time / Interval")).hint(val_hint).child(text_field(vi).mono(true)),
                     ));
                 }
                 au_box = au_box.child(
                     form_check(
                         "app-imp-au-prune",
                         prune_old,
-                        "更新后自动清理旧镜像",
-                        "释放不再被引用的旧版本镜像层",
+                        tr("更新后自动清理旧镜像", "Auto-prune old images after update"),
+                        tr("释放不再被引用的旧版本镜像层", "Reclaim unused old image layers"),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(s) = this
@@ -13821,11 +13873,11 @@ impl Home {
             let zd_el = form_check(
                 "app-imp-zd",
                 zd_enabled,
-                "开启零中断蓝绿升级（zero_downtime）",
+                tr("开启零中断蓝绿升级（zero_downtime）", "Enable Zero-Downtime Blue/Green Upgrade (zero_downtime)"),
                 if has_rw {
-                    "警告：当前服务存在可写存储挂载，零中断切换期间新旧副本会短暂并行写入；若含 SQLite 等独占锁文件请谨慎开启"
+                    tr("警告：当前服务存在可写存储挂载，零中断切换期间新旧副本会短暂并行写入；若含 SQLite 等独占锁文件请谨慎开启", "Warning: writable mount attached. New and old replicas briefly write in parallel during zero-downtime switch; use caution with exclusive locks like SQLite")
                 } else {
-                    "升级时先启新副本就绪后再切流下线旧副本，避免服务中断"
+                    tr("升级时先启新副本就绪后再切流下线旧副本，避免服务中断", "Starts new replicas until ready before switching traffic and stopping old ones")
                 },
             )
             .on_click(cx.listener(|this, _, _, cx| {
@@ -13841,7 +13893,7 @@ impl Home {
                 }
             }));
             strat_col = strat_col.child(zd_el);
-            body = body.child(form_field("切流与升级策略").child(strat_col));
+            body = body.child(form_field(tr("切流与升级策略", "Cutover & Upgrade Strategy")).child(strat_col));
         }
 
         scroll = scroll.child(body);
@@ -13849,7 +13901,7 @@ impl Home {
         let foot_msg = if let Some(e) = &a.import_err {
             Some((e.clone().into(), c::danger()))
         } else if running {
-            Some(("正在服务器执行迁入与切流，请稍候…".into(), c::accent()))
+            Some((tr("正在服务器执行迁入与切流，请稍候…", "Importing and cutting over traffic on server…").into(), c::accent()))
         } else {
             None
         };
@@ -13857,7 +13909,7 @@ impl Home {
         let mut foot_btns: Vec<AnyElement> = Vec::new();
         if a.import_step == 0 {
             foot_btns.push(
-                crate::node_form::ctl_btn("app-imp-rescan", None, "重新扫描", 34.0)
+                crate::node_form::ctl_btn("app-imp-rescan", None, tr("重新扫描", "Rescan"), 34.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.dock.apps.import_scanning {
                             this.apps_start_import_scan(cx);
@@ -13866,7 +13918,7 @@ impl Home {
                     .into_any_element(),
             );
             foot_btns.push(
-                crate::node_form::ctl_btn("app-imp-cancel", None, "取消", 34.0)
+                crate::node_form::ctl_btn("app-imp-cancel", None, tr("取消", "Cancel"), 34.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dock.apps.import_open = false;
                         cx.notify();
@@ -13875,7 +13927,7 @@ impl Home {
             );
         } else {
             foot_btns.push(
-                crate::node_form::ctl_btn("app-imp-back", None, "上一步", 34.0)
+                crate::node_form::ctl_btn("app-imp-back", None, tr("上一步", "Back"), 34.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.dock.apps.import_running {
                             this.dock.apps.import_step = 0;
@@ -13886,7 +13938,7 @@ impl Home {
                     .into_any_element(),
             );
             foot_btns.push(
-                crate::node_form::ctl_btn("app-imp-cancel2", None, "取消", 34.0)
+                crate::node_form::ctl_btn("app-imp-cancel2", None, tr("取消", "Cancel"), 34.0)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.dock.apps.import_running {
                             this.dock.apps.import_open = false;
@@ -13899,9 +13951,9 @@ impl Home {
             foot_btns.push(
                 pri_btn(
                     "app-imp-submit",
-                    if running { "迁入中…" } else { "确认并迁入" },
+                    if running { tr("迁入中…", "Importing…") } else { tr("确认并迁入", "Confirm & Import") },
                     can_submit,
-                    running.then(|| "迁入中…".into()),
+                    running.then(|| tr("迁入中…", "Importing…").into()),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.apps_submit_import(cx);
@@ -14319,7 +14371,7 @@ fn parse_global_log_output(raw: &str) -> Vec<GlobalLogLine> {
                     seq,
                     GlobalLogLine {
                         ts_ms: None,
-                        svc: "日志".to_string(),
+                        svc: tr("日志", "Logs").to_string(),
                         msg: line.to_string(),
                     },
                 ));

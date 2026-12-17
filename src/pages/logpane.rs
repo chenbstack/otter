@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::InputState;
 
 use super::super::*;
+use crate::i18n::{is_en, tr};
 use super::dockerpages::{icon_btn, loading, small};
 use super::syspages::tip;
 use crate::logview::LogView;
@@ -89,7 +90,7 @@ impl LogPane {
     /// 暂停时文本冻结,正在选的内容不会被刷新冲掉;搜索词变了、还没显示过时照常更新
     pub fn sync(&mut self, window: &mut Window, cx: &mut Context<Home>) {
         if self.search.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("搜索日志"));
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索日志", "Search logs")));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();
             self.search = Some(s);
         }
@@ -124,7 +125,11 @@ impl Home {
         let count = match &pane.lines {
             Some(Ok(l)) if !q.is_empty() => {
                 let l = pane.recent(l);
-                format!("{} / {} 行", l.iter().filter(|x| hit(x)).count(), l.len())
+                if is_en() {
+                    format!("{} / {} lines", l.iter().filter(|x| hit(x)).count(), l.len())
+                } else {
+                    format!("{} / {} 行", l.iter().filter(|x| hit(x)).count(), l.len())
+                }
             }
             _ => String::new(),
         };
@@ -133,7 +138,7 @@ impl Home {
             crate::ui::SEARCH_H,
             id,
             IconName::List,
-            TAILS.iter().map(|n| crate::ui::MenuItem::new(format!("{n} 行"))).collect(),
+            TAILS.iter().map(|n| crate::ui::MenuItem::new(if is_en() { format!("{n} lines") } else { format!("{n} 行") })).collect(),
             pane.tail,
             pane.tail_open,
             move |_, cx| {
@@ -178,7 +183,7 @@ impl Home {
                     p.paused = !p.paused;
                     cx.notify();
                 })),
-                if follow { "正在跟随最新,点一下暂停" } else { "跟随最新" },
+                if follow { tr("正在跟随最新,点一下暂停", "Following latest, click to pause") } else { tr("跟随最新", "Follow latest") },
             ))
             .child(tip(
                 icon_btn((id, 1usize), IconName::RefreshCw, c::muted()).on_click(cx.listener(move |this, _, _, cx| {
@@ -187,13 +192,13 @@ impl Home {
                     p.paused = false;
                     cx.notify();
                 })),
-                "刷新",
+                tr("刷新", "Refresh"),
             ));
         let content: AnyElement = match &pane.lines {
-            None => loading("正在读取日志…").into_any_element(),
-            Some(Err(e)) => drawer_note(IconName::TriangleAlert, "读不到日志", e.clone()),
-            Some(Ok(lines)) if lines.is_empty() => drawer_note(IconName::ScrollText, "还没有日志", empty),
-            Some(Ok(lines)) if !lines.iter().any(hit) => drawer_note(IconName::ScrollText, "没有匹配的日志", "换个关键字试试"),
+            None => loading(tr("正在读取日志…", "Loading logs…")).into_any_element(),
+            Some(Err(e)) => drawer_note(IconName::TriangleAlert, tr("读不到日志", "Unable to load logs"), e.clone()),
+            Some(Ok(lines)) if lines.is_empty() => drawer_note(IconName::ScrollText, tr("还没有日志", "No logs yet"), empty),
+            Some(Ok(lines)) if !lines.iter().any(hit) => drawer_note(IconName::ScrollText, tr("没有匹配的日志", "No matching logs"), tr("换个关键字试试", "Try a different keyword")),
             // 日志区是一块下沉的「控制台」,和上面的工具栏分开;里面是只读文本区(可选中复制),
             // 点一下或滚动就暂停跟随,免得刷新冲掉选区
             Some(Ok(_)) => div()
@@ -279,7 +284,7 @@ impl Home {
         let sub = div().truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(status));
         let close = drawer_close("out-log-close").on_click(cx.listener(|this, _, _, cx| this.output_close(cx)));
         let head = drawer_head(IconName::ScrollText, title, sub, [], close);
-        let body = self.log_pane("out-log", &self.dock.out.logs, |h| &mut h.dock.out.logs, "任务还没有输出", cx);
+        let body = self.log_pane("out-log", &self.dock.out.logs, |h| &mut h.dock.out.logs, tr("任务还没有输出", "No output from this task yet"), cx);
         Some(crate::ui::drawer("out-log-drawer", drawer_width(window), true, cx.listener(|this, _, _, cx| this.output_close(cx)), [head.into_any_element(), body]).on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
                 this.output_close(cx);
@@ -337,7 +342,7 @@ pub(crate) fn drawer_head(ic: IconName, name: impl Into<SharedString>, sub: Div,
                 .child(div().flex_1().min_w_0().overflow_hidden().flex().flex_col().child(div().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(name.into())).child(sub)),
         )
         .child(div().h_full().flex_shrink_0().flex().flex_row().gap(px(20.0)).children(tabs))
-        .child(tip(close, "关闭"))
+        .child(tip(close, tr("关闭", "Close")))
 }
 
 /// 抽屉头的关闭按钮(调用方接 `on_click`)

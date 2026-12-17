@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::apps::{AppService, AppsSnapshot};
 use crate::dbinst;
 use crate::docker::{Container, Snapshot};
+use crate::i18n::{is_en, tr};
 use crate::web::{Backend, SiteKind, WebState};
 
 // ---- 布局常量（对齐 Zeabur 紧凑工程比例）---------------------------------------
@@ -41,10 +42,10 @@ impl TopoLane {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Web => "对外入口",
-            Self::Internal => "业务服务",
-            Self::Worker => "后台任务",
-            Self::Data => "数据存储",
+            Self::Web => tr("对外入口", "Web"),
+            Self::Internal => tr("业务服务", "Services"),
+            Self::Worker => tr("后台任务", "Worker"),
+            Self::Data => tr("数据存储", "Data"),
         }
     }
 
@@ -83,10 +84,10 @@ pub enum TopoKind {
 impl TopoKind {
     pub fn tag(&self) -> &'static str {
         match self {
-            Self::AppService { .. } => "应用",
-            Self::Database { .. } => "数据库",
-            Self::ComposeService { .. } => "堆栈",
-            Self::Standalone => "容器",
+            Self::AppService { .. } => tr("应用", "App"),
+            Self::Database { .. } => tr("数据库", "Database"),
+            Self::ComposeService { .. } => tr("堆栈", "Stack"),
+            Self::Standalone => tr("容器", "Container"),
         }
     }
 }
@@ -261,10 +262,15 @@ impl EdgeTraffic {
         if self.bytes_per_sec >= 1.0 {
             parts.push(format_bps(self.bytes_per_sec));
         } else if self.total_bytes > 0 {
-            parts.push(format!("累计 {}", format_bytes_short(self.total_bytes)));
+            let short = format_bytes_short(self.total_bytes);
+            parts.push(if is_en() { format!("Total {short}") } else { format!("累计 {short}") });
         }
         if self.active_conns > 0 {
-            parts.push(format!("{} 条连接", self.active_conns));
+            parts.push(if is_en() {
+                if self.active_conns == 1 { "1 conn".to_string() } else { format!("{} conns", self.active_conns) }
+            } else {
+                format!("{} 条连接", self.active_conns)
+            });
         }
         if self.err_5xx > 0 {
             parts.push(format!("{}×5xx", self.err_5xx));
@@ -1730,11 +1736,13 @@ pub fn build_graph(
             for r in &dom.routes {
                 if !r.target_service.is_empty() && r.target_service != svc.name {
                     let target_id = format!("app:{app_id}:{}", r.target_service);
-                    add_edge(nid, &target_id, TopoEdgeKind::Declared, format!("反代路由 {}", r.path), false);
+                    let ev = if is_en() { format!("Proxy route {}", r.path) } else { format!("反代路由 {}", r.path) };
+                    add_edge(nid, &target_id, TopoEdgeKind::Declared, ev, false);
                 } else if !r.target_url.is_empty() {
                     for tok in extract_host_tokens(&r.target_url) {
                         if let Some(tid) = host_to_node.get(&tok) {
-                            add_edge(nid, tid, TopoEdgeKind::Declared, format!("反代路由 {} → {tok}", r.path), false);
+                            let ev = if is_en() { format!("Proxy route {} → {tok}", r.path) } else { format!("反代路由 {} → {tok}", r.path) };
+                            add_edge(nid, tid, TopoEdgeKind::Declared, ev, false);
                         }
                     }
                 }
@@ -1747,7 +1755,8 @@ pub fn build_graph(
             }
             for tok in extract_host_tokens(&e.value) {
                 if let Some(tid) = host_to_node.get(&tok) {
-                    add_edge(nid, tid, TopoEdgeKind::Inferred, format!("环境变量 {} → {tok}", e.key), false);
+                    let ev = if is_en() { format!("Env {} → {tok}", e.key) } else { format!("环境变量 {} → {tok}", e.key) };
+                    add_edge(nid, tid, TopoEdgeKind::Inferred, ev, false);
                 }
             }
         }
@@ -1761,7 +1770,8 @@ pub fn build_graph(
                     continue;
                 }
                 if other.lane > node_by_id[nid].lane || other.lane == TopoLane::Data {
-                    add_edge(nid, &other.id, TopoEdgeKind::Declared, format!("附加网络 {en}"), false);
+                    let ev = if is_en() { format!("Attached network {en}") } else { format!("附加网络 {en}") };
+                    add_edge(nid, &other.id, TopoEdgeKind::Declared, ev, false);
                 }
             }
         }
@@ -1778,7 +1788,8 @@ pub fn build_graph(
                     .get(&peer.ip)
                     .or_else(|| if is_local_or_private_host(&peer.ip) { port_to_node.get(&peer.port) } else { None });
                 if let Some(tid) = target_id {
-                    add_edge(&n.id, tid, TopoEdgeKind::Declared, format!("实时连接 :{}", peer.port), false);
+                    let ev = if is_en() { format!("Live conn :{}", peer.port) } else { format!("实时连接 :{}", peer.port) };
+                    add_edge(&n.id, tid, TopoEdgeKind::Declared, ev, false);
                     let key = (n.id.clone(), tid.clone());
                     let tr = edge_traffic_map.entry(key.clone()).or_default();
                     let weight = peer.conns.max(1);
@@ -1799,7 +1810,8 @@ pub fn build_graph(
             for (var, tokens) in &pr.env_hosts {
                 for tok in tokens {
                     if let Some(tid) = host_to_node.get(tok) {
-                        add_edge(&n.id, tid, TopoEdgeKind::Inferred, format!("环境变量 {var} → {tok}"), false);
+                        let ev = if is_en() { format!("Env {var} → {tok}") } else { format!("环境变量 {var} → {tok}") };
+                        add_edge(&n.id, tid, TopoEdgeKind::Inferred, ev, false);
                     }
                 }
             }
@@ -1808,7 +1820,8 @@ pub fn build_graph(
                 if let Some(tid) = port_to_node.get(port) {
                     if let Some(target) = node_by_id.get(tid) {
                         if target.lane >= n.lane || target.lane == TopoLane::Data {
-                            add_edge(&n.id, tid, TopoEdgeKind::Inferred, format!("环境变量 {var} → :{port}"), false);
+                            let ev = if is_en() { format!("Env {var} → :{port}") } else { format!("环境变量 {var} → :{port}") };
+                            add_edge(&n.id, tid, TopoEdgeKind::Inferred, ev, false);
                         }
                     }
                 }
@@ -1833,7 +1846,8 @@ pub fn build_graph(
                     continue;
                 }
                 if let Some(tid) = resolve(*p, h) {
-                    add_edge(rid, tid, TopoEdgeKind::Declared, format!("同站反代路由 {path}"), false);
+                    let ev = if is_en() { format!("Site proxy route {path}") } else { format!("同站反代路由 {path}") };
+                    add_edge(rid, tid, TopoEdgeKind::Declared, ev, false);
                 }
             }
         }
@@ -1914,9 +1928,12 @@ pub fn build_graph(
     for (gid, tid) in &matched_gw_edges {
         if let Some((doms, dst)) = gw_edge_doms.get(&(gid.clone(), tid.clone())) {
             let reason = if doms.is_empty() {
-                format!("反代 → {dst}")
+                if is_en() { format!("Proxy → {dst}") } else { format!("反代 → {dst}") }
             } else {
-                doms.iter().map(|d| format!("反代 {d} → {dst}")).collect::<Vec<_>>().join("\n")
+                doms.iter()
+                    .map(|d| if is_en() { format!("Proxy {d} → {dst}") } else { format!("反代 {d} → {dst}") })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             add_edge(gid, tid, TopoEdgeKind::Declared, reason, false);
         }
@@ -1981,9 +1998,10 @@ pub fn build_graph(
                 continue;
             }
             let reason = if tf_hosts.is_empty() {
-                "Traefik 标签路由".to_string()
+                tr("Traefik 标签路由", "Traefik label route").to_string()
             } else {
-                format!("Traefik 反代 {}", tf_hosts.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+                let hosts = tf_hosts.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+                if is_en() { format!("Traefik proxy {hosts}") } else { format!("Traefik 反代 {hosts}") }
             };
             // 若有多个 Traefik 实例，优先连共享自定义网络的实例；否则连全部（通常只有 1 个）
             let matched_gws: Vec<&String> = traefik_gw_ids
@@ -2018,7 +2036,11 @@ pub fn build_graph(
         if members.len() < 2 {
             continue;
         }
-        let label = if gk.starts_with("app:") { "同应用内网" } else { "Compose 同栈网络" };
+        let label = if gk.starts_with("app:") {
+            tr("同应用内网", "App internal network")
+        } else {
+            tr("Compose 同栈网络", "Compose stack network")
+        };
         for a in &members {
             for b in &members {
                 if a.id == b.id || a.lane >= b.lane {
@@ -2053,7 +2075,8 @@ pub fn build_graph(
                     continue;
                 }
                 if b.lane == TopoLane::Data || a.lane == TopoLane::Web {
-                    add_edge(&a.id, &b.id, TopoEdgeKind::Inferred, format!("共享网络 {net}"), true);
+                    let ev = if is_en() { format!("Shared network {net}") } else { format!("共享网络 {net}") };
+                    add_edge(&a.id, &b.id, TopoEdgeKind::Inferred, ev, true);
                 }
             }
         }
@@ -2106,7 +2129,7 @@ pub fn build_graph(
                 }
                 if let Some((_, reasons)) = edge_map.get(key) {
                     for r in reasons {
-                        if let Some(rest) = r.strip_prefix("环境变量 ") {
+                        if let Some(rest) = r.strip_prefix("环境变量 ").or_else(|| r.strip_prefix("Env ")) {
                             let var = rest.split_whitespace().next().unwrap_or("");
                             for part in var.to_ascii_lowercase().split('_') {
                                 if part.len() >= 3
@@ -2206,8 +2229,8 @@ pub fn build_graph(
         }
         let lane_a = node_by_id.get(&a).map(|n| n.lane).unwrap_or(TopoLane::Internal);
         let lane_b = node_by_id.get(&b).map(|n| n.lane).unwrap_or(TopoLane::Internal);
-        let a_has_proxy = edge_map.get(&(a.clone(), b.clone())).is_some_and(|(_, rs)| rs.iter().any(|r| r.contains("反代")));
-        let b_has_proxy = edge_map.get(&rev_key).is_some_and(|(_, rs)| rs.iter().any(|r| r.contains("反代")));
+        let a_has_proxy = edge_map.get(&(a.clone(), b.clone())).is_some_and(|(_, rs)| rs.iter().any(|r| r.contains("反代") || r.contains("Proxy") || r.contains("proxy")));
+        let b_has_proxy = edge_map.get(&rev_key).is_some_and(|(_, rs)| rs.iter().any(|r| r.contains("反代") || r.contains("Proxy") || r.contains("proxy")));
         let keep_ab = if lane_a != lane_b {
             lane_a < lane_b
         } else if a_has_proxy != b_has_proxy {
@@ -2839,10 +2862,10 @@ fn status_health_hint(status: &str) -> String {
 
 fn summarize_replicas(reps: &[TopoReplica], desired: usize) -> (TopoHealth, String, Option<String>) {
     if desired == 0 {
-        return (TopoHealth::Stopped, "已缩容为 0".into(), None);
+        return (TopoHealth::Stopped, tr("已缩容为 0", "Scaled to 0").into(), None);
     }
     if reps.is_empty() {
-        return (TopoHealth::Stopped, "未启动".into(), Some("无运行容器".into()));
+        return (TopoHealth::Stopped, tr("未启动", "Not started").into(), Some(tr("无运行容器", "No running containers").into()));
     }
     let oom = reps.iter().any(|r| r.oom_killed);
     let unhealthy = reps.iter().any(|r| r.running() && r.health == "unhealthy");
@@ -2851,13 +2874,14 @@ fn summarize_replicas(reps: &[TopoReplica], desired: usize) -> (TopoHealth, Stri
     let running = reps.iter().filter(|r| r.running()).count();
 
     if oom {
-        return (TopoHealth::Fail, "OOM 异常".into(), Some("内存溢出 (OOMKilled)".into()));
+        return (TopoHealth::Fail, tr("OOM 异常", "OOM killed").into(), Some(tr("内存溢出 (OOMKilled)", "Out of memory (OOMKilled)").into()));
     }
     if restarting {
-        return (TopoHealth::Fail, "反复重启".into(), Some(format!("重启中 ({max_restarts} 次)")));
+        let detail = if is_en() { format!("Restarting ({max_restarts}x)") } else { format!("重启中 ({max_restarts} 次)") };
+        return (TopoHealth::Fail, tr("反复重启", "Crash looping").into(), Some(detail));
     }
     if unhealthy {
-        return (TopoHealth::Fail, "不健康".into(), None);
+        return (TopoHealth::Fail, tr("不健康", "Unhealthy").into(), None);
     }
     if running == 0 {
         let non_zero = reps.iter().any(|r| {
@@ -2867,17 +2891,19 @@ fn summarize_replicas(reps: &[TopoReplica], desired: usize) -> (TopoHealth, Stri
                 && !r.status.contains("Exited (137)")
         });
         if non_zero {
-            return (TopoHealth::Fail, "异常退出".into(), Some("进程非 0 退出".into()));
+            return (TopoHealth::Fail, tr("异常退出", "Exited abnormally").into(), Some(tr("进程非 0 退出", "Process exited non-zero").into()));
         }
-        return (TopoHealth::Stopped, "已停止".into(), None);
+        return (TopoHealth::Stopped, tr("已停止", "Stopped").into(), None);
     }
     if running < desired {
-        return (TopoHealth::Warn, "部分运行".into(), Some(format!("仅 {running}/{desired} 副本就绪")));
+        let detail = if is_en() { format!("Only {running}/{desired} replicas ready") } else { format!("仅 {running}/{desired} 副本就绪") };
+        return (TopoHealth::Warn, tr("部分运行", "Partial").into(), Some(detail));
     }
     if max_restarts >= 5 {
-        return (TopoHealth::Warn, "运行中".into(), Some(format!("历史重启 {max_restarts} 次")));
+        let detail = if is_en() { format!("{max_restarts} restarts") } else { format!("历史重启 {max_restarts} 次") };
+        return (TopoHealth::Warn, tr("运行中", "Running").into(), Some(detail));
     }
-    (TopoHealth::Ok, "运行中".into(), None)
+    (TopoHealth::Ok, tr("运行中", "Running").into(), None)
 }
 
 // ---- Sugiyama 减交叉横向布局引擎 -----------------------------------------------
@@ -3743,6 +3769,296 @@ fn point_seg_dist(p: Pt, a: Pt, b: Pt) -> f32 {
     let proj_x = a.x + t * dx;
     let proj_y = a.y + t * dy;
     ((p.x - proj_x).powi(2) + (p.y - proj_y).powi(2)).sqrt()
+}
+
+/// 演示模式(`--demo`)用的生产级多泳道项目拓扑:覆盖 Web 入口 / 业务服务 / 后台任务 / 数据存储四条泳道与实时光纤流量
+pub fn demo_graph(filter: TopoFilter) -> TopoGraph {
+    let mk_rep = |name: &str, cpu: f32, mem_mb: u64, n: usize| -> Vec<TopoReplica> {
+        (0..n)
+            .map(|i| TopoReplica {
+                id: format!("demo-{name}-{i}"),
+                name: if n == 1 { name.to_string() } else { format!("{name}-{}", i + 1) },
+                state: "running".into(),
+                status: "Up 18 days (healthy)".into(),
+                restarts: 0,
+                oom_killed: false,
+                health: "healthy".into(),
+                cpu: Some(cpu / (n as f32)),
+                mem: Some((mem_mb * 1024 * 1024) / (n as u64)),
+            })
+            .collect()
+    };
+
+    let mut nodes = vec![
+        // 泳道 1:对外入口 (Web)
+        TopoNode {
+            id: "edge".into(),
+            name: "otter-edge".into(),
+            subtitle: "openresty:1.27".into(),
+            listen_line: Some(":443 · :80".into()),
+            group_label: Some(tr("网关入口", "Edge Gateway").into()),
+            lane: TopoLane::Web,
+            kind: TopoKind::AppService { app_id: "edge".into(), svc_name: "otter-edge".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 2,
+            desired: 2,
+            image: "openresty/openresty:1.27-alpine".into(),
+            domains: vec!["app.acme.dev".into(), "api.acme.dev".into()],
+            host_ports: vec!["0.0.0.0:443->443/tcp".into(), "0.0.0.0:80->80/tcp".into()],
+            networks: vec!["acme-edge".into(), "acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("otter-edge", 2.8, 248, 2),
+            updating: None,
+        },
+        TopoNode {
+            id: "docs".into(),
+            name: "docs-portal".into(),
+            subtitle: "nginx:1.27-alpine".into(),
+            listen_line: Some(tr("内网 :3000", "Internal :3000").into()),
+            group_label: Some(tr("前端门户", "Web Portal").into()),
+            lane: TopoLane::Web,
+            kind: TopoKind::AppService { app_id: "docs".into(), svc_name: "docs-portal".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 1,
+            desired: 1,
+            image: "nginx:1.27-alpine".into(),
+            domains: vec!["docs.acme.dev".into()],
+            host_ports: vec![],
+            networks: vec!["acme-edge".into(), "acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("docs-portal", 0.5, 64, 1),
+            updating: None,
+        },
+        // 泳道 2:业务服务 (Services)
+        TopoNode {
+            id: "api".into(),
+            name: "api-gateway".into(),
+            subtitle: "acme/api:2.4.1".into(),
+            listen_line: Some(tr("内网 :8080", "Internal :8080").into()),
+            group_label: Some(tr("核心业务", "Core Services").into()),
+            lane: TopoLane::Internal,
+            kind: TopoKind::AppService { app_id: "acme".into(), svc_name: "api-gateway".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 2,
+            desired: 2,
+            image: "ghcr.io/acme/api:2.4.1".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("api-gateway", 6.4, 512, 2),
+            updating: None,
+        },
+        TopoNode {
+            id: "auth".into(),
+            name: "auth-service".into(),
+            subtitle: "acme/auth:1.8.0".into(),
+            listen_line: Some(tr("内网 :8081", "Internal :8081").into()),
+            group_label: Some(tr("核心业务", "Core Services").into()),
+            lane: TopoLane::Internal,
+            kind: TopoKind::AppService { app_id: "acme".into(), svc_name: "auth-service".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 2,
+            desired: 2,
+            image: "ghcr.io/acme/auth:1.8.0".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("auth-service", 1.9, 218, 2),
+            updating: None,
+        },
+        TopoNode {
+            id: "copilot".into(),
+            name: "ai-copilot".into(),
+            subtitle: "acme/copilot:0.9.3".into(),
+            listen_line: Some(tr("内网 :8090", "Internal :8090").into()),
+            group_label: Some(tr("AI 引擎", "AI Engine").into()),
+            lane: TopoLane::Internal,
+            kind: TopoKind::AppService { app_id: "copilot".into(), svc_name: "ai-copilot".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 1,
+            desired: 1,
+            image: "ghcr.io/acme/copilot:0.9.3".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("ai-copilot", 11.2, 1220, 1),
+            updating: None,
+        },
+        // 泳道 3:后台任务 (Worker)
+        TopoNode {
+            id: "worker".into(),
+            name: "order-worker".into(),
+            subtitle: "acme/worker:2.4.1".into(),
+            listen_line: None,
+            group_label: Some(tr("异步队列", "Async Queue").into()),
+            lane: TopoLane::Worker,
+            kind: TopoKind::ComposeService { project: "acme".into(), service: "order-worker".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 2,
+            desired: 2,
+            image: "ghcr.io/acme/worker:2.4.1".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("order-worker", 3.6, 342, 2),
+            updating: None,
+        },
+        TopoNode {
+            id: "indexer".into(),
+            name: "media-indexer".into(),
+            subtitle: "acme/indexer:1.3.0".into(),
+            listen_line: None,
+            group_label: Some(tr("异步队列", "Async Queue").into()),
+            lane: TopoLane::Worker,
+            kind: TopoKind::ComposeService { project: "acme".into(), service: "media-indexer".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 1,
+            desired: 1,
+            image: "ghcr.io/acme/indexer:1.3.0".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![],
+            replicas: mk_rep("media-indexer", 4.1, 486, 1),
+            updating: None,
+        },
+        // 泳道 4:数据存储 (Data)
+        TopoNode {
+            id: "pg".into(),
+            name: "postgres-main".into(),
+            subtitle: "postgres:17".into(),
+            listen_line: Some("127.0.0.1:5432".into()),
+            group_label: Some(tr("关系数据库", "Relational DB").into()),
+            lane: TopoLane::Data,
+            kind: TopoKind::Database { engine: "PostgreSQL".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 1,
+            desired: 1,
+            image: "postgres:17-alpine".into(),
+            domains: vec![],
+            host_ports: vec!["127.0.0.1:5432->5432/tcp".into()],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![TopoVolume { name: "pg-data".into(), target: "/var/lib/postgresql/data".into(), size: Some("42.6 GB".into()) }],
+            replicas: mk_rep("postgres-main", 5.2, 1420, 1),
+            updating: None,
+        },
+        TopoNode {
+            id: "redis".into(),
+            name: "redis-cache".into(),
+            subtitle: "redis:7.4-alpine".into(),
+            listen_line: Some(tr("内网 :6379", "Internal :6379").into()),
+            group_label: Some(tr("缓存与队列", "Cache & Queue").into()),
+            lane: TopoLane::Data,
+            kind: TopoKind::Database { engine: "Redis".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 1,
+            desired: 1,
+            image: "redis:7.4-alpine".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![TopoVolume { name: "redis-aof".into(), target: "/data".into(), size: Some("1.8 GB".into()) }],
+            replicas: mk_rep("redis-cache", 1.8, 312, 1),
+            updating: None,
+        },
+        TopoNode {
+            id: "minio".into(),
+            name: "minio-assets".into(),
+            subtitle: "minio/minio:2026".into(),
+            listen_line: Some(tr("内网 :9000", "Internal :9000").into()),
+            group_label: Some(tr("对象存储", "Object Storage").into()),
+            lane: TopoLane::Data,
+            kind: TopoKind::ComposeService { project: "storage".into(), service: "minio-assets".into() },
+            health: TopoHealth::Ok,
+            status_word: tr("运行中", "Running").into(),
+            issue: None,
+            ready: 1,
+            desired: 1,
+            image: "minio/minio:latest".into(),
+            domains: vec![],
+            host_ports: vec![],
+            networks: vec!["acme-mesh".into()],
+            volumes: vec![TopoVolume { name: "s3-buckets".into(), target: "/data".into(), size: Some("128 GB".into()) }],
+            replicas: mk_rep("minio-assets", 1.1, 584, 1),
+            updating: None,
+        },
+    ];
+
+    let mk_edge = |from: &str, to: &str, kind: TopoEdgeKind, ev: &str, bps: f64, rpm: u32, conns: u32, rtt: f32| -> TopoEdge {
+        let mut tr = EdgeTraffic {
+            bytes_per_sec: bps,
+            tx_bytes_per_sec: bps * 0.35,
+            rx_bytes_per_sec: bps * 0.65,
+            reqs_per_min: rpm,
+            active_conns: conns,
+            total_bytes: (bps * 180.0) as u64,
+            rtt_ms: Some(rtt),
+            ..Default::default()
+        };
+        tr.recompute_intensity();
+        TopoEdge {
+            id: format!("{from}->{to}"),
+            from: from.into(),
+            to: to.into(),
+            kind,
+            evidence: ev.into(),
+            traffic: tr,
+        }
+    };
+
+    let mb = 1024.0 * 1024.0;
+    let kb = 1024.0;
+    let mut edges = vec![
+        mk_edge("edge", "api", TopoEdgeKind::Declared, tr("OpenResty 反代 /api", "OpenResty proxy /api"), 4.8 * mb, 640, 28, 1.2),
+        mk_edge("edge", "auth", TopoEdgeKind::Declared, tr("OpenResty 反代 /auth", "OpenResty proxy /auth"), 520.0 * kb, 190, 9, 0.9),
+        mk_edge("edge", "copilot", TopoEdgeKind::Declared, tr("OpenResty 反代 /ai", "OpenResty proxy /ai"), 2.1 * mb, 110, 14, 2.4),
+        mk_edge("api", "worker", TopoEdgeKind::Declared, tr("任务派发队列", "Task dispatch queue"), 680.0 * kb, 0, 8, 0.5),
+        mk_edge("api", "pg", TopoEdgeKind::Declared, "DATABASE_URL", 3.4 * mb, 0, 22, 0.7),
+        mk_edge("api", "redis", TopoEdgeKind::Declared, "REDIS_URL", 2.2 * mb, 0, 18, 0.3),
+        mk_edge("auth", "pg", TopoEdgeKind::Declared, "DATABASE_URL", 280.0 * kb, 0, 6, 0.6),
+        mk_edge("auth", "redis", TopoEdgeKind::Declared, "SESSION_REDIS", 920.0 * kb, 0, 12, 0.3),
+        mk_edge("copilot", "indexer", TopoEdgeKind::Declared, tr("向量索引管道", "Vector index pipeline"), 580.0 * kb, 0, 6, 0.8),
+        mk_edge("worker", "pg", TopoEdgeKind::Declared, tr("订单事务写入", "Order transaction write"), 840.0 * kb, 0, 10, 0.8),
+        mk_edge("worker", "redis", TopoEdgeKind::Declared, tr("延迟队列", "Delayed queue"), 210.0 * kb, 0, 5, 0.4),
+        mk_edge("indexer", "minio", TopoEdgeKind::Declared, "S3_ENDPOINT", 4.2 * mb, 0, 16, 1.1),
+        mk_edge("docs", "minio", TopoEdgeKind::Inferred, tr("静态资源 CDN 回源", "Static asset CDN origin"), 180.0 * kb, 0, 4, 0.9),
+    ];
+
+    match filter {
+        TopoFilter::All => {}
+        TopoFilter::AppsOnly => {
+            nodes.retain(|n| matches!(n.kind, TopoKind::AppService { .. }));
+        }
+        TopoFilter::IssuesOnly => {
+            nodes.retain(|n| n.health != TopoHealth::Ok);
+        }
+    }
+    let keep: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+    edges.retain(|e| keep.contains(e.from.as_str()) && keep.contains(e.to.as_str()));
+
+    TopoGraph { nodes, edges }
 }
 
 // ---- 单元测试 ------------------------------------------------------------------

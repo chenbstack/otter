@@ -7,6 +7,7 @@ use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState
 use super::dockerpages::{head, loading, row, small, state_color, table_flow};
 use crate::dbinst::{self, DbInstance, DbKind, DbRow, RedisInfo, UserRow};
 use crate::dbsecret;
+use crate::i18n::{is_en, tr};
 
 type Loaded<T> = Option<Result<T, String>>;
 
@@ -188,8 +189,8 @@ fn keep_old<T>(slot: &mut Loaded<T>, new: Result<T, String>) {
 }
 
 
-const SUBS: [&str; 3] = ["数据库", "用户", "设置"];
-const SUBS_REDIS: [&str; 2] = ["概览", "设置"];
+const SUBS: [(&str, &str); 3] = [("数据库", "Databases"), ("用户", "Users"), ("设置", "Settings")];
+const SUBS_REDIS: [(&str, &str); 2] = [("概览", "Overview"), ("设置", "Settings")];
 
 impl DbMgr {
     fn reset(&mut self, cur: &str) {
@@ -318,7 +319,7 @@ impl Home {
             }
             if tag.starts_with("dbm:readpw:") {
                 if let Some(sec) = m.secret.as_mut() {
-                    sec.2 = Some(r.and_then(|t| dbsecret::parse(&t).map(|(_, _, pw)| zeroize::Zeroizing::new(pw)).ok_or_else(|| "文件内容读不懂".to_string())));
+                    sec.2 = Some(r.and_then(|t| dbsecret::parse(&t).map(|(_, _, pw)| zeroize::Zeroizing::new(pw)).ok_or_else(|| tr("文件内容读不懂", "Unable to parse file contents").to_string())));
                 }
                 continue;
             }
@@ -379,8 +380,8 @@ impl Home {
                             None => {
                                 d.err = None;
                                 d.saved = Some(match kind {
-                                    DbKind::Postgres => "已保存并重载;标有「需重启」的参数要重启容器后生效",
-                                    _ => "已保存;重启容器后生效",
+                                    DbKind::Postgres => tr("已保存并重载;标有「需重启」的参数要重启容器后生效", "Saved and reloaded; parameters marked Restart require a container restart"),
+                                    _ => tr("已保存;重启容器后生效", "Saved; restart container to take effect"),
                                 });
                             }
                         },
@@ -392,7 +393,7 @@ impl Home {
             if tag.starts_with("dbm:papply:") {
                 m.pbusy = false;
                 let r = r.and_then(|o| if kind == DbKind::Redis { crate::dbparams::redis_outcome(&o) } else { Ok(None) });
-                m.pmsg = Some(r.map(|w| w.unwrap_or_else(|| "已保存".to_string())));
+                m.pmsg = Some(r.map(|w| w.unwrap_or_else(|| tr("已保存", "Saved").to_string())));
                 if m.pmsg.as_ref().is_some_and(|x| x.is_ok()) {
                     m.params = None;
                 }
@@ -623,13 +624,13 @@ impl Home {
 
 
         if !inst.container.running() {
-            return page.child(empty(IconName::Database, "容器没有运行").desc("先在「容器」页启动它,才能读取里面的数据").warn()).into_any_element();
+            return page.child(empty(IconName::Database, tr("容器没有运行", "Container not running")).desc(tr("先在「容器」页启动它,才能读取里面的数据", "Start it on the Containers page first to read its data")).warn()).into_any_element();
         }
 
         let m = &self.dock.dbm;
         let waiting = if m.sub == 2 { crate::dbparams::supported(inst.kind) && m.params.is_none() } else if inst.kind == DbKind::Redis { m.redis.is_none() } else if m.sub == 0 { m.dbs.is_none() } else { m.users.is_none() };
         if m.starting && waiting {
-            return page.child(loading("数据库正在启动,稍后自动重试…")).into_any_element();
+            return page.child(loading(tr("数据库正在启动,稍后自动重试…", "Database is starting, retrying automatically…"))).into_any_element();
         }
         // 文本按钮:没有底色和图标,悬停才出底色(和页头的「卸载」同一样式,颜色用次要文字色)
         let conn_btn = div()
@@ -643,10 +644,14 @@ impl Home {
             .text_size(px(t::TYPE_CONTROL))
             .text_color(c::secondary())
             .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
-            .child("连接信息")
+            .child(tr("连接信息", "Connection"))
             .on_click(cx.listener(|this, _, _, cx| this.dbm_conn_open(cx)));
         // 页签:SQL 库是 数据库/用户/设置,Redis 是 概览/设置(设置的序号固定为 2)
-        let names: Vec<(usize, &'static str)> = if inst.kind == DbKind::Redis { vec![(0, SUBS_REDIS[0]), (2, SUBS_REDIS[1])] } else { SUBS.iter().copied().enumerate().collect() };
+        let names: Vec<(usize, &'static str)> = if inst.kind == DbKind::Redis {
+            vec![(0, tr(SUBS_REDIS[0].0, SUBS_REDIS[0].1)), (2, tr(SUBS_REDIS[1].0, SUBS_REDIS[1].1))]
+        } else {
+            SUBS.iter().enumerate().map(|(i, (zh, en))| (i, tr(zh, en))).collect()
+        };
         let mut tabs = div().flex().flex_row().items_center().gap(px(4.0));
         for (i, name) in names {
             let on = self.dock.dbm.sub == i;
@@ -674,8 +679,8 @@ impl Home {
         let right = div().flex().flex_row().items_center().gap(px(8.0)).child(conn_btn);
         let right = match (inst.kind, sub) {
             (DbKind::Redis, _) | (_, 2) => right,
-            (_, 0) => right.child(button("dbm-new-db", IconName::Plus, "新建数据库").on_click(cx.listener(|this, _, window, cx| this.dbm_open_form(window, cx)))),
-            _ => right.child(button("dbm-new-user", IconName::Plus, "新建用户").on_click(cx.listener(|this, _, window, cx| this.dbm_open_uform(window, cx)))),
+            (_, 0) => right.child(button("dbm-new-db", IconName::Plus, tr("新建数据库", "New Database")).on_click(cx.listener(|this, _, window, cx| this.dbm_open_form(window, cx)))),
+            _ => right.child(button("dbm-new-user", IconName::Plus, tr("新建用户", "New User")).on_click(cx.listener(|this, _, window, cx| this.dbm_open_uform(window, cx)))),
         };
         page = page.child(tabs.child(div().flex_1()).child(right));
         match (inst.kind, sub) {
@@ -770,7 +775,7 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::online())
                     .child(div().size(px(5.0)).rounded_full().bg(c::online()))
-                    .child(format!("隧道 :{}", r.local_port))
+                    .child(if is_en() { format!("Tunnel :{}", r.local_port) } else { format!("隧道 :{}", r.local_port) })
             })
         });
         Some(
@@ -784,7 +789,7 @@ impl Home {
                 .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(format!("{} {}", inst.kind.label(), inst.version)))
                 .children(inst.container.ports.iter().filter(|p| p.contains("->")).take(2).map(|p| tag(p.clone())))
                 .children(tun_badge)
-                .children(inst.container.panel.map(|p| tag(format!("{p} · 只读")))),
+                .children(inst.container.panel.map(|p| tag(if is_en() { format!("{p} · Read-only") } else { format!("{p} · 只读") }))),
         )
     }
 
@@ -793,9 +798,9 @@ impl Home {
     }
 
     fn dbm_open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 app"));
-        let user = cx.new(|cx| InputState::new(window, cx).placeholder("留空则与库名相同"));
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true).default_value(crate::dbinstall::gen_password()));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 app", "e.g. app")));
+        let user = cx.new(|cx| InputState::new(window, cx).placeholder(tr("留空则与库名相同", "Leave blank to match database name")));
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("密码", "Password")).masked(true).default_value(crate::dbinstall::gen_password()));
         let desc = cx.new(|cx| TextareaState::new(window, cx).rows(4));
         // 库名失焦时,用户名还是空的就直接抄库名
         let (n2, u2) = (name.clone(), user.clone());
@@ -847,7 +852,7 @@ impl Home {
             match dbsecret::key(&user, host_key) {
                 Some(k) => Some((k, zeroize::Zeroizing::new(dbsecret::content(&user, host_key, &pw)), false)),
                 None => {
-                    self.dock.dbm.form_err = Some("用户名里有不能用于保存的字符(只支持字母、数字和 _ . % -),请换个用户名,或关掉「保存密码」".into());
+                    self.dock.dbm.form_err = Some(tr("用户名里有不能用于保存的字符(只支持字母、数字和 _ . % -),请换个用户名,或关掉「保存密码」", "Username contains characters that cannot be saved (only letters, digits, and _ . % - are supported). Change the username or turn off Save Password.").into());
                     cx.notify();
                     return;
                 }
@@ -955,17 +960,17 @@ impl Home {
         let inst = self.dbm_inst()?;
         let spec = crate::confirm::Confirm {
             ids: ["dbm-drop-cancel", "dbm-drop-ok"],
-            title: "删除数据库",
+            title: tr("删除数据库", "Delete Database"),
             tile: Self::icon_tile(IconName::Database, c::danger(), c::danger().opacity(0.18)).into_any_element(),
             name: name.clone().into(),
             detail: inst.kind.label().into(),
             points: vec![
-                (IconName::Database, c::danger(), "库里的所有表和数据一并删除,无法恢复".into()),
-                (IconName::Users, c::accent(), if drop_users { "只属于这个库的用户一起删除;还有别的库在用的用户保留" } else { "所属用户不会被删除,可到「用户」里另行处理" }.into()),
+                (IconName::Database, c::danger(), tr("库里的所有表和数据一并删除,无法恢复", "All tables and data in this database will be permanently deleted").into()),
+                (IconName::Users, c::accent(), if drop_users { tr("只属于这个库的用户一起删除;还有别的库在用的用户保留", "Users exclusive to this database will be deleted; users with access to other databases are kept") } else { tr("所属用户不会被删除,可到「用户」里另行处理", "Associated users will not be deleted; manage them separately in Users") }.into()),
             ],
-            ok_label: "删除数据库",
+            ok_label: tr("删除数据库", "Delete Database"),
             kind: crate::confirm::ConfirmKind::Danger,
-            extra: Some(crate::ui::form_check("dbm-drop-users", drop_users, "同时删除它的用户", "建库时一起建的用户;只删没有别的库权限的").on_click(cx.listener(|this, _, _, cx| {
+            extra: Some(crate::ui::form_check("dbm-drop-users", drop_users, tr("同时删除它的用户", "Also delete its users"), tr("建库时一起建的用户;只删没有别的库权限的", "Users created with this database; only deletes users with no other database grants")).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.dbm.drop_users = !this.dock.dbm.drop_users;
                 cx.notify();
             })).into_any_element()),
@@ -981,9 +986,9 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child("操作失败"))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(tr("操作失败", "Operation Failed")))
                 .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(e))
-                .child(div().flex().flex_row().justify_end().child(button("dbm-reset-err-ok", IconName::Check, "知道了").on_click(cx.listener(|this, _, _, cx| {
+                .child(div().flex().flex_row().justify_end().child(button("dbm-reset-err-ok", IconName::Check, tr("知道了", "OK")).on_click(cx.listener(|this, _, _, cx| {
                     this.dock.dbm.reset_err = None;
                     cx.notify();
                 }))));
@@ -996,29 +1001,29 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(format!("重置用户 {user} 的密码?")))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("会生成一个新的高强度密码,原密码立即失效;使用旧密码的应用需要改成新密码。新密码只显示一次。"))
+            .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(if is_en() { format!("Reset password for {user}?") } else { format!("重置用户 {user} 的密码?") }))
+            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("会生成一个新的高强度密码,原密码立即失效;使用旧密码的应用需要改成新密码。新密码只显示一次。", "A new strong password will be generated and the old one will stop working immediately. Applications using the old password must be updated. The new password is shown only once.")))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(button("dbm-reset-cancel", IconName::X, "取消").on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("dbm-reset-cancel", IconName::X, tr("取消", "Cancel")).on_click(cx.listener(|this, _, _, cx| {
                         this.dock.dbm.reset_ask = None;
                         cx.notify();
                     })))
-                    .child(button("dbm-reset-ok", IconName::RefreshCw, "重置").on_click(cx.listener(move |this, _, _, cx| this.dbm_reset_run(u2.clone(), host.clone(), cx)))),
+                    .child(button("dbm-reset-ok", IconName::RefreshCw, tr("重置", "Reset")).on_click(cx.listener(move |this, _, _, cx| this.dbm_reset_run(u2.clone(), host.clone(), cx)))),
             );
         Some(crate::ui::modal_glass("dbm-reset-ask", 440.0, |_, _, _| {}, [body.into_any_element()]).into_any_element())
     }
 
     fn dbm_open_uform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("例如 app_user"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 app_user", "e.g. app_user")));
         let pg = self.dbm_inst().is_some_and(|i| i.kind == DbKind::Postgres);
-        let ips = cx.new(|cx| TextareaState::new(window, cx).placeholder(if pg { "一行一个 IP 或网段,如 203.0.113.5 或 10.0.0.0/8" } else { "一行一个主机,% 表示任意,也可以 10.0.0.% 或 localhost" }).rows(3));
+        let ips = cx.new(|cx| TextareaState::new(window, cx).placeholder(if pg { tr("一行一个 IP 或网段,如 203.0.113.5 或 10.0.0.0/8", "One IP or CIDR per line, e.g. 203.0.113.5 or 10.0.0.0/8") } else { tr("一行一个主机,% 表示任意,也可以 10.0.0.% 或 localhost", "One host per line; % for any, or e.g. 10.0.0.% or localhost") }).rows(3));
         ips.update(cx, |s, cx| s.set_value(if pg { "0.0.0.0/0" } else { "%" }, window, cx));
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true).default_value(crate::dbinstall::gen_password()));
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("密码", "Password")).masked(true).default_value(crate::dbinstall::gen_password()));
         let fh = name.focus_handle(cx);
         window.focus(&fh, cx);
         let m = &mut self.dock.dbm;
@@ -1131,7 +1136,7 @@ impl Home {
             Err(e) => return fail(self, e, cx),
         };
         if !pg && ips.is_empty() {
-            return fail(self, "至少要有一个允许连接的主机(% 表示任意)".into(), cx);
+            return fail(self, tr("至少要有一个允许连接的主机(% 表示任意)", "At least one allowed host is required (% for any)").into(), cx);
         }
         let ctr = inst.container.name.clone();
         // (标记, SQL, 要先跑的 pg_hba 脚本)
@@ -1151,7 +1156,7 @@ impl Home {
                             Ok(sc) => Some(sc),
                             Err(e) => return fail(self, e, cx),
                         },
-                        _ => return fail(self, "读不到 pg_hba.conf,没法改授权 IP".into(), cx),
+                        _ => return fail(self, tr("读不到 pg_hba.conf,没法改授权 IP", "Cannot read pg_hba.conf to update allowed IPs").into(), cx),
                     }
                 } else {
                     None
@@ -1191,7 +1196,7 @@ impl Home {
             let req = if f.save_pw {
                 match dbsecret::key(&name, &host) {
                     Some(k) => Some((k, zeroize::Zeroizing::new(dbsecret::content(&name, &host, &pw)), false)),
-                    None => return fail(self, "用户名或主机里有不能用于保存的字符(只支持字母、数字和 _ . % -),请改一下,或关掉「保存密码」".into(), cx),
+                    None => return fail(self, tr("用户名或主机里有不能用于保存的字符(只支持字母、数字和 _ . % -),请改一下,或关掉「保存密码」", "Username or host contains characters that cannot be saved (only letters, digits, and _ . % - are supported). Update it or turn off Save Password.").into(), cx),
                 }
             } else {
                 None
@@ -1211,8 +1216,8 @@ impl Home {
                         Ok(sc) => Some(sc),
                         Err(e) => return fail(self, e, cx),
                     },
-                    Some(Err(e)) => return fail(self, format!("读不到 pg_hba.conf,没法限制授权 IP:{e}"), cx),
-                    None => return fail(self, "正在读取 pg_hba.conf,稍等再试".into(), cx),
+                    Some(Err(e)) => return fail(self, if is_en() { format!("Cannot read pg_hba.conf to restrict allowed IPs: {e}") } else { format!("读不到 pg_hba.conf,没法限制授权 IP:{e}") }, cx),
+                    None => return fail(self, tr("正在读取 pg_hba.conf,稍等再试", "Loading pg_hba.conf, please try again shortly").into(), cx),
                 }
             } else {
                 None
@@ -1299,15 +1304,15 @@ impl Home {
         let mysql = inst.kind != DbKind::Postgres;
         let spec = crate::confirm::Confirm {
             ids: ["dbm-udrop-cancel", "dbm-udrop-ok"],
-            title: "删除用户",
+            title: tr("删除用户", "Delete User"),
             tile: Self::icon_tile(IconName::Users, c::danger(), c::danger().opacity(0.18)).into_any_element(),
             name: if mysql { format!("{user}@{host}").into() } else { user.clone().into() },
             detail: inst.kind.label().into(),
             points: vec![
-                (IconName::KeyRound, c::danger(), "用这个用户连接的应用会立即连不上".into()),
-                (IconName::Database, c::accent(), if mysql { "它的库不会被删除".into() } else { "它还拥有库或对象时会删除失败,需要先转移或删除那些库".into() }),
+                (IconName::KeyRound, c::danger(), tr("用这个用户连接的应用会立即连不上", "Applications connecting with this user will lose access immediately").into()),
+                (IconName::Database, c::accent(), if mysql { tr("它的库不会被删除", "Its databases will not be deleted").into() } else { tr("它还拥有库或对象时会删除失败,需要先转移或删除那些库", "Deletion will fail if this user still owns databases or objects; reassign or drop them first").into() }),
             ],
-            ok_label: "删除用户",
+            ok_label: tr("删除用户", "Delete User"),
             kind: crate::confirm::ConfirmKind::Danger,
             extra: None,
         };
@@ -1329,20 +1334,20 @@ impl Home {
         use crate::ui::{FIELD_H, field_static, form_check, form_field, form_link, form_pair, select_sized, text_field};
         let ips_field = {
             let (label, hint) = if mysql {
-                ("允许连接的主机", "一行一个,% 表示任意。每个主机是一个独立账号,密码和权限相同".to_string())
+                (tr("允许连接的主机", "Allowed Hosts"), tr("一行一个,% 表示任意。每个主机是一个独立账号,密码和权限相同", "One per line, % for any. Each host creates a separate account with the same password and grants.").to_string())
             } else {
-                ("允许连接的 IP", match &f.hba {
-                    Some(Err(e)) => format!("读不到 pg_hba.conf,不能设置:{e}"),
-                    _ => "一行一个 IP 或网段。0.0.0.0/0 表示授权所有(= 不限制,也可以留空)。只管 Otter 写的规则;经 Docker 端口映射进来时,PostgreSQL 看到的可能是网关地址".to_string(),
+                (tr("允许连接的 IP", "Allowed IPs"), match &f.hba {
+                    Some(Err(e)) => if is_en() { format!("Cannot read pg_hba.conf: {e}") } else { format!("读不到 pg_hba.conf,不能设置:{e}") },
+                    _ => tr("一行一个 IP 或网段。0.0.0.0/0 表示授权所有(= 不限制,也可以留空)。只管 Otter 写的规则;经 Docker 端口映射进来时,PostgreSQL 看到的可能是网关地址", "One IP or CIDR per line. 0.0.0.0/0 allows all (same as blank). Only manages rules written by Otter; via Docker port mapping, PostgreSQL may see the gateway address.").to_string(),
                 })
             };
             let area = div().h(px(72.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border()).text_size(px(t::TYPE_BODY)).font_family(MONO).child(Textarea::new(&f.ips).appearance(false).with_size(px(t::TYPE_BODY / 0.875)).h_full());
             let hba_err = matches!(f.hba, Some(Err(_)));
             form_field(label)
-                .when_note(!mysql, "可不填")
+                .when_note(!mysql, tr("可不填", "Optional"))
                 .hint(if hba_err { String::new() } else { hint.clone() })
                 .err(hba_err.then_some(hint))
-                .child(if ips_loading { div().py(px(8.0)).child(loading("正在读取现有授权 IP…")).into_any_element() } else { area.into_any_element() })
+                .child(if ips_loading { div().py(px(8.0)).child(loading(tr("正在读取现有授权 IP…", "Loading allowed IPs…"))).into_any_element() } else { area.into_any_element() })
         };
         let eye = super::syspages::tip(
             super::dockerpages::icon_btn(("dbm-uf-eye", 0), if f.show_pw { IconName::EyeOff } else { IconName::Eye }, c::muted()).on_click(cx.listener(|this, _, window, cx| {
@@ -1353,7 +1358,7 @@ impl Home {
                 }
                 cx.notify();
             })),
-            if f.show_pw { "隐藏密码" } else { "显示密码" },
+            if f.show_pw { tr("隐藏密码", "Hide Password") } else { tr("显示密码", "Show Password") },
         );
         let regen = super::syspages::tip(
             super::dockerpages::icon_btn(("dbm-uf-regen", 0), IconName::RefreshCw, c::muted()).on_click(cx.listener(|this, _, window, cx| {
@@ -1361,17 +1366,17 @@ impl Home {
                     f.password.update(cx, |s, cx| s.set_value(&crate::dbinstall::gen_password(), window, cx));
                 }
             })),
-            "重新生成",
+            tr("重新生成", "Regenerate"),
         );
         let pw_inner = text_field(&f.password).mono(true).suffix(eye).suffix(regen);
 
         // 授权:每个库一行(库名 + 权限下拉 + 移除),行不加描边;自定义档在行下多一排复选框
         let pg = !mysql;
         let levels = [
-            (dbinst::Level::Read, "只读", "只能查询数据"),
-            (dbinst::Level::Write, "读写", "查询、新增、修改、删除数据,不能改表结构"),
-            (dbinst::Level::All, "全部", if pg { "包括建表、改表、删表,拥有这个库的全部权限" } else { "包括建表、改表、删表、建索引等,拥有这个库的全部权限" }),
-            (dbinst::Level::Custom, "自定义", "勾选允许的操作"),
+            (dbinst::Level::Read, tr("只读", "Read-only"), tr("只能查询数据", "Query data only")),
+            (dbinst::Level::Write, tr("读写", "Read/Write"), tr("查询、新增、修改、删除数据,不能改表结构", "Select, insert, update, delete data; no schema changes")),
+            (dbinst::Level::All, tr("全部", "All"), if pg { tr("包括建表、改表、删表,拥有这个库的全部权限", "Includes creating, altering, and dropping tables; full privileges on this database") } else { tr("包括建表、改表、删表、建索引等,拥有这个库的全部权限", "Includes creating, altering, dropping tables and indexes; full privileges on this database") }),
+            (dbinst::Level::Custom, tr("自定义", "Custom"), tr("勾选允许的操作", "Select allowed operations")),
         ];
         let mut rows = div().flex().flex_col().gap(px(10.0));
         for (i, g) in f.grants.iter().enumerate() {
@@ -1430,7 +1435,7 @@ impl Home {
                     }
                     cx.notify();
                 })),
-                "移除这个库",
+                tr("移除这个库", "Remove database"),
             );
             let line = div()
                 .flex()
@@ -1442,7 +1447,7 @@ impl Home {
                 .child(rm);
             let mut item = div().flex().flex_col().gap(px(10.0)).child(line);
             if g.level == dbinst::Level::Custom {
-                let all = [(dbinst::P_SELECT, "查询"), (dbinst::P_INSERT, "新增"), (dbinst::P_UPDATE, "修改"), (dbinst::P_DELETE, "删除"), (dbinst::P_STRUCT, if pg { "建表" } else { "表结构" })];
+                let all = [(dbinst::P_SELECT, tr("查询", "SELECT")), (dbinst::P_INSERT, tr("新增", "INSERT")), (dbinst::P_UPDATE, tr("修改", "UPDATE")), (dbinst::P_DELETE, tr("删除", "DELETE")), (dbinst::P_STRUCT, if pg { tr("建表", "CREATE") } else { tr("表结构", "DDL") })];
                 item = item.child(div().flex().flex_row().flex_wrap().gap(px(14.0)).children(all.into_iter().enumerate().map(|(k, (bit, text))| {
                     form_check(("dbm-ug-p", i * 8 + k), g.perms & bit != 0, text, "").on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(g) = this.dock.dbm.uform.as_mut().and_then(|f| f.grants.get_mut(i)) {
@@ -1494,7 +1499,7 @@ impl Home {
             _ => 0,
         };
         let add = (n_free > 0).then(|| {
-            div().relative().flex().flex_row().justify_end().child(form_link("dbm-ug-add", Some(IconName::Plus), "添加数据库").on_click(cx.listener(|this, _, _, cx| {
+            div().relative().flex().flex_row().justify_end().child(form_link("dbm-ug-add", Some(IconName::Plus), tr("添加数据库", "Add Database")).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(f) = this.dock.dbm.uform.as_mut() {
                     f.add_open = !f.add_open;
                     f.lv_open = None;
@@ -1502,28 +1507,28 @@ impl Home {
                 cx.notify();
             }))).children(add_menu)
         });
-        let hint = if pg { "只对现有的库授权;表权限覆盖现有和以后管理员建的表" } else { "只对现有的库授权,以后新建的库不会自动授权" };
-        let mut grant = form_field("数据库权限").note("可不选").hint(hint);
+        let hint = if pg { tr("只对现有的库授权;表权限覆盖现有和以后管理员建的表", "Grants apply to existing databases only; table privileges cover current and future admin-created tables") } else { tr("只对现有的库授权,以后新建的库不会自动授权", "Grants apply to existing databases only; newly created databases are not granted automatically") };
+        let mut grant = form_field(tr("数据库权限", "Database Privileges")).note(tr("可不选", "Optional")).hint(hint);
         if let Some(a) = add {
             grant = grant.action(a);
         }
         grant = if f.grants.is_empty() {
-            grant.child(field_static(if n_free == 0 { "还没有可授权的数据库" } else { "不授权任何库;点右上角「添加数据库」" }, false))
+            grant.child(field_static(if n_free == 0 { tr("还没有可授权的数据库", "No databases available to grant") } else { tr("不授权任何库;点右上角「添加数据库」", "No database grants; click Add Database above") }, false))
         } else {
             grant.child(rows)
         };
         let editing = f.edit.is_some();
         let mut body = crate::ui::form_body();
         match &f.edit {
-            Some((u, h)) => body = body.child(form_field("用户").hint("改密码请用列表里的「重置密码」").child(field_static(if mysql { format!("{u}@{h}") } else { u.clone() }, true))),
+            Some((u, h)) => body = body.child(form_field(tr("用户", "User")).hint(tr("改密码请用列表里的「重置密码」", "Use Reset Password in the table to change the password")).child(field_static(if mysql { format!("{u}@{h}") } else { u.clone() }, true))),
             None => {
-                body = body.child(form_pair(form_field("用户名").required().child(text_field(&f.name).mono(true)), form_field("密码").required().child(pw_inner)));
+                body = body.child(form_pair(form_field(tr("用户名", "Username")).required().child(text_field(&f.name).mono(true)), form_field(tr("密码", "Password")).required().child(pw_inner)));
                 body = body.child(
                     form_check(
                         "dbm-uf-save",
                         f.save_pw,
-                        "保存密码到服务器",
-                        if f.save_pw { "存到服务器的 /opt/otter/databases/secrets/(只有 root 能读),以后可以在列表里查看和复制" } else { "不保存:密码只在创建后显示这一次,数据库里只存哈希,以后拿不到,只能重置密码" },
+                        tr("保存密码到服务器", "Save password on server"),
+                        if f.save_pw { tr("存到服务器的 /opt/otter/databases/secrets/(只有 root 能读),以后可以在列表里查看和复制", "Stored in /opt/otter/databases/secrets/ on the server (root-only); view and copy later from the list") } else { tr("不保存:密码只在创建后显示这一次,数据库里只存哈希,以后拿不到,只能重置密码", "Not saved: password is shown only once after creation; only its hash is stored in the database") },
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(f) = this.dock.dbm.uform.as_mut() {
@@ -1534,19 +1539,19 @@ impl Home {
                 );
             }
         }
-        body = body.child(ips_field).child(if editing && f.orig.is_none() && self.dock.dbm.form_err.is_none() { div().py(px(12.0)).child(loading("正在读取现有权限…")).into_any_element() } else { grant.into_any_element() });
+        body = body.child(ips_field).child(if editing && f.orig.is_none() && self.dock.dbm.form_err.is_none() { div().py(px(12.0)).child(loading(tr("正在读取现有权限…", "Loading current privileges…"))).into_any_element() } else { grant.into_any_element() });
         let err = self.dock.dbm.form_err.clone();
         let left: (SharedString, Rgba) = match err {
             Some(e) => (e.into(), c::danger()),
-            None if editing => ("只改有变化的授权 IP 和库权限".into(), c::ghost()),
-            None if f.save_pw => ("创建后会显示一次密码,也已保存到服务器".into(), c::ghost()),
-            None => ("密码只在创建成功后显示一次".into(), c::ghost()),
+            None if editing => (tr("只改有变化的授权 IP 和库权限", "Only changed IPs and database grants will be updated").into(), c::ghost()),
+            None if f.save_pw => (tr("创建后会显示一次密码,也已保存到服务器", "Password will be shown once after creation and saved on the server").into(), c::ghost()),
+            None => (tr("密码只在创建成功后显示一次", "Password is shown only once after creation").into(), c::ghost()),
         };
         let enabled = !(editing && (f.orig.is_none() || ips_loading));
-        let ok = crate::ui::pri_btn("dbm-uf-ok", if editing { "保存" } else { "创建" }, enabled, busy.then(|| SharedString::from(if editing { "保存中" } else { "创建中" }))).on_click(cx.listener(|this, _, _, cx| this.dbm_user_submit(cx)));
-        let cancel = crate::node_form::ctl_btn("dbm-uf-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.dbm_close_uform(cx)));
+        let ok = crate::ui::pri_btn("dbm-uf-ok", if editing { tr("保存", "Save") } else { tr("创建", "Create") }, enabled, busy.then(|| SharedString::from(if editing { tr("保存中", "Saving") } else { tr("创建中", "Creating") }))).on_click(cx.listener(|this, _, _, cx| this.dbm_user_submit(cx)));
+        let cancel = crate::node_form::ctl_btn("dbm-uf-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| this.dbm_close_uform(cx)));
         let head = crate::ui::form_head(
-            if editing { "编辑用户" } else { "新建用户" },
+            if editing { tr("编辑用户", "Edit User") } else { tr("新建用户", "New User") },
             format!("{} · {}", inst.container.name, inst.kind.label()),
             cx.listener(|this, _, _, cx| this.dbm_close_uform(cx)),
         );
@@ -1694,7 +1699,7 @@ impl Home {
             Some(Err(e)) => (CredStatus::Error(e.clone()), String::new(), None),
             Some(Ok((u, p))) => (CredStatus::Ready, u.clone(), (!p.is_empty()).then(|| p.to_string())),
         };
-        let card = CredCard { title: "连接信息", desc: Some("管理员账号取自容器的环境变量,只在这里显示,关闭后不保留。".into()), db: None, user, pw, status, foot: None, close: CredClose::Conn, pw_missing: "容器环境变量里没有", uri_user: None };
+        let card = CredCard { title: tr("连接信息", "Connection Info"), desc: Some(tr("管理员账号取自容器的环境变量,只在这里显示,关闭后不保留。", "Admin credentials are read from container environment variables and are not stored after closing.").into()), db: None, user, pw, status, foot: None, close: CredClose::Conn, pw_missing: tr("容器环境变量里没有", "Not set in container env"), uri_user: None };
         self.dbm_cred_card(card, cx)
     }
 
@@ -1742,55 +1747,55 @@ impl Home {
                 .child(div().w(px(52.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(k))
                 .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(t::TYPE_BODY)).child(v))
                 .children(extra)
-                .children(copy.map(|text| super::syspages::tip(super::dockerpages::icon_btn((id, 0), IconName::Copy, c::muted()), "复制").on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))))
+                .children(copy.map(|text| super::syspages::tip(super::dockerpages::icon_btn((id, 0), IconName::Copy, c::muted()), tr("复制", "Copy")).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))))
         };
         let head = crate::ui::form_head(title, format!("{} · {}", inst.kind.label(), inst.container.name), cx.listener(move |this, _, _, cx| do_close(this, cx)));
 
         // 地址:本机 / 内网 / 公网各占一行,每行两个按钮——复制地址、复制用这个地址拼好的连接串
         let node_host = host.clone();
         let (private, public) = self.dock.dbm.conn_addrs.as_deref().map(|o| dbinst::classify_addrs(o, &node_host)).unwrap_or_default();
-        let mut addrs: Vec<(String, &'static str)> = vec![("127.0.0.1".into(), "本机")];
+        let mut addrs: Vec<(String, &'static str)> = vec![("127.0.0.1".into(), tr("本机", "Local"))];
         if !local_only {
-            addrs.extend(private.into_iter().map(|a| (a, "内网")));
-            addrs.extend(public.into_iter().map(|a| (a, "公网")));
+            addrs.extend(private.into_iter().map(|a| (a, tr("内网", "Private"))));
+            addrs.extend(public.into_iter().map(|a| (a, tr("公网", "Public"))));
         }
         // 节点连接地址不在列表里(例如读地址失败、或是 IPv6)时也要有一行
         if !local_only && !addrs.iter().any(|(a, _)| *a == host) {
-            addrs.push((host.clone(), "主机"));
+            addrs.push((host.clone(), tr("主机", "Host")));
         }
         let port = inst_port(&inst);
         let secret = std::rc::Rc::new(zeroize::Zeroizing::new(pw.clone().unwrap_or_default()));
         let mut fields = div().flex().flex_col().gap(px(8.0));
         if let Some(db) = db.filter(|d| !d.is_empty()) {
-            fields = fields.child(row("dbm-cred-db", "数据库", db.clone(), Some(db), None));
+            fields = fields.child(row("dbm-cred-db", tr("数据库", "Database"), db.clone(), Some(db), None));
         }
         const ADDR_IDS: [&str; 8] = ["dbm-cred-a0", "dbm-cred-a1", "dbm-cred-a2", "dbm-cred-a3", "dbm-cred-a4", "dbm-cred-a5", "dbm-cred-a6", "dbm-cred-a7"];
         const URI_IDS: [&str; 8] = ["dbm-cred-u0", "dbm-cred-u1", "dbm-cred-u2", "dbm-cred-u3", "dbm-cred-u4", "dbm-cred-u5", "dbm-cred-u6", "dbm-cred-u7"];
         for (i, (a, label)) in addrs.iter().take(8).enumerate() {
             let uri_btn = ready.then(|| {
                 let (kind, port, user, secret, a, uri_db) = (inst.kind, port.clone(), uri_user.clone().unwrap_or_else(|| user.clone()), secret.clone(), a.clone(), uri_db.clone());
-                super::syspages::tip(super::dockerpages::icon_btn((URI_IDS[i], 0), IconName::Link, c::muted()), "复制连接串")
+                super::syspages::tip(super::dockerpages::icon_btn((URI_IDS[i], 0), IconName::Link, c::muted()), tr("复制连接串", "Copy Connection URI"))
                     .on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dbinst::conn_uri(kind, &user, &secret, &a, &port, &uri_db, false)))))
                     .into_any_element()
             });
             fields = fields.child(row(ADDR_IDS[i], label, a.clone(), Some(a.clone()), uri_btn));
         }
-        fields = fields.child(row("dbm-cred-port", "端口", port.clone(), Some(port.clone()), None));
+        fields = fields.child(row("dbm-cred-port", tr("端口", "Port"), port.clone(), Some(port.clone()), None));
         match &status {
-            CredStatus::Loading => fields = fields.child(div().py(px(10.0)).child(loading("正在读取账号…"))),
+            CredStatus::Loading => fields = fields.child(div().py(px(10.0)).child(loading(tr("正在读取账号…", "Loading credentials…")))),
             CredStatus::Error(e) => fields = fields.child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::danger()).child(e.clone())),
             CredStatus::Ready => {
                 if !user.is_empty() {
-                    fields = fields.child(row("dbm-cred-user", "用户名", user.clone(), Some(user.clone()), None));
+                    fields = fields.child(row("dbm-cred-user", tr("用户名", "Username"), user.clone(), Some(user.clone()), None));
                 }
                 match &pw {
-                    None => fields = fields.child(row("dbm-cred-pw", "密码", "未取到".into(), None, Some(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(pw_missing).into_any_element()))),
+                    None => fields = fields.child(row("dbm-cred-pw", tr("密码", "Password"), tr("未取到", "Unavailable").into(), None, Some(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(pw_missing).into_any_element()))),
                     Some(pw) => {
                         let eye = super::dockerpages::icon_btn(("dbm-cred-eye", 0), if show { IconName::EyeOff } else { IconName::Eye }, c::muted()).on_click(cx.listener(|this, _, _, cx| {
                             this.dock.dbm.conn_show = !this.dock.dbm.conn_show;
                             cx.notify();
                         }));
-                        fields = fields.child(row("dbm-cred-pw", "密码", if show { pw.clone() } else { "••••••••••••".into() }, Some(pw.clone()), Some(eye.into_any_element())));
+                        fields = fields.child(row("dbm-cred-pw", tr("密码", "Password"), if show { pw.clone() } else { "••••••••••••".into() }, Some(pw.clone()), Some(eye.into_any_element())));
                     }
                 }
             }
@@ -1815,16 +1820,16 @@ impl Home {
                 let addr_str = format!("127.0.0.1:{lp_str}");
                 let remote_disp = match crate::tunnel::docker_target(&trow.remote_host) {
                     Some(cname) => match &tsnap.resolved_remote {
-                        Some(ip) => format!("→ 容器 {cname}:{} ({ip})", trow.remote_port),
-                        None => format!("→ 容器 {cname}:{}", trow.remote_port),
+                        Some(ip) => if is_en() { format!("→ container {cname}:{} ({ip})", trow.remote_port) } else { format!("→ 容器 {cname}:{} ({ip})", trow.remote_port) },
+                        None => if is_en() { format!("→ container {cname}:{}", trow.remote_port) } else { format!("→ 容器 {cname}:{}", trow.remote_port) },
                     },
                     None => format!("→ {}:{}", trow.remote_host, trow.remote_port),
                 };
                 let fix_tip: Option<&'static str> = if !has_host_port && trow.remote_host != docker_rhost {
                     if trow.remote_host == "127.0.0.1" {
-                        Some("未映射宿主机端口，需改为容器直连（自动跟随内网 IP）")
+                        Some(tr("未映射宿主机端口，需改为容器直连（自动跟随内网 IP）", "No host port mapped; switch to direct container connection (tracks container IP automatically)"))
                     } else {
-                        Some("当前使用固定内网 IP，容器重建后可能失效")
+                        Some(tr("当前使用固定内网 IP，容器重建后可能失效", "Using static container IP; may break after container rebuild"))
                     }
                 } else {
                     None
@@ -1876,7 +1881,7 @@ impl Home {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c::warn())
                                 .hover(|s| s.bg(c::warn().opacity(0.24)))
-                                .child("切换为容器直连")
+                                .child(tr("切换为容器直连", "Use Container Direct"))
                                 .on_click(cx.listener(move |this, _, _, cx| this.tunnel_update_remote_host(tid, target_go.clone(), cx))),
                         )
                 });
@@ -1899,10 +1904,10 @@ impl Home {
                             .text_color(c::on_accent())
                             .hover(|s| s.opacity(0.9))
                             .child(icon(IconName::Link, 11.0, c::on_accent()))
-                            .child("复制隧道连接串")
+                            .child(tr("复制隧道连接串", "Copy Tunnel URI"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(dbinst::conn_uri(kind, &u, &sec, "127.0.0.1", &lp_s, &udb, false)));
-                                this.dock.notice = Some(("已复制 SSH 隧道连接串".into(), std::time::Instant::now()));
+                                this.dock.notice = Some((tr("已复制 SSH 隧道连接串", "Copied SSH tunnel URI").into(), std::time::Instant::now()));
                                 cx.notify();
                             }))
                     });
@@ -1933,7 +1938,7 @@ impl Home {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(c::online()))
-                                            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::online()).child("SSH 隧道运行中")),
+                                            .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::online()).child(tr("SSH 隧道运行中", "SSH Tunnel Running"))),
                                     )
                                     .child(
                                         div()
@@ -1944,9 +1949,9 @@ impl Home {
                                             .gap(px(4.0))
                                             .children(copy_uri_btn)
                                             .child(
-                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-cp", 0), IconName::Copy, c::online()), "复制隧道地址").on_click(cx.listener(move |this, _, _, cx| {
+                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-cp", 0), IconName::Copy, c::online()), tr("复制隧道地址", "Copy Tunnel Address")).on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.write_to_clipboard(ClipboardItem::new_string(addr_cp.clone()));
-                                                    this.dock.notice = Some(("已复制隧道地址".into(), std::time::Instant::now()));
+                                                    this.dock.notice = Some((tr("已复制隧道地址", "Copied tunnel address").into(), std::time::Instant::now()));
                                                     cx.notify();
                                                 })),
                                             )
@@ -1962,11 +1967,11 @@ impl Home {
                                                     .text_size(px(t::TYPE_MICRO))
                                                     .text_color(c::danger())
                                                     .hover(|s| s.bg(c::danger().opacity(0.12)))
-                                                    .child("停止")
+                                                    .child(tr("停止", "Stop"))
                                                     .on_click(cx.listener(move |this, _, _, cx| this.tunnel_stop_id(tid, cx))),
                                             )
                                             .child(
-                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-del-r", 0), IconName::Trash, c::danger()), "删除隧道")
+                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-del-r", 0), IconName::Trash, c::danger()), tr("删除隧道", "Delete Tunnel"))
                                                     .on_click(cx.listener(move |this, _, _, cx| this.tunnel_delete_id(tid, cx))),
                                             ),
                                     ),
@@ -2011,10 +2016,10 @@ impl Home {
                     };
                     let has_err = err_msg.is_some();
                     let status_label = match &tsnap.state {
-                        crate::tunnel::TunnelState::Connecting => "连接中…".to_string(),
-                        crate::tunnel::TunnelState::Reconnecting(n) => format!("重连中 (#{n})…"),
-                        crate::tunnel::TunnelState::Error(_) => "重试启动".to_string(),
-                        _ => "一键启动隧道".to_string(),
+                        crate::tunnel::TunnelState::Connecting => tr("连接中…", "Connecting…").to_string(),
+                        crate::tunnel::TunnelState::Reconnecting(n) => if is_en() { format!("Reconnecting (#{n})…") } else { format!("重连中 (#{n})…") },
+                        crate::tunnel::TunnelState::Error(_) => tr("重试启动", "Retry").to_string(),
+                        _ => tr("一键启动隧道", "Start Tunnel").to_string(),
                     };
                     let trow_edit = trow.clone();
                     body = body.child(
@@ -2057,9 +2062,9 @@ impl Home {
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(if has_err { c::danger() } else { c::text() })
                                                             .child(if has_err {
-                                                                format!("隧道启动失败 · {}", trow.name)
+                                                                if is_en() { format!("Tunnel failed · {}", trow.name) } else { format!("隧道启动失败 · {}", trow.name) }
                                                             } else {
-                                                                format!("已有隧道 · {}", trow.name)
+                                                                if is_en() { format!("Tunnel ready · {}", trow.name) } else { format!("已有隧道 · {}", trow.name) }
                                                             }),
                                                     ),
                                             )
@@ -2081,11 +2086,11 @@ impl Home {
                                             .items_center()
                                             .gap(px(4.0))
                                             .child(
-                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-edit-s", 0), IconName::Pencil, c::muted()), "编辑隧道端口")
+                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-edit-s", 0), IconName::Pencil, c::muted()), tr("编辑隧道端口", "Edit Tunnel Port"))
                                                     .on_click(cx.listener(move |this, _, window, cx| this.tunnel_open_modal(Some(trow_edit.clone()), window, cx))),
                                             )
                                             .child(
-                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-del-s", 0), IconName::Trash, c::danger()), "删除隧道")
+                                                super::syspages::tip(super::dockerpages::icon_btn(("dbm-tun-del-s", 0), IconName::Trash, c::danger()), tr("删除隧道", "Delete Tunnel"))
                                                     .on_click(cx.listener(move |this, _, _, cx| this.tunnel_delete_id(tid, cx))),
                                             )
                                             .child(if active {
@@ -2104,7 +2109,7 @@ impl Home {
                                                     .text_size(px(t::TYPE_CAPTION))
                                                     .text_color(c::muted())
                                                     .hover(|s| s.text_color(c::danger()).border_color(c::danger().opacity(0.4)))
-                                                    .child(format!("{status_label} (取消)"))
+                                                    .child(if is_en() { format!("{status_label} (Cancel)") } else { format!("{status_label} (取消)") })
                                                     .on_click(cx.listener(move |this, _, _, cx| this.tunnel_stop_id(tid, cx)))
                                             } else {
                                                 div()
@@ -2151,11 +2156,11 @@ impl Home {
                 let tun_name_custom = tun_name.clone();
                 let target_rhost = if has_host_port { "127.0.0.1".to_string() } else { docker_rhost.clone() };
                 let hint_text: SharedString = if !has_host_port {
-                    format!("容器未映射宿主机端口，将动态解析 {} 内网直连", inst.container.name).into()
+                    if is_en() { format!("No host port mapped; will connect directly to {} on the container network", inst.container.name) } else { format!("容器未映射宿主机端口，将动态解析 {} 内网直连", inst.container.name) }.into()
                 } else if local_only {
-                    "端口仅绑定在服务器本机(127.0.0.1)，需通过隧道访问".into()
+                    tr("端口仅绑定在服务器本机(127.0.0.1)，需通过隧道访问", "Port is bound to localhost (127.0.0.1) only; connect via SSH tunnel").into()
                 } else {
-                    "无需向公网开放数据库防火墙端口".into()
+                    tr("无需向公网开放数据库防火墙端口", "No need to expose database ports on the public firewall").into()
                 };
                 let rhost_custom = target_rhost.clone();
                 let rhost_quick = target_rhost;
@@ -2186,7 +2191,7 @@ impl Home {
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(icon(IconName::ArrowRightLeft, 13.0, c::accent()))
-                                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("SSH 隧道安全连接")),
+                                        .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("SSH 隧道安全连接", "Secure SSH Tunnel"))),
                                 )
                                 .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(hint_text)),
                         )
@@ -2209,7 +2214,7 @@ impl Home {
                                         .text_size(px(t::TYPE_CAPTION))
                                         .text_color(c::secondary())
                                         .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
-                                        .child("自定义")
+                                        .child(tr("自定义", "Custom"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             do_close(this, cx);
                                             this.tunnel_open_preset_to(nid, tun_name_custom.clone(), rhost_custom.clone(), pnum, window, cx);
@@ -2232,7 +2237,7 @@ impl Home {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c::on_accent())
                                         .child(icon(IconName::ArrowRightLeft, 11.0, c::on_accent()))
-                                        .child("一键开启隧道")
+                                        .child(tr("一键开启隧道", "Start Tunnel"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.tunnel_quick_create_local_to(nid, tun_name.clone(), rhost_quick.clone(), pnum, cx);
                                         })),
@@ -2295,11 +2300,11 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).child("保存密码到服务器"))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).child(tr("保存密码到服务器", "Save password on server")))
                     .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if on {
-                        "存到服务器的 /opt/otter/databases/secrets/(只有 root 能读),以后可以在列表里查看和复制"
+                        tr("存到服务器的 /opt/otter/databases/secrets/(只有 root 能读),以后可以在列表里查看和复制", "Stored in /opt/otter/databases/secrets/ on the server (root-only); view and copy later from the list")
                     } else {
-                        "不保存:密码只在创建后显示这一次,数据库里只存哈希,以后拿不到,只能重置密码"
+                        tr("不保存:密码只在创建后显示这一次,数据库里只存哈希,以后拿不到,只能重置密码", "Not saved: password is shown only once after creation; only its hash is stored in the database")
                     })),
             )
             .child(switch)
@@ -2320,7 +2325,7 @@ impl Home {
                 }
                 cx.notify();
             })),
-            if f.show_pw { "隐藏密码" } else { "显示密码" },
+            if f.show_pw { tr("隐藏密码", "Hide Password") } else { tr("显示密码", "Show Password") },
         );
         let regen = super::syspages::tip(
             super::dockerpages::icon_btn(("dbm-form-regen", 0), IconName::RefreshCw, c::muted()).on_click(cx.listener(|this, _, window, cx| {
@@ -2328,7 +2333,7 @@ impl Home {
                     f.password.update(cx, |s, cx| s.set_value(&crate::dbinstall::gen_password(), window, cx));
                 }
             })),
-            "重新生成",
+            tr("重新生成", "Regenerate"),
         );
         let pw_inner = crate::ui::text_field(&f.password).suffix(eye).suffix(regen).into_any_element();
         let su = f.superuser;
@@ -2350,8 +2355,8 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).child("拥有该库的最高权限"))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if su { "可以建表、改表结构、授权,只限这个库,不影响其他库" } else { "只能读写这个库的数据,不能改表结构" })),
+                    .child(div().text_size(px(t::TYPE_CONTROL)).child(tr("拥有该库的最高权限", "Full privileges on this database")))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if su { tr("可以建表、改表结构、授权,只限这个库,不影响其他库", "Can create/alter tables and manage grants for this database only") } else { tr("只能读写这个库的数据,不能改表结构", "Read and write data only; cannot alter schema") })),
             )
             .child(Self::pill_switch("dbm-form-su", su).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(f) = this.dock.dbm.form.as_mut() {
@@ -2370,8 +2375,8 @@ impl Home {
             .border_b_1()
             .border_color(c::border())
             .child(icon(IconName::Database, 16.0, c::secondary()))
-            .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child("新建数据库"))
-            .child(super::syspages::tip(super::dockerpages::icon_btn(("dbm-form-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.dbm_close_form(cx))), "关闭"));
+            .child(div().flex_1().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::BOLD).child(tr("新建数据库", "New Database")))
+            .child(super::syspages::tip(super::dockerpages::icon_btn(("dbm-form-x", 0), IconName::X, c::muted()).on_click(cx.listener(|this, _, _, cx| this.dbm_close_form(cx))), tr("关闭", "Close")));
         let body = div()
             .id("dbm-form-body")
             .flex_1()
@@ -2381,9 +2386,9 @@ impl Home {
             .flex_col()
             .gap(px(16.0))
             .p(px(16.0))
-            .child(col("数据库名称", input(&f.name)))
-            .child(col("用户名", input(&f.user)))
-            .child(col("密码", pw_inner))
+            .child(col(tr("数据库名称", "Database Name"), input(&f.name)))
+            .child(col(tr("用户名", "Username"), input(&f.user)))
+            .child(col(tr("密码", "Password"), pw_inner))
             .child(Self::dbm_save_card(
                 f.save_pw,
                 Self::pill_switch("dbm-form-save", f.save_pw).on_click(cx.listener(|this, _, _, cx| {
@@ -2409,7 +2414,7 @@ impl Home {
                     .text_color(c::text())
                     .text_size(px(t::TYPE_CONTROL))
                     .child(Textarea::new(&f.desc).appearance(false).with_size(px(12.0 / 0.875)).h_full());
-                div().w_full().flex_none().flex().flex_col().gap(px(6.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("描述")).child(area)
+                div().w_full().flex_none().flex().flex_col().gap(px(6.0)).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("描述", "Description"))).child(area)
             }));
         let ok = div()
             .id("dbm-form-ok")
@@ -2427,7 +2432,7 @@ impl Home {
             .when(busy, |d| d.opacity(0.6))
             .gap(px(8.0))
             .when(busy, |d| d.child(crate::ui::dot_spinner(("dbm-ok-spin", 0), c::on_accent())))
-            .child(if busy { "创建中" } else { "创建" })
+            .child(if busy { tr("创建中", "Creating") } else { tr("创建", "Create") })
             .on_click(cx.listener(|this, _, _, cx| this.dbm_submit(cx)));
         let err = self.dock.dbm.form_err.clone();
         let foot = div()
@@ -2440,7 +2445,7 @@ impl Home {
             .py(px(12.0))
             .border_t_1()
             .border_color(c::border())
-            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(if err.is_some() { c::danger() } else { c::ghost() }).child(err.unwrap_or_else(|| if f.save_pw { "创建后会显示一次密码,也已保存到服务器".into() } else { "密码只在创建成功后显示一次".into() })))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(if err.is_some() { c::danger() } else { c::ghost() }).child(err.unwrap_or_else(|| if f.save_pw { tr("创建后会显示一次密码,也已保存到服务器", "Password will be shown once after creation and saved on the server").into() } else { tr("密码只在创建成功后显示一次", "Password is shown only once after creation").into() })))
             .child(ok);
         Some(
             crate::ui::drawer("dbm-drawer", 380.0, true, cx.listener(|this, _, _, cx| this.dbm_close_form(cx)), [head.into_any_element(), body.into_any_element(), foot.into_any_element()])
@@ -2458,25 +2463,25 @@ impl Home {
     fn dbm_done_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (db, user, pw) = self.dock.dbm.done.clone()?;
         let kind = self.dock.dbm.done_kind;
-        let one_time = "密码只在这里显示这一次,数据库里也只存哈希,请现在复制。忘了只能重置密码。";
+        let one_time = tr("密码只在这里显示这一次,数据库里也只存哈希,请现在复制。忘了只能重置密码。", "This password is shown only once; only its hash is stored in the database. Copy it now—if lost, you must reset it.");
         let desc = match (&self.dock.dbm.done_save, kind) {
-            (DoneSave::No, 1) => "原密码已立即失效,使用旧密码的应用需要改成新密码。新密码只在这里显示这一次,Otter 不会保存。".to_string(),
-            (DoneSave::No, 2) => format!("用户已创建。{one_time}"),
+            (DoneSave::No, 1) => tr("原密码已立即失效,使用旧密码的应用需要改成新密码。新密码只在这里显示这一次,Otter 不会保存。", "The old password is no longer valid; update applications to use the new one. This password is shown only once and is not saved by Otter.").to_string(),
+            (DoneSave::No, 2) => if is_en() { format!("User created. {one_time}") } else { format!("用户已创建。{one_time}") },
             (DoneSave::No, _) => one_time.to_string(),
-            (DoneSave::Saving, _) => "正在把密码保存到服务器…".to_string(),
-            (DoneSave::Saved, 1) => "原密码已立即失效,使用旧密码的应用需要改成新密码。服务器上保存的密码已同步更新。".to_string(),
-            (DoneSave::Saved, 2) => "用户已创建,密码已保存到服务器(只有 root 能读),以后可以在「用户」页点眼睛图标查看和复制。".to_string(),
-            (DoneSave::Saved, _) => "密码已保存到服务器(只有 root 能读),以后可以在「用户」页(PostgreSQL 也可以在库所属用户这一行)点眼睛图标查看和复制。".to_string(),
-            (DoneSave::Failed(e), 1) => format!("原密码已立即失效。服务器上保存的密码没能更新:{e}。新密码只在这里显示这一次,请现在复制。"),
-            (DoneSave::Failed(e), _) => format!("已创建,但密码没能保存到服务器:{e}。{one_time}"),
+            (DoneSave::Saving, _) => tr("正在把密码保存到服务器…", "Saving password on server…").to_string(),
+            (DoneSave::Saved, 1) => tr("原密码已立即失效,使用旧密码的应用需要改成新密码。服务器上保存的密码已同步更新。", "The old password is no longer valid; update applications to use the new one. The saved password on the server has been updated.").to_string(),
+            (DoneSave::Saved, 2) => tr("用户已创建,密码已保存到服务器(只有 root 能读),以后可以在「用户」页点眼睛图标查看和复制。", "User created and password saved on server (root-only). Click the eye icon in Users to view or copy it later.").to_string(),
+            (DoneSave::Saved, _) => tr("密码已保存到服务器(只有 root 能读),以后可以在「用户」页(PostgreSQL 也可以在库所属用户这一行)点眼睛图标查看和复制。", "Password saved on server (root-only). Click the eye icon in Users (or on the database row for PostgreSQL) to view or copy it later.").to_string(),
+            (DoneSave::Failed(e), 1) => if is_en() { format!("The old password is no longer valid. Failed to update saved password on server: {e}. Copy the new password now—it is shown only once.") } else { format!("原密码已立即失效。服务器上保存的密码没能更新:{e}。新密码只在这里显示这一次,请现在复制。") },
+            (DoneSave::Failed(e), _) => if is_en() { format!("Created, but failed to save password on server: {e}. {one_time}") } else { format!("已创建,但密码没能保存到服务器:{e}。{one_time}") },
         };
         let foot = match &self.dock.dbm.done_save {
-            DoneSave::Saved => Some(("密码已保存到服务器,可在「用户」页随时查看", c::muted(), "完成")),
-            DoneSave::Saving => Some(("正在保存密码到服务器…", c::muted(), "完成")),
-            DoneSave::No | DoneSave::Failed(_) => Some(("密码只显示这一次,关闭前请保存好", c::warn(), "我已保存")),
+            DoneSave::Saved => Some((tr("密码已保存到服务器,可在「用户」页随时查看", "Password saved on server; view anytime in Users"), c::muted(), tr("完成", "Done"))),
+            DoneSave::Saving => Some((tr("正在保存密码到服务器…", "Saving password on server…"), c::muted(), tr("完成", "Done"))),
+            DoneSave::No | DoneSave::Failed(_) => Some((tr("密码只显示这一次,关闭前请保存好", "Password is shown only once; save it before closing"), c::warn(), tr("我已保存", "I've Saved It"))),
         };
         let card = CredCard {
-            title: ["数据库已创建", "密码已重置", "用户已创建"][kind.min(2) as usize],
+            title: [tr("数据库已创建", "Database Created"), tr("密码已重置", "Password Reset"), tr("用户已创建", "User Created")][kind.min(2) as usize],
             desc: Some(desc),
             db: Some(db),
             user,
@@ -2500,15 +2505,15 @@ impl Home {
         };
         let uri_user = Some(user.clone());
         let who = if host.is_empty() { user } else { format!("{user}@{host}") };
-        let card = CredCard { title: "已保存的密码", desc: Some("取自服务器上保存的文件(只有 root 能读),只在这里显示,关闭后不保留。".into()), db: self.dock.dbm.secret_db.clone(), user: who, pw, status, foot: None, close: CredClose::Secret, pw_missing: "文件里没有密码", uri_user };
+        let card = CredCard { title: tr("已保存的密码", "Saved Password"), desc: Some(tr("取自服务器上保存的文件(只有 root 能读),只在这里显示,关闭后不保留。", "Read from the saved file on the server (root-only); displayed here only and discarded on close.").into()), db: self.dock.dbm.secret_db.clone(), user: who, pw, status, foot: None, close: CredClose::Secret, pw_missing: tr("文件里没有密码", "No password in file"), uri_user };
         self.dbm_cred_card(card, cx)
     }
 
     fn dbm_state<T>(r: &Loaded<T>, cx: &mut Context<Self>) -> Option<AnyElement> {
         match r {
-            None => Some(loading("正在读取…").into_any_element()),
+            None => Some(loading(tr("正在读取…", "Loading…")).into_any_element()),
             Some(Err(e)) => {
-                let retry = button("dbm-retry", IconName::RefreshCw, "重试").on_click(cx.listener(|this, _, _, cx| {
+                let retry = button("dbm-retry", IconName::RefreshCw, tr("重试", "Retry")).on_click(cx.listener(|this, _, _, cx| {
                     // 当前页重读:旧结果(错误)留着,读回来再替换
                     this.dock.dbm.stale = true;
                     this.dock.dbm.retry_at = None;
@@ -2517,7 +2522,7 @@ impl Home {
                     }
                     cx.notify();
                 }));
-                Some(empty(IconName::TriangleAlert, "读取失败").desc(e.clone()).danger().action(retry).into_any_element())
+                Some(empty(IconName::TriangleAlert, tr("读取失败", "Failed to load")).desc(e.clone()).danger().action(retry).into_any_element())
             }
             Some(Ok(_)) => None,
         }
@@ -2531,19 +2536,19 @@ impl Home {
         // 默认的系统库不显示
         let rows: Vec<&DbRow> = rows.iter().filter(|d| !d.system).collect();
         if rows.is_empty() {
-            return empty(IconName::Database, "还没有业务数据库").desc("系统自带的库已隐藏,点右上角「新建数据库」开始使用").into_any_element();
+            return empty(IconName::Database, tr("还没有业务数据库", "No user databases yet")).desc(tr("系统自带的库已隐藏,点右上角「新建数据库」开始使用", "System databases are hidden. Click New Database to get started.")).into_any_element();
         }
         let pg = kind == DbKind::Postgres;
         // 列宽固定,多出来的宽度给「描述」(MySQL 没有描述,留一个空位),名称列不再拉宽
-        let mut header = div().child(head("名称").w(px(220.0))).child(head(if pg { "所属用户" } else { "字符集" }).w(px(160.0)));
+        let mut header = div().child(head(tr("名称", "Name")).w(px(220.0))).child(head(if pg { tr("所属用户", "Owner") } else { tr("字符集", "Charset") }).w(px(160.0)));
         if pg {
-            header = header.child(head("编码").w(px(70.0)));
+            header = header.child(head(tr("编码", "Encoding")).w(px(70.0)));
         }
-        header = header.child(head("排序规则").w(px(170.0)));
+        header = header.child(head(tr("排序规则", "Collation")).w(px(170.0)));
         if !pg {
-            header = header.child(head("表数").w(px(60.0)));
+            header = header.child(head(tr("表数", "Tables")).w(px(60.0)));
         }
-        header = header.child(head("连接").w(px(60.0))).child(head("大小").w(px(90.0))).child(head(if pg { "描述" } else { "" }).flex_1().min_w_0()).child(head("操作").w(px(140.0)).text_right());
+        header = header.child(head(tr("连接", "Conns")).w(px(60.0))).child(head(tr("大小", "Size")).w(px(90.0))).child(head(if pg { tr("描述", "Description") } else { "" }).flex_1().min_w_0()).child(head(tr("操作", "Actions")).w(px(140.0)).text_right());
         let admin = self.dock.dbm.cred.clone();
         let saved = self.dock.dbm.saved.clone().unwrap_or_default();
         let body = rows
@@ -2587,18 +2592,18 @@ impl Home {
                         .justify_end()
                         .items_center()
                         .gap(px(2.0))
-                        .children(has_pw.then(|| tip(icon_btn_c(("dbm-db-secret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(pw_user.0.clone(), pw_user.1.clone(), Some(dbn.clone()), cx)))))
-                        .child(tip(icon_btn_c(("dbm-db-bk", i), IconName::DatabaseBackup, c::muted()), "备份与恢复").on_click(cx.listener({
+                        .children(has_pw.then(|| tip(icon_btn_c(("dbm-db-secret", i), IconName::Eye, c::muted()), tr("查看已保存的密码", "View Saved Password")).on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(pw_user.0.clone(), pw_user.1.clone(), Some(dbn.clone()), cx)))))
+                        .child(tip(icon_btn_c(("dbm-db-bk", i), IconName::DatabaseBackup, c::muted()), tr("备份与恢复", "Backup & Restore")).on_click(cx.listener({
                             let n = name.clone();
                             move |this, _, _, cx| this.dbm_bk_open(n.clone(), cx)
                         })))
                         .children(can_reset.then(|| {
-                            tip(icon_btn_c(("dbm-db-reset", i), IconName::KeyRound, c::muted()), "重置密码").on_click(cx.listener(move |this, _, _, cx| {
+                            tip(icon_btn_c(("dbm-db-reset", i), IconName::KeyRound, c::muted()), tr("重置密码", "Reset Password")).on_click(cx.listener(move |this, _, _, cx| {
                                 this.dock.dbm.reset_ask = Some((owner.clone(), String::new()));
                                 cx.notify();
                             }))
                         }))
-                        .child(tip(icon_btn_c(("dbm-db-drop", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                        .child(tip(icon_btn_c(("dbm-db-drop", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                             this.dock.dbm.drop_ask = Some(name.clone());
                             this.dock.dbm.drop_users = true;
                             cx.notify();
@@ -2615,7 +2620,7 @@ impl Home {
         }
         let Some(Ok(rows)) = &self.dock.dbm.users else { return div().into_any_element() };
         let mysql = kind != DbKind::Postgres;
-        let header = div().child(head("用户").flex_1().min_w_0()).child(head(if mysql { "主机" } else { "权限" }).w(px(240.0))).child(head("操作").w(px(140.0)).text_right());
+        let header = div().child(head(tr("用户", "User")).flex_1().min_w_0()).child(head(if mysql { tr("主机", "Host") } else { tr("权限", "Roles") }).w(px(240.0))).child(head(tr("操作", "Actions")).w(px(140.0)).text_right());
         let saved = self.dock.dbm.saved.clone().unwrap_or_default();
         let body = rows
             .iter()
@@ -2635,21 +2640,21 @@ impl Home {
                             .flex_row()
                             .justify_end()
                             .items_center()
-                            .children(u.system.then(|| tag("系统")))
+                            .children(u.system.then(|| tag(tr("系统", "System"))))
                             .children(has_pw.then(|| {
-                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-usecret", i), IconName::Eye, c::muted()), "查看已保存的密码").on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(n4.clone(), h4.clone(), None, cx)))
+                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-usecret", i), IconName::Eye, c::muted()), tr("查看已保存的密码", "View Saved Password")).on_click(cx.listener(move |this, _, _, cx| this.dbm_secret_open(n4.clone(), h4.clone(), None, cx)))
                             }))
                             .children((!u.system).then(|| {
-                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-uedit", i), IconName::Pencil, c::muted()), "编辑权限").on_click(cx.listener(move |this, _, window, cx| this.dbm_open_edit(n3.clone(), h3.clone(), window, cx)))
+                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-uedit", i), IconName::Pencil, c::muted()), tr("编辑权限", "Edit Privileges")).on_click(cx.listener(move |this, _, window, cx| this.dbm_open_edit(n3.clone(), h3.clone(), window, cx)))
                             }))
                             .children((!u.system).then(|| {
-                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-reset", i), IconName::KeyRound, c::muted()), "重置密码").on_click(cx.listener(move |this, _, _, cx| {
+                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-reset", i), IconName::KeyRound, c::muted()), tr("重置密码", "Reset Password")).on_click(cx.listener(move |this, _, _, cx| {
                                     this.dock.dbm.reset_ask = Some((n.clone(), h.clone()));
                                     cx.notify();
                                 }))
                             }))
                             .children((!u.system).then(|| {
-                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-udel", i), IconName::Trash, c::danger()), "删除用户").on_click(cx.listener(move |this, _, _, cx| {
+                                super::syspages::tip(super::dockerpages::icon_btn_c(("dbm-udel", i), IconName::Trash, c::danger()), tr("删除用户", "Delete User")).on_click(cx.listener(move |this, _, _, cx| {
                                     this.dock.dbm.udrop_ask = Some((n2.clone(), h2.clone()));
                                     cx.notify();
                                 }))
@@ -2691,25 +2696,25 @@ impl Home {
         let total: u64 = r.keys.iter().map(|(_, n)| n).sum();
         let looked = r.hits + r.misses;
         let rate = if looked == 0 { "-".to_string() } else { format!("{:.1}%", r.hits as f64 * 100.0 / looked as f64) };
-        let max = if r.max_memory == "0B" || r.max_memory.is_empty() { "不限".to_string() } else { r.max_memory.clone() };
-        let spaces = if r.keys.is_empty() { "无".to_string() } else { r.keys.iter().map(|(n, k)| format!("{n}: {k}")).collect::<Vec<_>>().join(" · ") };
+        let max = if r.max_memory == "0B" || r.max_memory.is_empty() { tr("不限", "Unlimited").to_string() } else { r.max_memory.clone() };
+        let spaces = if r.keys.is_empty() { tr("无", "None").to_string() } else { r.keys.iter().map(|(n, k)| format!("{n}: {k}")).collect::<Vec<_>>().join(" · ") };
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(group("信息", vec![cell("版本", r.version.clone()), cell("角色", r.role.clone()), cell("模式", r.mode.clone()), cell("运行天数", r.uptime_days.clone())]))
-            .child(group("内存与连接", vec![cell("已用内存", r.memory.clone()), cell("内存峰值", r.peak_memory.clone()), cell("内存上限", max), cell("连接数", r.clients.clone())]))
-            .child(group("统计", vec![cell("Key 总数", total.to_string()), cell("每秒命令", r.ops.clone()), cell("累计命令", r.commands.clone()), cell("命中率", rate), cell("已过期", r.expired.clone()), cell("被淘汰", r.evicted.clone())]))
-            .child(div().px(px(16.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(format!("各库 Key 数  {spaces}")))
+            .child(group(tr("信息", "Info"), vec![cell(tr("版本", "Version"), r.version.clone()), cell(tr("角色", "Role"), r.role.clone()), cell(tr("模式", "Mode"), r.mode.clone()), cell(tr("运行天数", "Uptime (days)"), r.uptime_days.clone())]))
+            .child(group(tr("内存与连接", "Memory & Clients"), vec![cell(tr("已用内存", "Used Memory"), r.memory.clone()), cell(tr("内存峰值", "Peak Memory"), r.peak_memory.clone()), cell(tr("内存上限", "Max Memory"), max), cell(tr("连接数", "Clients"), r.clients.clone())]))
+            .child(group(tr("统计", "Stats"), vec![cell(tr("Key 总数", "Total Keys"), total.to_string()), cell(tr("每秒命令", "Ops / sec"), r.ops.clone()), cell(tr("累计命令", "Total Commands"), r.commands.clone()), cell(tr("命中率", "Hit Rate"), rate), cell(tr("已过期", "Expired"), r.expired.clone()), cell(tr("被淘汰", "Evicted"), r.evicted.clone())]))
+            .child(div().px(px(16.0)).text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if is_en() { format!("Keys per DB  {spaces}") } else { format!("各库 Key 数  {spaces}") }))
             .into_any_element()
     }
 
     /// 演示模式:不连服务器,给一份固定的示例数据
     fn dbm_demo(&mut self, inst: &DbInstance) {
         let m = &mut self.dock.dbm;
-        let db = |n: &str, e: &str, s: u64, sys: bool| DbRow { name: n.into(), extra: e.into(), enc: if e.starts_with("utf") { String::new() } else { "UTF8".into() }, conns: Some(if sys { 0 } else { ((s >> 24) % 6 + 1) as _ }), size: Some(s), collate: "en_US.utf8".into(), tables: Some(5), desc: if sys { String::new() } else { match n { "app" => "主业务库", "analytics" => "报表与埋点", "billing" => "订单与账单", _ => "指标归档" }.into() }, system: sys, owners: Vec::new() };
+        let db = |n: &str, e: &str, s: u64, sys: bool| DbRow { name: n.into(), extra: e.into(), enc: if e.starts_with("utf") { String::new() } else { "UTF8".into() }, conns: Some(if sys { 0 } else { ((s >> 24) % 6 + 1) as _ }), size: Some(s), collate: "en_US.utf8".into(), tables: Some(5), desc: if sys { String::new() } else { match n { "app" => tr("主业务库", "Main app DB"), "analytics" => tr("报表与埋点", "Reports & telemetry"), "billing" => tr("订单与账单", "Orders & billing"), _ => tr("指标归档", "Metrics archive") }.into() }, system: sys, owners: Vec::new() };
         m.dbs = Some(Ok(vec![db("app", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 482 << 20, false), db("analytics", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 1260 << 20, false), db("billing", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 318 << 20, false), db("metrics", if inst.kind == DbKind::Postgres { "app_owner" } else { "utf8mb4" }, 86 << 20, false), db("postgres", "postgres", 7 << 20, true)]));
-        m.users = Some(Ok(vec![UserRow { name: "app_owner".into(), host: "%".into(), flags: "可建库".into(), system: false }, UserRow { name: "readonly".into(), host: "10.0.0.%".into(), flags: String::new(), system: false }, UserRow { name: "backup".into(), host: "localhost".into(), flags: "复制".into(), system: false }, UserRow { name: "postgres".into(), host: "localhost".into(), flags: "超级用户".into(), system: true }]));
+        m.users = Some(Ok(vec![UserRow { name: "app_owner".into(), host: "%".into(), flags: tr("可建库", "CREATEDB").into(), system: false }, UserRow { name: "readonly".into(), host: "10.0.0.%".into(), flags: String::new(), system: false }, UserRow { name: "backup".into(), host: "localhost".into(), flags: tr("复制", "REPLICATION").into(), system: false }, UserRow { name: "postgres".into(), host: "localhost".into(), flags: tr("超级用户", "SUPERUSER").into(), system: true }]));
         m.cred = Some("postgres".into());
         m.redis = Some(Ok(RedisInfo { version: "7.2.4".into(), memory: "1.2M".into(), clients: "3".into(), uptime_days: "12".into(), role: "master".into(), mode: "standalone".into(), max_memory: "0B".into(), peak_memory: "1.5M".into(), ops: "2".into(), commands: "10432".into(), hits: 900, misses: 100, expired: "4".into(), evicted: "0".into(), keys: vec![("db0".into(), 128)] }));
     }

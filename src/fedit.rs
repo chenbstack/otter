@@ -4,6 +4,7 @@
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::*;
 
+use crate::i18n::{is_en, tr};
 use crate::sftp::{EditMsg, Stamp, TextStyle, encode_text};
 use crate::ui::modal_anim;
 use crate::{Home, c, t};
@@ -107,7 +108,7 @@ impl Home {
                 EditMsg::LoadFailed { path, err } if path == f.path => {
                     let name = f.name.clone();
                     self.fedit = None;
-                    self.files.set_notice(format!("无法编辑 {name}:{err}"));
+                    self.files.set_notice(if is_en() { format!("Cannot edit {name}: {err}") } else { format!("无法编辑 {name}:{err}") });
                 }
                 EditMsg::Saved { path, stamp, sudo } if path == f.path => {
                     f.stamp = stamp;
@@ -116,7 +117,7 @@ impl Home {
                     f.saved = true;
                     f.error = None;
                     if sudo {
-                        self.files.set_notice(format!("已用 sudo 保存 {}", f.name));
+                        self.files.set_notice(if is_en() { format!("Saved {} with sudo", f.name) } else { format!("已用 sudo 保存 {}", f.name) });
                     }
                 }
                 EditMsg::Conflict { path } if path == f.path => {
@@ -125,7 +126,7 @@ impl Home {
                 }
                 EditMsg::SaveFailed { path, err } if path == f.path => {
                     f.saving = false;
-                    f.error = Some(format!("保存失败:{err}"));
+                    f.error = Some(if is_en() { format!("Save failed: {err}") } else { format!("保存失败:{err}") });
                 }
                 _ => {}
             }
@@ -174,11 +175,11 @@ impl Home {
         let dirty = self.fedit_dirty(cx);
         let dir = f.path.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d }).unwrap_or("/").to_string();
 
-        let head = crate::ui::form_head(f.name.clone(), if dirty { format!("{dir} · 有未保存的修改") } else { dir }, cx.listener(|this, _, _, cx| this.fedit_close(cx)));
+        let head = crate::ui::form_head(f.name.clone(), if dirty { format!("{dir} · {}", tr("有未保存的修改", "Unsaved changes")) } else { dir }, cx.listener(|this, _, _, cx| this.fedit_close(cx)));
 
         let body = div().flex_1().min_h_0().relative().bg(c::field()).overflow_hidden().child(Editor::new(&f.editor).appearance(false).bordered(false).h_full());
         let body = if f.loading {
-            body.child(div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().gap(px(8.0)).child(crate::ui::dot_spinner(("fedit-load", 0), c::muted())).child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("读取中")))
+            body.child(div().absolute().top_0().left_0().right_0().bottom_0().flex().items_center().justify_center().gap(px(8.0)).child(crate::ui::dot_spinner(("fedit-load", 0), c::muted())).child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("读取中", "Loading..."))))
         } else {
             body
         };
@@ -186,9 +187,9 @@ impl Home {
         let ctl = |id: &'static str, label: &'static str| crate::node_form::ctl_btn(id, None, label, 34.0);
         let foot = match f.ask {
             Ask::Discard => crate::ui::form_foot(
-                Some(("有未保存的修改,关闭后会丢失".into(), c::warn())),
+                Some((tr("有未保存的修改,关闭后会丢失", "Unsaved changes will be lost if you close.").into(), c::warn())),
                 [
-                    ctl("fedit-keep", "继续编辑")
+                    ctl("fedit-keep", tr("继续编辑", "Keep Editing"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(f) = this.fedit.as_mut() {
                                 f.ask = Ask::None;
@@ -196,7 +197,7 @@ impl Home {
                             cx.notify();
                         }))
                         .into_any_element(),
-                    crate::confirm::danger_btn("fedit-drop", "放弃修改", crate::confirm::ConfirmKind::Danger)
+                    crate::confirm::danger_btn("fedit-drop", tr("放弃修改", "Discard Changes"), crate::confirm::ConfirmKind::Danger)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.fedit = None;
                             cx.notify();
@@ -205,9 +206,9 @@ impl Home {
                 ],
             ),
             Ask::Overwrite => crate::ui::form_foot(
-                Some(("这个文件在你打开之后被改动过,保存会覆盖对方的修改".into(), c::warn())),
+                Some((tr("这个文件在你打开之后被改动过,保存会覆盖对方的修改", "This file was modified on the server after you opened it. Saving will overwrite those changes.").into(), c::warn())),
                 [
-                    ctl("fedit-no", "取消")
+                    ctl("fedit-no", tr("取消", "Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(f) = this.fedit.as_mut() {
                                 f.ask = Ask::None;
@@ -215,24 +216,24 @@ impl Home {
                             cx.notify();
                         }))
                         .into_any_element(),
-                    crate::ui::pri_btn("fedit-over", "覆盖保存", true, None).on_click(cx.listener(|this, _, _, cx| this.fedit_save(true, cx))).into_any_element(),
+                    crate::ui::pri_btn("fedit-over", tr("覆盖保存", "Overwrite"), true, None).on_click(cx.listener(|this, _, _, cx| this.fedit_save(true, cx))).into_any_element(),
                 ],
             ),
             Ask::None => {
                 let status: (SharedString, Rgba) = if let Some(e) = f.error.clone() {
                     (e.into(), c::danger())
                 } else if f.saved && !dirty {
-                    ("已保存".into(), c::online())
+                    (tr("已保存", "Saved").into(), c::online())
                 } else {
                     (format!("{}UTF-8", if f.style.crlf { "CRLF · " } else { "LF · " }).into(), c::ghost())
                 };
                 let can = dirty && !f.saving;
-                let save = crate::ui::pri_btn("fedit-save", "保存", can, f.saving.then(|| SharedString::from("保存中"))).on_click(cx.listener(move |this, _, _, cx| {
+                let save = crate::ui::pri_btn("fedit-save", tr("保存", "Save"), can, f.saving.then(|| SharedString::from(tr("保存中", "Saving...")))).on_click(cx.listener(move |this, _, _, cx| {
                     if can {
                         this.fedit_save(false, cx)
                     }
                 }));
-                crate::ui::form_foot(Some(status), [ctl("fedit-close", "关闭").on_click(cx.listener(|this, _, _, cx| this.fedit_close(cx))).into_any_element(), save.into_any_element()])
+                crate::ui::form_foot(Some(status), [ctl("fedit-close", tr("关闭", "Close")).on_click(cx.listener(|this, _, _, cx| this.fedit_close(cx))).into_any_element(), save.into_any_element()])
             }
         };
 

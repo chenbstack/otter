@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
 
+use crate::i18n::{is_en, tr};
 use crate::mock::{Group, Node};
 use crate::node_form::ctl_btn;
 use crate::terminal::ssh::Conn;
@@ -149,7 +150,13 @@ fn resolve_key(v: &str, ex: &Existing) -> Result<KeyRef, String> {
         return Ok(KeyRef::Keychain { id: *id, name: name.clone() });
     }
     let path = crate::terminal::ssh::expand(v);
-    let pem = std::fs::read_to_string(&path).map_err(|_| format!("私钥「{v}」既不是钥匙串里的密钥,也不是可读取的文件"))?;
+    let pem = std::fs::read_to_string(&path).map_err(|_| {
+        if is_en() {
+            format!("Private key \"{v}\" is neither in your keychain nor a readable file")
+        } else {
+            format!("私钥「{v}」既不是钥匙串里的密钥,也不是可读取的文件")
+        }
+    })?;
     crate::keychain::inspect(&pem).map_err(|e| format!("{v}:{e}"))?;
     Ok(KeyRef::File { path: v.to_string(), pem: Zeroizing::new(pem) })
 }
@@ -158,17 +165,17 @@ fn resolve_key(v: &str, ex: &Existing) -> Result<KeyRef, String> {
 pub fn parse_csv(text: &str, ex: &Existing) -> Result<Vec<ImportRow>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rd = csv::ReaderBuilder::new().has_headers(true).flexible(true).trim(csv::Trim::None).from_reader(text.as_bytes());
-    let headers = rd.headers().map_err(|e| format!("读不了表头:{e}"))?.clone();
+    let headers = rd.headers().map_err(|e| if is_en() { format!("Failed to read header: {e}") } else { format!("读不了表头:{e}") })?.clone();
     let cols: Vec<Option<Col>> = headers.iter().map(col_of).collect();
     if !cols.contains(&Some(Col::Host)) {
-        return Err("表头里没有主机列(Hostname/IP)。可以点「下载模板」查看格式".into());
+        return Err(tr("表头里没有主机列(Hostname/IP)。可以点「下载模板」查看格式", "Missing host column (Hostname/IP) in header. Click Download Template to see the expected format.").into());
     }
     let mut seen = ex.nodes.clone();
     let mut rows = vec![];
     for rec in rd.records() {
         let rec = match rec {
             Ok(r) => r,
-            Err(e) => return Err(format!("CSV 格式有误:{e}")),
+            Err(e) => return Err(if is_en() { format!("Invalid CSV format: {e}") } else { format!("CSV 格式有误:{e}") }),
         };
         let line = rec.position().map_or(rows.len() + 2, |p| p.line() as usize);
         let get = |want: Col| -> String { cols.iter().position(|c| *c == Some(want)).and_then(|i| rec.get(i)).unwrap_or("").trim().to_string() };
@@ -195,17 +202,17 @@ pub fn parse_csv(text: &str, ex: &Existing) -> Result<Vec<ImportRow>, String> {
             selected: false,
         };
         let err = if !protocol.is_empty() && !protocol.eq_ignore_ascii_case("ssh") {
-            row.status = RowStatus::Unsupported(format!("{protocol} 协议"));
+            row.status = RowStatus::Unsupported(if is_en() { format!("{protocol} protocol") } else { format!("{protocol} 协议") });
             None
         } else if row.host.is_empty() {
-            Some("缺少主机(Hostname/IP)".to_string())
+            Some(tr("缺少主机(Hostname/IP)", "Missing host (Hostname/IP)").to_string())
         } else {
             let port = get(Col::Port);
             if !port.is_empty() {
                 match port.parse::<u16>().ok().filter(|p| *p > 0) {
                     Some(p) => row.port = p,
                     None => {
-                        row.status = RowStatus::Error(format!("端口「{port}」不是 1–65535 的整数"));
+                        row.status = RowStatus::Error(if is_en() { format!("Port \"{port}\" is not an integer between 1 and 65535") } else { format!("端口「{port}」不是 1–65535 的整数") });
                     }
                 }
             }
@@ -345,7 +352,7 @@ pub fn parse_ssh_config(text: &str, ssh_dir: &std::path::Path, ex: &Existing) ->
             if let Some(p) = get("port") {
                 match p.parse::<u16>().ok().filter(|p| *p > 0) {
                     Some(p) => row.port = p,
-                    None => row.status = RowStatus::Error(format!("端口「{p}」不是 1–65535 的整数")),
+                    None => row.status = RowStatus::Error(if is_en() { format!("Port \"{p}\" is not an integer between 1 and 65535") } else { format!("端口「{p}」不是 1–65535 的整数") }),
                 }
             }
             if matches!(row.status, RowStatus::New) {
@@ -432,10 +439,16 @@ impl Home {
         let dir = crate::terminal::ssh::expand("~/.ssh");
         let path = dir.join("config");
         let ex = Existing::from_home(&self.groups, &self.keys);
-        let res = std::fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败:{e}", path.display())).and_then(|t| {
-            let rows = parse_ssh_config(&t, &dir, &ex);
-            if rows.is_empty() { Err("~/.ssh/config 里没有可导入的 Host(带通配符的 Host 会被忽略)".to_string()) } else { Ok(rows) }
-        });
+        let res = std::fs::read_to_string(&path)
+            .map_err(|e| if is_en() { format!("Failed to read {}: {e}", path.display()) } else { format!("读取 {} 失败:{e}", path.display()) })
+            .and_then(|t| {
+                let rows = parse_ssh_config(&t, &dir, &ex);
+                if rows.is_empty() {
+                    Err(tr("~/.ssh/config 里没有可导入的 Host(带通配符的 Host 会被忽略)", "No importable Host entries found in ~/.ssh/config (wildcard hosts are skipped)").to_string())
+                } else {
+                    Ok(rows)
+                }
+            });
         let from = self.import.as_ref().map_or((IMPORT_NARROW_W, IMPORT_METHODS_H), |d| d.size());
         self.import = Some(match res {
             Ok(rows) => ImportDialog { file: "~/.ssh/config".into(), rows, error: None, loaded: true, csv: false, from },
@@ -446,7 +459,7 @@ impl Home {
 
     /// 弹系统文件选择器选 CSV。
     fn pick_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("选择 CSV 文件".into()) });
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(tr("选择 CSV 文件", "Select CSV File").into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -459,7 +472,10 @@ impl Home {
     pub(crate) fn load_import_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let ex = Existing::from_home(&self.groups, &self.keys);
-        let parsed = std::fs::read(path).map_err(|e| format!("读取 {} 失败:{e}", path.display())).and_then(|b| String::from_utf8(b).map_err(|_| "文件不是 UTF-8 编码,请在表格软件里另存为「CSV UTF-8」".to_string())).and_then(|s| parse_csv(&s, &ex));
+        let parsed = std::fs::read(path)
+            .map_err(|e| if is_en() { format!("Failed to read {}: {e}", path.display()) } else { format!("读取 {} 失败:{e}", path.display()) })
+            .and_then(|b| String::from_utf8(b).map_err(|_| tr("文件不是 UTF-8 编码,请在表格软件里另存为「CSV UTF-8」", "File is not UTF-8 encoded. Please re-save as \"CSV UTF-8\" in your spreadsheet app.").to_string()))
+            .and_then(|s| parse_csv(&s, &ex));
         let from = self.import.as_ref().map_or((IMPORT_NARROW_W, IMPORT_METHODS_H), |d| d.size());
         self.import = Some(match parsed {
             Ok(rows) => ImportDialog { file, rows, error: None, loaded: true, csv: true, from },
@@ -487,7 +503,7 @@ impl Home {
                     Err(e) => {
                         crate::logs::push(crate::logs::Level::Error, "导入", format!("保存模板失败: {e}"));
                         if let Some(d) = &mut this.import {
-                            d.error = Some(format!("保存模板失败:{e}").into());
+                            d.error = Some(if is_en() { format!("Failed to save template: {e}") } else { format!("保存模板失败:{e}") }.into());
                         }
                     }
                 }
@@ -505,7 +521,7 @@ impl Home {
             return;
         }
         if self.store.is_none() {
-            return self.import_error("演示模式不保存节点", cx);
+            return self.import_error(tr("演示模式不保存节点", "Nodes are not saved in demo mode"), cx);
         }
         let items: Vec<store::ImportItem> = chosen
             .iter()
@@ -532,7 +548,7 @@ impl Home {
             }
         }
         let vault = self.vault.as_ref();
-        let seal = |id: crate::mock::NodeId, slot: &str, plain: &[u8]| vault.ok_or("主密钥未就绪".to_string())?.seal(plain, &crate::node_form::aad(id, slot));
+        let seal = |id: crate::mock::NodeId, slot: &str, plain: &[u8]| vault.ok_or_else(|| tr("主密钥未就绪", "Master key not ready").to_string())?.seal(plain, &crate::node_form::aad(id, slot));
         let res = self.store.as_mut().expect("上面检查过").import_nodes(&items, seal);
         match res {
             Ok(done) => {
@@ -555,7 +571,7 @@ impl Home {
             }
             Err(e) => {
                 crate::logs::push(crate::logs::Level::Error, "导入", format!("导入失败: {e}"));
-                self.import_error(format!("导入失败,没有写入任何节点:{e}"), cx);
+                self.import_error(if is_en() { format!("Import failed — no nodes were written: {e}") } else { format!("导入失败,没有写入任何节点:{e}") }, cx);
             }
         }
     }
@@ -589,13 +605,13 @@ impl Home {
             .px(px(24.0))
             .pt(px(16.0))
             .pb(px(10.0))
-            .child(chip(format!("将新增 {n_new}"), c::online(), c::online_soft()))
-            .when(n_dup > 0, |s| s.child(chip(format!("重复 {n_dup}"), c::warn(), c::warn_soft())))
-            .when(n_skip > 0, |s| s.child(chip(format!("不支持 {n_skip}"), c::muted(), c::idle_soft())))
-            .when(n_err > 0, |s| s.child(chip(format!("错误 {n_err}"), c::danger(), c::danger().opacity(0.16))))
+            .child(chip(if is_en() { format!("New {n_new}") } else { format!("将新增 {n_new}") }, c::online(), c::online_soft()))
+            .when(n_dup > 0, |s| s.child(chip(if is_en() { format!("Duplicate {n_dup}") } else { format!("重复 {n_dup}") }, c::warn(), c::warn_soft())))
+            .when(n_skip > 0, |s| s.child(chip(if is_en() { format!("Unsupported {n_skip}") } else { format!("不支持 {n_skip}") }, c::muted(), c::idle_soft())))
+            .when(n_err > 0, |s| s.child(chip(if is_en() { format!("Errors {n_err}") } else { format!("错误 {n_err}") }, c::danger(), c::danger().opacity(0.16))))
             .child(div().flex_1())
-            .child(ctl_btn("imp-pick", Some(IconName::FileUp), "重新选择", 28.0).on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))))
-            .when(d.csv, |s| s.child(ctl_btn("imp-tpl", Some(IconName::Download), "下载模板", 28.0).on_click(cx.listener(|this, _, window, cx| this.save_template(window, cx)))));
+            .child(ctl_btn("imp-pick", Some(IconName::FileUp), tr("重新选择", "Choose Another"), 28.0).on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))))
+            .when(d.csv, |s| s.child(ctl_btn("imp-tpl", Some(IconName::Download), tr("下载模板", "Download Template"), 28.0).on_click(cx.listener(|this, _, window, cx| this.save_template(window, cx)))));
         let head = div()
             .flex()
             .flex_row()
@@ -608,23 +624,37 @@ impl Home {
             .bg(c::hover())
             .text_size(px(t::TYPE_CAPTION))
             .text_color(c::ghost())
-            .children(["", "状态", "名称", "地址", "分组", "标签", "认证"].into_iter().enumerate().map(|(k, h)| imp_col(k).child(h)));
+            .children(["", tr("状态", "Status"), tr("名称", "Name"), tr("地址", "Address"), tr("分组", "Group"), tr("标签", "Tags"), tr("认证", "Auth")].into_iter().enumerate().map(|(k, h)| imp_col(k).child(h)));
         let mut body = div().id("imp-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col();
         if d.rows.is_empty() && d.error.is_none() {
-            body = body.child(div().py(px(24.0)).px(px(12.0)).text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("文件里没有可导入的行"));
+            body = body.child(div().py(px(24.0)).px(px(12.0)).text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(tr("文件里没有可导入的行", "No importable rows found in this file")));
         }
         for (i, r) in d.rows.iter().enumerate() {
             body = body.child(self.import_row(i, r, cx));
         }
         let list = div().flex_1().min_h_0().flex().flex_col().px(px(24.0)).pb(px(14.0)).child(div().flex_1().min_h_0().flex().flex_col().rounded(px(t::RADIUS_LG)).border_1().border_color(c::line()).overflow_hidden().child(head).child(body));
 
-        let title = crate::ui::form_head("导入节点", format!("{} · 确认前不会写入任何内容", d.file), cx.listener(|this, _, _, cx| {
+        let title = crate::ui::form_head(
+            tr("导入节点", "Import Nodes"),
+            if is_en() { format!("{} · Nothing is written until you confirm", d.file) } else { format!("{} · 确认前不会写入任何内容", d.file) },
+            cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
-            }));
+            }),
+        );
         let enabled = n_sel > 0;
-        let submit = crate::ui::pri_btn("imp-submit", format!("导入 {n_sel} 个节点"), enabled, None).on_click(cx.listener(|this, _, _, cx| this.submit_import(cx)));
-        let cancel = ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let submit = crate::ui::pri_btn(
+            "imp-submit",
+            if is_en() {
+                if n_sel == 1 { "Import 1 Node".to_string() } else { format!("Import {n_sel} Nodes") }
+            } else {
+                format!("导入 {n_sel} 个节点")
+            },
+            enabled,
+            None,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.submit_import(cx)));
+        let cancel = ctl_btn("imp-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
             }));
@@ -647,10 +677,14 @@ impl Home {
 
     /// 第一步:选导入方式(~/.ssh/config 或 CSV)。
     fn import_methods(&self, error: Option<SharedString>, from: (f32, f32), cx: &mut Context<Self>) -> Stateful<Div> {
-        let title = crate::ui::form_head("导入节点", "选择导入方式,先预览,确认前不会写入任何内容", cx.listener(|this, _, _, cx| {
+        let title = crate::ui::form_head(
+            tr("导入节点", "Import Nodes"),
+            tr("选择导入方式,先预览,确认前不会写入任何内容", "Choose an import source. You'll preview everything before anything is saved."),
+            cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
-            }));
+            }),
+        );
         let card = |id: &'static str, ic: IconName, name: &'static str, desc: &'static str| {
             div()
                 .id(id)
@@ -676,9 +710,9 @@ impl Home {
             .px(px(24.0))
             .pt(px(20.0))
             .pb(px(24.0))
-            .child(card("imp-m-ssh", IconName::FileTerminal, "~/.ssh/config", "读取本机 SSH 配置").on_click(cx.listener(|this, _, _, cx| this.load_ssh_config(cx))))
-            .child(card("imp-m-csv", IconName::FileSpreadsheet, "CSV", "兼容 Termius 导出").on_click(cx.listener(|this, _, _, cx| this.import_choose_csv(cx))));
-        let cancel = ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+            .child(card("imp-m-ssh", IconName::FileTerminal, "~/.ssh/config", tr("读取本机 SSH 配置", "Read local SSH config")).on_click(cx.listener(|this, _, _, cx| this.load_ssh_config(cx))))
+            .child(card("imp-m-csv", IconName::FileSpreadsheet, "CSV", tr("兼容 Termius 导出", "Compatible with Termius export")).on_click(cx.listener(|this, _, _, cx| this.import_choose_csv(cx))));
+        let cancel = ctl_btn("imp-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
             }));
@@ -700,12 +734,16 @@ impl Home {
 
     /// 第二步(CSV):下载模板 + 拖入或点击选择 CSV。
     fn import_picker(&self, error: Option<SharedString>, from: (f32, f32), cx: &mut Context<Self>) -> Stateful<Div> {
-        let title = crate::ui::form_head("导入节点", "从 CSV 文件批量添加节点,选择文件后先预览,确认前不会写入任何内容", cx.listener(|this, _, _, cx| {
+        let title = crate::ui::form_head(
+            tr("导入节点", "Import Nodes"),
+            tr("从 CSV 文件批量添加节点,选择文件后先预览,确认前不会写入任何内容", "Batch-add nodes from a CSV file. You'll preview before anything is saved."),
+            cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
-            }));
-        let tpl = crate::ui::form_link("imp-tpl", Some(IconName::Download), "下载模板").on_click(cx.listener(|this, _, window, cx| this.save_template(window, cx)));
-        let zone = crate::ui::form_body().child(crate::ui::form_field("CSV 文件").action(tpl).child(
+            }),
+        );
+        let tpl = crate::ui::form_link("imp-tpl", Some(IconName::Download), tr("下载模板", "Download Template")).on_click(cx.listener(|this, _, window, cx| this.save_template(window, cx)));
+        let zone = crate::ui::form_body().child(crate::ui::form_field(tr("CSV 文件", "CSV File")).action(tpl).child(
             div()
                 .id("imp-drop")
                 .h(px(180.0))
@@ -728,11 +766,11 @@ impl Home {
                 }))
                 .on_click(cx.listener(|this, _, window, cx| this.pick_import_file(window, cx)))
                 .child(icon(IconName::FileUp, 28.0, c::muted()))
-                .child(div().text_size(px(t::TYPE_BODY)).text_color(c::secondary()).child("拖入 CSV 文件,或点击选择文件"))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("UTF-8 编码,第一行是表头")),
+                .child(div().text_size(px(t::TYPE_BODY)).text_color(c::secondary()).child(tr("拖入 CSV 文件,或点击选择文件", "Drop a CSV file here, or click to browse")))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("UTF-8 编码,第一行是表头", "UTF-8 encoded, with headers in the first row"))),
         ));
-        let back = ctl_btn("imp-back", None, "返回", 34.0).on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx)));
-        let cancel = ctl_btn("imp-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let back = ctl_btn("imp-back", None, tr("返回", "Back"), 34.0).on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx)));
+        let cancel = ctl_btn("imp-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
                 this.import = None;
                 cx.notify();
             }));
@@ -755,27 +793,27 @@ impl Home {
     /// 预览表格里的一行:该节点将被写入的全部信息;备注和问题说明放在行下方。
     fn import_row(&self, i: usize, r: &ImportRow, cx: &mut Context<Self>) -> Stateful<Div> {
         let (label, fg, bg) = match &r.status {
-            RowStatus::New => ("新增".to_string(), c::online(), c::online_soft()),
-            RowStatus::Dup => ("重复".to_string(), c::warn(), c::warn_soft()),
-            RowStatus::Unsupported(_) => ("不支持".to_string(), c::muted(), c::idle_soft()),
-            RowStatus::Error(_) => ("错误".to_string(), c::danger(), c::danger().opacity(0.16)),
+            RowStatus::New => (tr("新增", "New").to_string(), c::online(), c::online_soft()),
+            RowStatus::Dup => (tr("重复", "Dup").to_string(), c::warn(), c::warn_soft()),
+            RowStatus::Unsupported(_) => (tr("不支持", "Skip").to_string(), c::muted(), c::idle_soft()),
+            RowStatus::Error(_) => (tr("错误", "Error").to_string(), c::danger(), c::danger().opacity(0.16)),
         };
         let selectable = r.selectable();
         let auth: AnyElement = {
             let mut parts: Vec<String> = vec![];
             if !r.password.is_empty() {
-                parts.push("密码".into());
+                parts.push(tr("密码", "Password").into());
             }
             match &r.key {
                 KeyRef::None => {}
-                KeyRef::Keychain { name, .. } => parts.push(format!("钥匙串「{name}」")),
-                KeyRef::File { path, .. } => parts.push(format!("私钥 {path}")),
+                KeyRef::Keychain { name, .. } => parts.push(if is_en() { format!("Keychain \"{name}\"") } else { format!("钥匙串「{name}」") }),
+                KeyRef::File { path, .. } => parts.push(if is_en() { format!("Key {path}") } else { format!("私钥 {path}") }),
             }
             if r.agent {
                 parts.push("Agent".into());
             }
             if parts.is_empty() {
-                div().text_color(c::ghost()).child("未配置").into_any_element()
+                div().text_color(c::ghost()).child(tr("未配置", "None")).into_any_element()
             } else {
                 div().child(parts.join(" · ")).into_any_element()
             }
@@ -791,12 +829,12 @@ impl Home {
             .items_center()
             .gap(px(5.0))
             .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.group.clone()))
-            .when(r.new_group, |d| d.child(div().flex_shrink_0().px(px(5.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).text_color(c::accent()).text_size(px(t::TYPE_MICRO)).child("新")))
+            .when(r.new_group, |d| d.child(div().flex_shrink_0().px(px(5.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).text_color(c::accent()).text_size(px(t::TYPE_MICRO)).child(tr("新", "New"))))
             .into_any_element();
         let msg = match &r.status {
             RowStatus::Error(e) => Some(e.clone()),
-            RowStatus::Unsupported(p) => Some(format!("暂不支持 {p},这一行会被跳过")),
-            RowStatus::Dup => Some("已有相同的主机、端口和用户(不分分组)".to_string()),
+            RowStatus::Unsupported(p) => Some(if is_en() { format!("{p} is not supported — this row will be skipped") } else { format!("暂不支持 {p},这一行会被跳过") }),
+            RowStatus::Dup => Some(tr("已有相同的主机、端口和用户(不分分组)", "A node with the same host, port, and user already exists").to_string()),
             RowStatus::New => None,
         };
         let bad = matches!(r.status, RowStatus::Error(_));
@@ -833,7 +871,7 @@ impl Home {
                     .child(imp_col(5).child(tags))
                     .child(imp_col(6).child(auth)),
             )
-            .when(!r.note.is_empty(), |d| d.child(div().pl(px(76.0)).text_color(c::muted()).child(format!("备注:{}", r.note))))
+            .when(!r.note.is_empty(), |d| d.child(div().pl(px(76.0)).text_color(c::muted()).child(if is_en() { format!("Note: {}", r.note) } else { format!("备注:{}", r.note) })))
             .when_some(msg, |d, m| d.child(div().pl(px(76.0)).text_color(if bad { c::danger() } else { c::warn() }).child(m)))
     }
 }

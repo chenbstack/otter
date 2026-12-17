@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::super::*;
 use crate::diagnose::{self, DeepDiagProbe, DiagItem, DiagReport, FixAction, RootLayer, Severity};
+use crate::i18n::{is_en, tr};
 use crate::pages::ctpanel::CtTab;
 use crate::ui::{Glass as _, GlassStyle};
 
@@ -190,7 +191,16 @@ impl Home {
         let r = self.diag_report();
         let score = health_score(&r);
         if r.items.is_empty() {
-            format!("{} · 健康分 {score} · 6 维度全部通过", self.node().name)
+            if is_en() {
+                format!("{} · Score {score} · All 6 checks passed", self.node().name)
+            } else {
+                format!("{} · 健康分 {score} · 6 维度全部通过", self.node().name)
+            }
+        } else if is_en() {
+            format!(
+                "{} · Score {score} · {} critical · {} warnings · {} info",
+                self.node().name, r.critical_count, r.warn_count, r.info_count
+            )
         } else {
             format!(
                 "{} · 健康分 {score} · {} 严重 · {} 告警 · {} 提示",
@@ -203,21 +213,21 @@ impl Home {
         let split_h = crate::ui::SEARCH_H;
         let busy = self.dock.diag.probing || self.dock.diag.vuln_scanning;
         let busy_lbl = if self.dock.diag.probing {
-            "巡检中…"
+            tr("巡检中…", "Checking…")
         } else if self.dock.diag.vuln_scanning {
-            "查漏洞中…"
+            tr("查漏洞中…", "Scanning CVEs…")
         } else {
-            "重新巡检"
+            tr("重新巡检", "Re-check")
         };
         vec![
-            button("diag-copy-all", IconName::Copy, "复制诊断")
+            button("diag-copy-all", IconName::Copy, tr("复制诊断", "Copy Report"))
                 .h(px(split_h))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let report = this.diag_report();
                     let host = this.node().name.clone();
                     let md = diagnose::format_server_markdown(&host, &report, this.dock.mon.as_deref(), &this.dock.snap);
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
-                    this.dock.notice = Some(("已复制脱敏服务器诊断报告（Markdown）".into(), Instant::now()));
+                    this.dock.notice = Some((tr("已复制脱敏服务器诊断报告（Markdown）", "Copied redacted server diagnostics report (Markdown)").into(), Instant::now()));
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -296,13 +306,34 @@ impl Home {
         let filter = self.dock.diag.filter;
 
         let (status_color, headline) = if report.critical_count > 0 {
-            (c::danger(), format!("发现 {} 个严重问题需要优先处理", report.critical_count))
+            (
+                c::danger(),
+                if is_en() {
+                    format!("Found {} critical issue(s) requiring attention", report.critical_count)
+                } else {
+                    format!("发现 {} 个严重问题需要优先处理", report.critical_count)
+                },
+            )
         } else if report.warn_count > 0 {
-            (c::warn(), format!("发现 {} 项告警建议关注", report.warn_count))
+            (
+                c::warn(),
+                if is_en() {
+                    format!("Found {} warning(s) to review", report.warn_count)
+                } else {
+                    format!("发现 {} 项告警建议关注", report.warn_count)
+                },
+            )
         } else if report.info_count > 0 {
-            (c::online(), format!("核心运行健康，有 {} 条优化建议", report.info_count))
+            (
+                c::online(),
+                if is_en() {
+                    format!("Core systems healthy, with {} optimization tip(s)", report.info_count)
+                } else {
+                    format!("核心运行健康，有 {} 条优化建议", report.info_count)
+                },
+            )
         } else {
-            (c::online(), "服务器状态健康，全部 6 个维度正常".to_string())
+            (c::online(), tr("服务器状态健康，全部 6 个维度正常", "Server is healthy — all 6 dimensions passed").to_string())
         };
 
         // 1. 一体化实心顶部摘要条（左评分与单行节点事实 + 右侧极细竖分 3 格严重度统计，无胶囊堆叠、无零散卡片）
@@ -314,16 +345,17 @@ impl Home {
             fact_items.push((format!("CPU {:.0}%", m.now.cpu), c::muted()));
             if m.now.mem_total > 0 {
                 let pct = (m.now.mem_used as f64 / m.now.mem_total as f64) * 100.0;
-                fact_items.push((format!("内存 {:.0}%", pct), c::muted()));
+                fact_items.push((if is_en() { format!("RAM {:.0}%", pct) } else { format!("内存 {:.0}%", pct) }, c::muted()));
             }
         }
-        fact_items.push((format!("容器 {running_cts}/{total_cts}"), c::muted()));
+        fact_items.push((if is_en() { format!("Containers {running_cts}/{total_cts}") } else { format!("容器 {running_cts}/{total_cts}") }, c::muted()));
         if self.dock.diag.probe.firewall.checked {
             let fw_on = self.dock.diag.probe.firewall.active;
             let fw_label = if fw_on {
-                format!("防火墙 {}", self.dock.diag.probe.firewall.backends.join("/"))
+                let backends = self.dock.diag.probe.firewall.backends.join("/");
+                if is_en() { format!("Firewall {backends}") } else { format!("防火墙 {backends}") }
             } else {
-                "防火墙未启用".to_string()
+                tr("防火墙未启用", "Firewall disabled").to_string()
             };
             fact_items.push((fw_label, if fw_on { c::online() } else { c::warn() }));
         }
@@ -331,28 +363,34 @@ impl Home {
             let brute = self.dock.diag.probe.ssh_brute.failed_24h;
             if brute >= 50 {
                 fact_items.push((
-                    format!("SSH 爆破 {brute} 次/24h"),
+                    if is_en() { format!("SSH brute force {brute}/24h") } else { format!("SSH 爆破 {brute} 次/24h") },
                     if brute >= 500 { c::danger() } else { c::warn() },
                 ));
             }
-            fact_items.push(("完整巡检".to_string(), c::online()));
+            fact_items.push((tr("完整巡检", "Deep check").to_string(), c::online()));
         } else {
-            fact_items.push(("基础巡检".to_string(), c::ghost()));
+            fact_items.push((tr("基础巡检", "Basic check").to_string(), c::ghost()));
         }
         if self.dock.diag.vuln_scanning {
-            fact_items.push(("漏洞比对中…".to_string(), c::accent()));
+            fact_items.push((tr("漏洞比对中…", "Checking CVEs…").to_string(), c::accent()));
         } else if self.dock.diag.vuln.checked
             && (self.dock.diag.vuln.checked_packages > 0 || self.dock.diag.vuln.checked_containers > 0)
         {
             let hit_n = self.dock.diag.vuln.items.len() + self.dock.diag.vuln.eol_items.len();
             if self.dock.diag.vuln.error.is_some() && hit_n == 0 {
-                fact_items.push(("漏洞库离线".to_string(), c::ghost()));
+                fact_items.push((tr("漏洞库离线", "CVE DB offline").to_string(), c::ghost()));
             } else if hit_n == 0 {
                 let lbl = if self.dock.diag.vuln.checked_containers > 0 {
-                    format!(
-                        "漏洞 0 命中（{} 组件 / {} 容器）",
-                        self.dock.diag.vuln.checked_packages, self.dock.diag.vuln.checked_containers
-                    )
+                    if is_en() {
+                        format!("0 CVEs ({} pkgs / {} containers)", self.dock.diag.vuln.checked_packages, self.dock.diag.vuln.checked_containers)
+                    } else {
+                        format!(
+                            "漏洞 0 命中（{} 组件 / {} 容器）",
+                            self.dock.diag.vuln.checked_packages, self.dock.diag.vuln.checked_containers
+                        )
+                    }
+                } else if is_en() {
+                    format!("0 CVEs ({} pkgs)", self.dock.diag.vuln.checked_packages)
                 } else {
                     format!("漏洞 0 命中（{} 组件）", self.dock.diag.vuln.checked_packages)
                 };
@@ -373,7 +411,7 @@ impl Home {
                         .iter()
                         .any(|e| e.severity.eq_ignore_ascii_case("CRITICAL"));
                 fact_items.push((
-                    format!("漏洞命中 {hit_n} 项"),
+                    if is_en() { format!("{hit_n} CVE(s) found") } else { format!("漏洞命中 {hit_n} 项") },
                     if any_crit { c::danger() } else { c::warn() },
                 ));
             }
@@ -473,9 +511,9 @@ impl Home {
                     .flex()
                     .flex_row()
                     .items_stretch()
-                    .child(stat_cell("严重", report.critical_count, c::danger(), true))
-                    .child(stat_cell("告警", report.warn_count, c::warn(), false))
-                    .child(stat_cell("提示", report.info_count, c::secondary(), false)),
+                    .child(stat_cell(tr("严重", "Critical"), report.critical_count, c::danger(), true))
+                    .child(stat_cell(tr("告警", "Warning"), report.warn_count, c::warn(), false))
+                    .child(stat_cell(tr("提示", "Info"), report.info_count, c::secondary(), false)),
             );
 
         // 2. 单行极简维度筛选条（告别 6 块厚重截断卡片）
@@ -506,7 +544,7 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if all_active { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(if all_active { c::text() } else { c::muted() }).child("全部"))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(if all_active { FontWeight::MEDIUM } else { FontWeight::NORMAL }).text_color(if all_active { c::text() } else { c::muted() }).child(tr("全部", "All")))
                     .child(div().font_family(MONO).text_size(px(t::TYPE_MICRO)).text_color(if all_active { c::secondary() } else { c::ghost() }).child(total_n.to_string())),
             );
 
@@ -561,13 +599,19 @@ impl Home {
             let pkg_n = self.dock.diag.probe.software.packages.len();
             let ct_n = self.dock.diag.probe.container_software.len();
             let msg = if probing {
-                "正在深度采集服务器配置、日志、核心组件与容器运行时版本…".to_string()
+                tr("正在深度采集服务器配置、日志、核心组件与容器运行时版本…", "Collecting server config, logs, core packages, and container runtime versions…").to_string()
             } else if ct_n > 0 {
-                format!("正在联网比对 OSV.dev + CISA KEV 漏洞库（已采集 {pkg_n} 个宿主机组件 / {ct_n} 个容器）…")
+                if is_en() {
+                    format!("Checking OSV.dev + CISA KEV ({pkg_n} host packages / {ct_n} containers)…")
+                } else {
+                    format!("正在联网比对 OSV.dev + CISA KEV 漏洞库（已采集 {pkg_n} 个宿主机组件 / {ct_n} 个容器）…")
+                }
+            } else if is_en() {
+                format!("Checking OSV.dev + CISA KEV ({pkg_n} core packages)…")
             } else {
                 format!("正在联网比对 OSV.dev + CISA KEV 漏洞库（已采集 {pkg_n} 个核心组件）…")
             };
-            let step1_txt = if probing { "1/2 服务端采集" } else { "✓ 服务端采集" };
+            let step1_txt = if probing { tr("1/2 服务端采集", "1/2 Server probe") } else { tr("✓ 服务端采集", "✓ Server probe") };
             let step1_col = if probing { c::text() } else { c::online() };
             let step2_col = if probing { c::ghost() } else { c::text() };
             root = root.child(
@@ -600,7 +644,7 @@ impl Home {
                             .text_size(px(t::TYPE_MICRO))
                             .child(div().text_color(step1_col).child(step1_txt))
                             .child(div().text_color(c::ghost()).child("→"))
-                            .child(div().text_color(step2_col).child("2/2 在线漏洞比对")),
+                            .child(div().text_color(step2_col).child(tr("2/2 在线漏洞比对", "2/2 Online CVE check"))),
                     ),
             );
         }
@@ -616,9 +660,9 @@ impl Home {
 
         if visible_items.is_empty() {
             let (title_txt, desc_txt) = if report.items.is_empty() {
-                ("所有 6 个巡检维度均通过", "宿主机资源、核心组件、应用容器、证书配置与后台任务均无异常。")
+                (tr("所有 6 个巡检维度均通过", "All 6 inspection dimensions passed"), tr("宿主机资源、核心组件、应用容器、证书配置与后台任务均无异常。", "Host resources, core components, containers, certificates, and background tasks are all healthy."))
             } else {
-                ("该维度状态正常", "当前筛选的根因维度未发现异常，可切换其他维度或查看全部。")
+                (tr("该维度状态正常", "No issues in this dimension"), tr("当前筛选的根因维度未发现异常，可切换其他维度或查看全部。", "No issues found for the selected filter. Switch dimensions or view all."))
             };
             root = root.child(
                 div()
@@ -644,7 +688,7 @@ impl Home {
                     .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(desc_txt))
                     .child(
                         div().pt(px(6.0)).child(
-                            button("diag-go-topo", IconName::Network, "前往服务拓扑").on_click(cx.listener(|this, _, _, cx| {
+                            button("diag-go-topo", IconName::Network, tr("前往服务拓扑", "Open Topology")).on_click(cx.listener(|this, _, _, cx| {
                                 this.page = Page::Topology;
                                 cx.notify();
                             })),
@@ -703,14 +747,14 @@ impl Home {
 
     fn render_diag_card(&self, item: &DiagItem, idx: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let (sev_lbl, sev_col) = if item.layer == RootLayer::Vuln {
-            if item.title.contains("严重漏洞") || item.title.contains("在野利用") || item.title.contains("严重风险") {
-                ("严重", c::danger())
-            } else if item.title.contains("高危漏洞") || item.title.contains("高危风险") {
-                ("高危", rgb(0xFF7A45))
-            } else if item.title.contains("中危漏洞") {
-                ("中危", c::warn())
+            if item.title.contains("严重漏洞") || item.title.contains("在野利用") || item.title.contains("严重风险") || item.title.contains("Critical") || item.title.contains("KEV") {
+                (tr("严重", "Critical"), c::danger())
+            } else if item.title.contains("高危漏洞") || item.title.contains("高危风险") || item.title.contains("High") {
+                (tr("高危", "High"), rgb(0xFF7A45))
+            } else if item.title.contains("中危漏洞") || item.title.contains("Medium") {
+                (tr("中危", "Medium"), c::warn())
             } else {
-                ("低危", c::muted())
+                (tr("低危", "Low"), c::muted())
             }
         } else {
             let col = match item.severity {
@@ -752,7 +796,7 @@ impl Home {
                         }
                         cx.notify();
                     }))
-                    .child(if is_open { "收起" } else { "详情" })
+                    .child(if is_open { tr("收起", "Collapse") } else { tr("详情", "Details") })
                     .child(icon(if is_open { IconName::ChevronUp } else { IconName::ChevronDown }, 11.0, c::muted())),
             );
         }
@@ -799,11 +843,11 @@ impl Home {
                         "",
                     );
                     cx.write_to_clipboard(ClipboardItem::new_string(md));
-                    this.dock.notice = Some(("已复制该项脱敏诊断（Markdown）".into(), Instant::now()));
+                    this.dock.notice = Some((tr("已复制该项脱敏诊断（Markdown）", "Copied redacted item diagnostics (Markdown)").into(), Instant::now()));
                     cx.notify();
                 }))
                 .child(icon(IconName::Copy, 11.0, c::muted()))
-                .child("复制"),
+                .child(tr("复制", "Copy")),
         );
         if let Some(act) = action_opt {
             let label = act.label();
@@ -894,7 +938,7 @@ impl Home {
                                         .text_size(px(10.5))
                                         .text_color(c::warn())
                                         .flex_shrink_0()
-                                        .child(format!("归并 {} 项", item.impact_count)),
+                                        .child(if is_en() { format!("{} grouped", item.impact_count) } else { format!("归并 {} 项", item.impact_count) }),
                                 )
                             }),
                     )
@@ -916,7 +960,7 @@ impl Home {
                             .flex_row()
                             .items_start()
                             .gap(px(7.0))
-                            .child(div().flex_shrink_0().text_color(c::ghost()).child("原因"))
+                            .child(div().flex_shrink_0().text_color(c::ghost()).child(tr("原因", "Cause")))
                             .child(div().flex_1().min_w_0().text_color(c::secondary()).child(item.why.clone())),
                     )
                     .child(
@@ -930,9 +974,9 @@ impl Home {
                             .flex_row()
                             .items_start()
                             .gap(px(7.0))
-                            .child(div().flex_shrink_0().text_color(c::ghost()).child("建议"))
+                            .child(div().flex_shrink_0().text_color(c::ghost()).child(tr("建议", "Fix")))
                             .child({
-                                if let Some((pfx, cmd_raw)) = item.fix.split_once("建议执行：") {
+                                if let Some((pfx, cmd_raw)) = item.fix.split_once("建议执行：").or_else(|| item.fix.split_once("Run: ")) {
                                     let cmd = cmd_raw.trim().to_string();
                                     let cmd_copy = cmd.clone();
                                     div()
@@ -943,7 +987,7 @@ impl Home {
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(5.0))
-                                        .child(div().text_color(c::muted()).child(format!("{pfx}建议执行：")))
+                                        .child(div().text_color(c::muted()).child(if is_en() { format!("{pfx}Run:") } else { format!("{pfx}建议执行：") }))
                                         .child(
                                             div()
                                                 .px(px(6.0))
@@ -970,11 +1014,11 @@ impl Home {
                                                 .text_size(px(10.5))
                                                 .text_color(c::muted())
                                                 .child(icon(IconName::Copy, 10.5, c::muted()))
-                                                .child("复制")
+                                                .child(tr("复制", "Copy"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     cx.write_to_clipboard(ClipboardItem::new_string(cmd_copy.clone()));
-                                                    this.dock.notice = Some(("已复制修复命令".into(), Instant::now()));
+                                                    this.dock.notice = Some((tr("已复制修复命令", "Copied fix command").into(), Instant::now()));
                                                     cx.notify();
                                                 })),
                                         )
@@ -1000,13 +1044,13 @@ impl Home {
                 .flex()
                 .flex_col()
                 .gap(px(3.5))
-                .child(div().text_size(px(10.0)).text_color(c::ghost()).child("诊断详情 · 已脱敏"));
+                .child(div().text_size(px(10.0)).text_color(c::ghost()).child(tr("诊断详情 · 已脱敏", "Diagnostic Details · Redacted")));
             for (ei, line) in ev_lines.iter().enumerate() {
                 let lvl_parsed = [
-                    ("[严重] ", "严重", c::danger()),
-                    ("[高危] ", "高危", rgb(0xFF7A45)),
-                    ("[中危] ", "中危", c::warn()),
-                    ("[低危] ", "低危", c::muted()),
+                    ("[严重] ", tr("严重", "Critical"), c::danger()),
+                    ("[高危] ", tr("高危", "High"), rgb(0xFF7A45)),
+                    ("[中危] ", tr("中危", "Medium"), c::warn()),
+                    ("[低危] ", tr("低危", "Low"), c::muted()),
                 ]
                 .into_iter()
                 .find_map(|(pfx, lbl, col)| line.strip_prefix(pfx).map(|rest| (lbl, col, rest)));
@@ -1087,7 +1131,7 @@ impl Home {
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c::danger())
-                                    .child("在野利用"),
+                                    .child(tr("在野利用", "KEV")),
                             )
                         })
                         .child(cve_el);
@@ -1115,7 +1159,7 @@ impl Home {
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ease_col)
-                                        .child(format!("利用难度: {ease_val}")),
+                                        .child(if is_en() { format!("Exploitability: {ease_val}") } else { format!("利用难度: {ease_val}") }),
                                 );
                             } else if seg.starts_with("修复版本 ") {
                                 head_row = head_row

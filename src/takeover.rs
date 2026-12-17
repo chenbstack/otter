@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::ctl::{Client, Reply, RpcError};
+use crate::i18n::{is_en, tr};
 use crate::logs::{self, Level};
 use crate::mock::NodeId;
 use crate::terminal::ssh::Status;
@@ -517,7 +518,7 @@ impl Home {
             client_name: client.name.clone(),
             started: now,
             last_call: now,
-            last_action: if reason.is_empty() { "已开始接管".into() } else { clip(reason, 60) },
+            last_action: if reason.is_empty() { tr("已开始接管", "Takeover started").into() } else { clip(reason, 60) },
             waiting: false,
             lease: token.clone(),
             sudo: None,
@@ -729,7 +730,14 @@ impl Home {
                 }
                 let shown = clip(&text.replace(['\n', '\r'], "⏎"), LOG_TEXT_MAX);
                 alog(format!("→ {node} 输入:{shown}{}", if execute { " ⏎" } else { "" }));
-                set_action(self, format!("{}:{}", if execute { "执行" } else { "输入" }, clip(&text.replace(['\n', '\r'], " "), 40)));
+                set_action(
+                    self,
+                    if is_en() {
+                        format!("{}: {}", if execute { "Run" } else { "Type" }, clip(&text.replace(['\n', '\r'], " "), 40))
+                    } else {
+                        format!("{}:{}", if execute { "执行" } else { "输入" }, clip(&text.replace(['\n', '\r'], " "), 40))
+                    },
+                );
                 let mut r = json!({ "sent": text.len(), "executed": execute });
                 if let Some(mut m) = mark {
                     // 锚点是光标行的原文,可能含刚输入的密码:返回给 agent 前先抹掉
@@ -752,7 +760,7 @@ impl Home {
                 }
                 let _ = term.handle.inputter().send(bytes);
                 alog(format!("→ {node} 按键:{key}"));
-                set_action(self, format!("按键:{key}"));
+                set_action(self, if is_en() { format!("Key: {key}") } else { format!("按键:{key}") });
                 let _ = reply.send(Ok(json!({ "sent": key })));
             }
             "read_screen" => {
@@ -763,7 +771,7 @@ impl Home {
                 let screen_start = snap.screen_start.saturating_sub(snap.lines.len().saturating_sub(redacted.len()));
                 let lines = trim_trailing_blank(redacted[screen_start.min(redacted.len())..].to_vec());
                 let text = lines.join("\n");
-                set_action(self, "读取屏幕".into());
+                set_action(self, tr("读取屏幕", "Reading screen").into());
                 let _ = reply.send(Ok(json!({
                     "text": limit_output(text),
                     "cursor": { "line": snap.cursor_line, "col": snap.cursor_col },
@@ -777,7 +785,7 @@ impl Home {
                 // 先对整段历史抹密码再截取最近 n 行:密码被换行拆在截取边界两侧时才抹得掉
                 let all: Vec<String> = self.redact_for(ix, all.join("\n")).split('\n').map(String::from).collect();
                 let from = all.len().saturating_sub(n);
-                set_action(self, format!("读取最近 {n} 行"));
+                set_action(self, if is_en() { format!("Reading last {n} lines") } else { format!("读取最近 {n} 行") });
                 let _ = reply.send(Ok(json!({ "text": limit_output(all[from..].join("\n")), "lines": all.len() - from })));
             }
             "wait_for" => self.takeover_wait(client.id, ix, params, reply, cx),
@@ -819,9 +827,17 @@ impl Home {
         };
         let dir_label = if is_upload { "上传" } else { "下载" };
         let action_desc = if is_upload {
-            format!("上传 {} → {}", clip(&local_raw, 28), clip(&remote, 28))
+            if is_en() {
+                format!("Upload {} → {}", clip(&local_raw, 28), clip(&remote, 28))
+            } else {
+                format!("上传 {} → {}", clip(&local_raw, 28), clip(&remote, 28))
+            }
         } else {
-            format!("下载 {} → {}", clip(&remote, 28), clip(&local_raw, 28))
+            if is_en() {
+                format!("Download {} → {}", clip(&remote, 28), clip(&local_raw, 28))
+            } else {
+                format!("下载 {} → {}", clip(&remote, 28), clip(&local_raw, 28))
+            }
         };
         if let Some(t) = self.workspace.tabs[ix].takeover.as_mut() {
             t.waiting = true;
@@ -848,8 +864,20 @@ impl Home {
                         t.waiting = false;
                         t.last_call = Instant::now();
                         t.last_action = match &res {
-                            Ok(s) => format!("{dir_label}完成: {} 文件 ({} B)", s.files, s.bytes),
-                            Err(_) => format!("{dir_label}失败"),
+                            Ok(s) => {
+                                if is_en() {
+                                    format!("{} complete: {} files ({} B)", if is_upload { "Upload" } else { "Download" }, s.files, s.bytes)
+                                } else {
+                                    format!("{dir_label}完成: {} 文件 ({} B)", s.files, s.bytes)
+                                }
+                            }
+                            Err(_) => {
+                                if is_en() {
+                                    format!("{} failed", if is_upload { "Upload" } else { "Download" })
+                                } else {
+                                    format!("{dir_label}失败")
+                                }
+                            }
                         };
                     }
                 }
@@ -899,7 +927,7 @@ impl Home {
         let timeout = Duration::from_millis(params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(WAIT_DEFAULT_MS).min(WAIT_MAX_MS));
         if let Some(t) = self.workspace.tabs[ix].takeover.as_mut() {
             t.waiting = true;
-            t.last_action = "等待输出…".into();
+            t.last_action = tr("等待输出…", "Waiting for output...").into();
         }
         cx.spawn(async move |this, cx| {
             let start = Instant::now();
@@ -1042,17 +1070,34 @@ impl Home {
             self.start_takeover(a, &client, "", false, window, cx);
             let (reply, _rx) = tokio::sync::oneshot::channel();
             let tab_id = self.workspace.tabs[a].id;
-            let input = (mode == "sudo").then(|| cx.new(|cx| InputState::new(window, cx).placeholder("sudo 密码").masked(true)));
-            self.sudo_prompt = Some(SudoPrompt { tab_id, client, reason: "清理 /var/log 下的旧日志".into(), line: "[sudo] password for chen:".into(), cmd: "sudo rm -rf /var/log/old".into(), kind: Fg::Sudo, input, menu: false, reply });
+            let input = (mode == "sudo").then(|| cx.new(|cx| InputState::new(window, cx).placeholder(tr("sudo 密码", "sudo password")).masked(true)));
+            self.sudo_prompt = Some(SudoPrompt {
+                tab_id,
+                client,
+                reason: tr("清理 /var/log 下的旧日志", "Clean up old logs in /var/log").into(),
+                line: "[sudo] password for chen:".into(),
+                cmd: "sudo rm -rf /var/log/old".into(),
+                kind: Fg::Sudo,
+                input,
+                menu: false,
+                reply,
+            });
         } else if mode.starts_with("prompt") {
             let client = if mode == "prompt-unverified" { Arc::new(Client { id: 0, name: "Claude Code".into(), parent_exe: String::new() }) } else { client };
             let (reply, _rx) = tokio::sync::oneshot::channel();
             let tab_id = self.workspace.tabs[a].id;
-            self.takeover_prompts.push_back(Prompt { tab_id, client, reason: "排查磁盘占用,执行 df -h 和 du".into(), lease: false, menu: false, reply });
+            self.takeover_prompts.push_back(Prompt {
+                tab_id,
+                client,
+                reason: tr("排查磁盘占用,执行 df -h 和 du", "Investigate disk usage with df -h and du").into(),
+                lease: false,
+                menu: false,
+                reply,
+            });
         } else {
             self.start_takeover(a, &client, "", false, window, cx);
             self.workspace.tabs[a].takeover.as_mut().map(|t| {
-                t.last_action = "输入:df -h".into();
+                t.last_action = tr("输入:df -h", "Run: df -h").into();
                 t.waiting = mode == "wait";
             });
         }
@@ -1076,7 +1121,13 @@ impl Home {
         let node = self.all_nodes().find(|n| n.id == node_id)?;
         let verified = !p.client.parent_exe.is_empty();
         let close = cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx));
-        let head = prompt_head(&p.client, format!("{} 想接管 {}", p.client.name, node.name), &node.user_host, "tp-close", close);
+        let head = prompt_head(
+            &p.client,
+            if is_en() { format!("{} wants to take over {}", p.client.name, node.name) } else { format!("{} 想接管 {}", p.client.name, node.name) },
+            &node.user_host,
+            "tp-close",
+            close,
+        );
         // 原因
         let reason = (!p.reason.is_empty()).then(|| {
             div()
@@ -1090,7 +1141,7 @@ impl Home {
                 .bg(c::field())
                 .border_1()
                 .border_color(c::field_border())
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("原因"))
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("原因", "Reason")))
                 .child(div().text_size(px(t::TYPE_TITLE_SM)).text_color(c::text()).child(p.reason.clone()))
         });
         // 它能做什么
@@ -1102,13 +1153,13 @@ impl Home {
             .gap(px(14.0))
             .text_size(px(t::TYPE_CONTROL))
             .text_color(c::secondary())
-            .child(can(IconName::Keyboard, "操作终端与命令"))
-            .child(can(IconName::MousePointerClick, "操控当前服务器面板"))
-            .child(can(IconName::Shield, "仅限当前服务器 · Esc 随时暂停"));
+            .child(can(IconName::Keyboard, tr("操作终端与命令", "Run terminal commands")))
+            .child(can(IconName::MousePointerClick, tr("操控当前服务器面板", "Control this server's panels")))
+            .child(can(IconName::Shield, tr("仅限当前服务器 · Esc 随时暂停", "Scoped to this server · Press Esc to pause anytime")));
         let body = div().flex().flex_col().gap(px(16.0)).px(px(20.0)).pt(px(20.0)).pb(px(18.0)).child(head).children(reason).child(caps);
         // 底栏
-        let deny = crate::node_form::ctl_btn("tp-deny", None, "拒绝", 34.0).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx)));
-        let once = pri_btn("tp-once", "允许一次", true, None).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Once, window, cx)));
+        let deny = crate::node_form::ctl_btn("tp-deny", None, tr("拒绝", "Deny"), 34.0).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Deny, window, cx)));
+        let once = pri_btn("tp-once", tr("允许一次", "Allow Once"), true, None).on_click(cx.listener(|this, _, window, cx| this.resolve_takeover_prompt(Decision::Once, window, cx)));
         let allow = if verified {
             let more = chevron_btn("tp-more", true)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1119,9 +1170,11 @@ impl Home {
                 }));
             let menu = p.menu.then(|| {
                 let items = vec![
-                    MenuItem::new("允许一次").sub("这次接管结束即失效").icon(IconName::Hand),
-                    MenuItem::new("24 小时内允许").sub(format!("期间对 {} 免确认", node.name)).icon(IconName::Clock),
-                    MenuItem::new("总是允许").sub("可在「信任」页撤销").icon(IconName::Infinity),
+                    MenuItem::new(tr("允许一次", "Allow Once")).sub(tr("这次接管结束即失效", "Expires when this takeover ends")).icon(IconName::Hand),
+                    MenuItem::new(tr("24 小时内允许", "Allow for 24 Hours"))
+                        .sub(if is_en() { format!("Skip confirmation for {} during this window", node.name) } else { format!("期间对 {} 免确认", node.name) })
+                        .icon(IconName::Clock),
+                    MenuItem::new(tr("总是允许", "Always Allow")).sub(tr("可在「信任」页撤销", "Revocable anytime in Trust")).icon(IconName::Infinity),
                 ];
                 let (t1, t2) = (cx.entity(), cx.entity());
                 let menu = dropdown_menu_w(
@@ -1150,7 +1203,7 @@ impl Home {
         } else {
             once.into_any_element()
         };
-        let foot = form_foot(Some(("Esc 拒绝 · 回车允许一次".into(), c::ghost())), [deny.into_any_element(), allow]);
+        let foot = form_foot(Some((tr("Esc 拒绝 · 回车允许一次", "Esc to deny · Enter to allow once").into(), c::ghost())), [deny.into_any_element(), allow]);
         Some(modal(
             "takeover-prompt",
             crate::confirm::CONFIRM_W,
@@ -1270,7 +1323,7 @@ impl Home {
         }
         // 节点没保存密码:确认框里让用户输入
         let saved = self.conn_for(node).auth.password.is_some();
-        let input = (!saved || kind == Fg::Su).then(|| cx.new(|cx| InputState::new(window, cx).placeholder(if kind == Fg::Su { "root 密码" } else { "sudo 密码" }).masked(true)));
+        let input = (!saved || kind == Fg::Su).then(|| cx.new(|cx| InputState::new(window, cx).placeholder(if kind == Fg::Su { tr("root 密码", "root password") } else { tr("sudo 密码", "sudo password") }).masked(true)));
         if let Some(i) = &input {
             let fh = i.focus_handle(cx);
             window.focus(&fh, cx);
@@ -1343,7 +1396,7 @@ impl Home {
             if !t.typed.iter().any(|x| **x == *pw) {
                 t.typed.push(pw.clone());
             }
-            t.last_action = "提权:已代为输入密码".into();
+            t.last_action = tr("提权:已代为输入密码", "Sudo: password filled").into();
         }
         alog(format!("→ {name} 已代为输入密码"));
         Ok(())
@@ -1422,7 +1475,11 @@ impl Home {
         let node_id = self.workspace.tabs[ix].node()?;
         let node = self.all_nodes().find(|n| n.id == node_id)?;
         let su = p.kind == Fg::Su;
-        let title = if su { format!("{} 想在 {} 上切换到 root", p.client.name, node.name) } else { format!("{} 想在 {} 上提权", p.client.name, node.name) };
+        let title = if su {
+            if is_en() { format!("{} wants root access on {}", p.client.name, node.name) } else { format!("{} 想在 {} 上切换到 root", p.client.name, node.name) }
+        } else {
+            if is_en() { format!("{} wants sudo access on {}", p.client.name, node.name) } else { format!("{} 想在 {} 上提权", p.client.name, node.name) }
+        };
         let head = prompt_head(&p.client, title, &node.user_host, "sp-close", cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(None, cx)));
         // 原因、命令、屏幕提示放在一块卡片里
         let row = |label: &'static str, v: String, mono: bool, size: f32, color: Rgba| {
@@ -1444,9 +1501,9 @@ impl Home {
             .bg(c::field())
             .border_1()
             .border_color(c::field_border())
-            .when(!p.reason.is_empty(), |d| d.child(row("原因", p.reason.clone(), false, t::TYPE_TITLE_SM, c::text())))
-            .when(!p.cmd.is_empty(), |d| d.child(row("agent 刚执行的命令", p.cmd.clone(), true, t::TYPE_CONTROL, c::text())))
-            .child(row("屏幕上的提示", p.line.clone(), true, t::TYPE_CONTROL, c::muted()));
+            .when(!p.reason.is_empty(), |d| d.child(row(tr("原因", "Reason"), p.reason.clone(), false, t::TYPE_TITLE_SM, c::text())))
+            .when(!p.cmd.is_empty(), |d| d.child(row(tr("agent 刚执行的命令", "Command just executed"), p.cmd.clone(), true, t::TYPE_CONTROL, c::text())))
+            .child(row(tr("屏幕上的提示", "Prompt on screen"), p.line.clone(), true, t::TYPE_CONTROL, c::muted()));
         // 打开 root shell:后面所有命令都是 root,红色提醒
         let root_warn = opens_root_shell(&p.cmd).then(|| {
             div()
@@ -1461,7 +1518,10 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .text_color(c::danger())
                 .child(div().pt(px(1.0)).child(icon(IconName::TriangleAlert, 13.0, c::danger())))
-                .child(div().flex_1().min_w_0().child("这会打开 root shell:之后 agent 的所有命令都以 root 运行、不再询问,直到它退出。只想授权一条命令,请拒绝并让它改用 sudo <命令>"))
+                .child(div().flex_1().min_w_0().child(tr(
+                    "这会打开 root shell:之后 agent 的所有命令都以 root 运行、不再询问,直到它退出。只想授权一条命令,请拒绝并让它改用 sudo <命令>",
+                    "This opens a root shell: all subsequent commands will run as root without further prompts until it exits. To approve only a single command, deny and ask the agent to use sudo <command> instead.",
+                )))
         });
         // 密码:要输入时是输入框,否则一行说明
         let pw = match &p.input {
@@ -1470,7 +1530,11 @@ impl Home {
                 .flex_col()
                 .gap(px(6.0))
                 .child(text_field(i).icon(IconName::Lock))
-                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if su { "su 要的是 root 密码,只用这一次,不会保存" } else { "这个节点没有保存密码,输入后只用这一次,不会保存" })),
+                .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if su {
+                    tr("su 要的是 root 密码,只用这一次,不会保存", "su requires the root password — used once and never saved")
+                } else {
+                    tr("这个节点没有保存密码,输入后只用这一次,不会保存", "No password saved for this node — used once and never saved")
+                })),
             None => div()
                 .flex()
                 .flex_row()
@@ -1479,13 +1543,13 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .text_color(c::secondary())
                 .child(icon(IconName::KeyRound, 13.0, c::warn()))
-                .child("由 Otter 代为输入节点保存的密码,agent 看不到"),
+                .child(tr("由 Otter 代为输入节点保存的密码,agent 看不到", "Otter will fill the node's saved password directly — the agent never sees it")),
         };
         let body = div().flex().flex_col().gap(px(16.0)).px(px(20.0)).pt(px(20.0)).pb(px(18.0)).child(head).child(info).children(root_warn).child(pw);
         // 底栏
         let ready = !p.input.as_ref().is_some_and(|i| i.read(cx).value().is_empty());
-        let deny = crate::node_form::ctl_btn("sp-deny", None, "拒绝", 34.0).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(None, cx)));
-        let once = pri_btn("sp-once", "仅这一次", ready, None).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(Some(SudoScope::Once), cx)));
+        let deny = crate::node_form::ctl_btn("sp-deny", None, tr("拒绝", "Deny"), 34.0).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(None, cx)));
+        let once = pri_btn("sp-once", tr("仅这一次", "Once"), ready, None).on_click(cx.listener(|this, _, _, cx| this.resolve_sudo_prompt(Some(SudoScope::Once), cx)));
         // 设置里关了「允许一段时间内免确认」、或者是 su:只有「仅这一次」
         let windowed = crate::prefs::sudo_allow_window() && !su;
         let allow = if windowed {
@@ -1499,9 +1563,9 @@ impl Home {
             });
             let menu = (p.menu && ready).then(|| {
                 let items = vec![
-                    MenuItem::new("仅这一次").sub("只代填这一次密码").icon(IconName::Hand),
-                    MenuItem::new("10 分钟内免确认").sub("这次接管内,10 分钟里再提权直接代填").icon(IconName::Clock),
-                    MenuItem::new("30 分钟内免确认").sub("这次接管内,30 分钟里再提权直接代填").icon(IconName::Clock),
+                    MenuItem::new(tr("仅这一次", "Once")).sub(tr("只代填这一次密码", "Fill the password this time only")).icon(IconName::Hand),
+                    MenuItem::new(tr("10 分钟内免确认", "Allow for 10 min")).sub(tr("这次接管内,10 分钟里再提权直接代填", "Auto-fill sudo prompts for 10 min during this takeover")).icon(IconName::Clock),
+                    MenuItem::new(tr("30 分钟内免确认", "Allow for 30 min")).sub(tr("这次接管内,30 分钟里再提权直接代填", "Auto-fill sudo prompts for 30 min during this takeover")).icon(IconName::Clock),
                 ];
                 let (t1, t2) = (cx.entity(), cx.entity());
                 let menu = dropdown_menu_w(
@@ -1529,7 +1593,7 @@ impl Home {
         } else {
             once.into_any_element()
         };
-        let foot = form_foot(Some(("授权只在这次接管内有效 · Esc 拒绝".into(), c::ghost())), [deny.into_any_element(), allow]);
+        let foot = form_foot(Some((tr("授权只在这次接管内有效 · Esc 拒绝", "Valid for this takeover only · Esc to deny").into(), c::ghost())), [deny.into_any_element(), allow]);
         Some(modal(
             "sudo-prompt",
             crate::confirm::CONFIRM_W,
@@ -1549,7 +1613,15 @@ impl Home {
 /// 接管 / 提权确认框的头部:agent 图标、标题、「调用方程序 → 用户@主机」(来源未验证时是橙色警告),右上角 ×
 fn prompt_head(client: &Client, title: String, user_host: &str, close_id: &'static str, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
     let from = if client.parent_exe.is_empty() {
-        div().flex().flex_row().items_center().gap(px(5.0)).text_size(px(t::TYPE_MICRO)).text_color(c::warn()).child(icon(IconName::TriangleAlert, 11.0, c::warn())).child("无法确认来自哪个程序,只能允许这一次")
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(t::TYPE_MICRO))
+            .text_color(c::warn())
+            .child(icon(IconName::TriangleAlert, 11.0, c::warn()))
+            .child(tr("无法确认来自哪个程序,只能允许这一次", "Caller app could not be verified — one-time approval only"))
     } else {
         div().truncate().text_size(px(t::TYPE_MICRO)).font_family(crate::MONO).text_color(c::ghost()).child(format!("{} → {}", client.parent_exe, user_host))
     };

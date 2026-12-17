@@ -12,6 +12,7 @@ use super::daemonpage::field;
 use super::dockerpages::{DockAsk, head, row, small, table_flow};
 use super::syspages::{chip, message, reading};
 use crate::docker::Action as DockAction;
+use crate::i18n::{is_en, tr};
 use crate::sysops::{Job, Kind};
 use crate::toolbox::{self, Finding, Level, ListenGroup, NetResult, NetTool, SwapDev, SwapInfo, SwapKind, TimeInfo};
 
@@ -34,31 +35,31 @@ impl Tool {
 
     pub(super) fn title(self) -> &'static str {
         match self {
-            Tool::Ports => "端口检查",
-            Tool::Net => "网络诊断",
-            Tool::Time => "时间与时区",
+            Tool::Ports => tr("端口检查", "Port Inspector"),
+            Tool::Net => tr("网络诊断", "Network Diagnostics"),
+            Tool::Time => tr("时间与时区", "Time & Timezone"),
             Tool::Swap => "Swap",
-            Tool::Host => "主机名与 hosts/DNS",
-            Tool::Sysctl => "内核参数",
-            Tool::Keys => "SSH 公钥",
-            Tool::Ssh => "SSH 安全设置",
-            Tool::Users => "用户与 sudo",
-            Tool::Fail2ban => "入侵防护",
+            Tool::Host => tr("主机名与 hosts/DNS", "Hostname & hosts/DNS"),
+            Tool::Sysctl => tr("内核参数", "Kernel Parameters"),
+            Tool::Keys => tr("SSH 公钥", "SSH Keys"),
+            Tool::Ssh => tr("SSH 安全设置", "SSH Security"),
+            Tool::Users => tr("用户与 sudo", "Users & sudo"),
+            Tool::Fail2ban => tr("入侵防护", "Intrusion Guard"),
         }
     }
 
     fn blurb(self) -> &'static str {
         match self {
-            Tool::Ports => "监听端口、占用进程与连通性诊断",
-            Tool::Net => "Ping、路由追踪、DNS 解析与出口公网 IP",
-            Tool::Time => "服务器时间、时区设置与 NTP 自动对时",
-            Tool::Swap => "创建、调整与停用 Swap，设置 swappiness",
-            Tool::Host => "修改主机名、编辑 /etc/hosts 与 DNS",
-            Tool::Sysctl => "IP 转发、BBR、syncookies 与连接数上限",
-            Tool::Keys => "查看、添加与删除 authorized_keys 公钥",
-            Tool::Ssh => "端口、root 与密码登录，改错自动回滚",
-            Tool::Users => "新建、删除、锁定用户与 sudo 权限",
-            Tool::Fail2ban => "SSH 防爆破、网站扫描拦截、白名单与解封",
+            Tool::Ports => tr("监听端口、占用进程与连通性诊断", "Listening ports, owning processes, and reachability"),
+            Tool::Net => tr("Ping、路由追踪、DNS 解析与出口公网 IP", "Ping, traceroute, DNS lookup, and egress public IP"),
+            Tool::Time => tr("服务器时间、时区设置与 NTP 自动对时", "Server clock, timezone, and NTP sync"),
+            Tool::Swap => tr("创建、调整与停用 Swap，设置 swappiness", "Create, resize, or disable swap and tune swappiness"),
+            Tool::Host => tr("修改主机名、编辑 /etc/hosts 与 DNS", "Change hostname, edit /etc/hosts, and DNS servers"),
+            Tool::Sysctl => tr("IP 转发、BBR、syncookies 与连接数上限", "IP forwarding, BBR, syncookies, and connection limits"),
+            Tool::Keys => tr("查看、添加与删除 authorized_keys 公钥", "View, add, and remove authorized_keys entries"),
+            Tool::Ssh => tr("端口、root 与密码登录，改错自动回滚", "Port, root & password login with auto-rollback"),
+            Tool::Users => tr("新建、删除、锁定用户与 sudo 权限", "Create, delete, lock users, and manage sudo"),
+            Tool::Fail2ban => tr("SSH 防爆破、网站扫描拦截、白名单与解封", "SSH brute-force, web scanner blocking, allowlist & unban"),
         }
     }
 
@@ -108,10 +109,10 @@ impl NetKind {
     fn label(self) -> &'static str {
         match self {
             NetKind::Ping => "Ping",
-            NetKind::Trace => "路由追踪",
-            NetKind::Dns => "DNS 解析",
-            NetKind::Tcp => "TCP 连通",
-            NetKind::PublicIp => "出口公网 IP",
+            NetKind::Trace => tr("路由追踪", "Traceroute"),
+            NetKind::Dns => tr("DNS 解析", "DNS Lookup"),
+            NetKind::Tcp => tr("TCP 连通", "TCP Connect"),
+            NetKind::PublicIp => tr("出口公网 IP", "Public IP"),
         }
     }
 }
@@ -207,12 +208,12 @@ impl Home {
             e
         };
         let t = &mut self.dock.sys.tool;
-        t.port_in = Some(mk("端口或进程名,如 8080、nginx", window, cx));
-        t.net_host = Some(mk("域名或 IP,如 example.com", window, cx));
+        t.port_in = Some(mk(tr("端口或进程名,如 8080、nginx", "Port or process, e.g. 8080, nginx"), window, cx));
+        t.net_host = Some(mk(tr("域名或 IP,如 example.com", "Domain or IP, e.g. example.com"), window, cx));
         t.net_extra = Some(mk("", window, cx));
-        t.tz_in = Some(mk("搜索时区,如 Shanghai、UTC", window, cx));
+        t.tz_in = Some(mk(tr("搜索时区,如 Shanghai、UTC", "Search timezone, e.g. Shanghai, UTC"), window, cx));
         t.swap_path = Some(mk("/swapfile", window, cx));
-        t.swap_size = Some(mk("大小(MB),如 1024", window, cx));
+        t.swap_size = Some(mk(tr("大小(MB),如 1024", "Size (MB), e.g. 1024"), window, cx));
     }
 
     /// 每次渲染前:建输入框、收新数据、按需要发起读取
@@ -343,7 +344,7 @@ impl Home {
 
     pub(crate) fn toolbox_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tool) = self.dock.sys.tool.tool else { return self.tool_cards(cx) };
-        let back = chip(("tool-back", 0), "← 工具箱", false).on_click(cx.listener(|this, _, _, cx| this.tool_open(None, cx)));
+        let back = chip(("tool-back", 0), tr("← 工具箱", "← Toolbox"), false).on_click(cx.listener(|this, _, _, cx| this.tool_open(None, cx)));
         let busy = self.dock.sys.inflight.contains(&tool.kind());
         let refresh = (tool != Tool::Net).then(|| {
             div()
@@ -364,7 +365,7 @@ impl Home {
                 } else {
                     icon(IconName::RefreshCw, 13.0, c::muted()).into_any_element()
                 })
-                .child("刷新")
+                .child(tr("刷新", "Refresh"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dock.sys.asked.remove(&tool.kind());
                     cx.notify();
@@ -403,7 +404,9 @@ impl Home {
                     && g.active
                 {
                     let label = if g.active_bans.is_empty() {
-                        "防护中".to_string()
+                        tr("防护中", "Protected").to_string()
+                    } else if is_en() {
+                        format!("{} banned", g.active_bans.len())
                     } else {
                         format!("已封 {}", g.active_bans.len())
                     };
@@ -420,7 +423,7 @@ impl Home {
                 if let Some(Ok(s)) = &more.ssh
                     && let Some(p) = s.ports.first()
                 {
-                    return Some((format!("端口 {p}"), c::muted(), c::idle_soft()));
+                    return Some((if is_en() { format!("Port {p}") } else { format!("端口 {p}") }, c::muted(), c::idle_soft()));
                 }
                 None
             }
@@ -438,9 +441,9 @@ impl Home {
 
     fn tool_cards(&self, cx: &mut Context<Self>) -> AnyElement {
         let groups: [(&'static str, &'static str, gpui_kit::Rgba, gpui_kit::Rgba, &[Tool]); 3] = [
-            ("安全与访问", "防爆破、SSH 登录安全与用户权限", c::online(), c::online_soft(), &[Tool::Fail2ban, Tool::Ssh, Tool::Keys, Tool::Users]),
-            ("网络与诊断", "监听端口、连通性探测与主机域名", c::net(), gpui_kit::rgba(0x3FD0C922), &[Tool::Ports, Tool::Net, Tool::Host]),
-            ("系统与调优", "内核网络参数、Swap 与时钟同步", c::disk(), gpui_kit::rgba(0xE8964C22), &[Tool::Sysctl, Tool::Swap, Tool::Time]),
+            (tr("安全与访问", "Security & Access"), tr("防爆破、SSH 登录安全与用户权限", "Brute-force protection, SSH hardening, and user access"), c::online(), c::online_soft(), &[Tool::Fail2ban, Tool::Ssh, Tool::Keys, Tool::Users]),
+            (tr("网络与诊断", "Network & Diagnostics"), tr("监听端口、连通性探测与主机域名", "Listening ports, connectivity tests, and hostname/DNS"), c::net(), gpui_kit::rgba(0x3FD0C922), &[Tool::Ports, Tool::Net, Tool::Host]),
+            (tr("系统与调优", "System & Tuning"), tr("内核网络参数、Swap 与时钟同步", "Kernel parameters, Swap, and clock sync"), c::disk(), gpui_kit::rgba(0xE8964C22), &[Tool::Sysctl, Tool::Swap, Tool::Time]),
         ];
 
         let avail = (self.dock.view_w - 56.0).max(320.0);
@@ -598,8 +601,8 @@ impl Home {
 
     fn ports_tool(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let listens = match &self.dock.sys.tool.ports {
-            None => return reading("读取服务器上的监听端口"),
-            Some(Err(e)) => return message(IconName::TriangleAlert, "读取不了监听端口", e.clone()),
+            None => return reading(tr("读取服务器上的监听端口", "Loading listening ports")),
+            Some(Err(e)) => return message(IconName::TriangleAlert, tr("读取不了监听端口", "Failed to load listening ports"), e.clone()),
             Some(Ok(l)) => l.clone(),
         };
         let q = self.tool_text(0, cx);
@@ -613,38 +616,39 @@ impl Home {
             .items_center()
             .gap(px(8.0))
             .child(self.tool_input_box(0))
-            .child(button("tool-diag", IconName::Search, "检查这个端口").when(!go, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
+            .child(button("tool-diag", IconName::Search, tr("检查这个端口", "Inspect Port")).when(!go, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(p) = this.tool_text(0, cx).parse::<u16>().ok().filter(|p| *p > 0) {
                     this.tool_diag(p, cx);
                 }
             })));
         col = col.child(input_row);
         if let Some((port, proto, list)) = &self.dock.sys.tool.diag {
-            col = col.child(card().child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(format!("端口 {port}/{proto} 的检查结果")))).child(Self::findings(list)));
+            let hdr = if is_en() { format!("Inspection results for {port}/{proto}") } else { format!("端口 {port}/{proto} 的检查结果") };
+            col = col.child(card().child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(SharedString::from(hdr))).child(Self::findings(list)));
         }
         let groups: Vec<ListenGroup> = toolbox::group_listens(&listens);
         let ct_of = |g: &ListenGroup| -> String {
-            self.dock.snap.containers.iter().filter(|c| c.running() && c.publish.iter().any(|p| (p.proto.is_empty() || p.proto == g.proto) && crate::firewall::parse_port(&p.host).is_some_and(|(a, b)| (a..=b).contains(&g.port)))).map(|c| c.name.clone()).collect::<Vec<_>>().join("、")
+            self.dock.snap.containers.iter().filter(|c| c.running() && c.publish.iter().any(|p| (p.proto.is_empty() || p.proto == g.proto) && crate::firewall::parse_port(&p.host).is_some_and(|(a, b)| (a..=b).contains(&g.port)))).map(|c| c.name.clone()).collect::<Vec<_>>().join(if is_en() { ", " } else { "、" })
         };
         let shown: Vec<&ListenGroup> = groups.iter().filter(|g| q.is_empty() || g.port.to_string().contains(&q) || g.procs.iter().any(|(n, _)| n.to_lowercase().contains(&q.to_lowercase())) || ct_of(g).to_lowercase().contains(&q.to_lowercase())).collect();
-        col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section("监听中的端口")).child(small(format!("{}", shown.len()), c::ghost())).child(small("点一行检查它", c::ghost())));
+        col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section(tr("监听中的端口", "Listening Ports"))).child(small(format!("{}", shown.len()), c::ghost())).child(small(tr("点一行检查它", "Click a row to inspect"), c::ghost())));
         if shown.is_empty() {
-            col = col.child(div().flex_shrink_0().py(px(28.0)).flex().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child("没有匹配的端口"));
+            col = col.child(div().flex_shrink_0().py(px(28.0)).flex().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(tr("没有匹配的端口", "No matching ports")));
         } else {
-            let header = div().child(head("端口").w(px(90.0))).child(head("协议").w(px(60.0))).child(head("监听地址").w(px(190.0))).child(head("进程").flex_1().min_w_0()).child(head("容器").w(px(170.0)));
+            let header = div().child(head(tr("端口", "Port")).w(px(90.0))).child(head(tr("协议", "Proto")).w(px(60.0))).child(head(tr("监听地址", "Listen Address")).w(px(190.0))).child(head(tr("进程", "Process")).flex_1().min_w_0()).child(head(tr("容器", "Container")).w(px(170.0)));
             let rows: Vec<Stateful<Div>> = shown
                 .iter()
                 .enumerate()
                 .map(|(i, g)| {
                     let port = g.port;
                     let local = g.local_only();
-                    let procs = if g.procs.is_empty() { "—".to_string() } else { g.procs.iter().map(|(n, p)| format!("{n}({p})")).collect::<Vec<_>>().join("、") };
+                    let procs = if g.procs.is_empty() { "—".to_string() } else { g.procs.iter().map(|(n, p)| format!("{n}({p})")).collect::<Vec<_>>().join(if is_en() { ", " } else { "、" }) };
                     let ct = ct_of(g);
                     row(("tool-port", i))
                         .cursor_pointer()
                         .child(div().w(px(90.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).font_family(MONO).child(SharedString::from(g.port.to_string())))
                         .child(div().w(px(60.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(g.proto.to_uppercase())))
-                        .child(div().w(px(190.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(if local { c::warn() } else { c::muted() }).child(SharedString::from(if local { format!("{}(仅本机)", g.addr_text()) } else { g.addr_text() })))
+                        .child(div().w(px(190.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(if local { c::warn() } else { c::muted() }).child(SharedString::from(if local { if is_en() { format!("{} (localhost)", g.addr_text()) } else { format!("{}(仅本机)", g.addr_text()) } } else { g.addr_text() })))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(procs)))
                         .child(div().w(px(170.0)).flex_shrink_0().truncate().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(if ct.is_empty() { "—".to_string() } else { ct })))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -670,12 +674,12 @@ impl Home {
             NetKind::Dns => NetTool::Dns(toolbox::DNS_TYPES[self.dock.sys.tool.dns_ty.min(toolbox::DNS_TYPES.len() - 1)].to_string(), extra),
             NetKind::Tcp => match extra.parse::<u16>() {
                 Ok(p) if p > 0 => NetTool::Tcp(p),
-                _ => return self.tool_notice("端口要填 1-65535 之间的数字", cx),
+                _ => return self.tool_notice(tr("端口要填 1-65535 之间的数字", "Port must be a number between 1 and 65535"), cx),
             },
             NetKind::PublicIp => NetTool::PublicIp,
         };
         if kind != NetKind::PublicIp && host.is_empty() {
-            return self.tool_notice("先填要检查的域名或 IP", cx);
+            return self.tool_notice(tr("先填要检查的域名或 IP", "Enter a domain or IP to check first"), cx);
         }
         match toolbox::net_script(&tool, &host) {
             Err(e) => self.tool_notice(e, cx),
@@ -704,24 +708,24 @@ impl Home {
         // 输入区:所有输入框同一行、底部对齐,说明文字放到整行下面,不挤在输入框旁边
         let mut inputs = div().flex_shrink_0().flex().flex_row().items_end().gap(px(12.0));
         if kind != NetKind::PublicIp {
-            inputs = inputs.child(div().flex_1().min_w_0().child(field("主机", "", self.tool_input(1).unwrap())));
+            inputs = inputs.child(div().flex_1().min_w_0().child(field(tr("主机", "Host"), "", self.tool_input(1).unwrap())));
         }
         match kind {
-            NetKind::Tcp => inputs = inputs.child(div().w(px(160.0)).child(field("端口", "", self.tool_input(2).unwrap()))),
-            NetKind::Dns => inputs = inputs.child(div().w(px(260.0)).child(field("解析服务器(可选)", "", self.tool_input(2).unwrap()))),
+            NetKind::Tcp => inputs = inputs.child(div().w(px(160.0)).child(field(tr("端口", "Port"), "", self.tool_input(2).unwrap()))),
+            NetKind::Dns => inputs = inputs.child(div().w(px(260.0)).child(field(tr("解析服务器(可选)", "DNS Server (optional)"), "", self.tool_input(2).unwrap()))),
             _ => {}
         }
-        let go = button("net-go", IconName::Play, if running { "执行中…" } else if kind == NetKind::PublicIp { "检测" } else { "开始" }).when(running, |d| d.opacity(0.6)).on_click(cx.listener(|this, _, _, cx| {
+        let go = button("net-go", IconName::Play, if running { tr("执行中…", "Running…") } else if kind == NetKind::PublicIp { tr("检测", "Check") } else { tr("开始", "Run") }).when(running, |d| d.opacity(0.6)).on_click(cx.listener(|this, _, _, cx| {
             if this.dock.sys.tool.net_running.is_none() {
                 this.net_run(cx);
             }
         }));
         let mut panel = if kind == NetKind::PublicIp {
             // 默认显示本机网卡上的地址(不联网);点「检测」才去问第三方
-            let mut nics = div().flex().flex_col().gap(px(6.0)).child(small("本机网卡地址", c::ghost()));
+            let mut nics = div().flex().flex_col().gap(px(6.0)).child(small(tr("本机网卡地址", "Local Network Interfaces"), c::ghost()));
             match &self.dock.sys.tool.nics {
-                None => nics = nics.child(small("读取中…", c::ghost())),
-                Some(l) if l.is_empty() => nics = nics.child(small("没有读到网卡地址", c::ghost())),
+                None => nics = nics.child(small(tr("读取中…", "Loading…"), c::ghost())),
+                Some(l) if l.is_empty() => nics = nics.child(small(tr("没有读到网卡地址", "No interface addresses found"), c::ghost())),
                 Some(l) => {
                     for (n, a) in l {
                         nics = nics.child(div().flex().flex_row().items_center().gap(px(12.0)).child(div().w(px(110.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(n.clone()))).child(mono_text(SharedString::from(a.clone()))));
@@ -734,44 +738,45 @@ impl Home {
         };
         if kind == NetKind::Dns {
             let sel = self.dock.sys.tool.dns_ty;
-            panel = panel.child(div().flex().flex_row().items_center().gap(px(6.0)).child(small("记录类型", c::ghost())).children(toolbox::DNS_TYPES.iter().enumerate().map(|(i, ty)| chip(("dns-ty", i), *ty, sel == i).on_click(cx.listener(move |this, _, _, cx| {
+            panel = panel.child(div().flex().flex_row().items_center().gap(px(6.0)).child(small(tr("记录类型", "Record Type"), c::ghost())).children(toolbox::DNS_TYPES.iter().enumerate().map(|(i, ty)| chip(("dns-ty", i), *ty, sel == i).on_click(cx.listener(move |this, _, _, cx| {
                 this.dock.sys.tool.dns_ty = i;
                 cx.notify();
             })))));
         }
         let note = match kind {
-            NetKind::Ping => "从服务器 ping 目标 4 次",
-            NetKind::Trace => "从服务器追踪到目标的路由;服务器上要有 traceroute 或 tracepath",
-            NetKind::Dns => "解析服务器留空时用服务器自己的 DNS 设置",
-            NetKind::Tcp => "从服务器尝试连接目标的 TCP 端口,5 秒超时",
-            NetKind::PublicIp => "上面是服务器网卡上的地址,可能是内网地址;点「检测」会让服务器去访问第三方查询服务(api.ipify.org 等)查出口公网 IP,不点不会请求",
+            NetKind::Ping => tr("从服务器 ping 目标 4 次", "Pings the target 4 times from the server"),
+            NetKind::Trace => tr("从服务器追踪到目标的路由;服务器上要有 traceroute 或 tracepath", "Traces the route from the server; requires traceroute or tracepath"),
+            NetKind::Dns => tr("解析服务器留空时用服务器自己的 DNS 设置", "Uses the server's default DNS when left blank"),
+            NetKind::Tcp => tr("从服务器尝试连接目标的 TCP 端口,5 秒超时", "Tests TCP connection from the server with a 5s timeout"),
+            NetKind::PublicIp => tr("上面是服务器网卡上的地址,可能是内网地址;点「检测」会让服务器去访问第三方查询服务(api.ipify.org 等)查出口公网 IP,不点不会请求", "Above are local interface addresses (may be private); click Check to query external services (e.g. api.ipify.org) for the egress public IP"),
         };
         panel = panel.child(small(note, c::ghost()));
         let mut col = div().flex().flex_col().gap(px(12.0)).child(div().flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(kinds)).child(panel);
         if let Some(label) = self.dock.sys.tool.net_running.as_ref().filter(|l| l.as_str() != NICS_LABEL) {
-            col = col.child(crate::ui::loading(format!("正在执行:{label}…")).h(px(80.0)));
+            let msg = if is_en() { format!("Running: {label}…") } else { format!("正在执行:{label}…") };
+            col = col.child(crate::ui::loading(msg).h(px(80.0)));
         } else if let (NetKind::PublicIp, Some((_, r))) = (kind, &self.dock.sys.tool.net_out) {
             // 只显示成功的结果;查询失败的细节(curl 报错)不展示
             col = col.child(if r.code == 0 && !r.text.is_empty() {
-                card().child(small("出口公网 IP", c::ghost())).child(div().text_size(px(t::TYPE_BODY)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(c::online()).child(SharedString::from(r.text.clone())))
+                card().child(small(tr("出口公网 IP", "Egress Public IP"), c::ghost())).child(div().text_size(px(t::TYPE_BODY)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(c::online()).child(SharedString::from(r.text.clone())))
             } else {
                 let msg = match &r.missing {
-                    Some(m) => format!("服务器上没有 {m},这个检查没法做(Otter 不代装)"),
-                    None => "没有查到出口公网 IP,服务器可能不能访问外网".to_string(),
+                    Some(m) => if is_en() { format!("{m} is not installed on this server; cannot run check") } else { format!("服务器上没有 {m},这个检查没法做(Otter 不代装)") },
+                    None => tr("没有查到出口公网 IP,服务器可能不能访问外网", "Could not detect public IP; the server may lack internet access").to_string(),
                 };
                 card().child(small(msg, c::warn()))
             });
         } else if let Some((label, r)) = &self.dock.sys.tool.net_out {
             let (txt, color) = match (&r.missing, r.code) {
-                (Some(m), _) => (format!("服务器上没有 {m},这个检查没法做(Otter 不代装)"), c::warn()),
-                (None, 0) => ("成功".to_string(), c::online()),
-                (None, code) => (format!("没有成功(退出码 {code})"), c::danger()),
+                (Some(m), _) => (if is_en() { format!("{m} is not installed on this server; cannot run check") } else { format!("服务器上没有 {m},这个检查没法做(Otter 不代装)") }, c::warn()),
+                (None, 0) => (tr("成功", "Success").to_string(), c::online()),
+                (None, code) => (if is_en() { format!("Failed (exit code {code})") } else { format!("没有成功(退出码 {code})") }, c::danger()),
             };
             let mut out = div().flex().flex_col().p(px(12.0)).rounded(px(t::RADIUS_MD)).bg(c::field()).border_1().border_color(c::field_border());
             for l in r.text.lines().take(400) {
                 out = out.child(mono_text(SharedString::from(if l.is_empty() { " ".to_string() } else { l.to_string() })));
             }
-            col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section("结果")).child(small(label.clone(), c::ghost())).child(small(txt, color)));
+            col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section(tr("结果", "Result"))).child(small(label.clone(), c::ghost())).child(small(txt, color)));
             if !r.text.is_empty() {
                 col = col.child(out);
             }
@@ -797,8 +802,8 @@ impl Home {
     fn time_tool(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use crate::ui::{MenuItem, select_search, select_sized};
         let t = match &self.dock.sys.tool.time {
-            None => return reading("读取服务器时间"),
-            Some(Err(e)) => return message(IconName::TriangleAlert, "读取不了服务器时间", e.clone()),
+            None => return reading(tr("读取服务器时间", "Loading server time")),
+            Some(Err(e)) => return message(IconName::TriangleAlert, tr("读取不了服务器时间", "Failed to load server time"), e.clone()),
             Some(Ok(t)) => t.clone(),
         };
         let ui = &self.dock.sys.tool;
@@ -836,7 +841,8 @@ impl Home {
                 e2.update(cx, |h, cx| {
                     h.dock.sys.tool.tz_open = false;
                     if let Some(z) = zones.get(i).filter(|z| **z != cur).cloned() {
-                        h.tool_ask(Tool::Time, "修改时区", format!("服务器时区改成 {z};已有的计划任务(cron)按新时区的时间触发"), "修改时区", z.clone(), toolbox::set_tz_script(&z), true, 0, vec!["可以随时改回原来的时区".to_string()], cx);
+                        let body = if is_en() { format!("Change server timezone to {z}; existing cron jobs will follow the new timezone") } else { format!("服务器时区改成 {z};已有的计划任务(cron)按新时区的时间触发") };
+                        h.tool_ask(Tool::Time, tr("修改时区", "Change Timezone"), body, tr("修改时区", "Change Timezone"), z.clone(), toolbox::set_tz_script(&z), true, 0, vec![tr("可以随时改回原来的时区", "You can switch back to the original timezone anytime").to_string()], cx);
                     }
                     cx.notify();
                 })
@@ -862,29 +868,37 @@ impl Home {
         let mut sw = div().id("tool-ntp-sw").flex_shrink_0().child(super::daemonpage::switch("tool-ntp", on));
         if can {
             sw = sw.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                let (body, verb) = if on { ("关闭后服务器时间不再自动校准,时间会慢慢跑偏", "关闭 NTP") } else { ("开启后服务器会通过时间服务自动校准时间", "开启 NTP") };
-                this.tool_ask(Tool::Time, "NTP 对时", body.to_string(), verb, "NTP".into(), Ok(toolbox::set_ntp_script(!on)), true, 0, Vec::new(), cx);
+                let (body, verb) = if on {
+                    (tr("关闭后服务器时间不再自动校准,时间会慢慢跑偏", "Server clock will no longer sync automatically and may drift over time"), tr("关闭 NTP", "Disable NTP"))
+                } else {
+                    (tr("开启后服务器会通过时间服务自动校准时间", "Server will automatically sync its clock via NTP"), tr("开启 NTP", "Enable NTP"))
+                };
+                this.tool_ask(Tool::Time, tr("NTP 对时", "NTP Sync"), body.to_string(), verb, "NTP".into(), Ok(toolbox::set_ntp_script(!on)), true, 0, Vec::new(), cx);
             }));
         } else {
             sw = sw.opacity(0.45);
         }
-        let svc = if t.services.is_empty() { "服务器上没有时间同步服务(chrony、systemd-timesyncd)".to_string() } else { t.services.iter().map(|(n, up)| format!("{n}{}", if *up { "" } else { "(未运行)" })).collect::<Vec<_>>().join("、") };
+        let svc = if t.services.is_empty() {
+            tr("服务器上没有时间同步服务(chrony、systemd-timesyncd)", "No time sync service installed (chrony, systemd-timesyncd)").to_string()
+        } else {
+            t.services.iter().map(|(n, up)| format!("{n}{}", if *up { "" } else { tr("(未运行)", " (stopped)") })).collect::<Vec<_>>().join(if is_en() { ", " } else { "、" })
+        };
         let (st, st_color) = match (t.ntp, t.synced) {
-            (Some(true), Some(true)) => ("已同步", c::online()),
-            (Some(true), _) => ("还没同步上", c::warn()),
-            (Some(false), _) => ("未开启", c::ghost()),
-            _ => ("读不到状态", c::ghost()),
+            (Some(true), Some(true)) => (tr("已同步", "Synced"), c::online()),
+            (Some(true), _) => (tr("还没同步上", "Not synced yet"), c::warn()),
+            (Some(false), _) => (tr("未开启", "Disabled"), c::ghost()),
+            _ => (tr("读不到状态", "Unknown"), c::ghost()),
         };
         let ntp_el = div().flex().flex_row().items_center().gap(px(12.0)).child(sw).child(small(st, st_color)).child(small(svc, c::ghost())).into_any_element();
 
         // NTP 服务器:选择
         let srv_el: AnyElement = if t.ntp_backend.is_empty() {
-            text("没有可改的时间服务".into(), c::ghost())
+            text(tr("没有可改的时间服务", "No configurable NTP service").into(), c::ghost())
         } else {
-            let cur = t.ntp_servers.join("、");
-            let mut items = vec![MenuItem::new("系统默认")];
+            let cur = t.ntp_servers.join(if is_en() { ", " } else { "、" });
+            let mut items = vec![MenuItem::new(tr("系统默认", "System Default"))];
             if !t.ntp_by_otter && !cur.is_empty() {
-                items[0] = MenuItem::new("系统默认").sub(cur.clone());
+                items[0] = MenuItem::new(tr("系统默认", "System Default")).sub(cur.clone());
             }
             items.extend(toolbox::NTP_PRESETS.iter().map(|(h, n)| MenuItem::new(*h).sub(*n)));
             let first = t.ntp_servers.first().cloned().unwrap_or_default();
@@ -893,7 +907,7 @@ impl Home {
             } else if let Some(i) = toolbox::NTP_PRESETS.iter().position(|(h, _)| *h == first) {
                 i + 1
             } else {
-                items.push(MenuItem::new(first.clone()).sub("自定义"));
+                items.push(MenuItem::new(first.clone()).sub(tr("自定义", "Custom")));
                 items.len() - 1
             };
             let (e1, e2, e3) = (cx.entity(), cx.entity(), cx.entity());
@@ -911,12 +925,12 @@ impl Home {
                     h.dock.sys.tool.ntp_open = false;
                     if i != sel && i <= toolbox::NTP_PRESETS.len() {
                         let srv = (i > 0).then(|| toolbox::NTP_PRESETS[i - 1].0);
-                        let name = srv.unwrap_or("系统默认").to_string();
+                        let name = srv.unwrap_or(tr("系统默认", "System Default")).to_string();
                         let body = match srv {
-                            Some(s) => format!("NTP 服务器改为 {s},并重启 {backend}"),
-                            None => format!("NTP 服务器改回系统默认,并重启 {backend}"),
+                            Some(s) => if is_en() { format!("Set NTP server to {s} and restart {backend}") } else { format!("NTP 服务器改为 {s},并重启 {backend}") },
+                            None => if is_en() { format!("Reset NTP server to system default and restart {backend}") } else { format!("NTP 服务器改回系统默认,并重启 {backend}") },
                         };
-                        h.tool_ask(Tool::Time, "NTP 服务器", body, "修改 NTP 服务器", name, toolbox::set_ntp_server_script(&backend, srv), true, 0, vec!["原来的服务器配置会保留,改回「系统默认」即可恢复".to_string()], cx);
+                        h.tool_ask(Tool::Time, tr("NTP 服务器", "NTP Server"), body, tr("修改 NTP 服务器", "Update NTP Server"), name, toolbox::set_ntp_server_script(&backend, srv), true, 0, vec![tr("原来的服务器配置会保留,改回「系统默认」即可恢复", "Original config is preserved; switch back to System Default anytime").to_string()], cx);
                     }
                     cx.notify();
                 })
@@ -931,10 +945,10 @@ impl Home {
         };
 
         card()
-            .child(row("服务器时间", div().text_size(px(t::TYPE_BODY)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(shown)).into_any_element()))
-            .child(row("时区", tz_el))
-            .child(row("NTP 对时", ntp_el))
-            .child(row("NTP 服务器", srv_el))
+            .child(row(tr("服务器时间", "Server Time"), div().text_size(px(t::TYPE_BODY)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(shown)).into_any_element()))
+            .child(row(tr("时区", "Timezone"), tz_el))
+            .child(row(tr("NTP 对时", "NTP Sync"), ntp_el))
+            .child(row(tr("NTP 服务器", "NTP Server"), srv_el))
             .into_any_element()
     }
 
@@ -950,27 +964,32 @@ impl Home {
     fn swap_submit(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(info)) = self.dock.sys.tool.swap.clone() else { return };
         let size = self.tool_text(5, cx);
-        let Ok(mb) = size.parse::<u64>() else { return self.tool_notice("大小要填数字(单位 MB)", cx) };
+        let Ok(mb) = size.parse::<u64>() else { return self.tool_notice(tr("大小要填数字(单位 MB)", "Size must be a number in MB"), cx) };
         if let Some(path) = self.dock.sys.tool.swap_resize.clone() {
             let cur = info.devs.iter().find(|d| d.path == path).map(|d| d.size_kb / 1024).unwrap_or(0);
-            let body = format!("把 {path} 从 {} 调整为 {} MB,调整期间会短暂停用", cur, mb);
-            let list = vec![format!("先在旁边建好新文件,再换上去;磁盘需要同时放得下新旧两个文件(含 1 GB 余量)")];
-            self.tool_ask(Tool::Swap, "调整 Swap 大小", body, "调整大小", path.clone(), toolbox::swap_resize_script(&path, mb), true, 900, list, cx);
+            let body = if is_en() { format!("Resize {path} from {cur} MB to {mb} MB (briefly disabled during resize)") } else { format!("把 {path} 从 {} 调整为 {} MB,调整期间会短暂停用", cur, mb) };
+            let list = vec![tr("先在旁边建好新文件,再换上去;磁盘需要同时放得下新旧两个文件(含 1 GB 余量)", "Creates the new file alongside before swapping; disk needs space for both files plus 1 GB headroom").to_string()];
+            self.tool_ask(Tool::Swap, tr("调整 Swap 大小", "Resize Swap"), body, tr("调整大小", "Resize"), path.clone(), toolbox::swap_resize_script(&path, mb), true, 900, list, cx);
         } else {
             let path = { let p = self.tool_text(4, cx); if p.is_empty() { "/swapfile".to_string() } else { p } };
             if info.devs.iter().any(|d| d.path == path) {
-                return self.tool_notice(format!("{path} 已经是 swap 了,要改大小请点那一行的「调整」"), cx);
+                let msg = if is_en() { format!("{path} is already active as swap; click Resize on that row instead") } else { format!("{path} 已经是 swap 了,要改大小请点那一行的「调整」") };
+                return self.tool_notice(msg, cx);
             }
-            let body = format!("在 {path} 创建 {mb} MB 的 swap 文件并启用,写进 /etc/fstab,重启后自动启用");
-            let list = vec![format!("磁盘剩余 {},会留出至少 1 GB 余量", toolbox::fmt_kb(info.root_avail_kb)), "文件权限 600;/etc/fstab 先备份为 fstab.otter-bak".to_string()];
-            self.tool_ask(Tool::Swap, "创建 Swap 文件", body, "创建 Swap", path.clone(), toolbox::swap_create_script(&path, mb), true, 900, list, cx);
+            let body = if is_en() { format!("Create and enable a {mb} MB swap file at {path} and add it to /etc/fstab") } else { format!("在 {path} 创建 {mb} MB 的 swap 文件并启用,写进 /etc/fstab,重启后自动启用") };
+            let avail_s = toolbox::fmt_kb(info.root_avail_kb);
+            let list = vec![
+                if is_en() { format!("{avail_s} free on disk; at least 1 GB headroom will be reserved") } else { format!("磁盘剩余 {avail_s},会留出至少 1 GB 余量") },
+                tr("文件权限 600;/etc/fstab 先备份为 fstab.otter-bak", "File mode 600; /etc/fstab backed up as fstab.otter-bak").to_string(),
+            ];
+            self.tool_ask(Tool::Swap, tr("创建 Swap 文件", "Create Swap File"), body, tr("创建 Swap", "Create Swap"), path.clone(), toolbox::swap_create_script(&path, mb), true, 900, list, cx);
         }
     }
 
     fn swap_dev_row(&self, i: usize, d: &SwapDev, cx: &mut Context<Self>) -> Stateful<Div> {
         let (kind_txt, kind_color) = match d.kind {
-            SwapKind::File => ("文件", c::accent()),
-            SwapKind::Partition => ("分区", c::muted()),
+            SwapKind::File => (tr("文件", "File"), c::accent()),
+            SwapKind::Partition => (tr("分区", "Partition"), c::muted()),
             SwapKind::Zram => ("zram", c::muted()),
         };
         let frac = if d.size_kb == 0 { 0.0 } else { d.used_kb as f32 / d.size_kb as f32 };
@@ -980,7 +999,7 @@ impl Home {
         let path = d.path.clone();
         if d.kind == SwapKind::File {
             let (p, mb) = (path.clone(), d.size_kb / 1024);
-            acts = acts.child(chip(("sw-resize", i), "调整", false).on_click(cx.listener(move |this, _, window, cx| {
+            acts = acts.child(chip(("sw-resize", i), tr("调整", "Resize"), false).on_click(cx.listener(move |this, _, window, cx| {
                 this.dock.sys.tool.swap_resize = Some(p.clone());
                 this.tool_set(4, &p, window, cx);
                 this.tool_set(5, &mb.to_string(), window, cx);
@@ -989,17 +1008,24 @@ impl Home {
         }
         let p = path.clone();
         let (used, persist) = (d.used_kb, d.in_fstab);
-        acts = acts.child(chip(("sw-off", i), "停用", false).on_click(cx.listener(move |this, _, _, cx| {
-            let mut list = vec![if persist { "/etc/fstab 里对应的行会注释掉,以后可以再启用".to_string() } else { "它没有记在 /etc/fstab 里,停用后要重新创建或手动 swapon".to_string() }];
+        acts = acts.child(chip(("sw-off", i), tr("停用", "Disable"), false).on_click(cx.listener(move |this, _, _, cx| {
+            let mut list = vec![if persist {
+                tr("/etc/fstab 里对应的行会注释掉,以后可以再启用", "Comments out the /etc/fstab entry so it can be re-enabled later").to_string()
+            } else {
+                tr("它没有记在 /etc/fstab 里,停用后要重新创建或手动 swapon", "Not in /etc/fstab; must be recreated or re-enabled with swapon").to_string()
+            }];
             if used > 0 {
-                list.push(format!("里面已用 {},会先换回物理内存;内存不够时会拒绝", toolbox::fmt_kb(used)));
+                let u = toolbox::fmt_kb(used);
+                list.push(if is_en() { format!("{u} currently in swap will be moved back to RAM; refused if RAM is insufficient") } else { format!("里面已用 {u},会先换回物理内存;内存不够时会拒绝") });
             }
-            this.tool_ask(Tool::Swap, "停用 Swap", format!("{p} 不再作为 swap 使用"), "停用 Swap", p.clone(), toolbox::swap_off_script(&p), true, 300, list, cx);
+            let body = if is_en() { format!("Stop using {p} as swap") } else { format!("{p} 不再作为 swap 使用") };
+            this.tool_ask(Tool::Swap, tr("停用 Swap", "Disable Swap"), body, tr("停用 Swap", "Disable Swap"), p.clone(), toolbox::swap_off_script(&p), true, 300, list, cx);
         })));
         if d.kind == SwapKind::File {
             let p = path.clone();
-            acts = acts.child(chip(("sw-del", i), "删除", false).on_click(cx.listener(move |this, _, _, cx| {
-                this.tool_ask(Tool::Swap, "删除 Swap 文件", format!("停用并删除 {p},同时去掉 /etc/fstab 里对应的行"), "删除 Swap", p.clone(), toolbox::swap_delete_script(&p), false, 300, vec!["已用的部分会先换回物理内存;内存不够时会拒绝".to_string()], cx);
+            acts = acts.child(chip(("sw-del", i), tr("删除", "Delete"), false).on_click(cx.listener(move |this, _, _, cx| {
+                let body = if is_en() { format!("Disable and delete {p} and remove its /etc/fstab entry") } else { format!("停用并删除 {p},同时去掉 /etc/fstab 里对应的行") };
+                this.tool_ask(Tool::Swap, tr("删除 Swap 文件", "Delete Swap File"), body, tr("删除 Swap", "Delete Swap"), p.clone(), toolbox::swap_delete_script(&p), false, 300, vec![tr("已用的部分会先换回物理内存;内存不够时会拒绝", "Used pages will be moved back to RAM first; refused if RAM is insufficient").to_string()], cx);
             })));
         }
         row(("sw-r", i))
@@ -1007,14 +1033,14 @@ impl Home {
             .child(div().w(px(80.0)).flex_shrink_0().child(crate::ui::tag(kind_txt).color(kind_color)))
             .child(div().w(px(100.0)).flex_shrink_0().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(toolbox::fmt_kb(d.size_kb))))
             .child(div().w(px(150.0)).flex_shrink_0().flex().flex_row().items_center().gap(px(8.0)).child(div().w(px(60.0)).h(px(6.0)).rounded_full().bg(c::idle_soft()).overflow_hidden().child(div().h_full().w(px((60.0 * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 2.0 } else { 0.0 }))).rounded_full().bg(color))).child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(SharedString::from(toolbox::fmt_kb(d.used_kb)))))
-            .child(div().w(px(90.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if d.in_fstab { "重启后保留" } else { "仅当前" }))
+            .child(div().w(px(90.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if d.in_fstab { tr("重启后保留", "Persistent") } else { tr("仅当前", "Temporary") }))
             .child(acts)
     }
 
     fn swap_tool(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let info = match &self.dock.sys.tool.swap {
-            None => return reading("读取服务器上的 swap"),
-            Some(Err(e)) => return message(IconName::TriangleAlert, "读取不了 swap 信息", e.clone()),
+            None => return reading(tr("读取服务器上的 swap", "Loading swap info")),
+            Some(Err(e)) => return message(IconName::TriangleAlert, tr("读取不了 swap 信息", "Failed to load swap info"), e.clone()),
             Some(Ok(i)) => i.clone(),
         };
         let used = info.swap_total_kb.saturating_sub(info.swap_free_kb);
@@ -1032,10 +1058,21 @@ impl Home {
         let mem_used = info.mem_total_kb.saturating_sub(info.mem_avail_kb);
         let mem_frac = if info.mem_total_kb == 0 { 0.0 } else { mem_used as f32 / info.mem_total_kb as f32 };
         let swap_frac = if info.swap_total_kb == 0 { 0.0 } else { used as f32 / info.swap_total_kb as f32 };
+        let mem_sub = if is_en() {
+            format!("Used {} · Avail {}", toolbox::fmt_kb(mem_used), toolbox::fmt_kb(info.mem_avail_kb))
+        } else {
+            format!("已用 {} · 可用 {}", toolbox::fmt_kb(mem_used), toolbox::fmt_kb(info.mem_avail_kb))
+        };
+        let swap_sub = if is_en() {
+            format!("Used {} · Free {}", toolbox::fmt_kb(used), toolbox::fmt_kb(info.swap_free_kb))
+        } else {
+            format!("已用 {} · 剩余 {}", toolbox::fmt_kb(used), toolbox::fmt_kb(info.swap_free_kb))
+        };
+        let fs_sub = if is_en() { format!("Filesystem {}", info.root_fs) } else { format!("文件系统 {}", info.root_fs) };
         let stats = div().flex_shrink_0().flex().flex_row().gap(px(12.0))
-            .child(stat("物理内存", toolbox::fmt_kb(info.mem_total_kb), format!("已用 {} · 可用 {}", toolbox::fmt_kb(mem_used), toolbox::fmt_kb(info.mem_avail_kb)), Some(mem_frac)))
-            .child(if info.swap_total_kb == 0 { stat("Swap", "未启用".into(), "没有任何 swap".into(), None) } else { stat("Swap", toolbox::fmt_kb(info.swap_total_kb), format!("已用 {} · 剩余 {}", toolbox::fmt_kb(used), toolbox::fmt_kb(info.swap_free_kb)), Some(swap_frac)) })
-            .child(stat("磁盘剩余(/)", toolbox::fmt_kb(info.root_avail_kb), format!("文件系统 {}", info.root_fs), None));
+            .child(stat(tr("物理内存", "Physical RAM"), toolbox::fmt_kb(info.mem_total_kb), mem_sub, Some(mem_frac)))
+            .child(if info.swap_total_kb == 0 { stat("Swap", tr("未启用", "Disabled").into(), tr("没有任何 swap", "No swap configured").into(), None) } else { stat("Swap", toolbox::fmt_kb(info.swap_total_kb), swap_sub, Some(swap_frac)) })
+            .child(stat(tr("磁盘剩余(/)", "Free Disk (/)"), toolbox::fmt_kb(info.root_avail_kb), fs_sub, None));
         let mut col = div().flex().flex_col().gap(px(12.0)).child(stats);
 
         // swappiness:一张卡,左边说明、右边选值
@@ -1046,29 +1083,38 @@ impl Home {
                 if this.dock.sys.tool.swap.as_ref().and_then(|r| r.as_ref().ok()).and_then(|i| i.swappiness) == Some(v) {
                     return;
                 }
-                this.tool_ask(Tool::Swap, "设置 swappiness", format!("vm.swappiness 设为 {v},立即生效,写进 /etc/sysctl.d/99-otter-swap.conf,重启后保留"), "设置 swappiness", v.to_string(), toolbox::set_swappiness_script(v), true, 0, vec!["值越小越倾向留在内存里(数据库服务器常用 10),越大越早用 swap;默认 60".to_string()], cx);
+                let body = if is_en() {
+                    format!("Set vm.swappiness = {v}, applied immediately and saved to /etc/sysctl.d/99-otter-swap.conf")
+                } else {
+                    format!("vm.swappiness 设为 {v},立即生效,写进 /etc/sysctl.d/99-otter-swap.conf,重启后保留")
+                };
+                this.tool_ask(Tool::Swap, tr("设置 swappiness", "Set swappiness"), body, tr("设置 swappiness", "Set swappiness"), v.to_string(), toolbox::set_swappiness_script(v), true, 0, vec![tr("值越小越倾向留在内存里(数据库服务器常用 10),越大越早用 swap;默认 60", "Lower values prefer keeping pages in RAM (10 is common for DBs); higher values swap earlier; default 60").to_string()], cx);
             })));
         }
+        let swp_desc = match cur {
+            Some(v) => if is_en() { format!("Current {v}. Lower prefers RAM, higher swaps earlier") } else { format!("当前 {v}。值越小越倾向留在内存里,越大越早用 swap") },
+            None => tr("读不到当前值", "Unable to read current value").into(),
+        };
         col = col.child(
             card().flex_row().items_center().justify_between().child(
-                div().flex().flex_col().gap(px(2.0)).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child("swappiness")).child(small(match cur { Some(v) => format!("当前 {v}。值越小越倾向留在内存里,越大越早用 swap"), None => "读不到当前值".into() }, c::ghost())),
+                div().flex().flex_col().gap(px(2.0)).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).child("swappiness")).child(small(swp_desc, c::ghost())),
             ).child(vals),
         );
 
         // 设备列表
-        col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section("Swap 空间")).child(small(format!("{}", info.devs.len()), c::ghost())));
+        col = col.child(div().flex().flex_row().items_baseline().gap(px(8.0)).child(section(tr("Swap 空间", "Swap Devices"))).child(small(format!("{}", info.devs.len()), c::ghost())));
         if info.devs.is_empty() {
-            col = col.child(card().items_center().py(px(24.0)).gap(px(6.0)).child(icon(IconName::MemoryStick, 22.0, c::ghost())).child(div().text_size(px(t::TYPE_BODY)).child("这台服务器没有启用 swap")).child(small("内存吃紧的小机器建议开 1-2 GB,在下面创建", c::ghost())));
+            col = col.child(card().items_center().py(px(24.0)).gap(px(6.0)).child(icon(IconName::MemoryStick, 22.0, c::ghost())).child(div().text_size(px(t::TYPE_BODY)).child(tr("这台服务器没有启用 swap", "No swap enabled on this server"))).child(small(tr("内存吃紧的小机器建议开 1-2 GB,在下面创建", "For small-RAM servers, 1–2 GB swap is recommended — create one below"), c::ghost())));
         } else {
-            let header = div().child(head("位置").flex_1().min_w_0()).child(head("类型").w(px(80.0))).child(head("大小").w(px(100.0))).child(head("已用").w(px(150.0))).child(head("持久化").w(px(90.0))).child(div().w(px(210.0)));
+            let header = div().child(head(tr("位置", "Path")).flex_1().min_w_0()).child(head(tr("类型", "Type")).w(px(80.0))).child(head(tr("大小", "Size")).w(px(100.0))).child(head(tr("已用", "Used")).w(px(150.0))).child(head(tr("持久化", "Persistence")).w(px(90.0))).child(div().w(px(210.0)));
             let rows: Vec<Stateful<Div>> = info.devs.iter().enumerate().map(|(i, d)| self.swap_dev_row(i, d, cx)).collect();
             col = col.child(table_flow(header, rows, true));
         }
         if info.devs.iter().any(|d| d.kind == SwapKind::Zram) {
-            col = col.child(small("zram 是内存压缩 swap,由系统服务(zram-generator 等)管理:这里的「停用」只到下次重启", c::ghost()));
+            col = col.child(small(tr("zram 是内存压缩 swap,由系统服务(zram-generator 等)管理:这里的「停用」只到下次重启", "zram is compressed in-RAM swap managed by system services (e.g. zram-generator); disabling only lasts until next reboot"), c::ghost()));
         }
         if info.devs.iter().any(|d| d.path.contains(".1panel")) {
-            col = col.child(small("这是 1Panel 创建的 swap 文件:在这里改了之后,面板里显示的记录可能和实际不一致", c::warn()));
+            col = col.child(small(tr("这是 1Panel 创建的 swap 文件:在这里改了之后,面板里显示的记录可能和实际不一致", "Created by 1Panel; changes here may go out of sync with 1Panel's UI"), c::warn()));
         }
         // fstab 里有、现在没启用的
         if !info.off.is_empty() {
@@ -1079,34 +1125,38 @@ impl Home {
                 .map(|(i, o)| {
                     row(("sw-off-r", i))
                         .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_family(MONO).child(SharedString::from(o.spec.clone())))
-                        .child(div().w(px(220.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if o.by_otter { "已停用(fstab 里的行已注释)" } else { "在 /etc/fstab 里,但没启用" }))
-                        .child(div().w(px(80.0)).flex_shrink_0().flex().justify_end().child(chip(("sw-on", i), "启用", false).on_click(cx.listener(move |this, _, _, cx| {
-                            this.tool_ask(Tool::Swap, "启用 Swap", "恢复 /etc/fstab 里被停用的 swap 行并启用,重启后也会启用".to_string(), "启用 Swap", "fstab".into(), Ok(toolbox::swap_on_script()), true, 120, Vec::new(), cx);
+                        .child(div().w(px(220.0)).flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if o.by_otter { tr("已停用(fstab 里的行已注释)", "Disabled (commented in fstab)") } else { tr("在 /etc/fstab 里,但没启用", "In /etc/fstab, not active") }))
+                        .child(div().w(px(80.0)).flex_shrink_0().flex().justify_end().child(chip(("sw-on", i), tr("启用", "Enable"), false).on_click(cx.listener(move |this, _, _, cx| {
+                            this.tool_ask(Tool::Swap, tr("启用 Swap", "Enable Swap"), tr("恢复 /etc/fstab 里被停用的 swap 行并启用,重启后也会启用", "Uncomments and enables the swap entry in /etc/fstab and activates it").to_string(), tr("启用 Swap", "Enable Swap"), "fstab".into(), Ok(toolbox::swap_on_script()), true, 120, Vec::new(), cx);
                         }))))
                 })
                 .collect();
-            col = col.child(section("没有启用的")).child(table_flow(div().child(head("设备或文件")), rows, true));
+            col = col.child(section(tr("没有启用的", "Inactive"))).child(table_flow(div().child(head(tr("设备或文件", "Device or File"))), rows, true));
         }
 
         // 创建 / 调整:路径、大小、常用大小、按钮在同一行,说明放下面
         let resize = self.dock.sys.tool.swap_resize.clone();
         let mut form = div().flex_shrink_0().flex().flex_row().items_end().gap(px(12.0));
         if let Some(p) = &resize {
-            form = form.child(div().flex_1().min_w_0().child(super::daemonpage::labeled("文件", "", div().h(px(32.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(SharedString::from(p.clone())))));
+            form = form.child(div().flex_1().min_w_0().child(super::daemonpage::labeled(tr("文件", "File"), "", div().h(px(32.0)).flex().items_center().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(SharedString::from(p.clone())))));
         } else {
-            form = form.child(div().flex_1().min_w_0().child(field("路径", "", self.tool_input(4).unwrap())));
+            form = form.child(div().flex_1().min_w_0().child(field(tr("路径", "Path"), "", self.tool_input(4).unwrap())));
         }
         let mut presets = div().flex().flex_row().items_center().h(px(34.0)).gap(px(4.0));
         for (i, mb) in [512u64, 1024, 2048, 4096].into_iter().enumerate() {
             presets = presets.child(chip(("sw-pre", i), if mb >= 1024 { format!("{} GB", mb / 1024) } else { format!("{mb} MB") }, false).on_click(cx.listener(move |this, _, window, cx| this.tool_set(5, &mb.to_string(), window, cx))));
         }
         form = form
-            .child(div().w(px(200.0)).child(field("大小(MB)", "", self.tool_input(5).unwrap())))
+            .child(div().w(px(200.0)).child(field(tr("大小(MB)", "Size (MB)"), "", self.tool_input(5).unwrap())))
             .child(presets)
-            .child(button("sw-submit", IconName::Check, if resize.is_some() { "调整" } else { "创建" }).on_click(cx.listener(|this, _, _, cx| this.swap_submit(cx))))
-            .children(resize.is_some().then(|| button("sw-cancel", IconName::X, "取消").on_click(cx.listener(|this, _, window, cx| this.swap_form_reset(window, cx)))));
-        let note = if resize.is_some() { "先在旁边建好新文件再换上去,磁盘要同时放得下新旧两个文件(含 1 GB 余量)" } else { "路径留空用 /swapfile;权限 600,写进 /etc/fstab;btrfs 自动设为 nodatacow;tmpfs、overlay、zfs 等不支持的位置会拒绝" };
-        col = col.child(card().child(section(if resize.is_some() { "调整大小" } else { "创建 Swap 文件" })).child(form).child(small(note, c::ghost())));
+            .child(button("sw-submit", IconName::Check, if resize.is_some() { tr("调整", "Resize") } else { tr("创建", "Create") }).on_click(cx.listener(|this, _, _, cx| this.swap_submit(cx))))
+            .children(resize.is_some().then(|| button("sw-cancel", IconName::X, tr("取消", "Cancel")).on_click(cx.listener(|this, _, window, cx| this.swap_form_reset(window, cx)))));
+        let note = if resize.is_some() {
+            tr("先在旁边建好新文件再换上去,磁盘要同时放得下新旧两个文件(含 1 GB 余量)", "Creates the new file alongside before swapping; disk needs space for both files plus 1 GB headroom")
+        } else {
+            tr("路径留空用 /swapfile;权限 600,写进 /etc/fstab;btrfs 自动设为 nodatacow;tmpfs、overlay、zfs 等不支持的位置会拒绝", "Defaults to /swapfile; mode 600, added to /etc/fstab; auto-sets nodatacow on btrfs; tmpfs/overlay/zfs are rejected")
+        };
+        col = col.child(card().child(section(if resize.is_some() { tr("调整大小", "Resize Swap") } else { tr("创建 Swap 文件", "Create Swap File") })).child(form).child(small(note, c::ghost())));
         col.into_any_element()
     }
 

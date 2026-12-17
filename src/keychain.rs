@@ -3,6 +3,8 @@
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey, ssh_key::LineEnding};
 use zeroize::Zeroizing;
 
+use crate::i18n::{is_en, tr};
+
 /// 解析出来的密钥信息(不含私钥)
 #[derive(Debug, PartialEq)]
 pub struct Parsed {
@@ -27,15 +29,15 @@ fn describe(public: &PublicKey, encrypted: bool) -> Result<Parsed, String> {
 
 /// 解析私钥文本,取出算法、公钥和指纹。加密的私钥文件头里本来就带公钥,所以也能识别(`encrypted` 为真)。
 pub fn inspect(pem: &str) -> Result<Parsed, String> {
-    let key = PrivateKey::from_openssh(pem.trim().as_bytes()).map_err(|e| format!("不是有效的 OpenSSH 私钥:{e}"))?;
+    let key = PrivateKey::from_openssh(pem.trim().as_bytes()).map_err(|e| if is_en() { format!("Not a valid OpenSSH private key: {e}") } else { format!("不是有效的 OpenSSH 私钥:{e}") })?;
     describe(key.public_key(), key.is_encrypted())
 }
 
 /// 用户另外粘贴的公钥必须和私钥配对。
 pub fn check_public(parsed: &Parsed, public_text: &str) -> Result<(), String> {
-    let public = PublicKey::from_openssh(public_text.trim()).map_err(|e| format!("公钥格式不对:{e}"))?;
+    let public = PublicKey::from_openssh(public_text.trim()).map_err(|e| if is_en() { format!("Invalid public key format: {e}") } else { format!("公钥格式不对:{e}") })?;
     if public.fingerprint(HashAlg::Sha256).to_string() != parsed.fingerprint {
-        return Err("公钥和私钥不匹配".into());
+        return Err(tr("公钥和私钥不匹配", "Public key does not match the private key").into());
     }
     Ok(())
 }
@@ -43,7 +45,7 @@ pub fn check_public(parsed: &Parsed, public_text: &str) -> Result<(), String> {
 /// 生成一对 Ed25519 密钥(私钥不加密)。返回私钥 PEM 和解析信息。
 pub fn generate_ed25519(comment: &str) -> Result<(Zeroizing<String>, Parsed), String> {
     let mut rng = rand::rng();
-    let mut key = PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|e| format!("生成密钥失败:{e}"))?;
+    let mut key = PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|e| if is_en() { format!("Key generation failed: {e}") } else { format!("生成密钥失败:{e}") })?;
     key.set_comment(comment);
     let parsed = describe(key.public_key(), false)?;
     let pem = key.to_openssh(LineEnding::LF).map_err(|e| e.to_string())?;
@@ -69,15 +71,15 @@ pub fn key_aad(id: i64, slot: &str) -> Vec<u8> {
 impl Home {
     /// 取私钥 + 口令,用于连接。
     pub(crate) fn load_key_auth(&self, id: i64) -> Result<KeyAuth, String> {
-        let store = self.store.as_ref().ok_or("本地库不可用")?;
-        let vault = self.vault.as_ref().ok_or("主密钥未就绪")?;
+        let store = self.store.as_ref().ok_or_else(|| tr("本地库不可用", "Local database unavailable"))?;
+        let vault = self.vault.as_ref().ok_or_else(|| tr("主密钥未就绪", "Master key not ready"))?;
         let rows = store.key_secrets(id)?;
         let open = |slot: &str| -> Result<Option<Zeroizing<String>>, String> {
             let Some((_, n, c)) = rows.iter().find(|(s, _, _)| s == slot) else { return Ok(None) };
             let plain = vault.open_secret(n, c, &key_aad(id, slot))?;
-            String::from_utf8(plain.to_vec()).map(|s| Some(Zeroizing::new(s))).map_err(|_| "已保存的内容不是有效文本".to_string())
+            String::from_utf8(plain.to_vec()).map(|s| Some(Zeroizing::new(s))).map_err(|_| tr("已保存的内容不是有效文本", "Saved content is not valid UTF-8 text").to_string())
         };
-        let pem = open(store::KEY_SLOT_PRIVATE)?.ok_or("钥匙串里的这把密钥缺少私钥(可能已被删除)")?;
+        let pem = open(store::KEY_SLOT_PRIVATE)?.ok_or_else(|| tr("钥匙串里的这把密钥缺少私钥(可能已被删除)", "This keychain entry is missing its private key (it may have been deleted)"))?;
         let label = self.keys.iter().find(|k| k.id == id).map(|k| k.name.clone()).unwrap_or_default();
         Ok(KeyAuth { pem, passphrase: None, label })
     }
@@ -135,9 +137,9 @@ impl Home {
         let area = |ph: &'static str, rows: usize, window: &mut Window, cx: &mut App| cx.new(|cx| TextareaState::new(window, cx).placeholder(ph).rows(rows));
         let d = KeyDialog {
             generate: false,
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("名称,例如 生产环境私钥")),
-            private: area("私钥(粘贴 OpenSSH 私钥内容)", 5, window, cx),
-            public: area("公钥(可选,留空则从私钥推导)", 3, window, cx),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder(tr("名称,例如 生产环境私钥", "Name, e.g. Production Key"))),
+            private: area(tr("私钥(粘贴 OpenSSH 私钥内容)", "Private key (paste OpenSSH private key)"), 5, window, cx),
+            public: area(tr("公钥(可选,留空则从私钥推导)", "Public key (optional, derived from private key if empty)"), 3, window, cx),
             error: None,
             tried: false,
         };
@@ -158,7 +160,7 @@ impl Home {
     }
 
     fn browse_key_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("选择私钥".into()) });
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(tr("选择私钥", "Select Private Key").into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -172,7 +174,7 @@ impl Home {
         let Some(KeyModal::Add(d)) = &self.key_modal else { return };
         let pem = match std::fs::read_to_string(path) {
             Ok(s) => s,
-            Err(e) => return self.key_error(format!("读取 {} 失败:{e}", path.display()), cx),
+            Err(e) => return self.key_error(if is_en() { format!("Failed to read {}: {e}", path.display()) } else { format!("读取 {} 失败:{e}", path.display()) }, cx),
         };
         let public = std::fs::read_to_string(format!("{}.pub", path.display())).unwrap_or_default();
         let Some(KeyModal::Add(d)) = &mut self.key_modal else { return };
@@ -205,7 +207,7 @@ impl Home {
             return;
         }
         if self.store.is_none() {
-            return self.key_error("演示模式不保存密钥", cx);
+            return self.key_error(tr("演示模式不保存密钥", "Keys are not saved in demo mode"), cx);
         }
         // 解析 / 生成(不碰库,失败不留痕迹)
         let (pem, parsed) = if generate {
@@ -245,7 +247,7 @@ impl Home {
             }
             Err(e) => {
                 crate::logs::push(crate::logs::Level::Error, "钥匙串", format!("保存密钥失败: {e}"));
-                self.key_error(format!("保存失败:{e}"), cx);
+                self.key_error(if is_en() { format!("Save failed: {e}") } else { format!("保存失败:{e}") }, cx);
             }
         }
     }
@@ -268,7 +270,7 @@ impl Home {
     fn open_rename_key(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(k) = self.keys.get(i) else { return };
         let (id, name) = (k.id, k.name.clone());
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("名称").default_value(name));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("名称", "Name")).default_value(name));
         let focus = input.focus_handle(cx);
         window.focus(&focus, cx);
         self.key_modal = Some(KeyModal::Rename { id, input });
@@ -306,9 +308,9 @@ impl Home {
     // ---- 钥匙串视图 ----
 
     pub(crate) fn keychain_view(&self, cx: &mut Context<Self>) -> Div {
-        let add = crate::ui::button("key-add", IconName::Plus, "添加密钥").on_click(cx.listener(|this, _, window, cx| this.open_add_key(window, cx)));
+        let add = crate::ui::button("key-add", IconName::Plus, tr("添加密钥", "Add Key")).on_click(cx.listener(|this, _, window, cx| this.open_add_key(window, cx)));
         let body = if self.keys.is_empty() {
-            empty_state(IconName::KeyRound, "还没有密钥", "导入已有的私钥,或生成一对新的;节点可以直接选用").into_any_element()
+            empty_state(IconName::KeyRound, tr("还没有密钥", "No Keys Yet"), tr("导入已有的私钥,或生成一对新的;节点可以直接选用", "Import an existing private key or generate a new pair to reuse across nodes")).into_any_element()
         } else {
             let rows: Vec<_> = self
                 .keys
@@ -363,7 +365,13 @@ impl Home {
                                 .flex_shrink_0()
                                 .text_size(px(t::TYPE_CAPTION))
                                 .text_color(c::muted())
-                                .child(if k.used_by == 0 { "未使用".to_string() } else { format!("{} 个节点", k.used_by) }),
+                                .child(if k.used_by == 0 {
+                                    tr("未使用", "Unused").to_string()
+                                } else if is_en() {
+                                    if k.used_by == 1 { "1 node".to_string() } else { format!("{} nodes", k.used_by) }
+                                } else {
+                                    format!("{} 个节点", k.used_by)
+                                }),
                         )
                         .child(
                             div()
@@ -374,11 +382,11 @@ impl Home {
                                 .flex_shrink_0()
                                 .when(!copied, |d| d.opacity(0.0).group_hover(format!("key-{i}"), |s| s.opacity(1.0)))
                                 .child(
-                                    act("key-copy", if copied { IconName::Check } else { IconName::Copy }, if copied { c::online() } else { c::muted() }, if copied { "已复制" } else { "复制公钥" })
+                                    act("key-copy", if copied { IconName::Check } else { IconName::Copy }, if copied { c::online() } else { c::muted() }, if copied { tr("已复制", "Copied") } else { tr("复制公钥", "Copy Public Key") })
                                         .on_click(cx.listener(move |this, _, _, cx| this.copy_public_key(i, cx))),
                                 )
-                                .child(act("key-rename", IconName::Pencil, c::muted(), "重命名").on_click(cx.listener(move |this, _, window, cx| this.open_rename_key(i, window, cx))))
-                                .child(act("key-del", IconName::Trash, c::danger(), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                                .child(act("key-rename", IconName::Pencil, c::muted(), tr("重命名", "Rename")).on_click(cx.listener(move |this, _, window, cx| this.open_rename_key(i, window, cx))))
+                                .child(act("key-del", IconName::Trash, c::danger(), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(k) = this.keys.get(i) {
                                         this.key_modal = Some(KeyModal::Delete { id: k.id });
                                         cx.notify();
@@ -388,10 +396,15 @@ impl Home {
                 })
                 .collect();
             use crate::pages::dockerpages::head;
-            let header = div().child(div().w(px(32.0)).flex_shrink_0()).child(head("名称 / 指纹").flex_1()).child(head("类型").w(px(110.0)).flex_shrink_0()).child(head("使用").w(px(84.0)).flex_shrink_0()).child(div().w(px(84.0)).flex_shrink_0());
+            let header = div()
+                .child(div().w(px(32.0)).flex_shrink_0())
+                .child(head(tr("名称 / 指纹", "Name / Fingerprint")).flex_1())
+                .child(head(tr("类型", "Type")).w(px(110.0)).flex_shrink_0())
+                .child(head(tr("使用", "Usage")).w(px(84.0)).flex_shrink_0())
+                .child(div().w(px(84.0)).flex_shrink_0());
             Self::list_table("keychain-scroll", header, rows).into_any_element()
         };
-        Self::side_view("钥匙串", "管理 SSH 密钥对。私钥加密后保存在本机,节点可以直接选用", Some(add), body)
+        Self::side_view(tr("钥匙串", "Keychain"), tr("管理 SSH 密钥对。私钥加密后保存在本机,节点可以直接选用", "Manage SSH key pairs. Private keys are encrypted locally and shared across nodes"), Some(add), body)
     }
 
     // ---- 弹窗 ----
@@ -440,7 +453,7 @@ impl Home {
                 .child(div().flex_1())
                 .children(buttons)
         };
-        let cancel = ctl_btn("key-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let cancel = ctl_btn("key-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.key_modal = None;
             cx.notify();
         }));
@@ -508,7 +521,7 @@ impl Home {
                             }))
                             .on_click(cx.listener(|this, _, window, cx| this.browse_key_file(window, cx)))
                             .child(icon(IconName::FileKey, 18.0, c::muted()))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("拖入私钥文件,或点击选择文件导入"))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("拖入私钥文件,或点击选择文件导入", "Drop a private key file here, or click to browse")))
                             .into_any_element(),
                     );
                 }
@@ -524,17 +537,17 @@ impl Home {
                             .flex_row()
                             .gap(px(4.0))
                             .pb(px(4.0))
-                            .child(tab("key-tab-import", "导入私钥", !d.generate).on_click(cx.listener(|this, _, window, cx| this.set_key_mode(false, window, cx))))
-                            .child(tab("key-tab-gen", "生成新密钥", d.generate).on_click(cx.listener(|this, _, window, cx| this.set_key_mode(true, window, cx)))),
+                            .child(tab("key-tab-import", tr("导入私钥", "Import Key"), !d.generate).on_click(cx.listener(|this, _, window, cx| this.set_key_mode(false, window, cx))))
+                            .child(tab("key-tab-gen", tr("生成新密钥", "Generate Key"), d.generate).on_click(cx.listener(|this, _, window, cx| this.set_key_mode(true, window, cx)))),
                     )
                     .children(rows);
-                let submit = primary("key-submit", if d.generate { "生成" } else { "导入" }, true).on_click(cx.listener(|this, _, _, cx| this.submit_key(cx)));
-                ("key-add-dialog", vec![title("添加密钥", "钥匙串里的密钥可以被多个节点共用").into_any_element(), body.into_any_element(), footer(d.error.clone(), vec![cancel.into_any_element(), submit.into_any_element()]).into_any_element()])
+                let submit = primary("key-submit", if d.generate { tr("生成", "Generate") } else { tr("导入", "Import") }, true).on_click(cx.listener(|this, _, _, cx| this.submit_key(cx)));
+                ("key-add-dialog", vec![title(tr("添加密钥", "Add Key"), tr("钥匙串里的密钥可以被多个节点共用", "Keys in your keychain can be shared across multiple nodes")).into_any_element(), body.into_any_element(), footer(d.error.clone(), vec![cancel.into_any_element(), submit.into_any_element()]).into_any_element()])
             }
             KeyModal::Rename { input, .. } => {
                 let body = div().px(px(24.0)).pb(px(20.0)).child(crate::ui::text_field(input).icon(IconName::Tag));
-                let submit = primary("key-rename-ok", "保存", !val(input, cx).is_empty()).on_click(cx.listener(|this, _, _, cx| this.submit_rename(cx)));
-                ("key-rename-dialog", vec![title("重命名密钥", "只改名称,不影响已经使用它的节点").into_any_element(), body.into_any_element(), footer(None, vec![cancel.into_any_element(), submit.into_any_element()]).into_any_element()])
+                let submit = primary("key-rename-ok", tr("保存", "Save"), !val(input, cx).is_empty()).on_click(cx.listener(|this, _, _, cx| this.submit_rename(cx)));
+                ("key-rename-dialog", vec![title(tr("重命名密钥", "Rename Key"), tr("只改名称,不影响已经使用它的节点", "Changes the display name only; nodes using this key are unaffected")).into_any_element(), body.into_any_element(), footer(None, vec![cancel.into_any_element(), submit.into_any_element()]).into_any_element()])
             }
             KeyModal::Delete { id } => {
                 let k = self.keys.iter().find(|k| k.id == *id);
@@ -542,17 +555,26 @@ impl Home {
                 let used = k.map_or(0, |k| k.used_by);
                 let mut points: Vec<(IconName, Rgba, SharedString)> = Vec::new();
                 if used > 0 {
-                    points.push((IconName::Server, c::warn(), format!("{used} 个节点正在使用,删除后需要重新选择密钥才能连接").into()));
+                    points.push((
+                        IconName::Server,
+                        c::warn(),
+                        if is_en() {
+                            format!("Used by {used} node(s) — they will need another key to connect")
+                        } else {
+                            format!("{used} 个节点正在使用,删除后需要重新选择密钥才能连接")
+                        }
+                        .into(),
+                    ));
                 }
-                points.push((IconName::KeyRound, c::danger(), "私钥会从本机删除".into()));
+                points.push((IconName::KeyRound, c::danger(), tr("私钥会从本机删除", "The private key will be deleted from this device").into()));
                 let spec = crate::confirm::Confirm {
                     ids: ["key-del-cancel", "key-del-ok"],
-                    title: "删除密钥",
+                    title: tr("删除密钥", "Delete Key"),
                     tile: Self::icon_tile(IconName::KeyRound, c::accent(), c::accent_soft()).into_any_element(),
                     name: name.clone().into(),
                     detail: k.map(|k| k.fingerprint.clone()).unwrap_or_default().into(),
                     points,
-                    ok_label: "删除密钥",
+                    ok_label: tr("删除密钥", "Delete Key"),
                     kind: crate::confirm::ConfirmKind::Danger,
                     extra: None,
                 };

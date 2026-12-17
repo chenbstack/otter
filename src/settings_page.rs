@@ -22,10 +22,11 @@ impl SettingsTab {
     pub(crate) const ALL: [SettingsTab; 3] = [SettingsTab::Terminal, SettingsTab::General, SettingsTab::About];
 
     fn label(self) -> &'static str {
+        use crate::i18n::tr;
         match self {
-            SettingsTab::Terminal => "终端",
-            SettingsTab::General => "通用",
-            SettingsTab::About => "关于",
+            SettingsTab::Terminal => tr("终端", "Terminal"),
+            SettingsTab::General => tr("通用", "General"),
+            SettingsTab::About => tr("关于", "About"),
         }
     }
 
@@ -248,7 +249,7 @@ impl Home {
             .child(line(vec![("09:12:01 ", th.ansi[8]), ("INFO  ", th.ansi[2]), ("listening on ", th.fg), ("192.168.1.8:8080", th.ansi[13])]))
             .child(line(vec![("09:12:07 ", th.ansi[8]), ("WARN  ", th.ansi[3]), ("disk usage 91% on /var", th.fg)]))
             .child(line(vec![("09:12:09 ", th.ansi[8]), ("ERROR ", th.ansi[1]), ("connect to ", th.fg), ("https://api.example.com", th.ansi[12]), (" refused", th.fg)]))
-            .child(line(vec![("deploy@web-01", th.ansi[10]), (":", th.fg), ("~/app", th.ansi[12]), ("$ ", th.fg), ("中文显示 0O1lI ", th.fg), ("█", th.cursor)]))
+            .child(line(vec![("deploy@web-01", th.ansi[10]), (":", th.fg), ("~/app", th.ansi[12]), ("$ ", th.fg), (crate::i18n::tr("中文显示 0O1lI ", "Preview 0O1lI "), th.fg), ("█", th.cursor)]))
     }
 
     fn settings_term_group(&self, cx: &mut Context<Self>) -> Div {
@@ -256,7 +257,7 @@ impl Home {
         let me = cx.entity();
         let fonts = self.settings.mono_fonts.clone().unwrap_or_default();
         let choice = theme::font_choice();
-        let mut items = vec![MenuItem::new(format!("默认({})", crate::ui::MONO))];
+        let mut items = vec![MenuItem::new(format!("{}({})", crate::i18n::tr("默认", "Default"), crate::ui::MONO))];
         items.extend(fonts.iter().map(|f| MenuItem::new(f.clone())));
         let selected = if choice.is_empty() { 0 } else { fonts.iter().position(|f| *f == choice).map_or(0, |i| i + 1) };
         let font_ctl = div().w(px(240.0)).child(select_sized(
@@ -321,12 +322,20 @@ impl Home {
             this.apply_term_prefs(cx);
         }));
         Self::setting_group(
-            "终端",
+            crate::i18n::tr("终端", "Terminal"),
             vec![
-                Self::setting_row("字体", "只列出系统里的等宽字体;已打开的终端立即生效", font_ctl),
-                Self::setting_row("字号", "10–24", size_ctl),
-                Self::setting_row("关键字高亮", "给 IP、网址、error/warn 等词上色,只影响显示", hl),
-                div().flex().flex_col().gap(px(10.0)).px(px(16.0)).py(px(12.0)).child(div().text_size(px(t::TYPE_BODY)).text_color(c::text()).child("主题")).child(self.term_theme_cards(cx)).child(Self::term_preview()),
+                Self::setting_row(
+                    crate::i18n::tr("字体", "Font"),
+                    crate::i18n::tr("只列出系统里的等宽字体;已打开的终端立即生效", "Only monospaced system fonts are listed; applies immediately to open terminals"),
+                    font_ctl,
+                ),
+                Self::setting_row(crate::i18n::tr("字号", "Font Size"), "10–24", size_ctl),
+                Self::setting_row(
+                    crate::i18n::tr("关键字高亮", "Keyword Highlighting"),
+                    crate::i18n::tr("给 IP、网址、error/warn 等词上色,只影响显示", "Colorize IPs, URLs, error/warn keywords; display only"),
+                    hl,
+                ),
+                div().flex().flex_col().gap(px(10.0)).px(px(16.0)).py(px(12.0)).child(div().text_size(px(t::TYPE_BODY)).text_color(c::text()).child(crate::i18n::tr("主题", "Theme"))).child(self.term_theme_cards(cx)).child(Self::term_preview()),
             ],
         )
     }
@@ -396,12 +405,58 @@ impl Home {
             .bg(c::sunken())
             .border_1()
             .border_color(c::border())
-            .child(seg("set-ap-dark", "深色", 0))
-            .child(seg("set-ap-light", "亮色", 1))
-            .child(seg("set-ap-sys", "跟随系统", 2));
+            .child(seg("set-ap-dark", crate::i18n::tr("深色", "Dark"), 0))
+            .child(seg("set-ap-light", crate::i18n::tr("亮色", "Light"), 1))
+            .child(seg("set-ap-sys", crate::i18n::tr("跟随系统", "System"), 2));
+        let cur_lang = crate::prefs::language();
+        let lang_seg = |id: &'static str, label: &'static str, val: u64| {
+            let on = cur_lang == val;
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .rounded(px(t::RADIUS_SM))
+                .text_size(px(t::TYPE_CAPTION))
+                .cursor_pointer()
+                .when(on, |d| d.bg(c::seg_active()).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(c::muted()).hover(|s| s.text_color(c::secondary())))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    crate::prefs::set_language(val);
+                    this.save_pref(crate::prefs::KEY_LANGUAGE, &val.to_string());
+                    crate::i18n::apply_language(val);
+                    cx.notify();
+                }))
+        };
+        let lang_switcher = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(t::RADIUS_MD))
+            .bg(c::sunken())
+            .border_1()
+            .border_color(c::border())
+            .child(lang_seg("set-lang-zh", "简体中文", 0))
+            .child(lang_seg("set-lang-en", "English", 1))
+            .child(lang_seg("set-lang-sys", crate::i18n::tr("跟随系统", "System"), 2));
         Self::setting_group(
-            "外观",
-            vec![Self::setting_row("界面主题", "切换 Otter 界面配色;终端配色仍在「终端」页签独立设置", switcher)],
+            crate::i18n::tr("外观", "Appearance"),
+            vec![
+                Self::setting_row(
+                    crate::i18n::tr("界面主题", "Interface Theme"),
+                    crate::i18n::tr("切换 Otter 界面配色;终端配色仍在「终端」页签独立设置", "Switch Otter UI color scheme; terminal themes remain independent in the Terminal tab"),
+                    switcher,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("界面语言", "Language"),
+                    crate::i18n::tr("切换界面显示语言,立即生效", "Switch interface display language immediately"),
+                    lang_switcher,
+                ),
+            ],
         )
     }
 
@@ -412,17 +467,25 @@ impl Home {
             this.save_pref(winstate::KEY_REMEMBER, if on { "on" } else { "off" });
             cx.notify();
         }));
-        let clear = button("set-win-clear", IconName::Trash, "清除").on_click(cx.listener(|this, _, _, cx| {
+        let clear = button("set-win-clear", IconName::Trash, crate::i18n::tr("清除", "Clear")).on_click(cx.listener(|this, _, _, cx| {
             // 空串解析不出窗口位置,下次启动用默认大小并居中
             this.save_pref(winstate::KEY, "");
             this.win_saved = None;
             cx.notify();
         }));
         Self::setting_group(
-            "窗口",
+            crate::i18n::tr("窗口", "Window"),
             vec![
-                Self::setting_row("记住窗口位置和大小", "关闭后每次启动都用默认大小并居中", remember),
-                Self::setting_row("清除窗口记忆", "删掉已保存的位置和大小,下次启动用默认值", clear),
+                Self::setting_row(
+                    crate::i18n::tr("记住窗口位置和大小", "Remember Window Position & Size"),
+                    crate::i18n::tr("关闭后每次启动都用默认大小并居中", "When off, launch centered with default size"),
+                    remember,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("清除窗口记忆", "Reset Window Geometry"),
+                    crate::i18n::tr("删掉已保存的位置和大小,下次启动用默认值", "Clear saved position and size and use defaults next launch"),
+                    clear,
+                ),
             ],
         )
     }
@@ -481,9 +544,15 @@ impl Home {
 
     fn settings_term_behavior_group(&self, cx: &mut Context<Self>) -> Div {
         use crate::prefs as p;
-        let rows_fmt = |v: u64| format!("{v} 行");
-        let cursor_fmt = |v: u64| ["块", "竖线", "下划线"][v.min(2) as usize].to_string();
-        let bell_fmt = |v: u64| ["无", "视觉闪烁", "系统提示音"][v.min(2) as usize].to_string();
+        let rows_fmt = |v: u64| if crate::i18n::is_en() { format!("{v} lines") } else { format!("{v} 行") };
+        let cursor_fmt = |v: u64| {
+            let opts = if crate::i18n::is_en() { ["Block", "Bar", "Underline"] } else { ["块", "竖线", "下划线"] };
+            opts[v.min(2) as usize].to_string()
+        };
+        let bell_fmt = |v: u64| {
+            let opts = if crate::i18n::is_en() { ["None", "Visual Flash", "System Beep"] } else { ["无", "视觉闪烁", "系统提示音"] };
+            opts[v.min(2) as usize].to_string()
+        };
         let sb = self.num_select(cx, "set-scrollback", IconName::ScrollText, &[1000, 5000, 10000, 50000, 100000], p::scrollback(), rows_fmt, p::KEY_SCROLLBACK, p::set_scrollback);
         // 触发框前面的图标跟着当前选择走:块 / 竖线 / 下划线
         let cs_icon = match p::cursor_style() {
@@ -498,23 +567,52 @@ impl Home {
         let rcp = self.pref_switch(cx, "set-rcp", p::right_click_paste, p::set_right_click_paste, p::KEY_RIGHT_PASTE);
         let cct = self.pref_switch(cx, "set-cct", p::confirm_close_tab, p::set_confirm_close_tab, p::KEY_CONFIRM_TAB);
         Self::setting_group(
-            "终端行为",
+            crate::i18n::tr("终端行为", "Terminal Behavior"),
             vec![
-                Self::setting_row("回滚缓冲", "终端能往回翻的行数,越大越占内存;只对新打开的终端生效", sb),
-                Self::setting_row("光标样式", "块、竖线或下划线", cs),
-                Self::setting_row("光标闪烁", "", blink),
-                Self::setting_row("选中即复制", "松开鼠标时自动把选中的文字复制到剪贴板", cos),
-                Self::setting_row("右键粘贴", "在终端里点右键直接粘贴剪贴板内容", rcp),
-                Self::setting_row("关闭标签前确认", "终端连接还开着时,关闭标签先确认", cct),
-                Self::setting_row("响铃", "程序输出响铃字符(BEL)时的提示方式", bell),
+                Self::setting_row(
+                    crate::i18n::tr("回滚缓冲", "Scrollback Buffer"),
+                    crate::i18n::tr("终端能往回翻的行数,越大越占内存;只对新打开的终端生效", "Number of scrollback lines; higher uses more memory. Applies to new terminals"),
+                    sb,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("光标样式", "Cursor Style"),
+                    crate::i18n::tr("块、竖线或下划线", "Block, bar, or underline"),
+                    cs,
+                ),
+                Self::setting_row(crate::i18n::tr("光标闪烁", "Cursor Blink"), "", blink),
+                Self::setting_row(
+                    crate::i18n::tr("选中即复制", "Copy on Select"),
+                    crate::i18n::tr("松开鼠标时自动把选中的文字复制到剪贴板", "Automatically copy selected text on mouse release"),
+                    cos,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("右键粘贴", "Right-Click to Paste"),
+                    crate::i18n::tr("在终端里点右键直接粘贴剪贴板内容", "Paste clipboard contents on right-click in terminal"),
+                    rcp,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("关闭标签前确认", "Confirm Before Closing Tab"),
+                    crate::i18n::tr("终端连接还开着时,关闭标签先确认", "Ask before closing a tab with an active terminal session"),
+                    cct,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("响铃", "Bell"),
+                    crate::i18n::tr("程序输出响铃字符(BEL)时的提示方式", "How to notify when a program emits the BEL character"),
+                    bell,
+                ),
             ],
         )
     }
 
     fn settings_start_group(&self, cx: &mut Context<Self>) -> Div {
         use crate::prefs as p;
-        let mode_fmt = |v: u64| crate::workspace::NodeMode::ALL[v.min(2) as usize].label().to_string();
-        let secs = |v: u64| format!("{v} 秒");
+        let mode_fmt = |v: u64| match v {
+            1 => "SFTP",
+            2 => crate::i18n::tr("服务器", "Server"),
+            _ => crate::i18n::tr("终端", "Terminal"),
+        }
+        .to_string();
+        let secs = |v: u64| if crate::i18n::is_en() { format!("{v}s") } else { format!("{v} 秒") };
         let rt = self.pref_switch(cx, "set-rt", p::restore_tabs, p::set_restore_tabs, p::KEY_RESTORE_TABS);
         let cq = self.pref_switch(cx, "set-cq", p::confirm_quit, p::set_confirm_quit, p::KEY_CONFIRM_QUIT);
         let dm = self.num_select(cx, "set-dmode", IconName::SquareTerminal, &[0, 1, 2], p::default_mode(), mode_fmt, p::KEY_DEFAULT_MODE, p::set_default_mode);
@@ -526,26 +624,53 @@ impl Home {
             .flex_col()
             .gap(px(20.0))
             .child(Self::setting_group(
-                "启动与退出",
+                crate::i18n::tr("启动与退出", "Startup & Exit"),
                 vec![
-                    Self::setting_row("启动时恢复上次的标签", "重新打开退出时开着的节点标签(含各自的模式和活动标签)", rt),
-                    Self::setting_row("新开节点默认进入", "从节点页打开一个还没开过的节点时,先进哪个模式", dm),
-                    Self::setting_row("退出前确认", "还有终端连接开着时,关闭窗口前先确认", cq),
+                    Self::setting_row(
+                        crate::i18n::tr("启动时恢复上次的标签", "Restore Tabs on Startup"),
+                        crate::i18n::tr("重新打开退出时开着的节点标签(含各自的模式和活动标签)", "Reopen node tabs that were open on exit, including their modes and active tab"),
+                        rt,
+                    ),
+                    Self::setting_row(
+                        crate::i18n::tr("新开节点默认进入", "Default Node Mode"),
+                        crate::i18n::tr("从节点页打开一个还没开过的节点时,先进哪个模式", "Initial mode when opening a node from the Nodes page"),
+                        dm,
+                    ),
+                    Self::setting_row(
+                        crate::i18n::tr("退出前确认", "Confirm Before Quitting"),
+                        crate::i18n::tr("还有终端连接开着时,关闭窗口前先确认", "Ask before closing the window while terminal sessions are active"),
+                        cq,
+                    ),
                 ],
             ))
             .child(Self::setting_group(
-                "刷新频率",
+                crate::i18n::tr("刷新频率", "Refresh Interval"),
                 vec![
-                    Self::setting_row("进程列表", "进程页自动刷新的间隔", pr),
-                    Self::setting_row("其他页面", "容器、镜像、存储卷、服务、存储、计划任务、网站、数据库自动刷新的间隔;窗口在后台时不刷新,回到前台立刻刷新一次", pg),
-                    Self::setting_row("容器日志", "容器日志面板自动刷新的间隔", cl),
+                    Self::setting_row(
+                        crate::i18n::tr("进程列表", "Process List"),
+                        crate::i18n::tr("进程页自动刷新的间隔", "Auto-refresh interval for the Processes page"),
+                        pr,
+                    ),
+                    Self::setting_row(
+                        crate::i18n::tr("其他页面", "Other Pages"),
+                        crate::i18n::tr(
+                            "容器、镜像、存储卷、服务、存储、计划任务、网站、数据库自动刷新的间隔;窗口在后台时不刷新,回到前台立刻刷新一次",
+                            "Auto-refresh interval for Containers, Images, Volumes, Services, Storage, Cron, Websites, and Databases; paused in background and refreshed when foregrounded",
+                        ),
+                        pg,
+                    ),
+                    Self::setting_row(
+                        crate::i18n::tr("容器日志", "Container Logs"),
+                        crate::i18n::tr("容器日志面板自动刷新的间隔", "Auto-refresh interval for the container logs panel"),
+                        cl,
+                    ),
                 ],
             ))
     }
 
     fn settings_conn_group(&self, cx: &mut Context<Self>) -> Div {
         use crate::terminal::ssh;
-        let secs = |v: u64| format!("{v} 秒");
+        let secs = |v: u64| if crate::i18n::is_en() { format!("{v}s") } else { format!("{v} 秒") };
         let keep = self.num_select(cx, "set-ssh-keepalive", IconName::Activity, &KEEPALIVE_CHOICES, ssh::keepalive_secs(), secs, ssh::KEY_KEEPALIVE, ssh::set_keepalive_secs);
         let timeout = self.num_select(cx, "set-ssh-timeout", IconName::Clock, &TIMEOUT_CHOICES, ssh::connect_secs(), secs, ssh::KEY_CONNECT_TIMEOUT, ssh::set_connect_secs);
         let auto = Self::pill_switch("set-ssh-auto", ssh::auto_reconnect()).on_click(cx.listener(|this, _, _, cx| {
@@ -555,34 +680,74 @@ impl Home {
             cx.notify();
         }));
         Self::setting_group(
-            "SSH 连接",
+            crate::i18n::tr("SSH 连接", "SSH Connection"),
             vec![
-                Self::setting_row("保活间隔", "每隔这么久向服务器发一次探测,防止空闲时被路由或防火墙断开;对新连接生效", keep),
-                Self::setting_row("连接超时", "建立连接超过这个时间就放弃;对新连接生效", timeout),
-                Self::setting_row("断线自动重连", "连接意外中断后自动重试最多 5 次(只对保存了认证信息的节点)", auto),
+                Self::setting_row(
+                    crate::i18n::tr("保活间隔", "Keepalive Interval"),
+                    crate::i18n::tr("每隔这么久向服务器发一次探测,防止空闲时被路由或防火墙断开;对新连接生效", "Send periodic keepalive probes to prevent idle disconnects; applies to new connections"),
+                    keep,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("连接超时", "Connection Timeout"),
+                    crate::i18n::tr("建立连接超过这个时间就放弃;对新连接生效", "Abort connection attempts exceeding this duration; applies to new connections"),
+                    timeout,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("断线自动重连", "Auto Reconnect"),
+                    crate::i18n::tr("连接意外中断后自动重试最多 5 次(只对保存了认证信息的节点)", "Automatically retry up to 5 times on unexpected disconnects (for nodes with saved credentials)"),
+                    auto,
+                ),
             ],
         )
     }
 
     fn settings_takeover_group(&self, cx: &mut Context<Self>) -> Div {
         use crate::takeover as tk;
-        let min = |v: u64| if v % 60 == 0 { format!("{} 小时", v / 60) } else { format!("{v} 分钟") };
+        let min = |v: u64| {
+            if crate::i18n::is_en() {
+                if v % 60 == 0 {
+                    let h = v / 60;
+                    if h == 1 { "1 hour".into() } else { format!("{h} hours") }
+                } else {
+                    format!("{v} min")
+                }
+            } else if v % 60 == 0 {
+                format!("{} 小时", v / 60)
+            } else {
+                format!("{v} 分钟")
+            }
+        };
         let idle = self.num_select(cx, "set-tk-idle", IconName::Clock, &IDLE_CHOICES, tk::idle_min(), min, tk::KEY_IDLE_MIN, tk::set_idle_min);
         let max = self.num_select(cx, "set-tk-max", IconName::Timer, &MAX_CHOICES, tk::max_min(), min, tk::KEY_MAX_MIN, tk::set_max_min);
         let sw = self.pref_switch(cx, "set-sudo-win", crate::prefs::sudo_allow_window, crate::prefs::set_sudo_allow_window, crate::prefs::KEY_SUDO_WINDOW);
         Self::setting_group(
-            "AI 接管",
+            crate::i18n::tr("AI 接管", "AI Takeover"),
             vec![
-                Self::setting_row("提权可选「一段时间内免确认」", "关闭后 agent 每次 sudo 都要你确认,确认框里只有「仅这一次」", sw),
-                Self::setting_row("空闲超时", "agent 这么久没有任何操作,自动结束接管,终端交还给你(等待输出期间不算)", idle),
-                Self::setting_row("单次最长时长", "一次接管最多持续这么久,到点自动结束接管,终端交还给你", max),
+                Self::setting_row(
+                    crate::i18n::tr("提权可选「一段时间内免确认」", "Allow Timed Sudo Approval"),
+                    crate::i18n::tr("关闭后 agent 每次 sudo 都要你确认,确认框里只有「仅这一次」", "When off, every agent sudo request requires confirmation with \"Just this once\" only"),
+                    sw,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("空闲超时", "Idle Timeout"),
+                    crate::i18n::tr("agent 这么久没有任何操作,自动结束接管,终端交还给你(等待输出期间不算)", "Automatically end takeover and return terminal control after inactivity (excluding output waits)"),
+                    idle,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("单次最长时长", "Max Session Duration"),
+                    crate::i18n::tr("一次接管最多持续这么久,到点自动结束接管,终端交还给你", "Maximum duration for a single takeover before returning terminal control"),
+                    max,
+                ),
             ],
         )
     }
 
     fn settings_logs_group(&self, cx: &mut Context<Self>) -> Div {
         let me = cx.entity();
-        let items: Vec<MenuItem> = KEEP_CHOICES.iter().map(|d| MenuItem::new(format!("{d} 天"))).collect();
+        let items: Vec<MenuItem> = KEEP_CHOICES
+            .iter()
+            .map(|d| MenuItem::new(if crate::i18n::is_en() { format!("{d} days") } else { format!("{d} 天") }))
+            .collect();
         let cur = crate::logs::keep_days();
         let selected = KEEP_CHOICES.iter().position(|d| *d == cur).unwrap_or(1);
         let keep = div().w(px(160.0)).child(select_sized(
@@ -627,10 +792,18 @@ impl Home {
             cx.notify();
         }));
         Self::setting_group(
-            "日志",
+            crate::i18n::tr("日志", "Logs"),
             vec![
-                Self::setting_row("保留时间", "超过这个时间的日志会被自动清掉(启动时和每天一次)", keep),
-                Self::setting_row("显示详情", "日志页里显示连接的分步细节,默认只显示汇总", verbose),
+                Self::setting_row(
+                    crate::i18n::tr("保留时间", "Retention"),
+                    crate::i18n::tr("超过这个时间的日志会被自动清掉(启动时和每天一次)", "Logs older than this are purged automatically on startup and daily"),
+                    keep,
+                ),
+                Self::setting_row(
+                    crate::i18n::tr("显示详情", "Verbose Details"),
+                    crate::i18n::tr("日志页里显示连接的分步细节,默认只显示汇总", "Show step-by-step connection details in the Logs page instead of summaries"),
+                    verbose,
+                ),
             ],
         )
     }
@@ -646,10 +819,10 @@ impl Home {
 
     fn settings_about_info(&self, cx: &mut Context<Self>) -> Div {
         let version = div().text_size(px(t::TYPE_BODY)).font_family(MONO).text_color(c::text()).child(crate::update::CURRENT);
-        let home = button("set-about-home", IconName::ExternalLink, "打开").on_click(cx.listener(|_, _, _, _| crate::update::open_page(&format!("https://github.com/{}", crate::update::REPO))));
+        let home = button("set-about-home", IconName::ExternalLink, crate::i18n::tr("打开", "Open")).on_click(cx.listener(|_, _, _, _| crate::update::open_page(&format!("https://github.com/{}", crate::update::REPO))));
         let data = crate::store::data_dir();
-        let data_txt: SharedString = data.as_ref().map_or("未知".to_string(), |d| d.display().to_string()).into();
-        let reveal = button("set-about-data", IconName::FolderOpen, "打开").on_click(cx.listener(move |_, _, _, _| {
+        let data_txt: SharedString = data.as_ref().map_or_else(|| crate::i18n::tr("未知", "Unknown").to_string(), |d| d.display().to_string()).into();
+        let reveal = button("set-about-data", IconName::FolderOpen, crate::i18n::tr("打开", "Open")).on_click(cx.listener(move |_, _, _, _| {
             if let Some(d) = crate::store::data_dir() {
                 #[cfg(target_os = "macos")]
                 let _ = std::process::Command::new("open").arg(d).spawn();
@@ -689,14 +862,22 @@ impl Home {
             .py(px(8.0))
             .child(gpui::img("logo/otter.png").size(px(72.0)).flex_shrink_0())
             .child(div().mt(px(6.0)).text_size(px(t::TYPE_TITLE_LG)).font_weight(FontWeight::BOLD).text_color(c::text()).child("Otter"))
-            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(format!("版本 {}", crate::update::CURRENT)));
+            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(if crate::i18n::is_en() { format!("Version {}", crate::update::CURRENT) } else { format!("版本 {}", crate::update::CURRENT) }));
         let group = Self::setting_group(
-            "关于 Otter",
+            crate::i18n::tr("关于 Otter", "About Otter"),
             vec![
-                Self::setting_row("版本", "经 SSH 管理多台服务器的桌面客户端,服务器上不装任何东西", version),
-                Self::setting_row("开源协议", "", div().text_size(px(t::TYPE_BODY)).text_color(c::text()).child("MIT")),
-                Self::setting_row("项目主页", "在浏览器里打开 GitHub 仓库", home),
-                row("数据目录", data_txt, reveal.into_any_element()),
+                Self::setting_row(
+                    crate::i18n::tr("版本", "Version"),
+                    crate::i18n::tr("经 SSH 管理多台服务器的桌面客户端,服务器上不装任何东西", "Desktop client for managing multiple servers over SSH with zero server-side installation"),
+                    version,
+                ),
+                Self::setting_row(crate::i18n::tr("开源协议", "License"), "", div().text_size(px(t::TYPE_BODY)).text_color(c::text()).child("MIT")),
+                Self::setting_row(
+                    crate::i18n::tr("项目主页", "Homepage"),
+                    crate::i18n::tr("在浏览器里打开 GitHub 仓库", "Open the GitHub repository in your browser"),
+                    home,
+                ),
+                row(crate::i18n::tr("数据目录", "Data Directory"), data_txt, reveal.into_any_element()),
             ],
         );
         div().flex().flex_col().gap(px(16.0)).child(head).child(group)
@@ -704,7 +885,7 @@ impl Home {
 
     fn settings_update_group(&self, cx: &mut Context<Self>) -> Div {
         let checking = self.settings.checking;
-        let check = button("set-update-check", IconName::RefreshCw, if checking { "检查中…" } else { "检查更新" }).on_click(cx.listener(|this, _, _, cx| this.check_update_now(cx)));
+        let check = button("set-update-check", IconName::RefreshCw, if checking { crate::i18n::tr("检查中…", "Checking…") } else { crate::i18n::tr("检查更新", "Check for Updates") }).on_click(cx.listener(|this, _, _, cx| this.check_update_now(cx)));
         let auto = Self::pill_switch("set-update-auto", crate::update_ui::auto_check()).on_click(cx.listener(|this, _, _, cx| {
             let on = !crate::update_ui::auto_check();
             crate::update_ui::set_auto_check(on);
@@ -713,11 +894,16 @@ impl Home {
         }));
         let status: SharedString = match (&self.settings.update_msg, &self.update) {
             (Some(m), _) => m.clone().into(),
-            (None, crate::update::State::Available(u)) => format!("发现新版本 {},点标题栏的更新按钮安装", u.version).into(),
-            _ => "手动查一次是否有新版本".into(),
+            (None, crate::update::State::Available(u)) => if crate::i18n::is_en() {
+                format!("New version {} available, click the update button in the titlebar to install", u.version)
+            } else {
+                format!("发现新版本 {},点标题栏的更新按钮安装", u.version)
+            }
+            .into(),
+            _ => crate::i18n::tr("手动查一次是否有新版本", "Manually check for a new version").into(),
         };
         Self::setting_group(
-            "更新",
+            crate::i18n::tr("更新", "Updates"),
             vec![
                 div()
                     .flex()
@@ -734,11 +920,15 @@ impl Home {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(div().text_size(px(t::TYPE_BODY)).text_color(c::text()).child("检查更新"))
+                            .child(div().text_size(px(t::TYPE_BODY)).text_color(c::text()).child(crate::i18n::tr("检查更新", "Check for Updates")))
                             .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(status)),
                     )
                     .child(div().flex_shrink_0().child(check)),
-                Self::setting_row("自动检查更新", "启动后和每 6 小时检查一次;发现新版本时标题栏出现更新按钮", auto),
+                Self::setting_row(
+                    crate::i18n::tr("自动检查更新", "Auto-Check for Updates"),
+                    crate::i18n::tr("启动后和每 6 小时检查一次;发现新版本时标题栏出现更新按钮", "Check on startup and every 6 hours; shows an update button in the titlebar when available"),
+                    auto,
+                ),
             ],
         )
     }
@@ -757,8 +947,8 @@ impl Home {
             .flex_col()
             .gap(px(6.0))
             .pt(px(20.0))
-            .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("设置"))
-            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("终端、通用和关于"));
+            .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(crate::i18n::tr("设置", "Settings")))
+            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(crate::i18n::tr("终端、通用和关于", "Terminal, General, and About")));
         // 吸顶条的底:窗口底色 + 按窗口坐标对齐的点阵,和周围严丝合缝
         let sticky_bg = backdrop();
         let scrolled = (-f32::from(self.settings.scroll.offset().y)).min(f32::from(self.settings.scroll.max_offset().y));

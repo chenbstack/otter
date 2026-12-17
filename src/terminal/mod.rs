@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_xterm::{ColorPalette, TerminalConfig, TerminalView};
 
 use super::*;
+use crate::i18n::{is_en, tr};
 use ssh::{Conn, Status};
 
 const OVERLAY_SPIN_MS: u64 = 900;
@@ -206,14 +207,18 @@ impl Home {
         // 调试:OTTER_FAKE_RECONNECT=1 / =lost 在没有真实终端时也画出遮罩(截图用)
         let fake = std::env::var("OTTER_FAKE_RECONNECT").ok();
         let (status, ever) = match (tab.term.as_ref(), fake.as_deref()) {
-            (_, Some("lost")) => (Status::Closed(Some("已自动重试 5 次,仍然连不上:连接超时".into())), true),
+            (_, Some("lost")) => (Status::Closed(Some(tr("已自动重试 5 次,仍然连不上:连接超时", "Auto-retried 5 times, still unable to connect: connection timed out").into())), true),
             (_, Some(_)) => (Status::Reconnecting(2), true),
             (Some(t), None) => (t.handle.status(), t.handle.ever_connected()),
             (None, None) => return None,
         };
         let (title, sub, lost) = match status {
-            Status::Reconnecting(n) => ("连接中断,正在重连".to_string(), format!("第 {n} 次尝试"), false),
-            Status::Closed(Some(e)) if ever && !tab.term.as_ref().is_some_and(|t| t.overlay_dismissed) => ("连接已断开".to_string(), e, true),
+            Status::Reconnecting(n) => (
+                tr("连接中断,正在重连", "Connection lost, reconnecting").to_string(),
+                if is_en() { format!("Attempt {n}") } else { format!("第 {n} 次尝试") },
+                false,
+            ),
+            Status::Closed(Some(e)) if ever && !tab.term.as_ref().is_some_and(|t| t.overlay_dismissed) => (tr("连接已断开", "Disconnected").to_string(), e, true),
             _ => return None,
         };
         // 终端模式里关掉浮层后还能看历史输出,右上角仍有「重新连接」;其它模式没有别的入口,所以不给关闭
@@ -250,15 +255,15 @@ impl Home {
             );
         }
         // 样式和接管确认框共用 ui::alert_* 部件
-        let hero = crate::ui::alert_hero(IconName::WifiOff, c::warn(), title, "网络可能不稳定,或服务器暂时不可达");
+        let hero = crate::ui::alert_hero(IconName::WifiOff, c::warn(), title, tr("网络可能不稳定,或服务器暂时不可达", "The network may be unstable or the server is temporarily unreachable"));
         let target = tab.node().and_then(|id| self.all_nodes().find(|n| n.id == id)).map(Self::node_target_card);
         let mut rows: Vec<(IconName, Rgba, String)> = vec![(IconName::WifiOff, c::warn(), sub)];
         if can_dismiss {
-            rows.push((IconName::ScanEye, c::muted(), "关闭后仍可查看终端里已有的内容".into()));
+            rows.push((IconName::ScanEye, c::muted(), tr("关闭后仍可查看终端里已有的内容", "You can still view existing terminal output after closing").into()));
         }
         let btn_w = crate::ui::alert_btn_w(if can_dismiss { 2 } else { 1 });
-        let retry = crate::ui::alert_primary_btn("overlay-reconnect", Some(IconName::RotateCw), "重试", can_dismiss.then_some(btn_w)).on_click(cx.listener(|this, _, window, cx| this.reconnect_terminal(window, cx)));
-        let close = crate::node_form::ctl_btn("overlay-dismiss", None, "关闭", 38.0).w(px(btn_w)).flex_none().justify_center().on_click(cx.listener(|this, _, _, cx| this.dismiss_lost_overlay(cx)));
+        let retry = crate::ui::alert_primary_btn("overlay-reconnect", Some(IconName::RotateCw), tr("重试", "Retry"), can_dismiss.then_some(btn_w)).on_click(cx.listener(|this, _, window, cx| this.reconnect_terminal(window, cx)));
+        let close = crate::node_form::ctl_btn("overlay-dismiss", None, tr("关闭", "Close"), 38.0).w(px(btn_w)).flex_none().justify_center().on_click(cx.listener(|this, _, _, cx| this.dismiss_lost_overlay(cx)));
         let buttons = div().w_full().flex().flex_row().gap(px(10.0)).when(can_dismiss, |d| d.child(close)).child(retry);
         let body = crate::ui::alert_body(hero, target, crate::ui::alert_rows(rows), buttons);
         Some(
@@ -500,7 +505,7 @@ impl Home {
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.88))
                         .child(icon(IconName::RotateCw, 13.0, c::on_accent()))
-                        .child("重新连接")
+                        .child(tr("重新连接", "Reconnect"))
                         .on_click(cx.listener(|this, _, window, cx| this.reconnect_terminal(window, cx))),
                 )
             })

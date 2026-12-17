@@ -4,6 +4,7 @@
 use super::super::*;
 use super::dockerpages::{icon_btn_c, loading};
 use crate::dbinst::{self, Backups};
+use crate::i18n::{is_en, tr};
 use std::time::{Duration, Instant};
 
 /// 正在忙时多久刷新一次列表
@@ -186,7 +187,7 @@ impl Home {
                         Some("ok") if b.restoring => {
                             b.restoring = false;
                             b.rs_file = None;
-                            self.dock.notice = Some(("恢复完成".into(), Instant::now()));
+                            self.dock.notice = Some((tr("恢复完成", "Restore complete").into(), Instant::now()));
                         }
                         Some(s) if b.restoring && s.starts_with("fail") => {
                             b.restoring = false;
@@ -231,7 +232,8 @@ impl Home {
             },
             Some("bkmv") => match r {
                 Ok(o) => {
-                    self.dock.notice = Some((format!("已迁移备份:{}", o.trim().trim_start_matches("migrated").trim()).into(), Instant::now()));
+                    let tail = o.trim().trim_start_matches("migrated").trim();
+                    self.dock.notice = Some((if is_en() { format!("Backups migrated: {tail}") } else { format!("已迁移备份:{tail}") }.into(), Instant::now()));
                     refresh = true;
                 }
                 Err(e) => b.err = Some(e),
@@ -245,7 +247,7 @@ impl Home {
             }
             Some("bkcancel") => match r {
                 Ok(_) => {
-                    self.dock.notice = Some(("已中止备份".into(), Instant::now()));
+                    self.dock.notice = Some((tr("已中止备份", "Backup cancelled").into(), Instant::now()));
                     b.launched = None;
                     b.starting = false;
                     refresh = true;
@@ -256,7 +258,7 @@ impl Home {
                 b.up = None;
                 match r {
                     Ok(n) => {
-                        self.dock.notice = Some((format!("已上传备份 {n}").into(), Instant::now()));
+                        self.dock.notice = Some((if is_en() { format!("Uploaded backup {n}") } else { format!("已上传备份 {n}") }.into(), Instant::now()));
                         refresh = true;
                     }
                     Err(e) => b.err = Some(e),
@@ -270,7 +272,7 @@ impl Home {
             Some("bkdl") => {
                 b.dl = None;
                 match r {
-                    Ok(p) => self.dock.notice = Some((format!("已保存到 {p}").into(), Instant::now())),
+                    Ok(p) => self.dock.notice = Some((if is_en() { format!("Saved to {p}") } else { format!("已保存到 {p}") }.into(), Instant::now())),
                     Err(e) => b.err = Some(e),
                 }
             }
@@ -293,13 +295,13 @@ impl Home {
         }
         b.err = None;
         if self.demo {
-            self.dock.notice = Some(("演示数据,没有真的备份".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,没有真的备份", "Demo data: backup not actually run").into(), Instant::now()));
             cx.notify();
             return;
         }
         if let Some(sid) = b.store {
             let Some(row) = self.bstores.iter().find(|r| r.id == sid).cloned() else {
-                b.err = Some("选的备份存储已经被删除".into());
+                b.err = Some(tr("选的备份存储已经被删除", "Selected backup storage has been deleted").into());
                 cx.notify();
                 return;
             };
@@ -343,7 +345,7 @@ impl Home {
             return;
         }
         let Some(row) = b.store.or_else(|| self.bstores.first().map(|r| r.id)).and_then(|sid| self.bstores.iter().find(|r| r.id == sid).cloned()) else {
-            self.dock.notice = Some(("先到「节点 → 备份存储」添加一个存储".into(), Instant::now()));
+            self.dock.notice = Some((tr("先到「节点 → 备份存储」添加一个存储", "Add a storage under Nodes → Backup Storage first").into(), Instant::now()));
             cx.notify();
             return;
         };
@@ -406,13 +408,13 @@ impl Home {
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.err = None;
         if self.demo {
-            self.dock.notice = Some(("演示数据,没有真的中止".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,没有真的中止", "Demo data: cancel not actually run").into(), Instant::now()));
             cx.notify();
             return;
         }
         match dbinst::backup_cancel_script(&inst.container.name, &part) {
             Ok(s) => {
-                self.dock.notice = Some(("正在中止…".into(), Instant::now()));
+                self.dock.notice = Some((tr("正在中止…", "Cancelling…").into(), Instant::now()));
                 let tag = format!("dbm:bkcancel:{}", inst.container.name);
                 if let Some(d) = self.dbm_docker() {
                     d.host_run(&tag, s, 30);
@@ -431,7 +433,7 @@ impl Home {
         b.restore_ask = None;
         b.err = None;
         if self.demo {
-            self.dock.notice = Some(("演示数据,没有真的恢复".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,没有真的恢复", "Demo data: restore not actually run").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -456,7 +458,7 @@ impl Home {
         self.bk_log("迁移旧位置备份", String::new());
         let Some(inst) = self.dbm_inst() else { return };
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的迁移".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的迁移", "Demo data: migration not actually run").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -514,7 +516,7 @@ impl Home {
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.err = None;
         if self.demo {
-            self.dock.notice = Some(("演示数据,没有真的下载".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,没有真的下载", "Demo data: download not actually run").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -523,7 +525,7 @@ impl Home {
             _ => return,
         };
         let Some(remote) = dbinst::backup_remote_path(&home, &file) else {
-            b.err = Some("文件名里有不支持的字符".into());
+            b.err = Some(tr("文件名里有不支持的字符", "Filename contains unsupported characters").into());
             cx.notify();
             return;
         };
@@ -553,13 +555,13 @@ impl Home {
         let Some(b) = self.dock.dbm.bk.as_mut() else { return };
         b.err = None;
         if self.demo {
-            self.dock.notice = Some(("演示数据,没有真的上传".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,没有真的上传", "Demo data: upload not actually run").into(), Instant::now()));
             cx.notify();
             return;
         }
         let Some(ext) = inst.kind.backup_ext() else { return };
         let (kind, db, ctr) = (inst.kind, b.db.clone(), inst.container.name.clone());
-        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("上传备份".into()) });
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(tr("上传备份", "Upload Backup").into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -572,7 +574,7 @@ impl Home {
                 Ok(buf)
             });
             let _ = this.update(cx, |this, cx| {
-                let checked = head.map_err(|e| format!("读取本地文件失败:{e}")).and_then(|h| dbinst::check_upload(kind, &h));
+                let checked = head.map_err(|e| if is_en() { format!("Failed to read local file: {e}") } else { format!("读取本地文件失败:{e}") }).and_then(|h| dbinst::check_upload(kind, &h));
                 let name = format!("{db}_{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
                 let tag = format!("dbm:bkput:{ctr}");
                 match checked {
@@ -610,7 +612,7 @@ impl Home {
         let busy = b.active();
         let backing = (b.starting && !b.restoring) || matches!(&b.data, Some(Ok(d)) if !d.running.is_empty());
         let running = matches!(&b.data, Some(Ok(d)) if d.restore.as_deref() == Some("running"));
-        let dir = format!("服务器 {}/backups/{}/", crate::srvdata::DB, inst.container.name);
+        let dir = if is_en() { format!("Server {}/backups/{}/", crate::srvdata::DB, inst.container.name) } else { format!("服务器 {}/backups/{}/", crate::srvdata::DB, inst.container.name) };
 
         let start = div()
             .id("dbm-bk-start")
@@ -627,7 +629,7 @@ impl Home {
             .hover(|s| s.bg(c::field_hover()))
             .when(busy, |d| d.opacity(if backing { 1.0 } else { 0.5 }))
             .child(if backing { crate::ui::dot_spinner(("dbm-bk-start-spin", 0), c::accent()).into_any_element() } else { icon(IconName::DatabaseBackup, 14.0, c::accent()).into_any_element() })
-            .child(if backing { "备份中…" } else { "立即备份" })
+            .child(if backing { tr("备份中…", "Backing up…") } else { tr("立即备份", "Backup Now") })
             .on_click(cx.listener(|this, _, _, cx| this.dbm_bk_start(cx)));
 
         // 备份目的地:按钮显示当前选择,点开一个面板选(只留在服务器 / 各个备份存储)
@@ -649,9 +651,9 @@ impl Home {
                 .when(!self.bstores.is_empty(), |d| d.cursor_pointer().hover(|s| s.bg(c::field_hover())).when(b.store_open, |d| d.bg(c::field_hover())))
                 .child(icon(IconName::CloudBackup, 13.0, if on { c::accent() } else { c::muted() }))
                 .child(match &store_name {
-                    Some(n) => format!("上传到 {n}"),
-                    None if self.bstores.is_empty() => "只留在服务器(可在节点页添加存储)".to_string(),
-                    None => "只留在服务器".to_string(),
+                    Some(n) => if is_en() { format!("Upload to {n}") } else { format!("上传到 {n}") },
+                    None if self.bstores.is_empty() => tr("只留在服务器(可在节点页添加存储)", "Server only (add storage in Nodes)").to_string(),
+                    None => tr("只留在服务器", "Server only").to_string(),
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.bstores.is_empty() {
@@ -663,7 +665,7 @@ impl Home {
                 })),
         );
         if b.store_open && !self.bstores.is_empty() {
-            let mut items = vec![crate::ui::MenuItem::new("只留在服务器").sub("不上传,只保存在服务器上").icon(IconName::HardDrive)];
+            let mut items = vec![crate::ui::MenuItem::new(tr("只留在服务器", "Server only")).sub(tr("不上传,只保存在服务器上", "Keep on server without uploading")).icon(IconName::HardDrive)];
             items.extend(self.bstores.iter().map(|r| crate::ui::MenuItem::new(r.name.clone()).sub(r.bucket.clone()).icon(IconName::CloudBackup)));
             let selected = b.store.and_then(|id| self.bstores.iter().position(|r| r.id == id)).map(|i| i + 1).unwrap_or(0);
             let ids: Vec<i64> = self.bstores.iter().map(|r| r.id).collect();
@@ -696,7 +698,7 @@ impl Home {
             )));
         }
 
-        let head = crate::ui::form_head(format!("备份 · {}", b.db), dir, cx.listener(|this, _, _, cx| this.dbm_bk_close(cx)));
+        let head = crate::ui::form_head(format!("{} · {}", tr("备份", "Backup"), b.db), dir, cx.listener(|this, _, _, cx| this.dbm_bk_close(cx)));
 
         let banner = |spin: bool, text: String, col: Rgba| {
             div()
@@ -711,13 +713,13 @@ impl Home {
         };
         let mut notes = div().flex().flex_col().gap(px(6.0));
         if running {
-            notes = notes.child(banner(true, "正在恢复所选备份…".into(), c::accent()));
+            notes = notes.child(banner(true, tr("正在恢复所选备份…", "Restoring selected backup…").into(), c::accent()));
         }
         if let Some(e) = &b.ens {
             notes = notes.child(banner(true, e.status().into(), c::accent()));
         }
         if b.starting && !running && !backing && b.ens.is_none() {
-            notes = notes.child(banner(true, "正在启动…".into(), c::accent()));
+            notes = notes.child(banner(true, tr("正在启动…", "Starting…").into(), c::accent()));
         }
         if let Some((name, tag)) = &b.up {
             let (done, total) = self.dbm_docker().and_then(|d| d.fetch_progress(tag)).unwrap_or((0, 1));
@@ -727,7 +729,7 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).truncate().child(format!("正在上传 {name}")))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).truncate().child(if is_en() { format!("Uploading {name}") } else { format!("正在上传 {name}") }))
                     .child(
                         div()
                             .flex()
@@ -751,7 +753,7 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(format!("旧位置 ~/otter-backups 里还有 {n} 个备份(共 {}),迁移后才会出现在这个列表里", dbinst::fmt_size(kb * 1024))))
+                        .child(div().flex_1().min_w_0().text_size(px(t::TYPE_CAPTION)).text_color(c::warn()).child(if is_en() { format!("{n} legacy backups ({}) remain in ~/otter-backups; migrate to show them here", dbinst::fmt_size(kb * 1024)) } else { format!("旧位置 ~/otter-backups 里还有 {n} 个备份(共 {}),迁移后才会出现在这个列表里", dbinst::fmt_size(kb * 1024)) }))
                         .child(
                             div()
                                 .id("dbm-bk-migrate")
@@ -766,7 +768,7 @@ impl Home {
                                 .text_color(c::secondary())
                                 .when(moving, |d| d.opacity(0.5))
                                 .when(!moving, |d| d.cursor_pointer().hover(|s| s.bg(c::field_hover())))
-                                .child(if moving { "迁移中…" } else { "迁移到 /opt/otter" })
+                                .child(if moving { tr("迁移中…", "Migrating…") } else { tr("迁移到 /opt/otter", "Migrate to /opt/otter") })
                                 .on_click(cx.listener(|this, _, _, cx| this.dbm_bk_migrate(cx))),
                         ),
                 );
@@ -796,7 +798,7 @@ impl Home {
         let spin = |i: usize, col: Rgba| div().size(px(24.0)).flex().items_center().justify_center().child(crate::ui::dot_spinner(("dbm-bk-spin", i), col)).into_any_element();
         let mut list = div().flex().flex_col().gap(px(6.0));
         match &b.data {
-            None => list = list.child(div().py(px(14.0)).child(loading("正在读取备份…"))),
+            None => list = list.child(div().py(px(14.0)).child(loading(tr("正在读取备份…", "Loading backups…")))),
             Some(Err(e)) => list = list.child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(e.clone())),
             Some(Ok(d)) => {
                 let mut i = 0usize;
@@ -806,7 +808,7 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child("正在启动备份…"))
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(tr("正在启动备份…", "Starting backup…")))
                         .into_any_element();
                     list = list.child(item(i, left, Vec::new()));
                     i += 1;
@@ -819,11 +821,11 @@ impl Home {
                         .items_center()
                         .gap(px(10.0))
                         .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).child(name_time(name)))
-                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(format!("已写 {}", dbinst::fmt_size(*sz))))
-                        .child(div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::accent().opacity(0.18)).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child("备份中"))
-                        .children(name.contains("-pre.").then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("恢复前")))
+                        .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(if is_en() { format!("Written {}", dbinst::fmt_size(*sz)) } else { format!("已写 {}", dbinst::fmt_size(*sz)) }))
+                        .child(div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::accent().opacity(0.18)).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child(tr("备份中", "Backing up")))
+                        .children(name.contains("-pre.").then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("恢复前", "Pre-restore"))))
                         .into_any_element();
-                    let ops = vec![super::syspages::tip(icon_btn_c(("dbm-bk-stop", i), IconName::X, c::danger()), "中止备份").on_click(cx.listener(move |this, _, _, cx| this.dbm_bk_cancel(part.clone(), cx))).into_any_element()];
+                    let ops = vec![super::syspages::tip(icon_btn_c(("dbm-bk-stop", i), IconName::X, c::danger()), tr("中止备份", "Cancel Backup")).on_click(cx.listener(move |this, _, _, cx| this.dbm_bk_cancel(part.clone(), cx))).into_any_element()];
                     list = list.child(item(i, left, ops));
                     i += 1;
                 }
@@ -831,15 +833,15 @@ impl Home {
                     let n = name.clone();
                     list = list.child(item(
                         i,
-                        div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(format!("备份失败:{msg}")).into_any_element(),
-                        vec![if deleting.as_deref() == Some(name.as_str()) { spin(i, c::danger()) } else { super::syspages::tip(icon_btn_c(("dbm-bk-fdel", i), IconName::Trash, c::danger()), "清除记录").on_click(cx.listener(move |this, _, _, cx| this.dbm_bk_delete(n.clone(), cx))).into_any_element() }],
+                        div().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(if is_en() { format!("Backup failed: {msg}") } else { format!("备份失败:{msg}") }).into_any_element(),
+                        vec![if deleting.as_deref() == Some(name.as_str()) { spin(i, c::danger()) } else { super::syspages::tip(icon_btn_c(("dbm-bk-fdel", i), IconName::Trash, c::danger()), tr("清除记录", "Clear Record")).on_click(cx.listener(move |this, _, _, cx| this.dbm_bk_delete(n.clone(), cx))).into_any_element() }],
                     ));
                     i += 1;
                 }
                 for f in &d.files {
                     let (n1, n2, n3, n4) = (f.name.clone(), f.name.clone(), f.name.clone(), f.name.clone());
                     let can_up = !self.bstores.is_empty() && !matches!(f.up, Some(crate::backupstore::UpState::Running | crate::backupstore::UpState::Ok(_)));
-                    let up_tip = if matches!(f.up, Some(crate::backupstore::UpState::Fail(_))) { "重试上传" } else { "上传到备份存储" };
+                    let up_tip = if matches!(f.up, Some(crate::backupstore::UpState::Fail(_))) { tr("重试上传", "Retry Upload") } else { tr("上传到备份存储", "Upload to Backup Storage") };
                     let line = div()
                         .flex()
                         .flex_row()
@@ -847,12 +849,12 @@ impl Home {
                         .gap(px(10.0))
                         .child(div().font_family(MONO).text_size(px(t::TYPE_CONTROL)).child(fmt_time(f.mtime)))
                         .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(dbinst::fmt_size(f.size)))
-                        .children(f.pre.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("恢复前")))
-                        .children(f.auto.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child("定时")))
+                        .children(f.pre.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("恢复前", "Pre-restore"))))
+                        .children(f.auto.then(|| div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::field_hover()).text_size(px(t::TYPE_CAPTION)).text_color(c::muted()).child(tr("定时", "Scheduled"))))
                         .children(f.up.as_ref().map(|u| match u {
-                            crate::backupstore::UpState::Running => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::accent().opacity(0.18)).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child("上传中"),
-                            crate::backupstore::UpState::Ok(_) => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::online().opacity(0.16)).text_size(px(t::TYPE_CAPTION)).text_color(c::online()).child("已上传"),
-                            crate::backupstore::UpState::Fail(m) => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::danger().opacity(0.14)).max_w(px(260.0)).truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(format!("上传失败:{m}")),
+                            crate::backupstore::UpState::Running => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::accent().opacity(0.18)).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child(tr("上传中", "Uploading")),
+                            crate::backupstore::UpState::Ok(_) => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::online().opacity(0.16)).text_size(px(t::TYPE_CAPTION)).text_color(c::online()).child(tr("已上传", "Uploaded")),
+                            crate::backupstore::UpState::Fail(m) => div().px(px(6.0)).rounded(px(t::RADIUS_SM)).bg(c::danger().opacity(0.14)).max_w(px(260.0)).truncate().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(if is_en() { format!("Upload failed: {m}") } else { format!("上传失败:{m}") }),
                         }));
                     // 正在下载这一份:下面多一条进度条和百分比
                     let downloading = dl.as_ref().filter(|(n, _)| *n == f.name);
@@ -883,12 +885,12 @@ impl Home {
                         if downloading.is_some() {
                             spin(i, c::accent())
                         } else {
-                            super::syspages::tip(icon_btn_c(("dbm-bk-dl", i), IconName::Download, c::muted()), "下载到本地").on_click(cx.listener(move |this, _, window, cx| this.dbm_bk_download(n1.clone(), window, cx))).into_any_element()
+                            super::syspages::tip(icon_btn_c(("dbm-bk-dl", i), IconName::Download, c::muted()), tr("下载到本地", "Download")).on_click(cx.listener(move |this, _, window, cx| this.dbm_bk_download(n1.clone(), window, cx))).into_any_element()
                         },
                         if restoring_file.as_deref() == Some(f.name.as_str()) {
                             spin(i + 1000, c::accent())
                         } else {
-                            super::syspages::tip(icon_btn_c(("dbm-bk-rs", i), IconName::Undo2, c::muted()), "恢复").on_click(cx.listener(move |this, _, _, cx| {
+                            super::syspages::tip(icon_btn_c(("dbm-bk-rs", i), IconName::Undo2, c::muted()), tr("恢复", "Restore")).on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(b) = this.dock.dbm.bk.as_mut() {
                                     b.restore_ask = Some(n2.clone());
                                     b.rs_pre = false;
@@ -899,7 +901,7 @@ impl Home {
                         if deleting.as_deref() == Some(f.name.as_str()) {
                             spin(i + 2000, c::danger())
                         } else {
-                            super::syspages::tip(icon_btn_c(("dbm-bk-del", i), IconName::Trash, c::danger()), "删除").on_click(cx.listener(move |this, _, _, cx| {
+                            super::syspages::tip(icon_btn_c(("dbm-bk-del", i), IconName::Trash, c::danger()), tr("删除", "Delete")).on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(b) = this.dock.dbm.bk.as_mut() {
                                     b.del_ask = Some(n3.clone());
                                 }
@@ -923,8 +925,8 @@ impl Home {
                             .border_dashed()
                             .border_color(c::field_border())
                             .child(icon(IconName::DatabaseBackup, 24.0, c::ghost()))
-                            .child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child("还没有备份"))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child("导出在服务器上进行,关掉 Otter 也不会中断")),
+                            .child(div().text_size(px(t::TYPE_BODY)).text_color(c::muted()).child(tr("还没有备份", "No backups yet")))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(tr("导出在服务器上进行,关掉 Otter 也不会中断", "Exports run on the server and continue even if Otter is closed"))),
                     );
                 }
             }
@@ -941,13 +943,13 @@ impl Home {
                     this.dbm_bk_pick_upload(window, cx);
                 }
             })),
-            "上传备份文件到服务器",
+            tr("上传备份文件到服务器", "Upload backup file to server"),
         );
         let bar = div()
             .flex()
             .flex_row()
             .items_center()
-            .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n > 0 { format!("{n} 份备份") } else { "备份".to_string() }))
+            .child(div().flex_1().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if n > 0 { if is_en() { format!("{n} backups") } else { format!("{n} 份备份") } } else { tr("备份", "Backups").to_string() }))
             .child(dest)
             .child(upload)
             .child(start);
@@ -958,8 +960,8 @@ impl Home {
             .children(has_notes.then_some(notes))
             .child(div().id("dbm-bk-list").max_h(px(300.0)).overflow_y_scroll().child(list));
         let foot = crate::ui::form_foot(
-            Some(("恢复会覆盖库里现有数据;恢复时可以选择先备份当前数据".into(), c::ghost())),
-            [crate::node_form::ctl_btn("dbm-bk-done", None, "关闭", 34.0).on_click(cx.listener(|this, _, _, cx| this.dbm_bk_close(cx))).into_any_element()],
+            Some((tr("恢复会覆盖库里现有数据;恢复时可以选择先备份当前数据", "Restoring overwrites existing database data; you can choose to back up current data first").into(), c::ghost())),
+            [crate::node_form::ctl_btn("dbm-bk-done", None, tr("关闭", "Close"), 34.0).on_click(cx.listener(|this, _, _, cx| this.dbm_bk_close(cx))).into_any_element()],
         );
         let esc = cx.listener(|this: &mut Self, e: &KeyDownEvent, _, cx| {
             if e.keystroke.key == "escape" {
@@ -1006,8 +1008,8 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("恢复前先备份当前数据"))
-                        .child(div().text_size(px(t::TYPE_MICRO + 1.0)).text_color(c::ghost()).child("多占一份磁盘空间;不勾选则直接覆盖,无法回退")),
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(tr("恢复前先备份当前数据", "Back up current data before restoring")))
+                        .child(div().text_size(px(t::TYPE_MICRO + 1.0)).text_color(c::ghost()).child(tr("多占一份磁盘空间;不勾选则直接覆盖,无法回退", "Uses extra disk space; if unchecked, overwrites directly without rollback"))),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(b) = this.dock.dbm.bk.as_mut() {
@@ -1018,15 +1020,15 @@ impl Home {
                 .into_any_element();
             let spec = crate::confirm::Confirm {
                 ids: ["dbm-bkrs-cancel", "dbm-bkrs-ok"],
-                title: "恢复数据库",
+                title: tr("恢复数据库", "Restore Database"),
                 tile: Self::icon_tile(IconName::Undo2, c::accent(), c::accent().opacity(0.18)).into_any_element(),
                 name: file.clone().into(),
                 detail: "".into(),
                 points: vec![
-                    (IconName::Database, c::warn(), "库里现有的数据会被这份备份覆盖;备份之后新增的数据会丢失".into()),
-                    (IconName::TriangleAlert, c::warn(), "恢复期间用到这个库的应用可能报错".into()),
+                    (IconName::Database, c::warn(), tr("库里现有的数据会被这份备份覆盖;备份之后新增的数据会丢失", "Existing data will be overwritten by this backup; any changes since the backup will be lost").into()),
+                    (IconName::TriangleAlert, c::warn(), tr("恢复期间用到这个库的应用可能报错", "Applications using this database may encounter errors during restore").into()),
                 ],
-                ok_label: "覆盖并恢复",
+                ok_label: tr("覆盖并恢复", "Overwrite & Restore"),
                 kind: crate::confirm::ConfirmKind::Action,
                 extra: Some(pre_check),
             };
@@ -1035,15 +1037,15 @@ impl Home {
         if let Some(file) = b.del_ask.clone() {
             let spec = crate::confirm::Confirm {
                 ids: ["dbm-bkdel-cancel", "dbm-bkdel-ok"],
-                title: "删除备份",
+                title: tr("删除备份", "Delete Backup"),
                 tile: Self::icon_tile(IconName::DatabaseBackup, c::danger(), c::danger().opacity(0.18)).into_any_element(),
                 name: file.clone().into(),
-                detail: format!("{db} 的备份").into(),
+                detail: if is_en() { format!("Backup of {db}") } else { format!("{db} 的备份") }.into(),
                 points: vec![
-                    (IconName::Trash, c::danger(), "服务器上的这份备份文件会被删除,无法恢复".into()),
-                    (IconName::Database, c::online(), "数据库本身不受影响".into()),
+                    (IconName::Trash, c::danger(), tr("服务器上的这份备份文件会被删除,无法恢复", "This backup file on the server will be permanently deleted").into()),
+                    (IconName::Database, c::online(), tr("数据库本身不受影响", "The database itself is not affected").into()),
                 ],
-                ok_label: "删除备份",
+                ok_label: tr("删除备份", "Delete Backup"),
                 kind: crate::confirm::ConfirmKind::Danger,
                 extra: None,
             };

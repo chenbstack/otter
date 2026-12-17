@@ -2,6 +2,7 @@
 //! 数据来自 `crate::monitor`(经 `Docker` 连接采样),界面只读 `MonSnapshot`。
 
 use super::super::*;
+use crate::i18n::{is_en, tr};
 use crate::monitor::{self, MonSnapshot};
 
 /// 图里画最近多少个点(2 秒一个,3 分钟)
@@ -69,7 +70,13 @@ fn graph_box(id: &'static str, tips: Vec<String>, h: f32, canvas: impl IntoEleme
     let mut slots = div().w_full().h(px(h)).flex().flex_row();
     for (i, text) in tips.into_iter().enumerate() {
         let ago = (n - 1 - i) * 2;
-        let when = if ago == 0 { "现在".to_string() } else { format!("{ago} 秒前") };
+        let when = if ago == 0 {
+            tr("现在", "Now").to_string()
+        } else if is_en() {
+            format!("{ago}s ago")
+        } else {
+            format!("{ago} 秒前")
+        };
         // 按这一格在整幅图里的真实横向位置决定提示朝哪边展开(历史不满时图靠右)
         let left_half = (POINTS - n.min(POINTS) + i) * 2 < POINTS;
         let g: SharedString = format!("{id}-{i}").into();
@@ -140,7 +147,22 @@ fn mem_graph(hist: Vec<[f32; 3]>, total: f32, h: f32, tone: Rgba) -> impl IntoEl
     )
     .absolute()
     .size_full();
-    let tips = samples.iter().map(|p| format!("已用 {}\n缓存 {}\n空闲 {}\n可用 {}", monitor::fmt_bytes(p[0] as f64), monitor::fmt_bytes(p[1] as f64), monitor::fmt_bytes(p[2] as f64), monitor::fmt_bytes((total - p[0]).max(0.0) as f64))).collect();
+    let tips = samples
+        .iter()
+        .map(|p| {
+            let (u, ca, fr, av) = (
+                monitor::fmt_bytes(p[0] as f64),
+                monitor::fmt_bytes(p[1] as f64),
+                monitor::fmt_bytes(p[2] as f64),
+                monitor::fmt_bytes((total - p[0]).max(0.0) as f64),
+            );
+            if is_en() {
+                format!("Used {u}\nCache {ca}\nFree {fr}\nAvail {av}")
+            } else {
+                format!("已用 {u}\n缓存 {ca}\n空闲 {fr}\n可用 {av}")
+            }
+        })
+        .collect();
     graph_box("mem-g", tips, h, canvas)
 }
 
@@ -287,10 +309,10 @@ fn cpu_card(m: &MonSnapshot) -> Stateful<Div> {
     let (cpu, user, sys, wait) = (tw("cpu", n.cpu as f64) as f32, tw("cpu-u", n.cpu_user as f64) as f32, tw("cpu-s", n.cpu_sys as f64) as f32, tw("cpu-w", n.cpu_wait as f64) as f32);
     let tone = alert(c::cpu(), n.cpu);
     tile("hud-cpu", tone)
-        .child(tag("CPU", "处理器", tone, n.host.cpu_model.clone()))
+        .child(tag("CPU", tr("处理器", "Processor"), tone, n.host.cpu_model.clone()))
         .child(head(big(format!("{cpu:.0}"), "%", tone)))
         .child(block_graph(m.cpu_h.clone(), ("cpu-g", "CPU", pct), Some(100.0), 100.0, CARD_GRAPH_H, Palette::fixed(tone), false))
-        .child(foot(div().flex().flex_row().gap_x(px(16.0)).child(kv("用户", format!("{user:.0}%"), c::text())).child(kv("系统", format!("{sys:.0}%"), c::text())).child(kv("等待", format!("{wait:.0}%"), c::text())).children(n.temp_c.map(|t| kv("温度", format!("{:.0}°C", tw("temp", t as f64)), alert(c::text(), t))))))
+        .child(foot(div().flex().flex_row().gap_x(px(16.0)).child(kv(tr("用户", "User"), format!("{user:.0}%"), c::text())).child(kv(tr("系统", "Sys"), format!("{sys:.0}%"), c::text())).child(kv(tr("等待", "Wait"), format!("{wait:.0}%"), c::text())).children(n.temp_c.map(|t| kv(tr("温度", "Temp"), format!("{:.0}°C", tw("temp", t as f64)), alert(c::text(), t))))))
 }
 
 fn mem_card(m: &MonSnapshot) -> Stateful<Div> {
@@ -298,11 +320,12 @@ fn mem_card(m: &MonSnapshot) -> Stateful<Div> {
     let p = pct_of(n.mem_used, n.mem_total);
     let (shown_p, used, free) = (tw("mem", p as f64), tw("mem-used", n.mem_used as f64), tw("mem-free", n.mem_total.saturating_sub(n.mem_used) as f64));
     let tone = alert(c::mem(), p);
+    let total_s = monitor::fmt_bytes(n.mem_total as f64);
     tile("hud-mem", tone)
-        .child(tag("MEM", "内存", tone, format!("共 {}", monitor::fmt_bytes(n.mem_total as f64))))
+        .child(tag("MEM", tr("内存", "Memory"), tone, if is_en() { format!("Total {total_s}") } else { format!("共 {total_s}") }))
         .child(head(big(format!("{shown_p:.0}"), "%", tone)))
         .child(mem_graph(m.mem_s.clone(), n.mem_total.max(1) as f32, CARD_GRAPH_H, tone))
-        .child(foot(div().flex().flex_row().gap_x(px(16.0)).child(kv("已用", monitor::fmt_bytes(used), c::text())).child(kv("可用", monitor::fmt_bytes(free), c::text()))))
+        .child(foot(div().flex().flex_row().gap_x(px(16.0)).child(kv(tr("已用", "Used"), monitor::fmt_bytes(used), c::text())).child(kv(tr("可用", "Avail"), monitor::fmt_bytes(free), c::text()))))
 }
 
 fn disk_card(m: &MonSnapshot) -> Stateful<Div> {
@@ -312,10 +335,10 @@ fn disk_card(m: &MonSnapshot) -> Stateful<Div> {
     let (pr, pw) = (peak(&m.rd_h), peak(&m.wr_h));
     let top = pr.max(pw).max(1_048_576.0);
     tile("hud-disk", tone)
-        .child(tag("DISK·IO", "磁盘读写", tone, format!("繁忙 {:.0}%", n.disk_util)))
-        .child(head(div().flex().flex_row().gap(px(18.0)).child(kv("↑ 读", monitor::fmt_rate(tw("disk-r", n.disk_r as f64) as _), c::disk())).child(kv("↓ 写", monitor::fmt_rate(tw("disk-w", n.disk_w as f64) as _), c::cpu()))))
-        .child(mirror_graph("io-g", ("↑ 读", &m.rd_h, c::disk()), ("↓ 写", &m.wr_h, c::cpu()), top, (CARD_GRAPH_H - 1.0) / 2.0))
-        .child(foot(note(format!("IOPS 读 {:.0} · 写 {:.0}", n.disk_riops, n.disk_wiops))))
+        .child(tag("DISK·IO", tr("磁盘读写", "Disk I/O"), tone, if is_en() { format!("Busy {:.0}%", n.disk_util) } else { format!("繁忙 {:.0}%", n.disk_util) }))
+        .child(head(div().flex().flex_row().gap(px(18.0)).child(kv(tr("↑ 读", "↑ Read"), monitor::fmt_rate(tw("disk-r", n.disk_r as f64) as _), c::disk())).child(kv(tr("↓ 写", "↓ Write"), monitor::fmt_rate(tw("disk-w", n.disk_w as f64) as _), c::cpu()))))
+        .child(mirror_graph("io-g", (tr("↑ 读", "↑ Read"), &m.rd_h, c::disk()), (tr("↓ 写", "↓ Write"), &m.wr_h, c::cpu()), top, (CARD_GRAPH_H - 1.0) / 2.0))
+        .child(foot(note(if is_en() { format!("IOPS R {:.0} · W {:.0}", n.disk_riops, n.disk_wiops) } else { format!("IOPS 读 {:.0} · 写 {:.0}", n.disk_riops, n.disk_wiops) })))
 }
 
 fn net_card(m: &MonSnapshot) -> Stateful<Div> {
@@ -325,10 +348,10 @@ fn net_card(m: &MonSnapshot) -> Stateful<Div> {
     let peak_tx = m.tx_h.iter().rev().take(POINTS).cloned().fold(0.0, f32::max);
     let top = peak_rx.max(peak_tx).max(10_240.0);
     tile("hud-net", tone)
-        .child(tag("NET", "网络", tone, format!("峰值 ↓{} ↑{}", monitor::fmt_rate(peak_rx), monitor::fmt_rate(peak_tx))))
-        .child(head(div().flex().flex_row().gap(px(18.0)).child(kv("↓ 下载", monitor::fmt_rate(tw("net-rx", n.net_rx as f64) as _), c::net())).child(kv("↑ 上传", monitor::fmt_rate(tw("net-tx", n.net_tx as f64) as _), c::mem()))))
-        .child(mirror_graph("net-g", ("↓ 下载", &m.rx_h, c::net()), ("↑ 上传", &m.tx_h, c::mem()), top, (CARD_GRAPH_H - 1.0) / 2.0))
-        .child(foot(note(format!("负载 {:.2}  {:.2}  {:.2}", n.load[0], n.load[1], n.load[2]))))
+        .child(tag("NET", tr("网络", "Network"), tone, if is_en() { format!("Peak ↓{} ↑{}", monitor::fmt_rate(peak_rx), monitor::fmt_rate(peak_tx)) } else { format!("峰值 ↓{} ↑{}", monitor::fmt_rate(peak_rx), monitor::fmt_rate(peak_tx)) }))
+        .child(head(div().flex().flex_row().gap(px(18.0)).child(kv(tr("↓ 下载", "↓ Down"), monitor::fmt_rate(tw("net-rx", n.net_rx as f64) as _), c::net())).child(kv(tr("↑ 上传", "↑ Up"), monitor::fmt_rate(tw("net-tx", n.net_tx as f64) as _), c::mem()))))
+        .child(mirror_graph("net-g", (tr("↓ 下载", "↓ Down"), &m.rx_h, c::net()), (tr("↑ 上传", "↑ Up"), &m.tx_h, c::mem()), top, (CARD_GRAPH_H - 1.0) / 2.0))
+        .child(foot(note(if is_en() { format!("Load {:.2}  {:.2}  {:.2}", n.load[0], n.load[1], n.load[2]) } else { format!("负载 {:.2}  {:.2}  {:.2}", n.load[0], n.load[1], n.load[2]) })))
 }
 
 /// 明细行三张卡的内容区:统一最小高度,内容在里面上下均匀分布
@@ -344,7 +367,7 @@ fn cores_tile(m: &MonSnapshot) -> Stateful<Div> {
     let tone = c::cpu();
     let cnt = n.cores.len();
     let avg = if cnt == 0 { 0.0 } else { n.cores.iter().sum::<f32>() / cnt as f32 };
-    let t0 = tile("hud-cores", tone).child(tag("CORES", "核心", tone, format!("{cnt} 核 · 平均 {avg:.0}%")));
+    let t0 = tile("hud-cores", tone).child(tag("CORES", tr("核心", "Cores"), tone, if is_en() { format!("{cnt} cores · avg {avg:.0}%") } else { format!("{cnt} 核 · 平均 {avg:.0}%") }));
     if cnt <= 4 {
         let mut rows = body().justify_center().gap(px(14.0));
         for (i, v) in n.cores.iter().enumerate() {
@@ -387,7 +410,7 @@ fn cores_tile(m: &MonSnapshot) -> Stateful<Div> {
     }
     let (mi, mv) = n.cores.iter().enumerate().fold((0, 0.0_f32), |a, (i, v)| if *v > a.1 { (i, *v) } else { a });
     let hot = n.cores.iter().filter(|v| **v >= WARN_AT).count();
-    t0.child(body().child(div().id("hud-cores-grid").max_h(px(DETAIL_BODY_H - 20.0)).overflow_y_scroll().child(grid)).child(note(format!("最高 C{mi} {mv:.0}% · {hot} 个核心 ≥{WARN_AT:.0}%"))))
+    t0.child(body().child(div().id("hud-cores-grid").max_h(px(DETAIL_BODY_H - 20.0)).overflow_y_scroll().child(grid)).child(note(if is_en() { format!("Peak C{mi} {mv:.0}% · {hot} cores ≥{WARN_AT:.0}%") } else { format!("最高 C{mi} {mv:.0}% · {hot} 个核心 ≥{WARN_AT:.0}%") })))
 }
 
 /// 内存构成:一条按占比切开的总条,下面每段一行(色点、名字、占比条、用量),Swap 单独一行
@@ -410,19 +433,20 @@ fn mem_tile(m: &MonSnapshot) -> Stateful<Div> {
             .child(div().w(px(64.0)).flex_shrink_0().flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(monitor::fmt_bytes(v)))
             .child(div().w(px(36.0)).flex_shrink_0().flex().justify_end().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::muted()).child(format!("{:.0}%", f * 100.0)))
     };
+    let total_s = monitor::fmt_bytes(n.mem_total as f64);
     tile("hud-mem2", tone)
-        .child(tag("MEM·MAP", "内存构成", tone, format!("共 {}", monitor::fmt_bytes(n.mem_total as f64))))
+        .child(tag("MEM·MAP", tr("内存构成", "Memory Map"), tone, if is_en() { format!("Total {total_s}") } else { format!("共 {total_s}") }))
         .child(
             body()
                 .child(segbar(10.0, vec![(n.mem_used as f32 / tot, mc[0]), (n.mem_cache as f32 / tot, mc[1]), (n.mem_free as f32 / tot, mc[2])]))
-                .child(row("已用", n.mem_used, tot, mc[0]))
-                .child(row("缓存", n.mem_cache, tot, mc[1]))
-                .child(row("空闲", n.mem_free, tot, mc[2]))
+                .child(row(tr("已用", "Used"), n.mem_used, tot, mc[0]))
+                .child(row(tr("缓存", "Cache"), n.mem_cache, tot, mc[1]))
+                .child(row(tr("空闲", "Free"), n.mem_free, tot, mc[2]))
                 .child(if n.swap_total > 0 {
                     let sp = pct_of(n.swap_used, n.swap_total);
                     row("Swap", n.swap_used, n.swap_total as f32, alert(c::warn(), sp))
                 } else {
-                    div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child("Swap 未启用")
+                    div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child(tr("Swap 未启用", "Swap disabled"))
                 }),
         )
 }
@@ -436,11 +460,12 @@ fn disks_tile(m: &MonSnapshot) -> Stateful<Div> {
     let p = pct_of(used, total);
     let col = alert(tone, p);
     let p = tw("disks", p as f64) as f32;
-    let t0 = tile("hud-disks", col).child(tag("VOLUMES", "磁盘空间", col, format!("{} 个挂载点", n.disks.len())));
+    let t0 = tile("hud-disks", col).child(tag("VOLUMES", tr("磁盘空间", "Disk Space"), col, if is_en() { format!("{} mounts", n.disks.len()) } else { format!("{} 个挂载点", n.disks.len()) }));
     if n.disks.is_empty() {
-        return t0.child(note("读不到磁盘用量".into()));
+        return t0.child(note(tr("读不到磁盘用量", "Unable to read disk usage").into()));
     }
-    t0.child(body().child(big(format!("{p:.0}"), "%", col)).child(segbar(8.0, vec![(p, col), (100.0 - p, c::field_border())])).child(note(format!("已用 {} · 可用 {} · 共 {}", monitor::fmt_bytes(used as f64), monitor::fmt_bytes(total.saturating_sub(used) as f64), monitor::fmt_bytes(total as f64)))))
+    let (u_s, a_s, t_s) = (monitor::fmt_bytes(used as f64), monitor::fmt_bytes(total.saturating_sub(used) as f64), monitor::fmt_bytes(total as f64));
+    t0.child(body().child(big(format!("{p:.0}"), "%", col)).child(segbar(8.0, vec![(p, col), (100.0 - p, c::field_border())])).child(note(if is_en() { format!("Used {u_s} · Avail {a_s} · Total {t_s}") } else { format!("已用 {u_s} · 可用 {a_s} · 共 {t_s}") })))
 }
 
 /// 数值缓动:采样每 1 秒来一次,数字和条不是跳变,而是在 `DATA_ANIM_MS` 内匀速滑到新值;新值来时从此刻显示的值接着走,所以是连续的。
@@ -537,10 +562,10 @@ impl Home {
         let helper_chip = self.helper_status().and_then(|st| {
             use crate::helper_sync::HelperStatus;
             let (dot, txt, tip_msg, clickable) = match st {
-                HelperStatus::Ready(v) => (c::online(), format!("helper v{v}"), "otter-helper 已就绪，点击重新检查", true),
-                HelperStatus::Probing => (c::muted(), "helper 检测中…".to_string(), "正在探测服务器 otter-helper 版本", false),
-                HelperStatus::Deploying => (c::accent(), "helper 同步中…".to_string(), "正在向服务器推送新版 otter-helper", false),
-                HelperStatus::Failed(_) => (c::warn(), "helper 未就绪".to_string(), "otter-helper 同步失败，点击重试", true),
+                HelperStatus::Ready(v) => (c::online(), format!("helper v{v}"), tr("otter-helper 已就绪，点击重新检查", "otter-helper ready, click to recheck"), true),
+                HelperStatus::Probing => (c::muted(), tr("helper 检测中…", "Probing helper…").to_string(), tr("正在探测服务器 otter-helper 版本", "Probing otter-helper version on server"), false),
+                HelperStatus::Deploying => (c::accent(), tr("helper 同步中…", "Syncing helper…").to_string(), tr("正在向服务器推送新版 otter-helper", "Deploying new otter-helper to server"), false),
+                HelperStatus::Failed(_) => (c::warn(), tr("helper 未就绪", "helper not ready").to_string(), tr("otter-helper 同步失败，点击重试", "otter-helper sync failed, click to retry"), true),
                 HelperStatus::Unsupported => return None,
             };
             let mut chip = div()
@@ -596,16 +621,16 @@ impl Home {
                         .items_center()
                         .gap(px(2.0))
                         .child(div().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::secondary()).child(ip))
-                        .child(super::syspages::tip(super::dockerpages::icon_btn(("ov-ip-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone())))), "复制 IP")),
+                        .child(super::syspages::tip(super::dockerpages::icon_btn(("ov-ip-copy", 0), IconName::Copy, c::muted()).on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone())))), tr("复制 IP", "Copy IP"))),
                 )
-                .child(note(format!("运行 {}", monitor::fmt_uptime(m.now.uptime))))
+                .child(note(if is_en() { format!("Uptime {}", monitor::fmt_uptime(m.now.uptime)) } else { format!("运行 {}", monitor::fmt_uptime(m.now.uptime)) }))
                 .children(helper_chip),
         )
     }
 
     pub(crate) fn overview_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(m) = self.dock.mon.clone() else {
-            let Some(msg) = self.dock.mon_err.clone() else { return crate::ui::loading("正在读取系统信息…").into_any_element() };
+            let Some(msg) = self.dock.mon_err.clone() else { return crate::ui::loading(tr("正在读取系统信息…", "Loading system info…")).into_any_element() };
             return div().flex_1().flex().items_center().justify_center().text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(msg).into_any_element();
         };
         slide_note(m.seq);
@@ -675,7 +700,7 @@ impl Home {
                 this.dock.proc_by_mem = false;
                 cx.notify();
             })))
-            .child(tab("proc-mem", "内存", by_mem).on_click(cx.listener(|this, _, _, cx| {
+            .child(tab("proc-mem", tr("内存", "Memory"), by_mem).on_click(cx.listener(|this, _, _, cx| {
                 this.dock.proc_by_mem = true;
                 cx.notify();
             })));
@@ -695,12 +720,12 @@ impl Home {
             .font_family(MONO)
             .text_color(c::ghost())
             .child(cell(52.0, false).child("PID"))
-            .child(cell(110.0, false).child("程序"))
-            .child(div().flex_1().min_w_0().child(if show_cmd { "命令" } else { "" }))
-            .when(show_user, |d| d.child(cell(64.0, false).child("用户")))
-            .child(cell(64.0, true).child("内存"))
+            .child(cell(110.0, false).child(tr("程序", "Process")))
+            .child(div().flex_1().min_w_0().child(if show_cmd { tr("命令", "Command") } else { "" }))
+            .when(show_user, |d| d.child(cell(64.0, false).child(tr("用户", "User"))))
+            .child(cell(64.0, true).child(tr("内存", "Memory")))
             .child(cell(48.0, true).child("CPU%"));
-        let mut col = tile("hud-proc", tone).child(tag("PROCESS", "进程", tone, String::new()).child(tabs)).child(head);
+        let mut col = tile("hud-proc", tone).child(tag("PROCESS", tr("进程", "Processes"), tone, String::new()).child(tabs)).child(head);
         for p in procs.iter() {
             let idle = p.cpu < 0.05;
             let dim = |col: Rgba| if idle { col.opacity(0.55) } else { col };

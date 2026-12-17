@@ -20,6 +20,7 @@ use gpui_kit::*;
 mod left;
 use left::LeftSrv;
 use super::{Home, MENU_W, MONO, TITLEBAR_H, c, icon, t};
+use crate::i18n::{is_en, tr};
 use crate::mock::{Node, NodeId};
 use crate::sftp::{Direction, RemoteEntry, Sftp, Status as SftpStatus, TransferState};
 use crate::ui::{DROPDOWN_COMPACT_W, MenuItem, MenuSide, dropdown_menu_compact};
@@ -661,20 +662,20 @@ impl Files {
     pub fn init_search(&mut self, window: &mut Window, cx: &mut Context<Home>) {
         if std::env::var_os("OTTER_FILES_SRC").is_some() && self.left.search.is_none() {
             self.left.menu = true;
-            self.left.search = Some(cx.new(|cx| InputState::new(window, cx).placeholder("搜索服务器")));
+            self.left.search = Some(cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索服务器", "Search servers"))));
         }
         if self.search.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("筛选当前目录"));
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("筛选当前目录", "Filter current folder")));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();
             self.search = Some(s);
         }
         if self.lsearch.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("筛选本地目录"));
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("筛选本地目录", "Filter local folder")));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();
             self.lsearch = Some(s);
         }
         if self.ren_input.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("新名字"));
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("新名字", "New name")));
             cx.subscribe_in(&s, window, |this: &mut Home, _, ev: &InputEvent, _window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.commit_rename(cx);
@@ -686,7 +687,7 @@ impl Files {
         for which in [1u8, 2] {
             let slot = if which == 1 { &mut self.laddr } else { &mut self.addr };
             if slot.is_none() {
-                let s = cx.new(|cx| InputState::new(window, cx).placeholder("输入路径,回车跳转"));
+                let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("输入路径,回车跳转", "Enter path and press Enter")));
                 // 回车跳转;失焦放弃编辑;输入时清掉错误标记
                 cx.subscribe_in(&s, window, move |this: &mut Home, _, ev: &InputEvent, _window, cx| match ev {
                     InputEvent::PressEnter { .. } => this.commit_addr(which, cx),
@@ -1064,7 +1065,13 @@ impl Home {
                 let Some(e) = listing.iter().find(|e| &e.name == name) else { continue };
                 s.download(&join(&self.files.path, name), e.kind == Kind::Dir, dest.clone());
             }
-            self.files.notice = Some(if names.len() == 1 { format!("开始下载 {} → {}", names[0], dest.display()) } else { format!("开始下载 {} 项 → {}", names.len(), dest.display()) }.into());
+            self.files.notice = Some(if is_en() {
+                if names.len() == 1 { format!("Downloading {} → {}", names[0], dest.display()) } else { format!("Downloading {} items → {}", names.len(), dest.display()) }
+            } else if names.len() == 1 {
+                format!("开始下载 {} → {}", names[0], dest.display())
+            } else {
+                format!("开始下载 {} 项 → {}", names.len(), dest.display())
+            }.into());
         }
         cx.notify();
     }
@@ -1112,13 +1119,13 @@ impl Home {
     /// 拖拽下载:把远程当前目录里的一项下载到 `dest`
     fn download_to(&mut self, it: &DragRemote, dest: PathBuf, cx: &mut Context<Self>) {
         if !self.sftp_real() {
-            self.files.notice = Some("演示数据不支持下载".into());
+            self.files.notice = Some(tr("演示数据不支持下载", "Download is not supported in demo mode").into());
         } else if let Some(s) = self.files.sftp.as_ref().filter(|s| matches!(s.status(), SftpStatus::Ready)) {
             let _ = std::fs::create_dir_all(&dest);
             s.download(&join(&self.files.path, &it.name), it.is_dir, dest.clone());
-            self.files.notice = Some(format!("开始下载 {} → {}", it.name, dest.display()).into());
+            self.files.notice = Some(if is_en() { format!("Downloading {} → {}", it.name, dest.display()) } else { format!("开始下载 {} → {}", it.name, dest.display()) }.into());
         } else {
-            self.files.notice = Some("还没连上服务器".into());
+            self.files.notice = Some(tr("还没连上服务器", "Not connected to server").into());
         }
         cx.notify();
     }
@@ -1129,9 +1136,9 @@ impl Home {
             if let Some(s) = self.files.sftp.as_ref().filter(|s| matches!(s.status(), SftpStatus::Ready)) {
                 let n = paths.len();
                 s.upload(paths, &dir);
-                self.files.notice = Some(format!("开始上传 {n} 项 → {dir}").into());
+                self.files.notice = Some(if is_en() { format!("Uploading {n} item(s) → {dir}") } else { format!("开始上传 {n} 项 → {dir}") }.into());
             } else {
-                self.files.notice = Some("还没连上服务器".into());
+                self.files.notice = Some(tr("还没连上服务器", "Not connected to server").into());
             }
             cx.notify();
         } else {
@@ -1147,7 +1154,7 @@ impl Home {
             }
             self.files.notice = None;
         } else {
-            self.files.notice = Some("已刷新".into());
+            self.files.notice = Some(tr("已刷新", "Refreshed").into());
         }
         cx.notify();
     }
@@ -1158,9 +1165,9 @@ impl Home {
             if let Some(s) = self.files.sftp.as_ref().filter(|s| matches!(s.status(), SftpStatus::Ready)) {
                 let n = paths.len();
                 s.upload(paths, &dir);
-                self.files.notice = Some(format!("开始上传 {n} 项").into());
+                self.files.notice = Some(if is_en() { format!("Uploading {n} item(s)") } else { format!("开始上传 {n} 项") }.into());
             } else {
-                self.files.notice = Some("还没连上服务器".into());
+                self.files.notice = Some(tr("还没连上服务器", "Not connected to server").into());
             }
             cx.notify();
             return;
@@ -1176,7 +1183,7 @@ impl Home {
             let mut e = if is_dir { b.d(&name) } else { b.f(&name, size) };
             e.size = size.max(1);
             e.progress = Some(0.0);
-            e.modified = "刚刚".into();
+            e.modified = tr("刚刚", "Just now").into();
             e.local = (!is_dir).then(|| p.clone());
             new.push(e);
         }
@@ -1234,7 +1241,7 @@ impl Home {
         if !more {
             st.ticking = false;
             let n = std::mem::take(&mut st.batch);
-            self.files.notice = Some(format!("已上传 {n} 项").into());
+            self.files.notice = Some(if is_en() { format!("Uploaded {n} item(s)") } else { format!("已上传 {n} 项") }.into());
         }
         more
     }
@@ -1244,7 +1251,7 @@ impl Home {
             files: true,
             directories: true,
             multiple: true,
-            prompt: Some("上传".into()),
+            prompt: Some(tr("上传", "Upload").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -1257,7 +1264,7 @@ impl Home {
         self.files.rename_pending = None;
         let names: HashSet<String> = self.listing().into_iter().map(|e| e.name).collect();
         let name = (1..)
-            .map(|i| if i == 1 { "新建文件夹".to_string() } else { format!("新建文件夹 {i}") })
+            .map(|i| if i == 1 { tr("新建文件夹", "New Folder").to_string() } else if is_en() { format!("New Folder {i}") } else { format!("新建文件夹 {i}") })
             .find(|n| !names.contains(n))
             .unwrap();
         let dir = self.files.path.clone();
@@ -1271,7 +1278,7 @@ impl Home {
             return;
         }
         let mut e = B { path: &dir, owner: "root" }.d(&name);
-        e.modified = "刚刚".into();
+        e.modified = tr("刚刚", "Just now").into();
         let key = self.files.dir_key();
         self.fstore.extra.entry(key).or_default().push(e);
         self.files.selected = Some(name);
@@ -1292,36 +1299,36 @@ impl Home {
         match (which, m.name.is_some()) {
             (1, true) => {
                 if is_dir {
-                    items.push((MenuItem::new("打开").icon(IconName::FolderOpen), 10));
+                    items.push((MenuItem::new(tr("打开", "Open")).icon(IconName::FolderOpen), 10));
                 }
-                items.push((MenuItem::new("上传到服务器").icon(IconName::Upload), 1));
-                items.push((MenuItem::new("重命名").icon(IconName::Pencil), 4));
-                items.push((MenuItem::new("复制路径").icon(IconName::Copy), 11));
+                items.push((MenuItem::new(tr("上传到服务器", "Upload to Server")).icon(IconName::Upload), 1));
+                items.push((MenuItem::new(tr("重命名", "Rename")).icon(IconName::Pencil), 4));
+                items.push((MenuItem::new(tr("复制路径", "Copy Path")).icon(IconName::Copy), 11));
             }
             (1, false) => {
-                items.push((MenuItem::new("新建文件夹").icon(IconName::FolderPlus), 0));
-                items.push((MenuItem::new("刷新").icon(IconName::RefreshCw), 12));
+                items.push((MenuItem::new(tr("新建文件夹", "New Folder")).icon(IconName::FolderPlus), 0));
+                items.push((MenuItem::new(tr("刷新", "Refresh")).icon(IconName::RefreshCw), 12));
             }
             (_, true) => {
                 if is_dir {
-                    items.push((MenuItem::new("打开").icon(IconName::FolderOpen), 10));
+                    items.push((MenuItem::new(tr("打开", "Open")).icon(IconName::FolderOpen), 10));
                 }
                 if self.sftp_real() && !is_dir {
-                    items.push((MenuItem::new("编辑").icon(IconName::FilePen), 13));
+                    items.push((MenuItem::new(tr("编辑", "Edit")).icon(IconName::FilePen), 13));
                 }
                 if self.sftp_real() {
-                    items.push((MenuItem::new("下载到本地").icon(IconName::Download), 3));
+                    items.push((MenuItem::new(tr("下载到本地", "Download")).icon(IconName::Download), 3));
                 }
                 if self.sftp_real() {
-                    items.push((MenuItem::new("重命名").icon(IconName::Pencil), 4));
+                    items.push((MenuItem::new(tr("重命名", "Rename")).icon(IconName::Pencil), 4));
                 }
-                items.push((MenuItem::new("复制路径").icon(IconName::Copy), 11));
-                items.push((MenuItem::new("删除").icon(IconName::Trash), 2));
+                items.push((MenuItem::new(tr("复制路径", "Copy Path")).icon(IconName::Copy), 11));
+                items.push((MenuItem::new(tr("删除", "Delete")).icon(IconName::Trash), 2));
             }
             (_, false) => {
-                items.push((MenuItem::new("新建文件夹").icon(IconName::FolderPlus), 0));
-                items.push((MenuItem::new("上传").icon(IconName::Upload), 1));
-                items.push((MenuItem::new("刷新").icon(IconName::RefreshCw), 12));
+                items.push((MenuItem::new(tr("新建文件夹", "New Folder")).icon(IconName::FolderPlus), 0));
+                items.push((MenuItem::new(tr("上传", "Upload")).icon(IconName::Upload), 1));
+                items.push((MenuItem::new(tr("刷新", "Refresh")).icon(IconName::RefreshCw), 12));
             }
         }
         let (menu_items, acts): (Vec<_>, Vec<_>) = items.into_iter().unzip();
@@ -1370,7 +1377,7 @@ impl Home {
             (11, Some(n)) => {
                 let full = if which == 1 { ljoin(&self.files.lpath, &n) } else { join(&self.files.path, &n) };
                 cx.write_to_clipboard(ClipboardItem::new_string(full));
-                self.files.notice = Some("已复制路径".into());
+                self.files.notice = Some(tr("已复制路径", "Path copied").into());
                 cx.notify();
             }
             (4, Some(n)) => self.start_rename(which, n, window, cx),
@@ -1438,7 +1445,7 @@ impl Home {
             b = b.child(div().flex_1().min_w_0().child(Input::new(&st).appearance(false).with_size(px(12.0 / 0.875))));
         }
         if err {
-            b = b.child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child("不是有效的目录"));
+            b = b.child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(tr("不是有效的目录", "Not a valid directory")));
         }
         b
     }
@@ -1520,7 +1527,7 @@ impl Home {
     fn local_mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.files.lpath.clone();
         let name = (1..)
-            .map(|i| if i == 1 { "新建文件夹".to_string() } else { format!("新建文件夹 {i}") })
+            .map(|i| if i == 1 { tr("新建文件夹", "New Folder").to_string() } else if is_en() { format!("New Folder {i}") } else { format!("新建文件夹 {i}") })
             .find(|n| !Path::new(&ljoin(&dir, n)).exists())
             .unwrap();
         match std::fs::create_dir(ljoin(&dir, &name)) {
@@ -1528,7 +1535,7 @@ impl Home {
                 self.files.lsel = Some(name.clone());
                 self.start_rename(1, name, window, cx);
             }
-            Err(e) => self.files.notice = Some(format!("创建失败:{e}").into()),
+            Err(e) => self.files.notice = Some(if is_en() { format!("Create failed: {e}") } else { format!("创建失败:{e}") }.into()),
         }
         cx.notify();
     }
@@ -1544,7 +1551,7 @@ impl Home {
                     if p.is_file() || (p.is_dir() && self.sftp_real()) {
                         self.upload(vec![p], cx);
                     } else {
-                        self.files.notice = Some("请先选中要上传的项".into());
+                        self.files.notice = Some(tr("请先选中要上传的项", "Select an item to upload first").into());
                         cx.notify();
                     }
                 }
@@ -1568,7 +1575,7 @@ impl Home {
             .child(
                 tool_btn(if which == 1 { "l-more" } else { "r-more" }, IconName::Ellipsis, true)
                     .when(open, |d| d.bg(c::hover()))
-                    .tooltip(|_, cx| cx.new(|_| Tip("更多".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr("更多", "More").into())).into())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.files.more = if this.files.more == which { 0 } else { which };
                         cx.notify();
@@ -1669,21 +1676,21 @@ impl Home {
             return;
         }
         if !crate::sftp::valid_new_name(&new) {
-            self.files.notice = Some("名字不合法:不能为空,不能含 / 或 \\".into());
+            self.files.notice = Some(tr("名字不合法:不能为空,不能含 / 或 \\", "Invalid name: cannot be empty or contain / or \\").into());
             cx.notify();
             return;
         }
         if which == 1 {
             let (from, to) = (ljoin(&self.files.lpath, &old), ljoin(&self.files.lpath, &new));
             if Path::new(&to).exists() {
-                self.files.notice = Some(format!("重命名失败:{new} 已存在").into());
+                self.files.notice = Some(if is_en() { format!("Rename failed: {new} already exists") } else { format!("重命名失败:{new} 已存在") }.into());
             } else {
                 match std::fs::rename(&from, &to) {
                     Ok(()) => {
                         self.files.lsel = Some(new);
                         self.files.renaming = None;
                     }
-                    Err(e) => self.files.notice = Some(format!("重命名失败:{e}").into()),
+                    Err(e) => self.files.notice = Some(if is_en() { format!("Rename failed: {e}") } else { format!("重命名失败:{e}") }.into()),
                 }
             }
         } else if let Some(s) = self.files.sftp.as_ref().filter(|s| matches!(s.status(), SftpStatus::Ready)) {
@@ -1691,7 +1698,7 @@ impl Home {
             self.files.selected = Some(new);
             self.files.renaming = None;
         } else {
-            self.files.notice = Some("还没连上服务器".into());
+            self.files.notice = Some(tr("还没连上服务器", "Not connected to server").into());
         }
         cx.notify();
     }
@@ -1738,7 +1745,13 @@ impl Home {
                 let is_dir = listing.iter().any(|e| &e.name == name && e.kind == Kind::Dir);
                 s.remove(&join(&self.files.path, name), is_dir);
             }
-            self.files.notice = Some(if names.len() == 1 { format!("正在删除 {}…", names[0]) } else { format!("正在删除 {} 项…", names.len()) }.into());
+            self.files.notice = Some(if is_en() {
+                if names.len() == 1 { format!("Deleting {}…", names[0]) } else { format!("Deleting {} items…", names.len()) }
+            } else if names.len() == 1 {
+                format!("正在删除 {}…", names[0])
+            } else {
+                format!("正在删除 {} 项…", names.len())
+            }.into());
         }
         self.files.selected = None;
         self.files.picked.clear();
@@ -1760,7 +1773,7 @@ impl Home {
             list.retain(|e| e.name != name);
         }
         self.fstore.deleted.insert(format!("{key}/{name}"));
-        fs.notice = Some(format!("已删除 {name}").into());
+        fs.notice = Some(if is_en() { format!("Deleted {name}") } else { format!("已删除 {name}") }.into());
         cx.notify();
     }
 }
@@ -1865,7 +1878,7 @@ impl Home {
         }
         crumbs = crumbs.child(Self::addr_blank(1, cx));
         let search = self.filter_box(1, pane_w, cx);
-        let more_items = vec![(MenuItem::new("新建文件夹").icon(IconName::FolderPlus), 0u8), (MenuItem::new("上传到服务器").icon(IconName::Upload), 1)];
+        let more_items = vec![(MenuItem::new(tr("新建文件夹", "New Folder")).icon(IconName::FolderPlus), 0u8), (MenuItem::new(tr("上传到服务器", "Upload to Server")).icon(IconName::Upload), 1)];
         let toolbar = div()
             .flex()
             .flex_row()
@@ -1892,9 +1905,9 @@ impl Home {
             .px(px(18.0))
             .border_b_1()
             .border_color(c::border())
-            .child(self.sort_th(1, "名称", SortKey::Name, cx).flex_1().min_w_0())
-            .child(self.sort_th(1, "大小", SortKey::Size, cx).w(px(76.0)).flex_shrink_0().flex().justify_end())
-            .child(self.sort_th(1, "修改时间", SortKey::Time, cx).w(px(118.0)).flex_shrink_0());
+            .child(self.sort_th(1, tr("名称", "Name"), SortKey::Name, cx).flex_1().min_w_0())
+            .child(self.sort_th(1, tr("大小", "Size"), SortKey::Size, cx).w(px(76.0)).flex_shrink_0().flex().justify_end())
+            .child(self.sort_th(1, tr("修改时间", "Modified"), SortKey::Time, cx).w(px(118.0)).flex_shrink_0());
         let mut rows = div()
             .id("local-rows")
             .flex_1()
@@ -1917,7 +1930,7 @@ impl Home {
             })));
         }
         if entries.is_empty() {
-            rows = rows.child(super::empty_state(IconName::FolderOpen, "空文件夹", "或没有访问权限"));
+            rows = rows.child(super::empty_state(IconName::FolderOpen, tr("空文件夹", "Empty folder"), tr("或没有访问权限", "Or no access permission")));
         }
         for (i, (name, is_dir, size, time)) in entries.into_iter().enumerate() {
             let on = fs.lsel.as_deref() == Some(name.as_str());
@@ -2215,7 +2228,7 @@ impl Home {
                         .bg(c::accent_soft())
                         .child(icon(IconName::FolderOpen, 15.0, c::accent())),
                 )
-                .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).child("文件"))
+                .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).child(tr("文件", "Files")))
             })
             .when(fs.local, |d| d.child(div().ml(px(6.0)).child(self.source_button(cx))))
             .child(div().flex_1())
@@ -2232,7 +2245,7 @@ impl Home {
                     .cursor_pointer()
                     .hover(|s| s.bg(c::hover()))
                     .child(icon(IconName::Columns2, 14.0, if fs.local { c::accent() } else { c::ghost() }))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(if fs.local { c::text() } else { c::muted() }).child("双栏"))
+                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(if fs.local { c::text() } else { c::muted() }).child(tr("双栏", "Dual Pane")))
                     .child(
                         // 开关:轨道 + 滑块
                         div()
@@ -2333,17 +2346,17 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::accent())
                     .child(icon(IconName::HardDrive, 11.0, c::accent()))
-                    .child("挂载卷")
-                    .tooltip(move |_, cx| cx.new(|_| Tip(format!("宿主机路径 {host}"))).into()),
+                    .child(tr("挂载卷", "Volume"))
+                    .tooltip(move |_, cx| cx.new(|_| Tip(if is_en() { format!("Host path {host}") } else { format!("宿主机路径 {host}") })).into()),
             );
         }
         let search = self.filter_box(2, pane_w, cx);
-        let mut more_items = vec![(MenuItem::new("新建文件夹").icon(IconName::FolderPlus), 0u8), (MenuItem::new("上传").icon(IconName::Upload), 1)];
+        let mut more_items = vec![(MenuItem::new(tr("新建文件夹", "New Folder")).icon(IconName::FolderPlus), 0u8), (MenuItem::new(tr("上传", "Upload")).icon(IconName::Upload), 1)];
         if selected.is_some() {
             if self.sftp_real() {
-                more_items.push((MenuItem::new("下载到本地").icon(IconName::Download), 3));
+                more_items.push((MenuItem::new(tr("下载到本地", "Download")).icon(IconName::Download), 3));
             }
-            more_items.push((MenuItem::new("删除选中项").icon(IconName::Trash), 2));
+            more_items.push((MenuItem::new(tr("删除选中项", "Delete Selected")).icon(IconName::Trash), 2));
         }
         let toolbar = div()
             .flex()
@@ -2363,7 +2376,7 @@ impl Home {
 
         // 容器层的提醒:不在挂载卷里的改动,重建容器就没了
         let warn = (!is_host && !self.sftp_real() && mount.is_none() && path != "/").then(|| {
-            let mounts = fs.target.mounts().into_iter().map(|(m, _)| m).collect::<Vec<_>>().join("、");
+            let mounts = fs.target.mounts().into_iter().map(|(m, _)| m).collect::<Vec<_>>().join(if is_en() { ", " } else { "、" });
             div()
                 .flex()
                 .flex_row()
@@ -2378,7 +2391,7 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .text_color(c::warn())
                 .child(icon(IconName::TriangleAlert, 13.0, c::warn()))
-                .child(format!("这里是容器层,重建容器后改动会丢失;需要保留的文件请放进挂载卷 {mounts}"))
+                .child(if is_en() { format!("Container writable layer: changes are lost on recreate. Store persistent files in {mounts}") } else { format!("这里是容器层,重建容器后改动会丢失;需要保留的文件请放进挂载卷 {mounts}") })
         });
 
         // 删除确认条(真实服务器上删除不可恢复)
@@ -2398,7 +2411,13 @@ impl Home {
                 .text_size(px(t::TYPE_CONTROL))
                 .text_color(c::danger())
                 .child(icon(IconName::Trash, 13.0, c::danger()))
-                .child(div().flex_1().min_w_0().truncate().child(if names.len() == 1 { format!("确认删除「{}」?服务器上的删除无法恢复", names[0]) } else { format!("确认删除选中的 {} 项?服务器上的删除无法恢复", names.len()) }))
+                .child(div().flex_1().min_w_0().truncate().child(if is_en() {
+                    if names.len() == 1 { format!("Delete \"{}\"? This cannot be undone on the server.", names[0]) } else { format!("Delete {} selected items? This cannot be undone on the server.", names.len()) }
+                } else if names.len() == 1 {
+                    format!("确认删除「{}」?服务器上的删除无法恢复", names[0])
+                } else {
+                    format!("确认删除选中的 {} 项?服务器上的删除无法恢复", names.len())
+                }))
                 .child(
                     div()
                         .id("del-cancel")
@@ -2410,7 +2429,7 @@ impl Home {
                         .text_color(c::muted())
                         .cursor_pointer()
                         .hover(|s| s.bg(c::hover()))
-                        .child("取消")
+                        .child(tr("取消", "Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.files.confirm_del = None;
                             cx.notify();
@@ -2429,7 +2448,7 @@ impl Home {
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|s| s.bg(c::danger().opacity(0.85)))
-                        .child("删除")
+                        .child(tr("删除", "Delete"))
                         .on_click(cx.listener(|this, _, _, cx| this.confirm_delete(cx))),
                 )
         });
@@ -2452,11 +2471,11 @@ impl Home {
                 .when(show_owner, |d| d.child(div().w(px(48.0)).flex_shrink_0().child(owner)))
         };
         let (h1, h2, h3, h4, h5) = (
-            self.sort_th(2, "名称", SortKey::Name, cx).into_any_element(),
-            self.sort_th(2, "大小", SortKey::Size, cx).into_any_element(),
-            self.sort_th(2, "修改时间", SortKey::Time, cx).into_any_element(),
-            self.sort_th(2, "权限", SortKey::Mode, cx).into_any_element(),
-            self.sort_th(2, "所有者", SortKey::Owner, cx).into_any_element(),
+            self.sort_th(2, tr("名称", "Name"), SortKey::Name, cx).into_any_element(),
+            self.sort_th(2, tr("大小", "Size"), SortKey::Size, cx).into_any_element(),
+            self.sort_th(2, tr("修改时间", "Modified"), SortKey::Time, cx).into_any_element(),
+            self.sort_th(2, tr("权限", "Mode"), SortKey::Mode, cx).into_any_element(),
+            self.sort_th(2, tr("所有者", "Owner"), SortKey::Owner, cx).into_any_element(),
         );
         let thead = cols(h1, h2, h3, h4, h5)
             .h(px(30.0))
@@ -2502,7 +2521,11 @@ impl Home {
         } else if let Some(v) = real_state {
             rows = rows.child(v);
         } else if entries.is_empty() {
-            let (t, s) = if query.is_empty() { ("空文件夹", "把文件拖到这里即可上传") } else { ("没有匹配的文件", "换个关键词试试") };
+            let (t, s) = if query.is_empty() {
+                (tr("空文件夹", "Empty folder"), tr("把文件拖到这里即可上传", "Drop files here to upload"))
+            } else {
+                (tr("没有匹配的文件", "No matching files"), tr("换个关键词试试", "Try a different keyword"))
+            };
             rows = rows.child(super::empty_state(IconName::FolderOpen, t, s));
         }
         let picked = self.picked_names();
@@ -2522,7 +2545,7 @@ impl Home {
                 })
                 .when_some(e.link.clone(), |d, l| d.child(div().flex_shrink_0().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child(format!("→ {l}"))))
                 .when(e.mount.is_some(), |d| {
-                    d.child(div().flex_shrink_0().px(px(5.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child("挂载"))
+                    d.child(div().flex_shrink_0().px(px(5.0)).rounded(px(t::RADIUS_XS)).bg(c::accent_soft()).text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(tr("挂载", "Mount")))
                 })
                 .into_any_element();
             let size_el = match e.progress {
@@ -2631,9 +2654,9 @@ impl Home {
             let up = running.iter().any(|x| x.dir == Direction::Up);
             let down = running.iter().any(|x| x.dir == Direction::Down);
             let label = match (up, down) {
-                (true, true) => "传输",
-                (true, false) => "上传",
-                _ => "下载",
+                (true, true) => tr("传输", "Transferring"),
+                (true, false) => tr("上传", "Uploading"),
+                _ => tr("下载", "Downloading"),
             };
             div()
                 .flex()
@@ -2642,7 +2665,7 @@ impl Home {
                 .gap(px(8.0))
                 .text_color(c::accent())
                 .child(icon(if down && !up { IconName::Download } else { IconName::Upload }, 12.0, c::accent()))
-                .child(format!("{label} {} 项", running.len()))
+                .child(if is_en() { format!("{label} {} item(s)", running.len()) } else { format!("{label} {} 项", running.len()) })
                 .child(progress_bar(p, 80.0))
                 .child(div().font_family(MONO).child(format!("{:.0}%", p * 100.0)))
         });
@@ -2657,7 +2680,7 @@ impl Home {
                 .gap(px(8.0))
                 .text_color(c::accent())
                 .child(icon(IconName::Upload, 12.0, c::accent()))
-                .child(format!("上传 {} 项", uploading.len()))
+                .child(if is_en() { format!("Uploading {} item(s)", uploading.len()) } else { format!("上传 {} 项", uploading.len()) })
                 .child(progress_bar(p, 80.0))
                 .child(div().font_family(MONO).child(format!("{:.0}%", p * 100.0)))
         });
@@ -2678,8 +2701,20 @@ impl Home {
             .bg(c::chrome())
             .text_size(px(t::TYPE_CAPTION))
             .text_color(c::ghost())
-            .child(if query.is_empty() { format!("{} 项", all.len()) } else { format!("{} / {} 项", entries.len(), all.len()) })
-            .when_some(selected.as_ref(), |d, e| d.child(div().truncate().text_color(c::muted()).child(if picked.len() > 1 { format!("已选 {} 项", picked.len()) } else { format!("已选 {}", e.name) })))
+            .child(if is_en() {
+                if query.is_empty() { format!("{} items", all.len()) } else { format!("{} / {} items", entries.len(), all.len()) }
+            } else if query.is_empty() {
+                format!("{} 项", all.len())
+            } else {
+                format!("{} / {} 项", entries.len(), all.len())
+            })
+            .when_some(selected.as_ref(), |d, e| d.child(div().truncate().text_color(c::muted()).child(if is_en() {
+                if picked.len() > 1 { format!("{} selected", picked.len()) } else { format!("Selected {}", e.name) }
+            } else if picked.len() > 1 {
+                format!("已选 {} 项", picked.len())
+            } else {
+                format!("已选 {}", e.name)
+            })))
             .child(div().flex_1())
             .children(up_info)
             .children(real_up)
@@ -2721,7 +2756,7 @@ impl Home {
                             .bg(c::accent_soft())
                             .child(icon(IconName::CloudUpload, 24.0, c::accent())),
                     )
-                    .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).child("松开即可上传"))
+                    .child(div().text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).child(tr("松开即可上传", "Drop to upload")))
                     .child(div().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(format!("→ {drop_path}"))),
             );
 
@@ -2785,7 +2820,7 @@ impl Home {
             let st = state.clone();
             return Some(
                 tool_btn(if which == 1 { "l-search" } else { "r-search" }, IconName::Search, true)
-                    .tooltip(|_, cx| cx.new(|_| Tip("筛选".into())).into())
+                    .tooltip(|_, cx| cx.new(|_| Tip(tr("筛选", "Filter").into())).into())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         set_open(this, true);
                         window.focus(&st.focus_handle(cx), cx);
@@ -2819,7 +2854,7 @@ impl Home {
                         .cursor_pointer()
                         .hover(|s| s.bg(c::hover()))
                         .child(icon(IconName::X, 13.0, c::muted()))
-                        .tooltip(|_, cx| cx.new(|_| Tip("清空并关闭".into())).into())
+                        .tooltip(|_, cx| cx.new(|_| Tip(tr("清空并关闭", "Clear and close").into())).into())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // 先清空(列表立刻恢复),再播收起动画,播完真正收起
                             st.update(cx, |s, cx| s.set_value("", window, cx));
@@ -2906,7 +2941,7 @@ impl Home {
                 .text_color(c::accent())
                 .cursor_pointer()
                 .hover(|s| s.bg(c::accent().opacity(0.3)))
-                .child("重试")
+                .child(tr("重试", "Retry"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if redo_conn {
                         this.files.sftp = None;
@@ -2928,7 +2963,7 @@ impl Home {
                 let d = s.dir(&self.files.path);
                 match d {
                     Some(d) if d.error.is_some() => {
-                        Some(card(IconName::TriangleAlert, c::warn(), "读取目录失败".into(), d.error.unwrap_or_default()).child(retry("dir-retry", cx, false)).into_any_element())
+                        Some(card(IconName::TriangleAlert, c::warn(), tr("读取目录失败", "Failed to read directory").into(), d.error.unwrap_or_default()).child(retry("dir-retry", cx, false)).into_any_element())
                     }
                     _ => None,
                 }

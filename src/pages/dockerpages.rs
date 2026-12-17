@@ -10,9 +10,12 @@ use gpui_kit::component::input::InputState;
 
 use super::super::*;
 use crate::docker::{self, Action, Container, Docker, Problem, Snapshot};
+use crate::i18n::{is_en, tr};
 use crate::terminal::connecting::ConnTarget;
 
-pub(crate) const DOCKER_STEP_LABELS: [&str; 3] = ["连接服务器", "身份认证", "检测 Docker"];
+fn docker_step_labels() -> [&'static str; 3] {
+    [tr("连接服务器", "Connect to server"), tr("身份认证", "Authenticate"), tr("检测 Docker", "Check Docker")]
+}
 const NOTICE_SECS: u64 = 4;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -251,10 +254,10 @@ impl Home {
         }
         let Some(a) = self.workspace.active else { return };
         if self.dock.search.is_none() {
-            let s = cx.new(|cx| InputState::new(window, cx).placeholder("搜索容器"));
+            let s = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索容器", "Search containers")));
             cx.observe(&s, |_, _, cx| cx.notify()).detach();
             self.dock.search = Some(s);
-            let p = cx.new(|cx| InputState::new(window, cx).placeholder("镜像名,如 nginx:alpine"));
+            let p = cx.new(|cx| InputState::new(window, cx).placeholder(tr("镜像名,如 nginx:alpine", "Image name, e.g. nginx:alpine")));
             cx.observe(&p, |_, _, cx| cx.notify()).detach();
             self.dock.pull = Some(p);
         }
@@ -450,7 +453,7 @@ impl Home {
             self.sys_note(j);
         }
         if self.demo {
-            self.dock.notice = Some(("演示数据,不会真的执行".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据,不会真的执行", "Demo data — action not executed").into(), Instant::now()));
         } else if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             if matches!(a, Action::ComposeUp { .. }) {
                 self.dock.comp.applying = true;
@@ -481,21 +484,21 @@ impl Home {
             self.dock.gate_full.set(true);
             return Some(self.connecting_page(ConnTarget::Terminal(a), t.handle.steps(), t.handle.host_prompt(), crate::terminal::ssh::STEP_LABELS, cx).into_any_element());
         }
-        let Some(d) = tab.docker.as_ref() else { return Some(loading("正在连接…").into_any_element()) };
+        let Some(d) = tab.docker.as_ref() else { return Some(loading(tr("正在连接…", "Connecting…")).into_any_element()) };
         match d.status() {
             docker::Status::HostPrompt(p) => {
                 self.dock.gate_full.set(true);
-                Some(self.connecting_page(ConnTarget::Docker, d.steps(), Some(p), DOCKER_STEP_LABELS, cx).into_any_element())
+                Some(self.connecting_page(ConnTarget::Docker, d.steps(), Some(p), docker_step_labels(), cx).into_any_element())
             }
             docker::Status::Failed(_) => {
                 self.dock.gate_full.set(true);
-                Some(self.connecting_page(ConnTarget::Docker, d.steps(), None, DOCKER_STEP_LABELS, cx).into_any_element())
+                Some(self.connecting_page(ConnTarget::Docker, d.steps(), None, docker_step_labels(), cx).into_any_element())
             }
             docker::Status::Connecting if d.epoch().is_none() => {
                 self.dock.gate_full.set(true);
-                Some(self.connecting_page(ConnTarget::Docker, d.steps(), None, DOCKER_STEP_LABELS, cx).into_any_element())
+                Some(self.connecting_page(ConnTarget::Docker, d.steps(), None, docker_step_labels(), cx).into_any_element())
             }
-            docker::Status::Connecting => Some(loading("正在检测 Docker…").into_any_element()),
+            docker::Status::Connecting => Some(loading(tr("正在检测 Docker…", "Checking Docker…")).into_any_element()),
             docker::Status::Ready => {
                 // 运维页读的是 SSH 命令的输出,Docker 有没有装都能用
                 if self.page.is_sys() {
@@ -503,7 +506,7 @@ impl Home {
                 }
                 // 概览页是整机监控,不依赖 Docker:读到系统数据(或确定读不了)就能显示
                 if self.page == Page::Overview {
-                    return (d.monitor().is_none() && d.monitor_error().is_none()).then(|| loading("正在读取系统信息…").into_any_element());
+                    return (d.monitor().is_none() && d.monitor_error().is_none()).then(|| loading(tr("正在读取系统信息…", "Loading system info…")).into_any_element());
                 }
                 // 有旧数据时继续显示(偶发的读取失败不该清空页面);Docker 停了、没权限了则要告诉用户
                 if d.snapshot().is_some() && !matches!(d.problem(), Some(Problem::DaemonDown(_) | Problem::NoPermission(_))) {
@@ -517,7 +520,7 @@ impl Home {
                         }
                         Some(self.problem_page(p, cx).into_any_element())
                     }
-                    None => Some(loading("正在读取容器…").into_any_element()),
+                    None => Some(loading(tr("正在读取容器…", "Loading containers…")).into_any_element()),
                 }
             }
         }
@@ -526,7 +529,7 @@ impl Home {
     pub(super) fn docker_install_output(&self) -> Option<(String, String, Vec<String>)> {
         let d = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref())?;
         let log = d.install_view().log;
-        (!log.is_empty()).then(|| ("安装 Docker".to_string(), crate::docker_install::progress(&log).1.to_string(), log))
+        (!log.is_empty()).then(|| (tr("安装 Docker", "Install Docker").to_string(), crate::docker_install::progress(&log).1.to_string(), log))
     }
 
     /// 「没有安装 Docker」页上的一键安装:探测结果、安装源选择、按钮、安装日志
@@ -540,23 +543,23 @@ impl Home {
             if v.log.is_empty() {
                 return div();
             }
-            div().child(button("inst-log", IconName::ScrollText, "查看日志").on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::Docker, cx))))
+            div().child(button("inst-log", IconName::ScrollText, tr("查看日志", "View Logs")).on_click(cx.listener(|this, _, _, cx| this.output_open(super::logpane::Output::Docker, cx))))
         };
         let col = div().mt(px(8.0)).flex().flex_col().items_center().gap(px(14.0));
         match v.phase {
             docker::InstallPhase::Idle | docker::InstallPhase::Probing => col.child(
-                div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(dot_spinner(("inst-probe", 0), c::muted())).child("正在检测系统和网络…"),
+                div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(dot_spinner(("inst-probe", 0), c::muted())).child(tr("正在检测系统和网络…", "Detecting system and network…")),
             ),
-            docker::InstallPhase::Done => col.child(note("Docker 安装完成,正在重新检测…".into(), c::online())),
+            docker::InstallPhase::Done => col.child(note(tr("Docker 安装完成,正在重新检测…", "Docker installed. Re-checking…").into(), c::online())),
             docker::InstallPhase::Running if v.cancelling => col
-                .child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(dot_spinner(("inst-run", 0), c::muted())).child("正在取消安装…"))
-                .child(note("正在结束服务器上的安装进程。apt 正在配置软件包时会等它处理完当前这个包,避免损坏系统,可能要几十秒".into(), c::ghost()))
+                .child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(dot_spinner(("inst-run", 0), c::muted())).child(tr("正在取消安装…", "Cancelling installation…")))
+                .child(note(tr("正在结束服务器上的安装进程。apt 正在配置软件包时会等它处理完当前这个包,避免损坏系统,可能要几十秒", "Stopping the installer on the server. If apt is configuring a package, it will finish the current one safely, which may take a moment.").into(), c::ghost()))
                 .child(log_part(cx)),
             docker::InstallPhase::Cancelled => col
-                .child(div().flex().flex_row().items_center().gap(px(8.0)).child(icon(IconName::CircleX, 18.0, c::muted())).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("安装已取消")))
-                .child(note("服务器上的安装进程已停止,临时文件已清理。可以随时重新开始。".into(), c::ghost()))
+                .child(div().flex().flex_row().items_center().gap(px(8.0)).child(icon(IconName::CircleX, 18.0, c::muted())).child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(tr("安装已取消", "Installation Cancelled"))))
+                .child(note(tr("服务器上的安装进程已停止,临时文件已清理。可以随时重新开始。", "The server installation process has stopped and temporary files were cleaned up. You can restart anytime.").into(), c::ghost()))
                 .child(log_part(cx))
-                .child(button("inst-restart", IconName::RefreshCw, "重新开始").mt(px(2.0)).on_click(cx.listener(|this, _, _, cx| {
+                .child(button("inst-restart", IconName::RefreshCw, tr("重新开始", "Start Over")).mt(px(2.0)).on_click(cx.listener(|this, _, _, cx| {
                     if let Some(t) = this.workspace.active.and_then(|a| this.workspace.tabs.get_mut(a)) {
                         t.docker = None;
                     }
@@ -573,8 +576,8 @@ impl Home {
                             .flex_col()
                             .items_center()
                             .gap(px(4.0))
-                            .child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(dot_spinner(("inst-run", 0), c::muted())).child(if v.cancelling { "正在取消…" } else { "正在安装 Docker" }))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if v.cancelling { "正在取消".to_string() } else { format!("当前:{step}") })),
+                            .child(div().flex().flex_row().items_center().gap(px(8.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(dot_spinner(("inst-run", 0), c::muted())).child(if v.cancelling { tr("正在取消…", "Cancelling…") } else { tr("正在安装 Docker", "Installing Docker") }))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).text_color(c::ghost()).child(if v.cancelling { tr("正在取消", "Cancelling").to_string() } else if is_en() { format!("Step: {step}") } else { format!("当前:{step}") })),
                     )
                     .child(
                         div()
@@ -584,15 +587,15 @@ impl Home {
                             .items_center()
                             .gap(px(12.0))
                             .child(div().flex_1().h(px(4.0)).rounded(px(2.0)).bg(c::sunken()).overflow_hidden().child(div().h_full().w(relative(frac)).rounded(px(2.0)).bg(c::accent())))
-                            .child(div().w(px(56.0)).text_right().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child(format!("约 {}%", (frac * 100.0).round() as u32))),
+                            .child(div().w(px(56.0)).text_right().text_size(px(t::TYPE_CAPTION)).font_family(MONO).text_color(c::ghost()).child(if is_en() { format!("~{}%", (frac * 100.0).round() as u32) } else { format!("约 {}%", (frac * 100.0).round() as u32) })),
                     )
                     .child(log_part(cx))
-                    .child(note("安装在服务器上独立运行,断网、休眠或关掉 Otter 都不会中断".into(), c::ghost()));
+                    .child(note(tr("安装在服务器上独立运行,断网、休眠或关掉 Otter 都不会中断", "Installation runs independently on the server — disconnecting, sleeping, or closing Otter won't interrupt it.").into(), c::ghost()));
                 if stalled && !v.cancelling {
-                    col = col.child(note("已经 3 分钟没有新输出,可能网络卡住了。可以继续等,也可以取消后重试。".into(), c::warn()));
+                    col = col.child(note(tr("已经 3 分钟没有新输出,可能网络卡住了。可以继续等,也可以取消后重试。", "No new output for 3 minutes — the network may be stalled. You can wait or cancel and retry.").into(), c::warn()));
                 }
                 if !v.cancelling {
-                    col = col.child(button("inst-cancel", IconName::X, "取消安装").mt(px(2.0)).on_click(cx.listener(|this, _, _, cx| {
+                    col = col.child(button("inst-cancel", IconName::X, tr("取消安装", "Cancel Install")).mt(px(2.0)).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(d) = this.workspace.active.and_then(|a| this.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()) {
                             d.install_cancel();
                         }
@@ -603,8 +606,8 @@ impl Home {
             }
             docker::InstallPhase::Lost => col
                 .child(log_part(cx))
-                .child(note("与服务器的连接断了。安装仍在服务器上继续,重新连接后可以接着看进度。".into(), c::warn()))
-                .child(button("inst-reconnect", IconName::RefreshCw, "重新检测").on_click(cx.listener(|this, _, _, cx| {
+                .child(note(tr("与服务器的连接断了。安装仍在服务器上继续,重新连接后可以接着看进度。", "Disconnected from the server. Installation continues on the server; reconnect to resume tracking progress.").into(), c::warn()))
+                .child(button("inst-reconnect", IconName::RefreshCw, tr("重新检测", "Re-check")).on_click(cx.listener(|this, _, _, cx| {
                     // 重建连接:新连接探测到进行中的安装会自动接上
                     if let Some(t) = this.workspace.active.and_then(|a| this.workspace.tabs.get_mut(a)) {
                         t.docker = None;
@@ -613,7 +616,7 @@ impl Home {
                     cx.notify();
                 }))),
             docker::InstallPhase::Failed(e) => {
-                col.child(note(e, c::danger())).child(log_part(cx)).child(button("inst-again", IconName::RefreshCw, "重新检测").on_click(cx.listener(|this, _, _, cx| {
+                col.child(note(e, c::danger())).child(log_part(cx)).child(button("inst-again", IconName::RefreshCw, tr("重新检测", "Re-check")).on_click(cx.listener(|this, _, _, cx| {
                     // 重建连接再检测:失败常因为连接已断,复用旧连接会一直失败
                     if let Some(t) = this.workspace.active.and_then(|a| this.workspace.tabs.get_mut(a)) {
                         t.docker = None;
@@ -625,11 +628,15 @@ impl Home {
             docker::InstallPhase::Ready => {
                 let Some(probe) = v.probe else { return col };
                 if let Some(reason) = probe.blocked() {
-                    return col.child(note(format!("不能一键安装:{reason}"), c::ghost()));
+                    return col.child(note(if is_en() { format!("One-click install unavailable: {reason}") } else { format!("不能一键安装:{reason}") }, c::ghost()));
                 }
                 let auto = probe.pick();
-                let spd = |s: Source| probe.speed_of(s).map_or("不通".to_string(), crate::docker_install::fmt_speed);
-                let mut items = vec![crate::ui::MenuItem::new(format!("自动(推荐):{}", auto.map_or("无".into(), |s| format!("{} · {}", s.label(), spd(s)))))];
+                let spd = |s: Source| probe.speed_of(s).map_or(tr("不通", "Unreachable").to_string(), crate::docker_install::fmt_speed);
+                let mut items = vec![crate::ui::MenuItem::new(if is_en() {
+                    format!("Auto (Recommended): {}", auto.map_or("None".into(), |s| format!("{} · {}", s.label(), spd(s))))
+                } else {
+                    format!("自动(推荐):{}", auto.map_or("无".into(), |s| format!("{} · {}", s.label(), spd(s))))
+                })];
                 items.extend(Source::ALL.iter().map(|s| crate::ui::MenuItem::new(format!("{} · {}", s.label(), spd(*s)))));
                 let selected = self.dock.inst_src.and_then(|s| Source::ALL.iter().position(|x| *x == s)).map_or(0, |i| i + 1);
                 let (t1, t2, t3) = (cx.entity(), cx.entity(), cx.entity());
@@ -658,10 +665,10 @@ impl Home {
                         }),
                         None,
                     ));
-                let go = button("inst-go", IconName::Download, "一键安装 Docker").on_click(cx.listener(move |this, _, _, cx| {
+                let go = button("inst-go", IconName::Download, tr("一键安装 Docker", "Install Docker")).on_click(cx.listener(move |this, _, _, cx| {
                     let Some(source) = chosen else { return };
                     this.dock.inst_accel = accel;
-                    this.ask(DockAsk { title: "安装 Docker", tile: IconName::Container, name: name.clone(), detail: "这台服务器", body: "", label: "开始安装", action: Action::InstallDocker { source, accel }, list: Vec::new() }, cx);
+                    this.ask(DockAsk { title: tr("安装 Docker", "Install Docker"), tile: IconName::Container, name: name.clone(), detail: tr("这台服务器", "This server"), body: "", label: tr("开始安装", "Start Install"), action: Action::InstallDocker { source, accel }, list: Vec::new() }, cx);
                 }));
                 // 系统信息 / 安装源 + 安装按钮同一行
                 col.child(note(format!("{} · {}", probe.os_name, probe.arch), c::ghost())).child(div().flex().flex_row().items_center().gap(px(8.0)).child(select).child(go))
@@ -689,7 +696,7 @@ impl Home {
             .child(div().mt(px(4.0)).text_size(px(t::TYPE_TITLE_SM)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child(title))
             .children((!sub.is_empty()).then(|| div().max_w(px(520.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::ghost()).child(sub)))
             .children((p == Problem::NoDocker).then(|| self.install_section(cx)))
-            .children(show_retry.then(|| button("dock-retry", IconName::RefreshCw, "重试").mt(px(6.0)).on_click(cx.listener(|this, _, _, cx| {
+            .children(show_retry.then(|| button("dock-retry", IconName::RefreshCw, tr("重试", "Retry")).mt(px(6.0)).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(t) = this.workspace.active.and_then(|a| this.workspace.tabs.get_mut(a)) {
                     t.docker = None;
                 }
@@ -725,9 +732,9 @@ impl Home {
                                 .text_size(px(t::TYPE_CONTROL))
                                 .text_color(c::danger())
                                 .hover(|s| s.bg(c::field_hover()))
-                                .child("卸载")
+                                .child(tr("卸载", "Uninstall"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ask(DockAsk { title: "卸载数据库", tile: IconName::Database, name: name.clone(), detail: "数据库容器", body: "会停止并删除这个容器。数据存储卷和 compose 文件、.env 会保留在服务器上,需要时可以到「存储卷」页或服务器上手动删除", label: "卸载", action: Action::Remove(name.clone()), list: Vec::new() }, cx);
+                                    this.ask(DockAsk { title: tr("卸载数据库", "Uninstall Database"), tile: IconName::Database, name: name.clone(), detail: tr("数据库容器", "Database container"), body: tr("会停止并删除这个容器。数据存储卷和 compose 文件、.env 会保留在服务器上,需要时可以到「存储卷」页或服务器上手动删除", "Stops and removes this container. Data volumes, compose files, and .env are kept on the server and can be deleted manually from Volumes or via SSH."), label: tr("卸载", "Uninstall"), action: Action::Remove(name.clone()), list: Vec::new() }, cx);
                                 }))
                                 .into_any_element(),
                         );
@@ -769,7 +776,7 @@ impl Home {
                 .cursor_pointer()
                 .hover(|s| s.bg(c::hover()).text_color(c::text()))
                 .child(if checking { dot_spinner(("dock-check-spin", 0), c::muted()).into_any_element() } else { icon(IconName::RefreshCw, 13.0, c::muted()).into_any_element() })
-                .child("检查更新")
+                .child(tr("检查更新", "Check Updates"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.dock.ct.check_menu = false;
                     this.ct_check_all(cx);
@@ -803,9 +810,9 @@ impl Home {
                 .child(more_btn)
                 .when(menu_open, |d| {
                     let toggle_item = if auto_on {
-                        crate::ui::MenuItem::new("关闭自动检查更新").icon(IconName::Check)
+                        crate::ui::MenuItem::new(tr("关闭自动检查更新", "Disable Auto-Check")).icon(IconName::Check)
                     } else {
-                        crate::ui::MenuItem::new("开启自动检查更新").icon(IconName::Clock)
+                        crate::ui::MenuItem::new(tr("开启自动检查更新", "Enable Auto-Check")).icon(IconName::Clock)
                     };
                     d.child(
                         div()
@@ -839,7 +846,7 @@ impl Home {
                 });
             v.push(split.into_any_element());
             v.push(
-                button("ct-create", IconName::Plus, "新建容器")
+                button("ct-create", IconName::Plus, tr("新建容器", "New Container"))
                     .h(px(split_h))
                     .on_click(cx.listener(|this, _, window, cx| this.ct_create_open(None, window, cx)))
                     .into_any_element(),
@@ -847,14 +854,14 @@ impl Home {
         }
         if self.page == Page::Stacks {
             v.push(
-                button("stack-create", IconName::Plus, "创建堆栈")
+                button("stack-create", IconName::Plus, tr("创建堆栈", "New Stack"))
                     .on_click(cx.listener(|this, _, window, cx| this.create_open(window, cx)))
                     .into_any_element(),
             );
         }
         if self.page == Page::Images {
             v.push(
-                button_busy("dock-pull", IconName::Download, "拉取镜像", self.verb_busy("拉取"))
+                button_busy("dock-pull", IconName::Download, tr("拉取镜像", "Pull Image"), self.verb_busy("拉取"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dock.pull_open = !this.dock.pull_open;
                         cx.notify();
@@ -862,39 +869,40 @@ impl Home {
                     .into_any_element(),
             );
             v.push(
-                button_busy("dock-load-img", IconName::Upload, "上传镜像", self.dock.img_up.is_some())
+                button_busy("dock-load-img", IconName::Upload, tr("上传镜像", "Upload Image"), self.dock.img_up.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.img_load_open(None, window, cx)))
                     .into_any_element(),
             );
             v.push(
-                button_busy("dock-prune-images", IconName::Trash, "清理镜像", self.verb_busy("清理镜像"))
+                button_busy("dock-prune-images", IconName::Trash, tr("清理镜像", "Prune Images"), self.verb_busy("清理镜像"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         // 没被任何容器用到的镜像(和 docker image prune -a 的范围一致)
                         let snap = this.dock.snap.clone();
                         let unused: Vec<&docker::Image> = snap.images.iter().filter(|i| !snap.containers.iter().any(|ct| i.matches(&ct.image))).collect();
                         if unused.is_empty() {
-                            this.dock.notice = Some(("没有未使用的镜像可清理".into(), Instant::now()));
+                            this.dock.notice = Some((tr("没有未使用的镜像可清理", "No unused images to prune").into(), Instant::now()));
                             cx.notify();
                             return;
                         }
                         let list = unused.iter().map(|i| format!("{}:{}  ·  {}", i.repo, i.tag, i.size)).collect();
-                        this.ask(DockAsk { title: "清理镜像", tile: IconName::Image, name: format!("{} 个未使用的镜像", unused.len()), detail: "Docker 镜像", body: "删除下面这些没有被任何容器使用的镜像,需要时可以重新拉取", label: "清理镜像", action: Action::PruneImages, list }, cx);
+                        let nm = if is_en() { format!("{} unused images", unused.len()) } else { format!("{} 个未使用的镜像", unused.len()) };
+                        this.ask(DockAsk { title: tr("清理镜像", "Prune Images"), tile: IconName::Image, name: nm, detail: tr("Docker 镜像", "Docker images"), body: tr("删除下面这些没有被任何容器使用的镜像,需要时可以重新拉取", "Remove the unused images listed below. They can be pulled again later."), label: tr("清理镜像", "Prune Images"), action: Action::PruneImages, list }, cx);
                     }))
                     .into_any_element(),
             );
         }
         if self.page == Page::Images {
             v.push(
-                button_busy("dock-prune-cache", IconName::Trash, "清理构建缓存", self.verb_busy("清理构建缓存"))
+                button_busy("dock-prune-cache", IconName::Trash, tr("清理构建缓存", "Prune Build Cache"), self.verb_busy("清理构建缓存"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.ask(DockAsk { title: "清理构建缓存", tile: IconName::Trash, name: "构建缓存".into(), detail: "Docker 构建缓存", body: "删除 docker build 留下的全部构建缓存,下次构建会从头开始;不影响镜像和容器", label: "清理构建缓存", action: Action::PruneBuildCache, list: Vec::new() }, cx);
+                        this.ask(DockAsk { title: tr("清理构建缓存", "Prune Build Cache"), tile: IconName::Trash, name: tr("构建缓存", "Build Cache").into(), detail: tr("Docker 构建缓存", "Docker build cache"), body: tr("删除 docker build 留下的全部构建缓存,下次构建会从头开始;不影响镜像和容器", "Remove all docker build cache. Future builds will start fresh; images and containers are unaffected."), label: tr("清理构建缓存", "Prune Build Cache"), action: Action::PruneBuildCache, list: Vec::new() }, cx);
                     }))
                     .into_any_element(),
             );
         }
         if self.page == Page::Registry {
             v.push(
-                button("reg-add", IconName::Plus, "添加仓库")
+                button("reg-add", IconName::Plus, tr("添加仓库", "Add Registry"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dock.reg.open = !this.dock.reg.open;
                         cx.notify();
@@ -904,18 +912,19 @@ impl Home {
         }
         if self.page == Page::Volumes {
             v.push(
-                button_busy("dock-prune-volumes", IconName::Trash, "清理存储卷", self.verb_busy("清理存储卷"))
+                button_busy("dock-prune-volumes", IconName::Trash, tr("清理存储卷", "Prune Volumes"), self.verb_busy("清理存储卷"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         // 没被任何容器挂载的存储卷(含已停止的容器,和 docker volume prune 一致)
                         let snap = this.dock.snap.clone();
                         let unused: Vec<&docker::Volume> = snap.volumes.iter().filter(|v| snap.volume_users(v).is_empty()).collect();
                         if unused.is_empty() {
-                            this.dock.notice = Some(("没有未使用的存储卷可清理".into(), Instant::now()));
+                            this.dock.notice = Some((tr("没有未使用的存储卷可清理", "No unused volumes to prune").into(), Instant::now()));
                             cx.notify();
                             return;
                         }
                         let list = unused.iter().map(|v| match &v.size { Some(sz) => format!("{}  ·  {}", v.name, sz), None => format!("{}  ·  …", v.name) }).collect();
-                        this.ask(DockAsk { title: "清理存储卷", tile: IconName::HardDrive, name: format!("{} 个未使用的存储卷", unused.len()), detail: "Docker 存储卷", body: "删除下面这些没有被任何容器使用的存储卷,里面的数据无法恢复", label: "清理存储卷", action: Action::PruneVolumes, list }, cx);
+                        let nm = if is_en() { format!("{} unused volumes", unused.len()) } else { format!("{} 个未使用的存储卷", unused.len()) };
+                        this.ask(DockAsk { title: tr("清理存储卷", "Prune Volumes"), tile: IconName::HardDrive, name: nm, detail: tr("Docker 存储卷", "Docker volumes"), body: tr("删除下面这些没有被任何容器使用的存储卷,里面的数据无法恢复", "Remove the unused volumes listed below. Data inside cannot be recovered."), label: tr("清理存储卷", "Prune Volumes"), action: Action::PruneVolumes, list }, cx);
                     }))
                     .into_any_element(),
             );
@@ -942,9 +951,13 @@ impl Home {
         let s = &self.dock.snap;
         let unused = s.images.iter().filter(|i| s.image_users(i) == 0).count();
         let mut parts = self.docker_ver_arch();
-        parts.push(format!("{} 个镜像", s.images.len()));
+        parts.push(if is_en() {
+            if s.images.len() == 1 { "1 image".into() } else { format!("{} images", s.images.len()) }
+        } else {
+            format!("{} 个镜像", s.images.len())
+        });
         if unused > 0 {
-            parts.push(format!("{unused} 个未使用"));
+            parts.push(if is_en() { format!("{unused} unused") } else { format!("{unused} 个未使用") });
         }
         parts.join(" · ")
     }
@@ -954,9 +967,13 @@ impl Home {
         let s = &self.dock.snap;
         let unused = s.volumes.iter().filter(|v| s.volume_users(v).is_empty()).count();
         let mut parts = self.docker_ver_arch();
-        parts.push(format!("{} 个存储卷", s.volumes.len()));
+        parts.push(if is_en() {
+            if s.volumes.len() == 1 { "1 volume".into() } else { format!("{} volumes", s.volumes.len()) }
+        } else {
+            format!("{} 个存储卷", s.volumes.len())
+        });
         if unused > 0 {
-            parts.push(format!("{unused} 个未挂载"));
+            parts.push(if is_en() { format!("{unused} unmounted") } else { format!("{unused} 个未挂载") });
         }
         parts.join(" · ")
     }
@@ -964,7 +981,7 @@ impl Home {
     /// 副标题开头:Docker 版本和架构(容器相关各页共用)
     pub(super) fn docker_ver_arch(&self) -> Vec<String> {
         let s = &self.dock.snap;
-        let mut parts = vec![if s.version.is_empty() { "版本未知".to_string() } else { s.version.clone() }];
+        let mut parts = vec![if s.version.is_empty() { tr("版本未知", "Unknown version").to_string() } else { s.version.clone() }];
         if !s.arch.is_empty() {
             parts.push(s.arch.clone());
         }
@@ -974,10 +991,14 @@ impl Home {
     fn docker_info_line(&self) -> String {
         let s = &self.dock.snap;
         let mut parts = self.docker_ver_arch();
-        parts.push(format!("{} 个容器,{} 个运行中", s.containers.len(), s.running()));
+        parts.push(if is_en() {
+            format!("{} containers, {} running", s.containers.len(), s.running())
+        } else {
+            format!("{} 个容器,{} 个运行中", s.containers.len(), s.running())
+        });
         let sick = s.containers.iter().filter(|c| c.status.contains("(unhealthy)")).count();
         if sick > 0 {
-            parts.push(format!("{sick} 个不健康"));
+            parts.push(if is_en() { format!("{sick} unhealthy") } else { format!("{sick} 个不健康") });
         }
         parts.join(" · ")
     }
@@ -985,14 +1006,14 @@ impl Home {
     pub(crate) fn dock_subtitle(&self) -> String {
         let n = &self.node().name;
         match self.page {
-            Page::Overview => format!("{n} 的系统资源"),
+            Page::Overview => if is_en() { format!("System resources on {n}") } else { format!("{n} 的系统资源") },
             Page::Diagnose => self.diag_subtitle(),
-            Page::Apps => format!("{n} 上的多副本容器应用与域名路由"),
+            Page::Apps => if is_en() { format!("Multi-replica container apps & domain routing on {n}") } else { format!("{n} 上的多副本容器应用与域名路由") },
             Page::Topology => self.topo_subtitle(),
             Page::Containers => self.docker_info_line(),
-            Page::Database => format!("{n} 上的数据库容器"),
-            Page::Store => "一键安装常用应用;列表来自 GitHub 上的应用目录".to_string(),
-            Page::Tunnels => format!("{n} 的 SSH 端口转发隧道(本地转发 -L / 远程转发 -R)"),
+            Page::Database => if is_en() { format!("Database containers on {n}") } else { format!("{n} 上的数据库容器") },
+            Page::Store => tr("一键安装常用应用;列表来自 GitHub 上的应用目录", "One-click install for popular apps from the GitHub catalog").to_string(),
+            Page::Tunnels => if is_en() { format!("SSH port-forwarding tunnels on {n} (Local -L / Remote -R)") } else { format!("{n} 的 SSH 端口转发隧道(本地转发 -L / 远程转发 -R)") },
             Page::Stacks => self.docker_info_line(),
             Page::Images => self.images_info_line(),
             Page::Volumes => self.volumes_info_line(),
@@ -1086,21 +1107,25 @@ impl Home {
                 points: if let Action::InstallDocker { source, .. } = &cf.action {
                     let spd = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()).and_then(|d| d.install_view().probe).and_then(|p| p.speed_of(*source));
                     vec![
-                        (IconName::Download, c::accent(), "经 SSH 在服务器上以 root 执行 Docker 官方安装脚本,装完设为开机自启".into()),
-                        (IconName::Globe, c::muted(), format!("安装源:{}{},失败会自动换用其他源", source.label(), spd.map_or(String::new(), |x| format!("(测速 {})", crate::docker_install::fmt_speed(x)))).into()),
+                        (IconName::Download, c::accent(), tr("经 SSH 在服务器上以 root 执行 Docker 官方安装脚本,装完设为开机自启", "Runs the official Docker install script as root over SSH and enables it on boot").into()),
+                        (IconName::Globe, c::muted(), if is_en() {
+                            format!("Mirror: {}{}, falls back automatically on failure", source.label(), spd.map_or(String::new(), |x| format!(" ({})", crate::docker_install::fmt_speed(x))))
+                        } else {
+                            format!("安装源:{}{},失败会自动换用其他源", source.label(), spd.map_or(String::new(), |x| format!("(测速 {})", crate::docker_install::fmt_speed(x))))
+                        }.into()),
                     ]
                 } else if cf.body.is_empty() && !cf.list.is_empty() {
                     let first_icon = if calm { (IconName::Check, c::accent()) } else { (IconName::Trash, c::danger()) };
                     std::iter::once((first_icon.0, first_icon.1, cf.list[0].clone().into()))
                         .chain(cf.list.iter().skip(1).take(7).map(|x| (cf.tile, c::muted(), x.clone().into())))
-                        .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), format!("…还有 {} 个", cf.list.len() - 8).into())))
+                        .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), if is_en() { format!("…and {} more", cf.list.len() - 8) } else { format!("…还有 {} 个", cf.list.len() - 8) }.into())))
                         .collect()
                 } else {
                     (!cf.body.is_empty())
                         .then(|| if calm { (IconName::Check, c::accent(), cf.body.into()) } else { (IconName::Trash, c::danger(), cf.body.into()) })
                         .into_iter()
                         .chain(cf.list.iter().take(8).map(|x| (cf.tile, c::muted(), x.clone().into())))
-                        .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), format!("…还有 {} 个", cf.list.len() - 8).into())))
+                        .chain((cf.list.len() > 8).then(|| (cf.tile, c::ghost(), if is_en() { format!("…and {} more", cf.list.len() - 8) } else { format!("…还有 {} 个", cf.list.len() - 8) }.into())))
                         .collect()
                 },
                 ok_label: cf.label,
@@ -1139,9 +1164,19 @@ impl Home {
     fn dock_prune_dialog(&self, action: Action, list: Vec<String>, cx: &mut Context<Self>) -> Stateful<Div> {
         let images = matches!(action, Action::PruneImages);
         let (title, sub, first, label) = if images {
-            (format!("清理镜像 · {} 个", list.len()), "删除没有被任何容器使用的镜像,需要时可以重新拉取", "镜像", "清理镜像")
+            (
+                if is_en() { format!("Prune Images · {}", list.len()) } else { format!("清理镜像 · {} 个", list.len()) },
+                tr("删除没有被任何容器使用的镜像,需要时可以重新拉取", "Remove images not used by any container. They can be pulled again later."),
+                tr("镜像", "Image"),
+                tr("清理镜像", "Prune Images"),
+            )
         } else {
-            (format!("清理存储卷 · {} 个", list.len()), "删除没有被任何容器使用的存储卷,里面的数据无法恢复", "存储卷", "清理存储卷")
+            (
+                if is_en() { format!("Prune Volumes · {}", list.len()) } else { format!("清理存储卷 · {} 个", list.len()) },
+                tr("删除没有被任何容器使用的存储卷,里面的数据无法恢复", "Remove volumes not used by any container. Data inside cannot be recovered."),
+                tr("存储卷", "Volume"),
+                tr("清理存储卷", "Prune Volumes"),
+            )
         };
         let rows: Vec<Stateful<Div>> = list
             .iter()
@@ -1164,11 +1199,11 @@ impl Home {
                     .child(div().w(px(PRUNE_SIZE_W)).flex_shrink_0().flex().justify_end().text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(SharedString::from(size.to_string())))
             })
             .collect();
-        let header = div().child(head(first).flex_1().min_w_0()).child(div().w(px(PRUNE_SIZE_W)).flex().justify_end().child(head("大小")));
+        let header = div().child(head(first).flex_1().min_w_0()).child(div().w(px(PRUNE_SIZE_W)).flex().justify_end().child(head(tr("大小", "Size"))));
         // 行数少时表格随内容,多了封顶 PRUNE_TABLE_MAX 在里面滚动
         let h = (34.0 + PRUNE_ROW_H * list.len() as f32 + 2.0).min(PRUNE_TABLE_MAX);
         let body = crate::ui::form_body().child(div().h(px(h)).flex().flex_col().child(table("dock-prune-table", header, rows)));
-        let cancel = crate::node_form::ctl_btn("dock-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| {
+        let cancel = crate::node_form::ctl_btn("dock-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| {
             this.dock.confirm = None;
             cx.notify();
         }));
@@ -1180,7 +1215,7 @@ impl Home {
             this.dock.confirm = None;
             cx.notify();
         }));
-        let foot = crate::ui::form_foot(Some(("此操作无法撤销".into(), c::danger())), [cancel.into_any_element(), ok.into_any_element()]);
+        let foot = crate::ui::form_foot(Some((tr("此操作无法撤销", "This action cannot be undone").into(), c::danger())), [cancel.into_any_element(), ok.into_any_element()]);
         crate::ui::modal(
             "dock-confirm",
             PRUNE_DLG_W,
@@ -1199,7 +1234,7 @@ impl Home {
     fn accel_check(&self, cx: &mut Context<Self>) -> Div {
         let on = self.dock.inst_accel;
         let slow = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).and_then(|t| t.docker.as_ref()).and_then(|d| d.install_view().probe).is_some_and(|p| p.hub_slow());
-        let hint = if slow { "检测到 Docker Hub 访问较慢,建议开启" } else { "Docker Hub 访问正常,一般不需要" };
+        let hint = if slow { tr("检测到 Docker Hub 访问较慢,建议开启", "Slow Docker Hub access detected — recommended") } else { tr("Docker Hub 访问正常,一般不需要", "Docker Hub access is normal — usually not needed") };
         div().w_full().flex().flex_row().items_start().gap(px(10.0)).px(px(2.0)).child(
             div()
                 .id("inst-accel")
@@ -1231,7 +1266,7 @@ impl Home {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child("配置 Docker Hub 镜像加速"))
+                        .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(tr("配置 Docker Hub 镜像加速", "Configure Docker Hub Registry Mirror")))
                         .child(div().text_size(px(t::TYPE_MICRO + 1.0)).text_color(c::ghost()).child(hint)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1330,13 +1365,13 @@ impl Home {
                 }))
         };
         div()
-            .child(sorter("h-name", "名称", SortKey::Name, cx).w(px(200.0)).flex_shrink_0())
-            .child(head("堆栈").w(px(96.0)).flex_shrink_0())
-            .child(head("镜像").flex_1().min_w_0())
-            .child(sorter("h-state", "状态", SortKey::State, cx).w(px(78.0)).flex_shrink_0())
+            .child(sorter("h-name", tr("名称", "Name"), SortKey::Name, cx).w(px(200.0)).flex_shrink_0())
+            .child(head(tr("堆栈", "Stack")).w(px(96.0)).flex_shrink_0())
+            .child(head(tr("镜像", "Image")).flex_1().min_w_0())
+            .child(sorter("h-state", tr("状态", "Status"), SortKey::State, cx).w(px(78.0)).flex_shrink_0())
             .child(sorter("h-cpu", "CPU", SortKey::Cpu, cx).w(px(54.0)).flex_shrink_0().justify_end())
-            .child(sorter("h-mem", "内存", SortKey::Mem, cx).w(px(70.0)).flex_shrink_0().justify_end())
-            .child(head("端口").w(px(136.0)).flex_shrink_0())
+            .child(sorter("h-mem", tr("内存", "Memory"), SortKey::Mem, cx).w(px(70.0)).flex_shrink_0().justify_end())
+            .child(head(tr("端口", "Ports")).w(px(136.0)).flex_shrink_0())
             .child(div().w(px(ACTS_W)).flex_shrink_0())
     }
 
@@ -1344,7 +1379,7 @@ impl Home {
     fn containers_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.dock.snap.clone();
         if snap.containers.is_empty() {
-            return empty_state(IconName::Container, "还没有容器", "这台服务器上没有任何容器").into_any_element();
+            return empty_state(IconName::Container, tr("还没有容器", "No containers yet"), tr("这台服务器上没有任何容器", "No containers found on this server")).into_any_element();
         }
         let q = self.dock.search.as_ref().map(|s| s.read(cx).value().trim().to_lowercase()).unwrap_or_default();
         let mut list: Vec<&Container> = snap.containers.iter().filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q) || c.image.to_lowercase().contains(&q) || c.project.as_deref().is_some_and(|p| p.to_lowercase().contains(&q))).collect();
@@ -1424,18 +1459,18 @@ impl Home {
                     let mut items = Vec::new();
                     let mut acts_map = Vec::new();
                     if up {
-                        items.push(crate::ui::MenuItem::new("重启").icon(IconName::RotateCw));
+                        items.push(crate::ui::MenuItem::new(tr("重启", "Restart")).icon(IconName::RotateCw));
                         acts_map.push(CtMenuAct::Restart);
                     }
-                    items.push(crate::ui::MenuItem::new("编辑容器").icon(IconName::Pencil));
+                    items.push(crate::ui::MenuItem::new(tr("编辑容器", "Edit Container")).icon(IconName::Pencil));
                     acts_map.push(CtMenuAct::Edit);
-                    items.push(crate::ui::MenuItem::new("复制容器").icon(IconName::Copy));
+                    items.push(crate::ui::MenuItem::new(tr("复制容器", "Clone Container")).icon(IconName::Copy));
                     acts_map.push(CtMenuAct::Clone);
                     if can_import_container(ct) {
-                        items.push(crate::ui::MenuItem::new("迁入应用").icon(IconName::Layers));
+                        items.push(crate::ui::MenuItem::new(tr("迁入应用", "Migrate to App")).icon(IconName::Layers));
                         acts_map.push(CtMenuAct::Import);
                     }
-                    items.push(crate::ui::MenuItem::new("删除容器").icon(IconName::Trash).danger());
+                    items.push(crate::ui::MenuItem::new(tr("删除容器", "Delete Container")).icon(IconName::Trash).danger());
                     acts_map.push(CtMenuAct::Remove);
                     let (t1, t2, n) = (cx.entity(), cx.entity(), name.clone());
                     wrap = wrap.child(div().absolute().top(px(28.0)).right_0().w(px(crate::ui::DROPDOWN_COMPACT_W)).h(px(0.0)).child(crate::ui::dropdown_menu_compact(
@@ -1455,7 +1490,7 @@ impl Home {
                                     Some(CtMenuAct::Clone) => this.ct_clone_open(n, window, cx),
                                     Some(CtMenuAct::Import) => this.apps_open_import_for(Some(n), cx),
                                     Some(CtMenuAct::Remove) => {
-                                        this.ask(DockAsk { title: "删除容器", tile: IconName::Box, name: n.clone(), detail: "Docker 容器", body: "强制删除,容器内未保存到存储卷的数据会丢失", label: "删除容器", action: Action::Remove(n), list: Vec::new() }, cx);
+                                        this.ask(DockAsk { title: tr("删除容器", "Delete Container"), tile: IconName::Box, name: n.clone(), detail: tr("Docker 容器", "Docker container"), body: tr("强制删除,容器内未保存到存储卷的数据会丢失", "Force remove. Data inside the container not saved to a volume will be lost."), label: tr("删除容器", "Delete Container"), action: Action::Remove(n), list: Vec::new() }, cx);
                                     }
                                     None => {}
                                 }
@@ -1475,9 +1510,9 @@ impl Home {
             // 状态:正常运行只写时长(普通文字),异常才上色
             let unhealthy = ct.status.contains("(unhealthy)");
             let (st_text, st_color) = if up && !unhealthy {
-                (format!("运行 {}", docker::uptime_text(ct)), c::muted())
+                (if is_en() { format!("Up {}", docker::uptime_text(ct)) } else { format!("运行 {}", docker::uptime_text(ct)) }, c::muted())
             } else if unhealthy {
-                (format!("不健康 · {}", docker::uptime_text(ct)), c::warn())
+                (if is_en() { format!("Unhealthy · {}", docker::uptime_text(ct)) } else { format!("不健康 · {}", docker::uptime_text(ct)) }, c::warn())
             } else {
                 (docker::uptime_text(ct), if fg == c::muted() { c::ghost() } else { fg })
             };
@@ -1516,7 +1551,7 @@ impl Home {
                             .child(div().min_w_0().truncate().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::MEDIUM).child(ct.name.clone()))
                             // 面板管理的容器只放一把锁,原因放悬停提示里
                             .children(ct.panel.map(|p| {
-                                let why = format!("由 {p} 管理,只读:Otter 不修改它,避免和面板互相覆盖");
+                                let why = if is_en() { format!("Managed by {p} (read-only): Otter does not modify it to avoid conflicts") } else { format!("由 {p} 管理,只读:Otter 不修改它,避免和面板互相覆盖") };
                                 div().id(("ct-ro", i)).flex_shrink_0().size(px(18.0)).flex().items_center().justify_center().rounded(px(t::RADIUS_XS)).bg(c::idle_soft()).child(icon(IconName::Lock, 10.0, c::muted())).tooltip(move |_, cx| cx.new(|_| crate::files::Tip(why.clone())).into())
                             })),
                     )
@@ -1545,7 +1580,7 @@ impl Home {
                             )
                             .when_some(self.dock.ct.cfg.as_ref().map(|c| c.get(&ct.name)).filter(|it| it.auto), |d, it| {
                                 let n_a = name.clone();
-                                let tip_txt = format!("自动更新：{}", it.schedule.describe());
+                                let tip_txt = if is_en() { format!("Auto-update: {}", it.schedule.describe()) } else { format!("自动更新：{}", it.schedule.describe()) };
                                 d.child(
                                     div()
                                         .id(("ct-auto-upd", i))
@@ -1578,7 +1613,7 @@ impl Home {
                                         .text_size(px(t::TYPE_MICRO))
                                         .text_color(c::accent())
                                         .cursor_pointer()
-                                        .child("可更新")
+                                        .child(tr("可更新", "Update"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
                                             this.ct_edit_open(n_u.clone(), super::ctedit::CtEditTab::Image, window, cx);
@@ -1594,7 +1629,7 @@ impl Home {
             );
         }
         if rows.is_empty() {
-            return empty_state(IconName::Search, "没有匹配的容器", "换个关键字试试").into_any_element();
+            return empty_state(IconName::Search, tr("没有匹配的容器", "No matching containers"), tr("换个关键字试试", "Try a different keyword")).into_any_element();
         }
         div().flex_shrink_0().pb(px(14.0)).flex().flex_col().child(table_flow(header, rows, true)).into_any_element()
     }
@@ -1613,7 +1648,7 @@ impl Home {
 
     pub(crate) fn img_load_open(&mut self, initial: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dock.img_modal.is_none() {
-            let tag_in = cx.new(|cx| InputState::new(window, cx).placeholder("例如 myapp:v1.0.0（留空保持包内原标签）"));
+            let tag_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("例如 myapp:v1.0.0（留空保持包内原标签）", "e.g. myapp:v1.0.0 (leave empty to keep archive tag)")));
             cx.observe(&tag_in, |_, _, cx| cx.notify()).detach();
             self.dock.img_modal = Some(ImgLoadModal {
                 path: None,
@@ -1637,7 +1672,7 @@ impl Home {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 Docker 镜像包 (.tar / .tar.gz / .tgz)".into()),
+            prompt: Some(tr("选择 Docker 镜像包 (.tar / .tar.gz / .tgz)", "Select Docker image archive (.tar / .tar.gz / .tgz)").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
@@ -1651,7 +1686,7 @@ impl Home {
     fn img_load_set_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !Self::is_image_archive(&path) {
             if let Some(m) = self.dock.img_modal.as_mut() {
-                m.err = Some("仅支持 Docker 镜像包（.tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst）".into());
+                m.err = Some(tr("仅支持 Docker 镜像包（.tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst）", "Only Docker image archives are supported (.tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst)").into());
             }
             cx.notify();
             return;
@@ -1699,7 +1734,7 @@ impl Home {
     fn img_load_submit(&mut self, cx: &mut Context<Self>) {
         if self.demo {
             self.dock.img_modal = None;
-            self.dock.notice = Some(("演示数据，未真正上传镜像包".into(), Instant::now()));
+            self.dock.notice = Some((tr("演示数据，未真正上传镜像包", "Demo data — archive not uploaded").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -1709,7 +1744,7 @@ impl Home {
         }
         let Some(path) = m.path.clone() else {
             if let Some(m) = self.dock.img_modal.as_mut() {
-                m.err = Some("请先选择或拖入镜像包文件".into());
+                m.err = Some(tr("请先选择或拖入镜像包文件", "Please select or drop an image archive first").into());
             }
             cx.notify();
             return;
@@ -1721,7 +1756,7 @@ impl Home {
         } else {
             if !docker::safe_name(&raw_tag) {
                 if let Some(m) = self.dock.img_modal.as_mut() {
-                    m.err = Some("镜像标签只能包含字母、数字和 _ . : / @ - +".into());
+                    m.err = Some(tr("镜像标签只能包含字母、数字和 _ . : / @ - +", "Image tag may only contain letters, digits, and _ . : / @ - +").into());
                 }
                 cx.notify();
                 return;
@@ -1738,7 +1773,7 @@ impl Home {
             self.img_upload_next(cx);
         } else {
             let n = self.dock.img_up_queue.len();
-            self.dock.notice = Some((format!("已加入导入队列（还有 {n} 个待导入）").into(), Instant::now()));
+            self.dock.notice = Some((if is_en() { format!("Added to import queue ({n} remaining)") } else { format!("已加入导入队列（还有 {n} 个待导入）") }.into(), Instant::now()));
             cx.notify();
         }
     }
@@ -1749,7 +1784,7 @@ impl Home {
             this.dock.img_modal = None;
             cx.notify();
         };
-        let head = crate::ui::form_head("上传镜像包", "导入本地 Docker / OCI 镜像归档到当前服务器", cx.listener(move |this, _, _, cx| close(this, cx)));
+        let head = crate::ui::form_head(tr("上传镜像包", "Upload Image Archive"), tr("导入本地 Docker / OCI 镜像归档到当前服务器", "Import a local Docker / OCI image archive to this server"), cx.listener(move |this, _, _, cx| close(this, cx)));
 
         let multi = m.detected_tags.len() > 1;
         let orig_tag = (m.detected_tags.len() == 1).then(|| m.detected_tags[0].clone());
@@ -1768,7 +1803,7 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::accent())
                     .child(crate::ui::dot_spinner(("im-probe-spin", 0), c::accent()))
-                    .child("识别标签中…")
+                    .child(tr("识别标签中…", "Detecting tags…"))
                     .into_any_element()
             } else if !m.detected_tags.is_empty() {
                 div()
@@ -1783,7 +1818,11 @@ impl Home {
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::online())
                     .child(div().size(px(5.0)).rounded_full().bg(c::online()))
-                    .child(if multi { format!("含 {} 个镜像", m.detected_tags.len()) } else { "已识别标签".into() })
+                    .child(if multi {
+                        if is_en() { format!("{} images", m.detected_tags.len()) } else { format!("含 {} 个镜像", m.detected_tags.len()) }
+                    } else {
+                        tr("已识别标签", "Tag detected").into()
+                    })
                     .into_any_element()
             } else {
                 div()
@@ -1793,7 +1832,7 @@ impl Home {
                     .bg(c::idle_soft())
                     .text_size(px(t::TYPE_MICRO))
                     .text_color(c::muted())
-                    .child("未含标签")
+                    .child(tr("未含标签", "No tag"))
                     .into_any_element()
             };
 
@@ -1859,7 +1898,7 @@ impl Home {
                         .text_color(c::secondary())
                         .hover(|s| s.bg(c::field_hover()).text_color(c::text()))
                         .child(icon(IconName::RefreshCw, 11.5, c::muted()))
-                        .child("更换")
+                        .child(tr("更换", "Replace"))
                         .on_click(cx.listener(|this, _, window, cx| this.img_load_pick_file(window, cx))),
                 );
 
@@ -1873,7 +1912,7 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child("包内镜像（将按各自原标签导入）"))
+                    .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child(tr("包内镜像（将按各自原标签导入）", "Images in archive (imported with original tags)")))
                     .child(
                         div()
                             .flex()
@@ -1903,7 +1942,7 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child("导入后自动重打标签"))
+                        .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::accent()).child(tr("导入后自动重打标签", "Will re-tag after import")))
                         .child(
                             div()
                                 .id("img-load-reset-tag")
@@ -1911,16 +1950,16 @@ impl Home {
                                 .text_size(px(t::TYPE_MICRO))
                                 .text_color(c::muted())
                                 .hover(|s| s.text_color(c::text()))
-                                .child("恢复原标签")
+                                .child(tr("恢复原标签", "Reset tag"))
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     tag_ent.update(cx, |s, cx| s.set_value(&orig_c, window, cx));
                                 })),
                         )
                         .into_any_element()
                 } else if orig_tag.is_some() {
-                    div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("可直接修改，导入后自动重打标签").into_any_element()
+                    div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("可直接修改，导入后自动重打标签", "Edit to automatically re-tag after import")).into_any_element()
                 } else {
-                    div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("留空按原样导入").into_any_element()
+                    div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("留空按原样导入", "Leave empty to import as-is")).into_any_element()
                 };
                 div()
                     .px(px(14.0))
@@ -1938,7 +1977,7 @@ impl Home {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child("镜像标签"))
+                            .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::MEDIUM).text_color(c::secondary()).child(tr("镜像标签", "Image Tag")))
                             .child(right_meta),
                     )
                     .child(crate::ui::text_field(&m.tag_in).icon(IconName::Tag).mono(true))
@@ -1995,7 +2034,7 @@ impl Home {
                         .bg(c::accent_soft())
                         .child(icon(IconName::Upload, 20.0, c::accent())),
                 )
-                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("拖入镜像包，或点击选择文件"))
+                .child(div().text_size(px(t::TYPE_BODY)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("拖入镜像包，或点击选择文件", "Drop image archive here, or click to browse")))
                 .child(
                     div()
                         .flex()
@@ -2021,11 +2060,11 @@ impl Home {
 
         let body = div().p(px(14.0)).flex().flex_col().child(content);
         let can_submit = m.path.is_some() && !m.probing;
-        let cancel = crate::node_form::ctl_btn("img-load-cancel", None, "取消", 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
-        let go = crate::ui::pri_btn("img-load-go", "开始上传", can_submit, None).on_click(cx.listener(|this, _, _, cx| this.img_load_submit(cx)));
+        let cancel = crate::node_form::ctl_btn("img-load-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(move |this, _, _, cx| close(this, cx)));
+        let go = crate::ui::pri_btn("img-load-go", tr("开始上传", "Upload"), can_submit, None).on_click(cx.listener(|this, _, _, cx| this.img_load_submit(cx)));
         let foot_left = match &m.err {
             Some(e) => Some((SharedString::from(e.clone()), c::danger())),
-            None => Some((SharedString::from("流式直达 docker load · 不留临时文件"), c::ghost())),
+            None => Some((SharedString::from(tr("流式直达 docker load · 不留临时文件", "Streams directly to docker load · no temp files")), c::ghost())),
         };
         let foot = crate::ui::form_foot(foot_left, [cancel.into_any_element(), go.into_any_element()]);
         let esc = cx.listener(move |this: &mut Self, e: &KeyDownEvent, _, cx| {
@@ -2044,7 +2083,7 @@ impl Home {
         let has_dock = self.workspace.active.and_then(|a| self.workspace.tabs.get(a)).is_some_and(|t| t.docker.is_some());
         if !has_dock {
             self.dock.img_up_queue.clear();
-            self.dock.notice = Some(("当前未连接到服务器 Docker".into(), Instant::now()));
+            self.dock.notice = Some((tr("当前未连接到服务器 Docker", "Not connected to server Docker").into(), Instant::now()));
             cx.notify();
             return;
         }
@@ -2071,14 +2110,14 @@ impl Home {
             self.dock.img_up = None;
             match res {
                 Ok(loaded) => {
-                    self.dock.notice = Some((format!("已导入镜像：{loaded}").into(), Instant::now()));
+                    self.dock.notice = Some((if is_en() { format!("Imported image: {loaded}") } else { format!("已导入镜像：{loaded}") }.into(), Instant::now()));
                     if !self.dock.img_up_queue.is_empty() {
                         self.img_upload_next(cx);
                     }
                 }
                 Err(e) => {
                     self.dock.img_up_queue.clear();
-                    self.dock.notice = Some((format!("导入 {fname} 失败：{e}").into(), Instant::now()));
+                    self.dock.notice = Some((if is_en() { format!("Failed to import {fname}: {e}") } else { format!("导入 {fname} 失败：{e}") }.into(), Instant::now()));
                 }
             }
         }
@@ -2086,11 +2125,11 @@ impl Home {
 
     fn img_header() -> Div {
         div()
-            .child(head("镜像").flex_1().min_w_0())
+            .child(head(tr("镜像", "Image")).flex_1().min_w_0())
             .child(head("ID").w(px(110.0)))
-            .child(head("大小").w(px(90.0)).flex().justify_end())
-            .child(head("创建").w(px(110.0)))
-            .child(head("使用").w(px(90.0)))
+            .child(head(tr("大小", "Size")).w(px(90.0)).flex().justify_end())
+            .child(head(tr("创建", "Created")).w(px(110.0)))
+            .child(head(tr("使用", "In Use")).w(px(90.0)))
             .child(div().w(px(64.0)))
     }
 
@@ -2109,7 +2148,7 @@ impl Home {
                         .gap(px(8.0))
                         .children((!hosts.is_empty()).then(|| {
                             let (t1, t2, t3) = (cx.entity(), cx.entity(), cx.entity());
-                            let mut items = vec![crate::ui::MenuItem::new("不选仓库")];
+                            let mut items = vec![crate::ui::MenuItem::new(tr("不选仓库", "No registry"))];
                             items.extend(hosts.iter().map(|h| crate::ui::MenuItem::new(h.clone())));
                             let selected = self.dock.pull_reg.as_ref().and_then(|r| hosts.iter().position(|h| h == r)).map_or(0, |i| i + 1);
                             let hs = hosts.clone();
@@ -2137,18 +2176,18 @@ impl Home {
                             ))
                         }))
                         .child(crate::ui::text_field(&p).bar().flex_1().icon(IconName::Download).mono(true))
-                        .child(button("do-pull", IconName::Download, "拉取").on_click(cx.listener(|this, _, window, cx| {
+                        .child(button("do-pull", IconName::Download, tr("拉取", "Pull")).on_click(cx.listener(|this, _, window, cx| {
                             let Some(p) = this.dock.pull.clone() else { return };
                             let mut name = p.read(cx).value().trim().to_string();
                             if let Some(reg) = this.dock.pull_reg.clone().filter(|r| !name.is_empty() && !name.starts_with(&format!("{r}/"))) {
                                 name = format!("{reg}/{name}");
                             }
                             if !docker::safe_name(&name) {
-                                this.dock.notice = Some(("镜像名只能包含字母、数字和 _ . : / @ - +".into(), Instant::now()));
+                                this.dock.notice = Some((tr("镜像名只能包含字母、数字和 _ . : / @ - +", "Image name may only contain letters, digits, and _ . : / @ - +").into(), Instant::now()));
                             } else {
                                 p.update(cx, |s, cx| s.set_value("", window, cx));
                                 this.dock.pull_open = false;
-                                this.dock.notice = Some((format!("正在拉取 {name}…").into(), Instant::now()));
+                                this.dock.notice = Some((if is_en() { format!("Pulling {name}…") } else { format!("正在拉取 {name}…") }.into(), Instant::now()));
                                 this.dock_act(Action::Pull(name), cx);
                             }
                             cx.notify();
@@ -2168,16 +2207,16 @@ impl Home {
             let pct = if total > 0 { ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32 } else { 0.0 };
             let queued = self.dock.img_up_queue.len();
             let title = if loading_stage {
-                format!("上传完成，正在导入镜像：{fname}…")
+                if is_en() { format!("Upload complete, loading image: {fname}…") } else { format!("上传完成，正在导入镜像：{fname}…") }
             } else {
-                format!("正在上传镜像包：{fname}")
+                if is_en() { format!("Uploading image archive: {fname}") } else { format!("正在上传镜像包：{fname}") }
             };
             let right_txt = if loading_stage {
-                "docker load 解压中…".to_string()
+                tr("docker load 解压中…", "Running docker load…").to_string()
             } else if total > 0 {
                 format!("{:.0}% · {} / {}", pct, crate::tunnel::fmt_bytes(done), crate::tunnel::fmt_bytes(total))
             } else {
-                "准备上传…".to_string()
+                tr("准备上传…", "Preparing upload…").to_string()
             };
             col = col.child(
                 div()
@@ -2208,7 +2247,7 @@ impl Home {
                                     .gap(px(8.0))
                                     .child(crate::ui::dot_spinner(("im-up-spin", 0), c::accent()))
                                     .child(div().min_w_0().truncate().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(SharedString::from(title)))
-                                    .when(queued > 0, |d| d.child(small(format!("队列 +{queued}"), c::muted()))),
+                                    .when(queued > 0, |d| d.child(small(if is_en() { format!("Queue +{queued}") } else { format!("队列 +{queued}") }, c::muted()))),
                             )
                             .child(div().flex_shrink_0().font_family(MONO).text_size(px(t::TYPE_CAPTION)).text_color(c::accent()).child(SharedString::from(right_txt))),
                     )
@@ -2224,7 +2263,7 @@ impl Home {
             );
         }
         if snap.images.is_empty() {
-            return col.child(empty_state(IconName::Package, "还没有镜像", "点右上角「拉取镜像」「上传镜像」，或直接拖入 .tar / .tar.gz 镜像包")).into_any_element();
+            return col.child(empty_state(IconName::Package, tr("还没有镜像", "No images yet"), tr("点右上角「拉取镜像」「上传镜像」，或直接拖入 .tar / .tar.gz 镜像包", "Click Pull or Upload Image in the top right, or drop a .tar / .tar.gz archive here"))).into_any_element();
         }
         let header = Self::img_header();
         let mut rows = Vec::new();
@@ -2240,7 +2279,7 @@ impl Home {
                     icon_btn_c(("im-run", i), IconName::Play, c::muted()).on_click(cx.listener(move |this, _, window, cx| {
                         this.ct_create_open(Some(run_img.clone()), window, cx);
                     })),
-                    "以此镜像创建容器",
+                    tr("以此镜像创建容器", "Create container from this image"),
                 ));
             }
             if users == 0 || busy {
@@ -2249,10 +2288,10 @@ impl Home {
                     format!("im:{target}"),
                     "im-more",
                     i,
-                    vec![crate::ui::MenuItem::new("删除镜像").icon(IconName::Trash).danger()],
+                    vec![crate::ui::MenuItem::new(tr("删除镜像", "Delete Image")).icon(IconName::Trash).danger()],
                     busy,
                     move |_, this, cx| {
-                        this.ask(DockAsk { title: "删除镜像", tile: IconName::Image, name: nm.clone(), detail: "Docker 镜像", body: "只删除本地副本,需要时可以重新拉取", label: "删除镜像", action: Action::RemoveImage(tg.clone()), list: Vec::new() }, cx);
+                        this.ask(DockAsk { title: tr("删除镜像", "Delete Image"), tile: IconName::Image, name: nm.clone(), detail: tr("Docker 镜像", "Docker image"), body: tr("只删除本地副本,需要时可以重新拉取", "Deletes only the local copy. You can pull it again anytime."), label: tr("删除镜像", "Delete Image"), action: Action::RemoveImage(tg.clone()), list: Vec::new() }, cx);
                     },
                     cx,
                 ));
@@ -2274,7 +2313,15 @@ impl Home {
                     .child(div().w(px(110.0)).text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::muted()).child(im.id.clone()))
                     .child(div().w(px(90.0)).flex().justify_end().text_size(px(t::TYPE_CONTROL)).font_family(MONO).text_color(c::secondary()).child(im.size.clone()))
                     .child(div().w(px(110.0)).text_size(px(t::TYPE_CONTROL)).text_color(c::muted()).child(im.created.clone()))
-                    .child(div().w(px(90.0)).text_size(px(t::TYPE_CONTROL)).text_color(if users > 0 { c::muted() } else { c::ghost() }).child(if users > 0 { format!("{users} 个容器") } else { "未使用".to_string() }))
+                    .child(div().w(px(90.0)).text_size(px(t::TYPE_CONTROL)).text_color(if users > 0 { c::muted() } else { c::ghost() }).child(if users > 0 {
+                        if is_en() {
+                            if users == 1 { "1 container".into() } else { format!("{users} containers") }
+                        } else {
+                            format!("{users} 个容器")
+                        }
+                    } else {
+                        tr("未使用", "Unused").to_string()
+                    }))
                     .child(act),
             );
         }
@@ -2290,7 +2337,7 @@ impl Home {
                     .text_size(px(t::TYPE_CAPTION))
                     .text_color(c::ghost())
                     .child(icon(IconName::Upload, 12.0, c::ghost()))
-                    .child("支持直接拖拽 .tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst 镜像包到本页导入"),
+                    .child(tr("支持直接拖拽 .tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst 镜像包到本页导入", "Drop .tar / .tar.gz / .tgz / .tar.xz / .tar.bz2 / .tar.zst image archives onto this page to import")),
             )
             .into_any_element()
     }
@@ -2298,13 +2345,13 @@ impl Home {
     // ---- 存储卷 ----
 
     fn vol_header() -> Div {
-        div().child(head("名称").flex_1().min_w_0()).child(head("驱动").w(px(80.0))).child(head("大小").w(px(90.0)).flex().justify_end()).child(head("挂载到").w(px(260.0))).child(div().w(px(ACTS_W_ONE)))
+        div().child(head(tr("名称", "Name")).flex_1().min_w_0()).child(head(tr("驱动", "Driver")).w(px(80.0))).child(head(tr("大小", "Size")).w(px(90.0)).flex().justify_end()).child(head(tr("挂载到", "Mounted By")).w(px(260.0))).child(div().w(px(ACTS_W_ONE)))
     }
 
     fn volumes_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.dock.snap.clone();
         if snap.volumes.is_empty() {
-            return empty_state(IconName::HardDrive, "没有存储卷", "这台服务器上没有 Docker 命名卷").into_any_element();
+            return empty_state(IconName::HardDrive, tr("没有存储卷", "No volumes"), tr("这台服务器上没有 Docker 命名卷", "No named Docker volumes found on this server")).into_any_element();
         }
         let header = Self::vol_header();
         let mut rows = Vec::new();
@@ -2318,10 +2365,10 @@ impl Home {
                     format!("vl:{}", v.name),
                     "vl-more",
                     i,
-                    vec![crate::ui::MenuItem::new("删除存储卷").icon(IconName::Trash).danger()],
+                    vec![crate::ui::MenuItem::new(tr("删除存储卷", "Delete Volume")).icon(IconName::Trash).danger()],
                     busy,
                     move |_, this, cx| {
-                        this.ask(DockAsk { title: "删除存储卷", tile: IconName::HardDrive, name: n.clone(), detail: "Docker 存储卷", body: "卷里的数据会永久丢失", label: "删除存储卷", action: Action::RemoveVolume(n.clone()), list: Vec::new() }, cx);
+                        this.ask(DockAsk { title: tr("删除存储卷", "Delete Volume"), tile: IconName::HardDrive, name: n.clone(), detail: tr("Docker 存储卷", "Docker volume"), body: tr("卷里的数据会永久丢失", "All data in this volume will be permanently lost."), label: tr("删除存储卷", "Delete Volume"), action: Action::RemoveVolume(n.clone()), list: Vec::new() }, cx);
                     },
                     cx,
                 ));
@@ -2341,7 +2388,7 @@ impl Home {
                             .overflow_hidden()
                             .children(mounted)
                             .children((users.len() > 3).then(|| small(format!("+{}", users.len() - 3), c::ghost())))
-                            .children(users.is_empty().then(|| small("未使用", c::ghost()))),
+                            .children(users.is_empty().then(|| small(tr("未使用", "Unused"), c::ghost()))),
                     )
                     .child(act),
             );
@@ -2355,10 +2402,10 @@ impl Home {
 /// 各种 Docker 问题的图标、标题和说明(容器页和数据库页共用)
 pub(super) fn problem_text(p: &Problem) -> (IconName, &'static str, String) {
     match p {
-        Problem::NoDocker => (IconName::Container, "这台服务器没有安装 Docker", String::new()),
-        Problem::DaemonDown(m) => (IconName::CircleAlert, "Docker 没有在运行", m.clone()),
-        Problem::NoPermission(m) => (IconName::Lock, "没有权限运行 docker", m.clone()),
-        Problem::Other(m) => (IconName::TriangleAlert, "读取 Docker 失败", m.clone()),
+        Problem::NoDocker => (IconName::Container, tr("这台服务器没有安装 Docker", "Docker is not installed on this server"), String::new()),
+        Problem::DaemonDown(m) => (IconName::CircleAlert, tr("Docker 没有在运行", "Docker daemon is not running"), m.clone()),
+        Problem::NoPermission(m) => (IconName::Lock, tr("没有权限运行 docker", "No permission to run docker"), m.clone()),
+        Problem::Other(m) => (IconName::TriangleAlert, tr("读取 Docker 失败", "Failed to read Docker state"), m.clone()),
     }
 }
 

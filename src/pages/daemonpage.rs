@@ -13,6 +13,7 @@ use super::super::*;
 use super::dockerpages::DockAsk;
 use crate::daemon_conf::{self, Form};
 use crate::docker::Action;
+use crate::i18n::{is_en, tr};
 
 const DRIVERS: [(&str, &str); 5] = [("默认", ""), ("json-file", "json-file"), ("local", "local"), ("journald", "journald"), ("syslog", "syslog")];
 const DEMO_TEXT: &str = "{\n  \"registry-mirrors\": [\"https://mirror.example.com\"],\n  \"log-driver\": \"json-file\",\n  \"log-opts\": {\"max-size\": \"10m\", \"max-file\": \"3\"},\n  \"live-restore\": true\n}\n";
@@ -183,12 +184,12 @@ impl Home {
                 let name = self.node().name.clone();
                 self.ask(
                     DockAsk {
-                        title: "重启 Docker",
+                        title: tr("重启 Docker", "Restart Docker"),
                         tile: IconName::Container,
                         name,
                         detail: "daemon.json",
-                        body: "保存后会重启 Docker 让配置生效:没开 live-restore 时,正在运行的容器会被停止再拉起",
-                        label: "保存并重启",
+                        body: tr("保存后会重启 Docker 让配置生效:没开 live-restore 时,正在运行的容器会被停止再拉起", "Docker will restart after saving to apply changes. Without live-restore, running containers will be stopped and restarted."),
+                        label: tr("保存并重启", "Save & Restart"),
                         action: Action::SaveRestartDaemon(text),
                         list: Vec::new(),
                     },
@@ -207,12 +208,12 @@ impl Home {
                 .flex_1()
                 .flex()
                 .flex_col()
-                .child(empty_state(IconName::TriangleAlert, "读取不了 daemon.json", "处理后点右上角「刷新」重试"))
+                .child(empty_state(IconName::TriangleAlert, tr("读取不了 daemon.json", "Unable to read daemon.json"), tr("处理后点右上角「刷新」重试", "Resolve the issue and click Refresh to retry")))
                 .child(div().pb(px(60.0)).flex().justify_center().text_size(px(t::TYPE_CAPTION)).text_color(c::danger()).child(SharedString::from(e)))
                 .into_any_element();
         }
         if !self.dock.conf.loaded {
-            return crate::ui::loading("正在读取 daemon.json…").into_any_element();
+            return crate::ui::loading(tr("正在读取 daemon.json…", "Loading daemon.json…")).into_any_element();
         }
         let ins = self.dock.conf.inputs.clone().unwrap_or_default();
         let form = self.conf_form(cx);
@@ -220,11 +221,12 @@ impl Home {
         let dirty = if raw_mode { self.conf_raw_value(cx).trim() != self.dock.conf.orig_text.trim() } else { form != self.dock.conf.orig };
         let saving = self.is_busy("daemon.json");
 
-        let mirrors = section(IconName::Globe, "镜像加速", "拉取镜像时优先走这些地址")
-            .child(lines_field("加速地址", "https:// 开头,一行一个", self.dock.conf.mirrors.as_ref()));
+        let mirrors = section(IconName::Globe, tr("镜像加速", "Registry Mirrors"), tr("拉取镜像时优先走这些地址", "Preferred mirror URLs when pulling images"))
+            .child(lines_field(tr("加速地址", "Mirror URLs"), tr("https:// 开头,一行一个", "Starts with https://, one per line"), self.dock.conf.mirrors.as_ref()));
         let mut drivers = div().flex().flex_row().flex_wrap().gap(px(4.0));
         for (i, (label, val)) in DRIVERS.iter().enumerate() {
             let active = self.dock.conf.driver == *val;
+            let disp = if val.is_empty() { tr("默认", "Default") } else { *label };
             drivers = drivers.child(
                 div()
                     .id(("conf-drv", i))
@@ -236,31 +238,31 @@ impl Home {
                     .text_size(px(t::TYPE_CAPTION))
                     .when(active, |d| d.glass(t::RADIUS_MD, GlassStyle::CONTROL).text_color(c::text()).font_weight(FontWeight::SEMIBOLD))
                     .when(!active, |d| d.rounded(px(t::RADIUS_MD)).border_1().border_color(c::field_border()).text_color(c::muted()).hover(|s| s.bg(c::field_hover()).text_color(c::secondary())))
-                    .child(*label)
+                    .child(disp)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.dock.conf.driver = val.to_string();
                         cx.notify();
                     })),
             );
         }
-        let logs = section(IconName::ScrollText, "容器日志", "不限制大小的话,日志会一直涨满磁盘")
-            .child(labeled("日志驱动", "留空是 Docker 默认(json-file)", drivers))
+        let logs = section(IconName::ScrollText, tr("容器日志", "Container Logs"), tr("不限制大小的话,日志会一直涨满磁盘", "Unbounded logs can eventually fill up the disk"))
+            .child(labeled(tr("日志驱动", "Log Driver"), tr("留空是 Docker 默认(json-file)", "Leave empty for Docker default (json-file)"), drivers))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap(px(10.0))
-                    .child(div().flex_1().min_w_0().child(field("单个文件上限", "如 10m、100k、1g", &ins[1])))
-                    .child(div().flex_1().min_w_0().child(field("保留文件个数", "超过后轮转删除最旧的", &ins[2]))),
+                    .child(div().flex_1().min_w_0().child(field(tr("单个文件上限", "Max File Size"), tr("如 10m、100k、1g", "e.g. 10m, 100k, 1g"), &ins[1])))
+                    .child(div().flex_1().min_w_0().child(field(tr("保留文件个数", "Max Files"), tr("超过后轮转删除最旧的", "Oldest files are rotated out when exceeded"), &ins[2]))),
             );
-        let storage = section(IconName::HardDrive, "存储", "改了数据目录,需要先把旧目录的数据迁过去").child(field("数据目录", "留空是 /var/lib/docker", &ins[0]));
+        let storage = section(IconName::HardDrive, tr("存储", "Storage"), tr("改了数据目录,需要先把旧目录的数据迁过去", "Migrate existing data before changing the data directory")).child(field(tr("数据目录", "Data Directory"), tr("留空是 /var/lib/docker", "Leave empty for /var/lib/docker"), &ins[0]));
         let live = self.dock.conf.live;
         let switch_live = switch("conf-live", live).on_click(cx.listener(|this, _, _, cx| {
             this.dock.conf.live = !this.dock.conf.live;
             cx.notify();
         }));
-        let safety = section(IconName::ShieldCheck, "仓库与可靠性", "")
-            .child(lines_field("HTTP 仓库", "走 HTTP 或自签证书的仓库,一行一个,写成 主机:端口", self.dock.conf.http.as_ref()))
+        let safety = section(IconName::ShieldCheck, tr("仓库与可靠性", "Registries & Reliability"), "")
+            .child(lines_field(tr("HTTP 仓库", "HTTP Registries"), tr("走 HTTP 或自签证书的仓库,一行一个,写成 主机:端口", "HTTP or self-signed registries, one per line as host:port"), self.dock.conf.http.as_ref()))
             .child(
                 div()
                     .flex()
@@ -275,7 +277,7 @@ impl Home {
                             .flex_col()
                             .gap(px(2.0))
                             .child(div().text_size(px(t::TYPE_CAPTION)).font_weight(FontWeight::SEMIBOLD).text_color(c::secondary()).child("live-restore"))
-                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("重启 Docker 时容器保持运行")),
+                            .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("重启 Docker 时容器保持运行", "Keep containers running during Docker daemon restarts"))),
                     )
                     .child(switch_live),
             );
@@ -294,8 +296,8 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child("编辑原始 JSON"))
-                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child("打开后直接编辑整个 daemon.json,表单里没有的选项也能改")),
+                    .child(div().text_size(px(t::TYPE_CONTROL)).font_weight(FontWeight::SEMIBOLD).text_color(c::text()).child(tr("编辑原始 JSON", "Edit Raw JSON")))
+                    .child(div().text_size(px(t::TYPE_MICRO)).text_color(c::ghost()).child(tr("打开后直接编辑整个 daemon.json,表单里没有的选项也能改", "Edit the full daemon.json directly, including options not in the form"))),
             )
             .child(switch("conf-raw", raw_mode).on_click(cx.listener(|this, _, window, cx| this.conf_toggle_raw(window, cx))));
         let body = if raw_mode {
@@ -314,13 +316,13 @@ impl Home {
         };
 
         let info = if saving {
-            "正在写入…".to_string()
+            tr("正在写入…", "Saving…").to_string()
         } else if !self.dock.conf.exists {
-            format!("{} 还不存在,保存时会创建", daemon_conf::PATH)
+            if is_en() { format!("{} does not exist yet; will be created on save", daemon_conf::PATH) } else { format!("{} 还不存在,保存时会创建", daemon_conf::PATH) }
         } else if dirty {
-            "有未保存的改动".to_string()
+            tr("有未保存的改动", "Unsaved changes").to_string()
         } else {
-            format!("{} · 保存前会备份为 daemon.json.bak", daemon_conf::PATH)
+            if is_en() { format!("{} · Backed up to daemon.json.bak before saving", daemon_conf::PATH) } else { format!("{} · 保存前会备份为 daemon.json.bak", daemon_conf::PATH) }
         };
         let bar = div()
             .flex_shrink_0()
@@ -329,15 +331,15 @@ impl Home {
             .items_center()
             .gap(px(8.0))
             .child(div().flex_1().min_w_0().truncate().text_size(px(t::TYPE_CAPTION)).text_color(if dirty { c::warn() } else { c::ghost() }).child(SharedString::from(info)))
-            .child(button("conf-reset", IconName::RotateCw, "还原").when(!dirty, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, window, cx| {
+            .child(button("conf-reset", IconName::RotateCw, tr("还原", "Reset")).when(!dirty, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, window, cx| {
                 this.conf_revert(window, cx);
             })))
-            .child(button("conf-save", IconName::Check, "保存").when(!dirty || saving, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
+            .child(button("conf-save", IconName::Check, tr("保存", "Save")).when(!dirty || saving, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
                 if this.dock.conf.loaded && !this.is_busy("daemon.json") {
                     this.conf_save(false, cx);
                 }
             })))
-            .child(button("conf-restart", IconName::Container, "保存并重启 Docker").when(saving, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
+            .child(button("conf-restart", IconName::Container, tr("保存并重启 Docker", "Save & Restart Docker")).when(saving, |d| d.opacity(0.45)).on_click(cx.listener(|this, _, _, cx| {
                 if this.dock.conf.loaded && !this.is_busy("daemon.json") {
                     this.conf_save(true, cx);
                 }

@@ -4,6 +4,7 @@
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 
+use crate::i18n::{is_en, tr};
 use crate::mock::Group;
 use crate::node_form::ctl_btn;
 use crate::ui::{GROUP_COLORS, modal};
@@ -55,9 +56,9 @@ impl Home {
         let Some(f) = &self.group_form else { return };
         let (name, color, editing) = (val(&f.name, cx), f.color, f.editing);
         let err = if name.is_empty() {
-            Some("请输入分组名称")
+            Some(tr("请输入分组名称", "Please enter a group name"))
         } else if self.groups.iter().enumerate().any(|(i, g)| Some(i) != editing && g.name.to_lowercase() == name.to_lowercase()) {
-            Some("已经有同名的分组")
+            Some(tr("已经有同名的分组", "A group with this name already exists"))
         } else {
             None
         };
@@ -73,7 +74,7 @@ impl Home {
             if let Some(Err(e)) = self.store.as_mut().map(|s| s.update_group(gid, &name, color)) {
                 crate::logs::push(crate::logs::Level::Error, "本地库", &format!("编辑分组失败: {e}"));
                 if let Some(f) = self.group_form.as_mut() {
-                    f.error = Some(format!("保存失败:{e}").into());
+                    f.error = Some(if is_en() { format!("Save failed: {e}") } else { format!("保存失败:{e}") }.into());
                 }
                 cx.notify();
                 return;
@@ -90,7 +91,7 @@ impl Home {
             Some(Err(e)) => {
                 crate::logs::push(crate::logs::Level::Error, "本地库", &format!("新建分组失败: {e}"));
                 if let Some(f) = self.group_form.as_mut() {
-                    f.error = Some(format!("保存失败:{e}").into());
+                    f.error = Some(if is_en() { format!("Save failed: {e}") } else { format!("保存失败:{e}") }.into());
                 }
                 cx.notify();
                 return;
@@ -108,8 +109,12 @@ impl Home {
         let can = !val(&f.name, cx).is_empty();
 
         let title = crate::ui::form_head(
-            if editing { "编辑分组" } else { "新建分组" },
-            if editing { "修改分组的名称和颜色" } else { "用分组整理节点,可以随时把节点拖进来" },
+            if editing { tr("编辑分组", "Edit Group") } else { tr("新建分组", "New Group") },
+            if editing {
+                tr("修改分组的名称和颜色", "Change the group's name and color")
+            } else {
+                tr("用分组整理节点,可以随时把节点拖进来", "Organize nodes into groups; drag nodes in anytime")
+            },
             cx.listener(|this, _, _, cx| this.close_group_form(cx)),
         );
 
@@ -135,11 +140,11 @@ impl Home {
                 }))
         });
         let body = crate::ui::form_body()
-            .child(crate::ui::form_field("名称").required().err(f.error.clone()).child(crate::ui::text_field(&f.name).error(f.error.is_some())))
-            .child(crate::ui::form_field("颜色").child(div().flex().flex_row().items_center().gap(px(8.0)).children(swatches)));
+            .child(crate::ui::form_field(tr("名称", "Name")).required().err(f.error.clone()).child(crate::ui::text_field(&f.name).error(f.error.is_some())))
+            .child(crate::ui::form_field(tr("颜色", "Color")).child(div().flex().flex_row().items_center().gap(px(8.0)).children(swatches)));
 
-        let cancel = ctl_btn("gf-cancel", None, "取消", 34.0).on_click(cx.listener(|this, _, _, cx| this.close_group_form(cx)));
-        let submit = crate::ui::pri_btn("gf-ok", if editing { "保存" } else { "创建" }, can, None).on_click(cx.listener(|this, _, _, cx| this.submit_group_form(cx)));
+        let cancel = ctl_btn("gf-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| this.close_group_form(cx)));
+        let submit = crate::ui::pri_btn("gf-ok", if editing { tr("保存", "Save") } else { tr("创建", "Create") }, can, None).on_click(cx.listener(|this, _, _, cx| this.submit_group_form(cx)));
         let footer = crate::ui::form_foot(None, [cancel.into_any_element(), submit.into_any_element()]);
 
         Some(modal(
