@@ -88,6 +88,144 @@ impl DockerSock {
 
         read_http_response(stream)
     }
+
+    /// 发送 POST（无请求体）并逐行流式读取响应体（用于 `/images/create` 拉取镜像进度）。
+    /// 2xx 响应按行回调 `on_line`；非 2xx 返回 `(status, Some(error_message))`。
+    pub fn post_stream_lines<F>(&self, path: &str, headers: &[(&str, &str)], read_timeout: Duration, mut on_line: F) -> R<(u16, Option<String>)>
+    where
+        F: FnMut(&str) -> R<()>,
+    {
+        let mut stream = UnixStream::connect(&self.path).map_err(|e| net(format!("连不上 Docker socket {}: {e}", self.path.display())))?;
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let mut req = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: otter-helper\r\nConnection: close\r\nContent-Length: 0\r\n");
+        for (k, v) in headers {
+            req.push_str(k);
+            req.push_str(": ");
+            req.push_str(v);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        stream.write_all(req.as_bytes()).map_err(|e| net(format!("写入 Docker API 请求失败: {e}")))?;
+        stream.flush().map_err(|e| net(format!("发送 Docker API 请求失败: {e}")))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        let n = reader.read_line(&mut status_line).map_err(|e| net(format!("读取 Docker API 响应失败: {e}")))?;
+        if n == 0 {
+            return Err(net("Docker API 返回空响应"));
+        }
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| op(format!("无效的 HTTP 状态行: {}", status_line.trim())))?;
+
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| net(format!("读取 Docker API 响应头失败: {e}")))?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.parse().ok();
+                } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
+            }
+        }
+
+        if !(200..300).contains(&status) {
+            let body = if matches!(status, 204 | 304) {
+                Vec::new()
+            } else if chunked {
+                read_chunked(&mut reader)?
+            } else if let Some(len) = content_length {
+                let cap = len.min(BODY_CAP);
+                let mut buf = vec![0u8; cap];
+                reader.read_exact(&mut buf).map_err(|e| net(format!("读取 Docker API 错误体失败: {e}")))?;
+                buf
+            } else {
+                let mut buf = Vec::new();
+                let _ = reader.take(65536).read_to_end(&mut buf);
+                buf
+            };
+            let resp = DockerResp { status, body };
+            return Ok((status, Some(resp.error_message())));
+        }
+
+        if chunked {
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut chunk_buf: Vec<u8> = Vec::new();
+            loop {
+                let mut size_line = String::new();
+                let n = reader.read_line(&mut size_line).map_err(|e| net(format!("读取 chunk 长度失败: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                let hex_part = size_line.split(';').next().unwrap_or("").trim();
+                if hex_part.is_empty() {
+                    continue;
+                }
+                let size = usize::from_str_radix(hex_part, 16).map_err(|_| op(format!("无效的 chunk 长度: {hex_part}")))?;
+                if size == 0 {
+                    let mut trailer = String::new();
+                    while reader.read_line(&mut trailer).unwrap_or(0) > 0 {
+                        if trailer == "\r\n" || trailer == "\n" {
+                            break;
+                        }
+                        trailer.clear();
+                    }
+                    break;
+                }
+                if size > BODY_CAP {
+                    return Err(op("Docker API 单个 chunk 过大"));
+                }
+                chunk_buf.resize(size, 0);
+                reader.read_exact(&mut chunk_buf).map_err(|e| net(format!("读取 chunk 数据失败: {e}")))?;
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).map_err(|e| net(format!("读取 chunk 结束符失败: {e}")))?;
+
+                line_buf.extend_from_slice(&chunk_buf);
+                while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let raw = line_buf.drain(..=pos).collect::<Vec<u8>>();
+                    let s = String::from_utf8_lossy(&raw);
+                    let trimmed = s.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        on_line(trimmed)?;
+                    }
+                }
+            }
+            if !line_buf.is_empty() {
+                let s = String::from_utf8_lossy(&line_buf);
+                let trimmed = s.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    on_line(trimmed)?;
+                }
+            }
+        } else {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| net(format!("读取流式响应失败: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    on_line(trimmed)?;
+                }
+            }
+        }
+        Ok((status, None))
+    }
 }
 
 fn read_http_response<RStream: Read>(stream: RStream) -> R<DockerResp> {
@@ -265,5 +403,39 @@ mod tests {
         let sock = DockerSock::new("/tmp/otter-nonexistent-docker-sock-99999.sock");
         let err = sock.get("/version", &[], Duration::from_secs(2)).unwrap_err();
         assert_eq!(err.0, 3);
+    }
+
+    #[test]
+    fn post_stream_lines_chunked() {
+        let path = temp_sock("stream");
+        let listener = UnixListener::bind(&path).unwrap();
+        let h = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf);
+            let p1 = "{\"status\":\"Pulling\"}\r\n{\"id\":\"a1\",";
+            let p2 = "\"status\":\"Downloading\"}\r\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{p1}\r\n{:x}\r\n{p2}\r\n0\r\n\r\n",
+                p1.len(),
+                p2.len()
+            );
+            conn.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let sock = DockerSock::new(&path);
+        let mut got = Vec::new();
+        let (st, err) = sock
+            .post_stream_lines("/images/create?fromImage=demo", &[], Duration::from_secs(5), |line| {
+                got.push(line.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(st, 200);
+        assert!(err.is_none());
+        assert_eq!(got, vec!["{\"status\":\"Pulling\"}", "{\"id\":\"a1\",\"status\":\"Downloading\"}"]);
+
+        h.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

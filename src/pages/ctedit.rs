@@ -191,9 +191,60 @@ impl AutoSchedKind {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ServerClock {
+    hhmm: String,
+    tz_label: String,
+    differs_from_local: bool,
+}
+
+fn parse_tz_offset_secs(z: &str) -> Option<i32> {
+    let s = z.trim();
+    if s.len() != 5 {
+        return None;
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hh: i32 = s[1..3].parse().ok()?;
+    let mm: i32 = s[3..5].parse().ok()?;
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+fn parse_server_clock(raw: &str) -> Option<ServerClock> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let mut parts = line.split('|');
+    let hhmm = parts.next()?.trim().to_string();
+    let abbr = parts.next().unwrap_or("").trim();
+    let offset = parts.next().unwrap_or("").trim();
+    let iana = parts.next().unwrap_or("").trim();
+    if hhmm.is_empty() {
+        return None;
+    }
+    let offset_fmt = if offset.len() == 5 && matches!(offset.as_bytes()[0], b'+' | b'-') {
+        format!("{}:{}", &offset[..3], &offset[3..])
+    } else {
+        offset.to_string()
+    };
+    let tz_name = if !iana.is_empty() { iana } else { abbr };
+    let tz_label = match (tz_name.is_empty(), offset_fmt.is_empty()) {
+        (false, false) => format!("{tz_name} ({offset_fmt})"),
+        (false, true) => tz_name.to_string(),
+        (true, false) => offset_fmt,
+        (true, true) => String::new(),
+    };
+    let local_offset = chrono::Local::now().offset().local_minus_utc();
+    let differs_from_local = parse_tz_offset_secs(offset).is_some_and(|srv| srv != local_offset);
+    Some(ServerClock { hhmm, tz_label, differs_from_local })
+}
+
 #[derive(Default)]
 pub(crate) struct CtEditUi {
     pub(crate) open: Option<String>,
+    /// 服务器当前本地时间与时区（用于每日定时更新提示，避免 UTC 时区误判）
+    server_clock: Option<ServerClock>,
     /// true = 新建或复制模式; false = 编辑已有容器
     creating: bool,
     /// 复制模式时记录源容器名
@@ -312,6 +363,7 @@ impl Home {
         };
         self.ct_edit_populate(orig, window, cx);
         self.ct_load_upd_cfg();
+        self.ct_edit_fetch_server_clock();
         if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             let cmd = format!(
                 "if [ -x {h} ]; then {h} container networks; else docker network ls --format '{{{{.Name}}}}'; fi",
@@ -339,6 +391,7 @@ impl Home {
             ..Default::default()
         };
         self.ct_load_upd_cfg();
+        self.ct_edit_fetch_server_clock();
         if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             let cmd = format!(
                 "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR {msg}' >&2; exit 1; fi",
@@ -366,6 +419,7 @@ impl Home {
             ..Default::default()
         };
         self.ct_load_upd_cfg();
+        self.ct_edit_fetch_server_clock();
         if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
             let cmd = format!(
                 "if [ -x {h} ]; then {h} container inspect-edit {name}; else echo 'ERR {msg}' >&2; exit 1; fi",
@@ -376,6 +430,13 @@ impl Home {
             d.root_run("ct:edit:inspect", cmd, 20);
         }
         cx.notify();
+    }
+
+    fn ct_edit_fetch_server_clock(&self) {
+        if let Some(d) = self.workspace.active.and_then(|i| self.workspace.tabs.get(i)).and_then(|t| t.docker.as_ref()) {
+            let cmd = "tz=$(cat /etc/timezone 2>/dev/null || readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'); printf '%s|%s\\n' \"$(date '+%H:%M|%Z|%z')\" \"$tz\"".to_string();
+            d.root_run_quiet("ct:edit:tz", cmd, 10);
+        }
     }
 
     pub(crate) fn ct_edit_close(&mut self, cx: &mut Context<Self>) {
@@ -409,7 +470,20 @@ impl Home {
         };
         let inspect_res = d.db_take("ct:edit:inspect");
         let nets_res = d.db_take("ct:edit:nets");
+        let tz_res = d.db_take("ct:edit:tz");
         let apply_res = d.db_take("ct:edit:apply");
+        if apply_res.is_some() {
+            d.stream_clear("ct:edit:apply");
+        }
+
+        if let Some(Ok(out)) = tz_res {
+            if self.dock.edit.open.is_some()
+                && let Some(clk) = parse_server_clock(&out)
+            {
+                self.dock.edit.server_clock = Some(clk);
+                cx.notify();
+            }
+        }
 
         if let Some(Ok(out)) = nets_res {
             if let Some(orig) = self.dock.edit.orig.as_mut() {
@@ -962,7 +1036,7 @@ impl Home {
                 cache = crate::srvdata::DOCKER_CHECK_CACHE,
             )
         };
-        d.root_run("ct:edit:apply", cmd, 300);
+        d.root_run_stream("ct:edit:apply", cmd, 1800);
         self.dock.edit.saving = true;
         self.dock.edit.save_err = None;
         cx.notify();
@@ -1248,8 +1322,43 @@ impl Home {
             }
         };
 
+        let stream_prog = if ed.saving {
+            self.workspace
+                .active
+                .and_then(|i| self.workspace.tabs.get(i))
+                .and_then(|t| t.docker.as_ref())
+                .and_then(|d| d.stream_progress("ct:edit:apply"))
+        } else {
+            None
+        };
+
         let cancel = crate::node_form::ctl_btn("ct-edit-cancel", None, tr("取消", "Cancel"), 34.0).on_click(cx.listener(|this, _, _, cx| this.ct_edit_close(cx)));
         let busy_txt = ed.saving.then(|| {
+            if let Some(sp) = &stream_prog
+                && let Some(p) = &sp.pull
+            {
+                let pct = if p.phase == "downloading" && p.dl_tot > 0 {
+                    Some(((p.dl_cur as f64 / p.dl_tot as f64) * 100.0).clamp(0.0, 100.0).round() as u32)
+                } else if p.phase == "extracting" && p.ext_tot > 0 {
+                    Some(((p.ext_cur as f64 / p.ext_tot as f64) * 100.0).clamp(0.0, 100.0).round() as u32)
+                } else if p.total_layers > 0 {
+                    Some(((p.done_layers as f64 / p.total_layers as f64) * 100.0).clamp(0.0, 100.0).round() as u32)
+                } else {
+                    None
+                };
+                if p.phase == "extracting" {
+                    return SharedString::from(match pct {
+                        Some(v) => if is_en() { format!("Extracting {v}%") } else { format!("解压中 {v}%") },
+                        None => tr("解压镜像…", "Extracting…").to_string(),
+                    });
+                }
+                if p.phase != "done" {
+                    return SharedString::from(match pct {
+                        Some(v) => if is_en() { format!("Pulling {v}%") } else { format!("拉取中 {v}%") },
+                        None => tr("拉取镜像…", "Pulling…").to_string(),
+                    });
+                }
+            }
             SharedString::from(if ed.creating {
                 tr("正在创建…", "Creating…")
             } else if matches!(diff, DiffKind::HotUpdate(_)) {
@@ -1261,6 +1370,12 @@ impl Home {
         let submit = crate::ui::pri_btn("ct-edit-save", btn_label, can_submit, busy_txt).on_click(cx.listener(|this, _, _, cx| this.ct_edit_submit(cx)));
         let footer = crate::ui::form_foot(foot_left, [cancel.into_any_element(), submit.into_any_element()]);
 
+        let mut modal_children: Vec<AnyElement> = vec![head.into_any_element(), body];
+        if ed.saving {
+            modal_children.push(render_ct_edit_progress(stream_prog.as_ref(), ed.creating, ed.pull_latest).into_any_element());
+        }
+        modal_children.push(footer.into_any_element());
+
         Some(crate::ui::modal(
             "ct-edit-dialog",
             DLG_W,
@@ -1270,7 +1385,7 @@ impl Home {
                     cx.stop_propagation();
                 }
             }),
-            [head.into_any_element(), body, footer.into_any_element()],
+            modal_children,
         ))
     }
 
@@ -1452,6 +1567,23 @@ impl Home {
                 AutoSchedKind::Daily => tr("检查与更新频率（服务器本地时间）", "Check & update schedule (server local time)"),
                 AutoSchedKind::Hours | AutoSchedKind::Minutes => tr("检查与更新频率", "Check & update schedule"),
             };
+            let tz_hint = (ed.auto_kind == AutoSchedKind::Daily).then(|| ed.server_clock.as_ref()).flatten().map(|clk| {
+                let text = if clk.tz_label.is_empty() {
+                    if is_en() { format!("Server now: {}", clk.hhmm) } else { format!("服务器当前时间 {}", clk.hhmm) }
+                } else if clk.differs_from_local {
+                    if is_en() {
+                        format!("Server now: {} · {} (differs from local timezone)", clk.hhmm, clk.tz_label)
+                    } else {
+                        format!("服务器当前 {} · {}（与本机时区不同）", clk.hhmm, clk.tz_label)
+                    }
+                } else if is_en() {
+                    format!("Server now: {} · {}", clk.hhmm, clk.tz_label)
+                } else {
+                    format!("服务器当前 {} · {}", clk.hhmm, clk.tz_label)
+                };
+                let color = if clk.differs_from_local { c::warn() } else { c::ghost() };
+                div().text_size(px(t::TYPE_MICRO)).text_color(color).child(text)
+            });
             auto_box = auto_box.child(
                 div()
                     .flex()
@@ -1459,9 +1591,19 @@ impl Home {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(row_label))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(t::TYPE_CONTROL)).text_color(c::secondary()).child(row_label))
+                            .children(tz_hint),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2476,6 +2618,175 @@ fn parse_docker_run(raw: &str, available_networks: Vec<String>) -> Result<EditOr
         memory_mb,
         labels_user,
     })
+}
+
+fn fmt_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn render_ct_edit_progress(sp: Option<&crate::docker::StreamProgress>, creating: bool, pull_latest: bool) -> Div {
+    use crate::docker::fmt_bytes;
+
+    let elapsed = sp.map(|s| s.started.elapsed().as_secs()).unwrap_or(0);
+    let step_raw = sp.map(|s| s.step.as_str()).unwrap_or("").trim();
+    let detail_raw = sp.map(|s| s.detail.as_str()).unwrap_or("").trim();
+
+    let (title, right_meta, pct_opt, sub_line): (String, String, Option<f32>, Option<String>) = if let Some(sp) = sp
+        && let Some(p) = &sp.pull
+    {
+        let title = if !step_raw.is_empty() {
+            step_raw.to_string()
+        } else {
+            tr("正在拉取最新镜像…", "Pulling latest image…").to_string()
+        };
+        let layers_txt = if p.total_layers > 0 {
+            if is_en() {
+                format!("{}/{} layers", p.done_layers, p.total_layers)
+            } else {
+                format!("{}/{} 层", p.done_layers, p.total_layers)
+            }
+        } else {
+            String::new()
+        };
+
+        let (ratio, metrics) = if p.phase == "downloading" && p.dl_tot > 0 {
+            let r = (p.dl_cur as f32 / p.dl_tot as f32).clamp(0.0, 1.0);
+            let mut parts = vec![format!("{} / {}", fmt_bytes(p.dl_cur), fmt_bytes(p.dl_tot))];
+            if p.speed_bps > 0 {
+                parts.push(format!("{}/s", fmt_bytes(p.speed_bps)));
+            }
+            if !layers_txt.is_empty() {
+                parts.push(layers_txt);
+            }
+            parts.push(format!("{}%", (r * 100.0).round() as u32));
+            (Some(r), parts.join(" · "))
+        } else if p.phase == "extracting" && p.ext_tot > 0 {
+            let r = (p.ext_cur as f32 / p.ext_tot as f32).clamp(0.0, 1.0);
+            let mut parts = vec![tr("解压镜像", "Extracting").to_string()];
+            if !layers_txt.is_empty() {
+                parts.push(layers_txt);
+            }
+            parts.push(format!("{}%", (r * 100.0).round() as u32));
+            (Some(r), parts.join(" · "))
+        } else if p.phase == "done" {
+            let mut parts = vec![tr("镜像已就绪", "Image ready").to_string()];
+            if !layers_txt.is_empty() {
+                parts.push(layers_txt);
+            }
+            (Some(1.0), parts.join(" · "))
+        } else if p.total_layers > 0 {
+            let r = (p.done_layers as f32 / p.total_layers as f32).clamp(0.0, 1.0);
+            let mut parts = vec![tr("拉取镜像层", "Pulling layers").to_string(), layers_txt];
+            parts.push(format!("{}%", (r * 100.0).round() as u32));
+            (Some(r), parts.join(" · "))
+        } else {
+            let mut parts = vec![tr("正在解析镜像清单…", "Resolving manifest…").to_string()];
+            if elapsed > 0 {
+                parts.push(fmt_elapsed(elapsed));
+            }
+            (None, parts.join(" · "))
+        };
+        let sub = (!p.detail.is_empty()).then(|| p.detail.clone());
+        (title, metrics, ratio, sub)
+    } else {
+        let title = if !step_raw.is_empty() {
+            step_raw.to_string()
+        } else if pull_latest {
+            tr("正在拉取最新镜像并准备重建…", "Pulling latest image and preparing recreate…").to_string()
+        } else if creating {
+            tr("正在创建容器…", "Creating container…").to_string()
+        } else {
+            tr("正在应用容器变更…", "Applying container changes…").to_string()
+        };
+        let right = if elapsed > 0 {
+            if is_en() { format!("Elapsed {}", fmt_elapsed(elapsed)) } else { format!("已用 {}", fmt_elapsed(elapsed)) }
+        } else {
+            tr("执行中…", "Running…").to_string()
+        };
+        let sub = (!detail_raw.is_empty()).then(|| detail_raw.to_string());
+        (title, right, None, sub)
+    };
+
+    let track = div()
+        .w_full()
+        .h(px(4.0))
+        .rounded(px(999.0))
+        .bg(c::line())
+        .overflow_hidden()
+        .child(if let Some(pct) = pct_opt {
+            div().h_full().w(relative(pct.max(0.02))).rounded(px(999.0)).bg(c::accent())
+        } else {
+            div().h_full().w(relative(0.28)).rounded(px(999.0)).bg(c::accent().opacity(0.65))
+        });
+
+    let mut box_el = div()
+        .w_full()
+        .px(px(18.0))
+        .py(px(10.0))
+        .bg(c::field())
+        .border_t_1()
+        .border_color(c::line())
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(c::accent()).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(t::TYPE_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c::text())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(MONO)
+                        .text_size(px(t::TYPE_MICRO))
+                        .text_color(c::secondary())
+                        .child(right_meta),
+                ),
+        )
+        .child(track);
+
+    if let Some(sub) = sub_line {
+        box_el = box_el.child(
+            div()
+                .w_full()
+                .font_family(MONO)
+                .text_size(px(t::TYPE_MICRO))
+                .text_color(c::ghost())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(sub),
+        );
+    }
+    box_el
 }
 
 #[cfg(test)]

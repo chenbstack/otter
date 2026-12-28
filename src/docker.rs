@@ -633,6 +633,40 @@ enum Sudo {
     WithPassword,
 }
 
+/// 流式命令执行的实时进度快照（如容器重建时的镜像拉取与各步骤状态）
+#[derive(Clone, Debug)]
+pub struct StreamProgress {
+    pub started: std::time::Instant,
+    pub step: String,
+    pub detail: String,
+    pub pull: Option<PullProgress>,
+}
+
+/// 镜像拉取的结构化进度（由 `otter-helper` 的 `@@PULL {...}` 流式推送）
+#[derive(Clone, Debug)]
+pub struct PullProgress {
+    pub phase: String,
+    pub done_layers: usize,
+    pub total_layers: usize,
+    pub dl_cur: u64,
+    pub dl_tot: u64,
+    pub ext_cur: u64,
+    pub ext_tot: u64,
+    pub speed_bps: u64,
+    pub detail: String,
+}
+
+impl StreamProgress {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            step: String::new(),
+            detail: String::new(),
+            pull: None,
+        }
+    }
+}
+
 enum Cmd {
     Refresh,
     /// 「没有安装 Docker」页:探测系统并测速,结果用 `install_view` 取
@@ -660,6 +694,8 @@ enum Cmd {
     Shell { tag: String, script: String },
     /// 数据库备份/恢复:在服务器上以 root(docker 要 sudo 时)或登录用户跑一段脚本,长任务由脚本自己脱离运行,这里只等它「启动」;结果存进 `Shared.db[tag]`
     HostSh { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>>, root: bool, quiet: bool },
+    /// 同 `HostSh`，但流式读取 stdout/stderr 更新 `Shared.streams[tag]` 实时进度（用于容器重建/拉取镜像等长任务）
+    HostShStream { tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>>, root: bool },
     /// 把服务器上的一个文件下载到本地(整个读进内存,上限 `FETCH_MAX`);结果是本地路径
     Fetch { tag: String, remote: String, local: std::path::PathBuf },
     /// 上传本地文件到服务器的备份目录(`gzip`:边读边压缩)
@@ -706,6 +742,8 @@ struct Shared {
     db: Mutex<HashMap<String, Result<String, String>>>,
     /// 正在下载的文件进度:tag → (已下载, 总大小)
     fetch: Mutex<HashMap<String, (u64, u64)>>,
+    /// 流式命令实时进度:tag → StreamProgress
+    streams: Mutex<HashMap<String, StreamProgress>>,
     /// 等用户确认的 HTTP 仓库登录:(仓库, 用户名, 密码),确认或取消后清掉
     pending_login: Mutex<Option<(String, String, zeroize::Zeroizing<String>)>>,
     /// 需要向用户确认的 HTTP 仓库地址;界面取走后清空
@@ -801,6 +839,7 @@ impl Docker {
             ct: Mutex::new(HashMap::new()),
             db: Mutex::new(HashMap::new()),
             fetch: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
             pending_login: Mutex::new(None),
             insecure_ask: Mutex::new(None),
             version: AtomicU64::new(1),
@@ -1001,6 +1040,21 @@ impl Docker {
         let _ = self.cmd.send(Cmd::HostSh { tag: tag.to_string(), script, secs, input: None, root: true, quiet: true });
     }
 
+    /// 同 `root_run`，但流式回传 stdout/stderr 实时进度（通过 `stream_progress(tag)` 查询，结果仍由 `db_take(tag)` 取）
+    pub fn root_run_stream(&self, tag: &str, script: String, secs: u64) {
+        let _ = self.cmd.send(Cmd::HostShStream { tag: tag.to_string(), script, secs, input: None, root: true });
+    }
+
+    pub fn stream_progress(&self, tag: &str) -> Option<StreamProgress> {
+        self.sh.streams.lock().ok().and_then(|m| m.get(tag).cloned())
+    }
+
+    pub fn stream_clear(&self, tag: &str) {
+        if let Ok(mut m) = self.sh.streams.lock() {
+            m.remove(tag);
+        }
+    }
+
     /// 下载进度 (已下载, 总大小);没有在下载返回 None
     pub fn fetch_progress(&self, tag: &str) -> Option<(u64, u64)> {
         self.sh.fetch.lock().ok().and_then(|m| m.get(tag).copied())
@@ -1195,6 +1249,62 @@ async fn exec_raw_inner(session: &SshHandle<Client>, cmd: &str, stdin: Option<&[
     tokio::time::timeout(timeout, fut).await.map_err(|_| format!("命令超时({} 秒)", timeout.as_secs()))?
 }
 
+async fn exec_stream<F>(session: &SshHandle<Client>, cmd: &str, stdin: Option<&[u8]>, timeout: Duration, mut on_line: F) -> Result<Output, String>
+where
+    F: FnMut(&str),
+{
+    let started = std::time::Instant::now();
+    let fut = async {
+        let mut ch = session.channel_open_session().await.map_err(|e| format!("打开通道失败:{e}"))?;
+        ch.exec(true, format!("export LC_ALL=C; {cmd}")).await.map_err(|e| format!("执行失败:{e}"))?;
+        if let Some(data) = stdin {
+            ch.data(data).await.map_err(|e| format!("写入失败:{e}"))?;
+            let _ = ch.eof().await;
+        }
+        let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
+        let mut sig: Option<String> = None;
+        let mut line_buf: Vec<u8> = Vec::new();
+        while let Some(msg) = ch.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    out.extend_from_slice(&data);
+                    line_buf.extend_from_slice(&data);
+                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                        let raw = line_buf.drain(..=pos).collect::<Vec<u8>>();
+                        let s = String::from_utf8_lossy(&raw);
+                        let trimmed = s.trim_end_matches(['\r', '\n']);
+                        if !trimmed.is_empty() {
+                            on_line(trimmed);
+                        }
+                    }
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    err.extend_from_slice(&data);
+                }
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                ChannelMsg::ExitSignal { signal_name, .. } => sig = Some(format!("{signal_name:?}")),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        if !line_buf.is_empty() {
+            let s = String::from_utf8_lossy(&line_buf);
+            let trimmed = s.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                on_line(trimmed);
+            }
+        }
+        if err.is_empty() && let Some(s) = sig {
+            err = format!("进程被信号终止 ({s})").into_bytes();
+        }
+        Ok::<_, String>(RawOutput { code: code.unwrap_or(255), out, err })
+    };
+    let r = tokio::time::timeout(timeout, fut).await.map_err(|_| format!("命令超时({} 秒)", timeout.as_secs()))?;
+    crate::logs::ssh_cmd(cmd, started, r.as_ref().map(|o| (o.code, o.err.as_slice())).map_err(|e| e.as_str()));
+    let r = r?;
+    Ok(Output { code: r.code, stdout: String::from_utf8_lossy(&r.out).into_owned(), stderr: String::from_utf8_lossy(&r.err).into_owned() })
+}
+
 struct Runner {
     session: Arc<SshHandle<Client>>,
     sudo: Sudo,
@@ -1272,6 +1382,133 @@ impl Runner {
             o
         })
     }
+
+    async fn root_stream<F>(&self, script: &str, input: Option<&str>, timeout: Duration, mut on_line: F) -> Result<Output, String>
+    where
+        F: FnMut(&str),
+    {
+        let q = shell_quote(script);
+        let r = match self.sudo {
+            Sudo::WithPassword => {
+                let pw = self.password.as_deref().map(String::as_str).unwrap_or("");
+                let data = format!("{pw}\n{}", input.unwrap_or(""));
+                exec_stream(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then read -r _pw; sh -c {q}; else sudo -k; sudo -S -p '' sh -c {q}; fi"), Some(data.as_bytes()), timeout, &mut on_line).await
+            }
+            _ => {
+                let first = exec_stream(&self.session, &format!("if [ \"$(id -u)\" = 0 ]; then sh -c {q}; else sudo -n sh -c {q}; fi"), input.map(str::as_bytes), timeout, &mut on_line).await;
+                match (&first, self.password.as_deref()) {
+                    (Ok(o), Some(pw)) if o.code != 0 && (o.stderr.contains("interactive authentication is required") || o.stderr.contains("a password is required")) => {
+                        let data = format!("{pw}\n{}", input.unwrap_or(""));
+                        exec_stream(&self.session, &format!("sudo -k; sudo -S -p '' sh -c {q}"), Some(data.as_bytes()), timeout, &mut on_line).await
+                    }
+                    _ => first,
+                }
+            }
+        };
+        r.map(|mut o| {
+            if o.stderr.contains("interactive authentication is required") || o.stderr.contains("a password is required") {
+                o.stderr = "当前用户没有免密 sudo,节点里也没有保存密码:请在节点的「编辑」里保存登录密码,或给这个用户配置免密 sudo".into();
+            }
+            if o.stderr.contains("sudo: command not found") || o.stderr.contains("sudo: not found") {
+                o.stderr = "服务器上没有 sudo,当前用户又不是 root:请改用 root 登录,或先在服务器上安装 sudo 并给当前用户授权".into();
+            }
+            o
+        })
+    }
+}
+
+async fn run_host_sh_stream(r: Arc<Runner>, sh: Arc<Shared>, tag: String, script: String, secs: u64, input: Option<zeroize::Zeroizing<String>>, root: bool) {
+    crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 开始"));
+    sh.streams.lock().unwrap().insert(tag.clone(), StreamProgress::new());
+    sh.bump();
+
+    let t = Duration::from_secs(secs);
+    let inp = input.as_ref().map(|i| i.as_str());
+    let mut last_bump = std::time::Instant::now();
+    let mut last_dl_sample: Option<(std::time::Instant, u64)> = None;
+    let mut ema_speed: f64 = 0.0;
+
+    let mut on_line = |line: &str| {
+        let mut force_bump = false;
+        if let Ok(mut map) = sh.streams.lock()
+            && let Some(sp) = map.get_mut(&tag)
+        {
+            if let Some(json_str) = line.strip_prefix("@@PULL ") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("pulling").to_string();
+                    let done_layers = v.get("done").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    let total_layers = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    let dl_cur = v.get("dl_cur").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let dl_tot = v.get("dl_tot").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let ext_cur = v.get("ext_cur").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let ext_tot = v.get("ext_tot").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let detail = v.get("detail").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+                    let now_t = std::time::Instant::now();
+                    if let Some((prev_t, prev_dl)) = last_dl_sample {
+                        let dt = now_t.duration_since(prev_t).as_secs_f64();
+                        if dt >= 0.4 {
+                            let inst = if dl_cur >= prev_dl { (dl_cur - prev_dl) as f64 / dt } else { 0.0 };
+                            ema_speed = if ema_speed <= 0.0 { inst } else { ema_speed * 0.65 + inst * 0.35 };
+                            last_dl_sample = Some((now_t, dl_cur));
+                        }
+                    } else if dl_cur > 0 {
+                        last_dl_sample = Some((now_t, dl_cur));
+                    }
+
+                    let prev_phase = sp.pull.as_ref().map(|p| p.phase.as_str());
+                    if prev_phase != Some(phase.as_str()) {
+                        force_bump = true;
+                    }
+                    sp.pull = Some(PullProgress {
+                        phase,
+                        done_layers,
+                        total_layers,
+                        dl_cur,
+                        dl_tot,
+                        ext_cur,
+                        ext_tot,
+                        speed_bps: ema_speed.max(0.0) as u64,
+                        detail,
+                    });
+                }
+            } else if let Some(step) = line.strip_prefix("==> ") {
+                let s = step.trim().to_string();
+                if !s.starts_with("拉取镜像") {
+                    sp.pull = None;
+                    last_dl_sample = None;
+                    ema_speed = 0.0;
+                }
+                sp.step = s;
+                sp.detail.clear();
+                force_bump = true;
+            } else if !line.starts_with("OK ") {
+                sp.detail = line.trim().to_string();
+            }
+        }
+        if force_bump || last_bump.elapsed() >= Duration::from_millis(90) {
+            last_bump = std::time::Instant::now();
+            sh.bump();
+        }
+    };
+
+    let res = if !root && matches!(r.sudo, Sudo::No) {
+        let q = shell_quote(&script);
+        exec_stream(&r.session, &format!("sh -c {q}"), inp.map(str::as_bytes), t, &mut on_line).await
+    } else {
+        r.root_stream(&script, inp, t, &mut on_line).await
+    };
+    let res = match res {
+        Ok(o) if o.code == 0 => Ok(o.stdout),
+        Ok(o) => Err(last_line(&o)),
+        Err(e) => Err(e),
+    };
+    match &res {
+        Ok(_) => crate::logs::push(crate::logs::Level::Info, "任务", format!("{tag} 完成")),
+        Err(e) => crate::logs::push(crate::logs::Level::Warn, "任务", format!("{tag} 失败:{}", crate::logs::redact(e))),
+    }
+    sh.db.lock().unwrap().insert(tag, res);
+    sh.bump();
 }
 
 /// 探测:系统、架构、权限、各安装源的速度。只读,不需要 root。
@@ -3047,6 +3284,10 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                             sh2.bump();
                         });
                     }
+                    Cmd::HostShStream { tag, script, secs, input, root } => {
+                        let (r, sh2) = (sys.clone(), sh.clone());
+                        tokio::spawn(async move { run_host_sh_stream(r, sh2, tag, script, secs, input, root).await });
+                    }
                     Cmd::Lens { path, depth, scan, files, root } => {
                         let (r, sh2) = (sys.clone(), sh.clone());
                         tokio::spawn(async move { lens_run(&r, &sh2, &path, depth, scan, files, root).await });
@@ -3166,6 +3407,11 @@ async fn session_task(conn: &Conn, label: &str, io: &Io, sh: Arc<Shared>, mut rx
                             sh2.db.lock().unwrap().insert(tag, res);
                             sh2.bump();
                         });
+                        continue;
+                    }
+                    Cmd::HostShStream { tag, script, secs, input, root } => {
+                        let (r, sh2) = (runner.clone(), sh.clone());
+                        tokio::spawn(async move { run_host_sh_stream(r, sh2, tag, script, secs, input, root).await });
                         continue;
                     }
                     Cmd::Fetch { tag, remote, local } => {

@@ -395,19 +395,27 @@ impl Home {
         TermSession { view, handle, conn, bracketed_paste, activity, overlay_dismissed: false, bell_at }
     }
 
+    /// 重新连接指定标签的终端:丢弃旧会话,用节点最新连接信息开新会话(不要求标签处于激活状态)。
+    pub(crate) fn reconnect_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.workspace.tabs.get(ix) else { return false };
+        let conn = match tab.node() {
+            Some(id) => self.conn_for(id),
+            None => match tab.term.as_ref().map(|t| t.conn.clone()) {
+                Some(c) => c,
+                None => return false,
+            },
+        };
+        self.workspace.tabs[ix].term = None;
+        let session = self.start_session(conn, window, cx);
+        self.workspace.tabs[ix].term = Some(session);
+        cx.notify();
+        true
+    }
+
     /// 重新连接:丢弃旧会话,用同样的连接信息开新会话。
     fn reconnect_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = self.workspace.active else { return };
-        let Some(old) = self.workspace.tabs[a].term.as_ref().map(|t| t.conn.clone()) else { return };
-        // 节点可能刚被编辑过,重新从库里读认证信息
-        let conn = match self.workspace.tabs[a].node() {
-            Some(id) => self.conn_for(id),
-            None => old,
-        };
-        self.workspace.tabs[a].term = None;
-        let session = self.start_session(conn, window, cx);
-        self.workspace.tabs[a].term = Some(session);
-        cx.notify();
+        self.reconnect_tab(a, window, cx);
     }
 
     /// 终端标签的内容:只有终端画布。连接状态看标签上的图标颜色;断开后右上角浮出「重连」。

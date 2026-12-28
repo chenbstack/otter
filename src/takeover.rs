@@ -70,6 +70,20 @@ const WAIT_DEFAULT_MS: u64 = 10_000;
 const WAIT_MAX_MS: u64 = 120_000;
 const WAIT_POLL_MS: u64 = 150;
 const LOG_TEXT_MAX: usize = 200;
+/// 接管期间终端断开后连续自动重连的最大次数（恢复连接后自动清零）
+const AUTO_RECONNECT_MAX: u32 = 8;
+/// agent 发起操作时若终端正在重连，自动等待连接恢复的上限
+const AUTO_RECONNECT_WAIT_MS: u64 = 15_000;
+
+fn reconnect_backoff(tries: u32) -> Duration {
+    match tries {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(4),
+        3 => Duration::from_secs(8),
+        _ => Duration::from_secs(15),
+    }
+}
 
 /// 一个标签上正在进行的接管。
 pub struct Takeover {
@@ -95,6 +109,9 @@ pub struct Takeover {
     rs_busy: bool,
     /// 用户按 Esc 暂停了当前接管(挂起面板动作与终端写入,等待用户点继续或再按 Esc 停止)
     pub paused: bool,
+    /// 接管期间断线自动重连的上次触发时间与连续尝试次数（连接恢复后清零）
+    reconnect_at: Option<Instant>,
+    reconnect_tries: u32,
 }
 
 /// 一次「N 分钟内同意」的提权授权。随接管结束而消失,不落盘。
@@ -443,7 +460,7 @@ impl Home {
                     let _ = reply.send(Err(RpcError::new("takeover_required", "当前没有在接管这个会话")));
                 }
             }
-            "send_input" | "send_key" | "read_screen" | "read_scrollback" | "wait_for" | "upload_file" | "download_file" => self.takeover_op(client, ix, method, params, reply, cx),
+            "send_input" | "send_key" | "read_screen" | "read_scrollback" | "wait_for" | "upload_file" | "download_file" => self.takeover_op(client, ix, method, params, reply, window, cx),
             "request_sudo" => self.sudo_request(client, ix, params, reply, window, cx),
             _ => {
                 let _ = reply.send(Err(RpcError::new("bad_request", format!("未知方法 {method}"))));
@@ -458,10 +475,6 @@ impl Home {
             let _ = reply.send(Err(RpcError::new("bad_request", "只能接管服务器节点标签")));
             return;
         };
-        if tab.mode == NodeMode::Terminal && tab.term.as_ref().is_some_and(|t| t.handle.status() != Status::Connected) {
-            let _ = reply.send(Err(RpcError::new("not_connected", "终端还没有连上")));
-            return;
-        }
         match &tab.takeover {
             Some(t) if t.owned_by(client, params) => {
                 let mut r = json!({ "session": sid, "already": true });
@@ -528,11 +541,23 @@ impl Home {
             rs_checked: now,
             rs_busy: false,
             paused: false,
+            reconnect_at: None,
+            reconnect_tries: 0,
         });
         alog(format!("{} 开始接管 {}{}", client.name, self.node_name(node), if reason.is_empty() { String::new() } else { format!("(原因:{reason})") }));
         let fh = self.takeover_focus.get_or_insert_with(|| cx.focus_handle()).clone();
         if self.workspace.active == Some(ix) {
             window.focus(&fh, cx);
+        }
+        // 若目标标签尚未建终端或连接已断开，在后台自动拉起/重连 SSH 终端（不切标签也不改模式）
+        let need_term = self.workspace.tabs[ix].term.as_ref().is_none_or(|t| matches!(t.handle.status(), Status::Closed(_)));
+        if need_term && node.is_some() {
+            if self.reconnect_tab(ix, window, cx)
+                && let Some(t) = self.workspace.tabs[ix].takeover.as_mut()
+            {
+                t.reconnect_at = Some(now);
+                t.reconnect_tries = 1;
+            }
         }
         cx.notify();
         token
@@ -658,7 +683,7 @@ impl Home {
         cx.notify();
     }
 
-    fn takeover_op(&mut self, client: &Arc<Client>, ix: usize, method: &str, params: &Value, reply: Reply, cx: &mut Context<Self>) {
+    fn takeover_op(&mut self, client: &Arc<Client>, ix: usize, method: &str, params: &Value, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
         let sid = self.workspace.tabs[ix].id;
         match self.workspace.tabs[ix].takeover.as_mut() {
             Some(t) if t.owned_by(client, params) => {
@@ -683,17 +708,108 @@ impl Home {
                 return;
             }
         }
-        // 操作终端必须停留在当前服务器的「终端」界面(文件传输 upload_file/download_file 除外)
-        if !matches!(method, "upload_file" | "download_file") {
-            if self.workspace.active != Some(ix) {
-                let _ = reply.send(Err(RpcError::new("not_focused", "当前窗口未聚焦到被接管的服务器标签,不能操作终端")));
-                return;
-            }
-            if self.workspace.tabs[ix].mode != NodeMode::Terminal {
-                let _ = reply.send(Err(RpcError::new("wrong_mode", "当前不在终端界面,请先调用 ui_mode 切换到 terminal 后再操作终端")));
-                return;
+        // 后台终端操作不要求标签处于激活状态或停留在「终端」界面；
+        // 若该服务器标签尚未建立终端会话或连接已断开，自动在后台静默拉起/重连 SSH 终端。
+        let needs_conn = matches!(method, "send_input" | "send_key" | "upload_file" | "download_file");
+        let term_closed_or_missing = self.workspace.tabs[ix].term.as_ref().is_none_or(|t| matches!(t.handle.status(), Status::Closed(_)));
+        if term_closed_or_missing && self.workspace.tabs[ix].node().is_some() {
+            if self.reconnect_tab(ix, window, cx) {
+                let node_name = self.node_name(self.workspace.tabs[ix].node());
+                alog(format!("终端已断开，自动重连 {node_name}"));
+                if let Some(t) = self.workspace.tabs[ix].takeover.as_mut() {
+                    t.reconnect_at = Some(Instant::now());
+                    t.reconnect_tries = t.reconnect_tries.saturating_add(1);
+                    t.last_action = tr("连接已断开，正在自动重连…", "Disconnected, auto-reconnecting…").into();
+                }
             }
         }
+        // 需要已连接终端的操作，若正在建立连接或自动重连，短暂等待连接恢复后无缝继续执行
+        if needs_conn
+            && self
+                .workspace
+                .tabs[ix]
+                .term
+                .as_ref()
+                .is_some_and(|t| matches!(t.handle.status(), Status::Connecting | Status::Reconnecting(_)))
+        {
+            let client_c = client.clone();
+            let method_s = method.to_string();
+            let params_c = params.clone();
+            let client_id = client.id;
+            if let Some(t) = self.workspace.tabs[ix].takeover.as_mut() {
+                t.waiting = true;
+                t.last_action = tr("正在等待终端重连…", "Waiting for terminal to reconnect…").into();
+            }
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let start = Instant::now();
+                let mut reply_opt = Some(reply);
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(WAIT_POLL_MS)).await;
+                    let done = this.update(cx, |this, cx| -> bool {
+                        let Some(ix) = this.tab_ix_by_id(sid) else {
+                            if let Some(r) = reply_opt.take() {
+                                let _ = r.send(Err(RpcError::revoked(this.takeover_revoked.remove(&(client_id, sid)).unwrap_or("tab_closed"))));
+                            }
+                            return true;
+                        };
+                        let owned = this.workspace.tabs[ix].takeover.as_ref().is_some_and(|t| t.owned_by(&client_c, &params_c));
+                        if !owned {
+                            if let Some(r) = reply_opt.take() {
+                                let _ = r.send(Err(RpcError::revoked(this.takeover_revoked.remove(&(client_id, sid)).unwrap_or("user_stopped"))));
+                            }
+                            return true;
+                        }
+                        let st = this.workspace.tabs[ix].term.as_ref().map(|t| t.handle.status());
+                        match st {
+                            Some(Status::Connected) => {
+                                if let Some(t) = this.workspace.tabs[ix].takeover.as_mut() {
+                                    t.waiting = false;
+                                    t.reconnect_tries = 0;
+                                    t.reconnect_at = None;
+                                    t.last_call = Instant::now();
+                                }
+                                if let Some(r) = reply_opt.take() {
+                                    this.takeover_op_ready(&client_c, ix, &method_s, &params_c, r, cx);
+                                }
+                                true
+                            }
+                            Some(Status::Waiting) => {
+                                if let Some(t) = this.workspace.tabs[ix].takeover.as_mut() {
+                                    t.waiting = false;
+                                }
+                                if let Some(r) = reply_opt.take() {
+                                    let _ = r.send(Err(RpcError::new("not_connected", "重连需要人工确认指纹或输入密码，请在 Otter 窗口中处理")));
+                                }
+                                cx.notify();
+                                true
+                            }
+                            Some(Status::Connecting | Status::Reconnecting(_)) if start.elapsed() < Duration::from_millis(AUTO_RECONNECT_WAIT_MS) => false,
+                            _ => {
+                                if let Some(t) = this.workspace.tabs[ix].takeover.as_mut() {
+                                    t.waiting = false;
+                                }
+                                if let Some(r) = reply_opt.take() {
+                                    let _ = r.send(Err(RpcError::new("not_connected", "终端自动重连失败或超时")));
+                                }
+                                cx.notify();
+                                true
+                            }
+                        }
+                    });
+                    match done {
+                        Ok(true) | Err(_) => break,
+                        Ok(false) => continue,
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
+        self.takeover_op_ready(client, ix, method, params, reply, cx);
+    }
+
+    fn takeover_op_ready(&mut self, client: &Arc<Client>, ix: usize, method: &str, params: &Value, reply: Reply, cx: &mut Context<Self>) {
         let node = self.node_name(self.workspace.tabs[ix].node());
         let Some(term) = self.workspace.tabs[ix].term.as_ref() else {
             let _ = reply.send(Err(RpcError::new("not_connected", "终端还没有连上")));
@@ -986,17 +1102,62 @@ impl Home {
         .detach();
     }
 
-    /// 每秒一次:空闲超时、最长时长、终端断线都在这里收。
+    /// 每秒一次:空闲超时、最长时长、终端断线自动重连都在这里处理。
     pub(crate) fn takeover_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut ending: Vec<(u64, &'static str)> = vec![];
-        for t in &self.workspace.tabs {
+        let mut to_reconnect: Vec<usize> = vec![];
+        let mut reset_connected: Vec<usize> = vec![];
+
+        for (ix, t) in self.workspace.tabs.iter().enumerate() {
             let Some(k) = &t.takeover else { continue };
-            if t.term.as_ref().is_some_and(|s| matches!(s.handle.status(), Status::Closed(_))) {
-                ending.push((t.id, "tab_closed"));
-            } else if k.started.elapsed() >= max_duration() {
+            if k.started.elapsed() >= max_duration() {
                 ending.push((t.id, "max_duration"));
-            } else if !k.waiting && k.last_call.elapsed() >= idle_timeout() {
+                continue;
+            }
+            if !k.waiting && k.last_call.elapsed() >= idle_timeout() {
                 ending.push((t.id, "idle_timeout"));
+                continue;
+            }
+            if let Some(s) = t.term.as_ref() {
+                match s.handle.status() {
+                    Status::Connected => {
+                        if k.reconnect_tries > 0 || k.reconnect_at.is_some() {
+                            reset_connected.push(ix);
+                        }
+                    }
+                    Status::Closed(_) => {
+                        if t.node().is_some() && k.reconnect_tries < AUTO_RECONNECT_MAX {
+                            let backoff = reconnect_backoff(k.reconnect_tries);
+                            if k.reconnect_at.is_none_or(|at| at.elapsed() >= backoff) {
+                                to_reconnect.push(ix);
+                            }
+                        } else {
+                            ending.push((t.id, "tab_closed"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for ix in reset_connected {
+            if let Some(k) = self.workspace.tabs.get_mut(ix).and_then(|t| t.takeover.as_mut()) {
+                k.reconnect_tries = 0;
+                k.reconnect_at = None;
+            }
+        }
+        for ix in to_reconnect {
+            let node_name = self.node_name(self.workspace.tabs.get(ix).and_then(|t| t.node()));
+            if self.reconnect_tab(ix, window, cx)
+                && let Some(k) = self.workspace.tabs.get_mut(ix).and_then(|t| t.takeover.as_mut())
+            {
+                k.reconnect_tries = k.reconnect_tries.saturating_add(1);
+                k.reconnect_at = Some(Instant::now());
+                k.last_action = if is_en() {
+                    format!("Reconnecting ({}/{})…", k.reconnect_tries, AUTO_RECONNECT_MAX)
+                } else {
+                    format!("连接断开，自动重连中（{}/{}）…", k.reconnect_tries, AUTO_RECONNECT_MAX)
+                };
+                alog(format!("接管期间终端已断开，自动重连 {node_name}（第 {} 次）", k.reconnect_tries));
             }
         }
         for (id, why) in ending {
@@ -1280,8 +1441,8 @@ impl Home {
                 return;
             }
         }
-        if self.workspace.active != Some(ix) || self.workspace.tabs[ix].mode != NodeMode::Terminal {
-            let _ = reply.send(Err(RpcError::new("wrong_mode", "当前不在终端界面,请先调用 ui_mode 切换到 terminal 后再请求提权")));
+        if self.workspace.tabs[ix].term.is_none() {
+            let _ = reply.send(Err(RpcError::new("not_connected", "终端还没有连上")));
             return;
         }
         if params.get("reason").and_then(Value::as_str).is_none_or(|r| r.trim().is_empty()) {
@@ -1696,7 +1857,7 @@ mod tests {
 
     fn takeover(client_id: u64, lease: Option<&str>) -> Takeover {
         let now = Instant::now();
-        Takeover { client_id, client_name: "c".into(), started: now, last_call: now, last_action: String::new(), waiting: false, lease: lease.map(String::from), sudo: None, typed: Vec::new(), last_cmd: String::new(), root_shell: false, rs_checked: now, rs_busy: false, paused: false }
+        Takeover { client_id, client_name: "c".into(), started: now, last_call: now, last_action: String::new(), waiting: false, lease: lease.map(String::from), sudo: None, typed: Vec::new(), last_cmd: String::new(), root_shell: false, rs_checked: now, rs_busy: false, paused: false, reconnect_at: None, reconnect_tries: 0 }
     }
 
     fn snap(lines: &[&str], screen_start: usize, cursor_line: usize, history_total: usize) -> gpui_xterm::TextSnapshot {

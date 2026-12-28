@@ -17,10 +17,16 @@ use crate::http::Http;
 use crate::util::{R, net, now, op, pct, write_atomic};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn step_log(msg: &str) {
+    println!("{msg}");
+    let _ = std::io::stdout().flush();
+}
 
 // ---- 镜像引用与认证 ------------------------------------------------------------
 
@@ -879,16 +885,69 @@ impl DockerApi for RealDocker {
     }
 
     fn pull_image(&self, image: &str) -> R<()> {
-        let out = Command::new("docker")
-            .args(["pull", image])
-            .output()
-            .map_err(|e| op(format!("执行 docker pull 失败: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let msg = if err.is_empty() { String::from_utf8_lossy(&out.stdout).trim().to_string() } else { err };
-            return Err(net(format!("拉取镜像 {image} 失败: {msg}")));
+        let img = image.trim();
+        let (path, auth) = match parse_image_ref(img) {
+            Ok(iref) => {
+                let path = if iref.digest.is_some() {
+                    format!("/images/create?fromImage={}", pct(img))
+                } else {
+                    let without_digest = img.split_once('@').map(|(l, _)| l).unwrap_or(img);
+                    let (name_part, tag_part) = match without_digest.rfind(':') {
+                        Some(idx) if !without_digest[idx + 1..].contains('/') => (&without_digest[..idx], &without_digest[idx + 1..]),
+                        _ => (without_digest, "latest"),
+                    };
+                    format!("/images/create?fromImage={}&tag={}", pct(name_part), pct(tag_part))
+                };
+                (path, read_registry_auth(&iref.registry))
+            }
+            Err(_) => (format!("/images/create?fromImage={}", pct(img)), None),
+        };
+
+        let headers: Vec<(&str, &str)> = match auth.as_deref() {
+            Some(a) => vec![("X-Registry-Auth", a)],
+            None => Vec::new(),
+        };
+
+        let mut tracker = PullProgressTracker::new();
+        tracker.emit(true);
+        let mut auth_fallback = false;
+        let stream_res = self.sock.post_stream_lines(&path, &headers, Duration::from_secs(180), |line| {
+            match tracker.feed_json_line(line) {
+                Ok(changed) => {
+                    tracker.emit(changed);
+                    Ok(())
+                }
+                Err(msg) => {
+                    let low = msg.to_ascii_lowercase();
+                    if low.contains("unauthorized") || low.contains("authentication required") || low.contains("pull access denied") || low.contains("denied") {
+                        auth_fallback = true;
+                    }
+                    Err(net(format!("拉取镜像 {img} 失败: {msg}")))
+                }
+            }
+        });
+
+        match stream_res {
+            Ok((_, None)) => {
+                tracker.emit_final();
+                return Ok(());
+            }
+            Ok((status, Some(err_msg))) => {
+                let low = err_msg.to_ascii_lowercase();
+                if matches!(status, 401 | 403) || low.contains("unauthorized") || low.contains("authentication required") || low.contains("denied") {
+                    return pull_image_cli_fallback(img);
+                }
+                return Err(net(format!("拉取镜像 {img} 失败: {err_msg}")));
+            }
+            Err(e) => {
+                if !auth_fallback {
+                    return Err(e);
+                }
+            }
         }
-        Ok(())
+
+        // 宿主机可能使用 credsStore 凭据助手，降级为宿主机 docker pull 并实时转发输出
+        pull_image_cli_fallback(img)
     }
 
     fn stop_container(&self, id: &str, timeout_secs: u64) -> R<()> {
@@ -995,6 +1054,236 @@ impl DockerApi for RealDocker {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerPhase {
+    Waiting,
+    Downloading,
+    Verifying,
+    Extracting,
+    Done,
+}
+
+#[derive(Clone, Debug)]
+struct LayerProgress {
+    dl_cur: u64,
+    dl_tot: u64,
+    ext_cur: u64,
+    ext_tot: u64,
+    phase: LayerPhase,
+}
+
+struct PullProgressTracker {
+    layers: HashMap<String, LayerProgress>,
+    last_emit: Option<Instant>,
+    last_phase: String,
+    last_done: usize,
+    last_detail: String,
+}
+
+impl PullProgressTracker {
+    fn new() -> Self {
+        Self {
+            layers: HashMap::new(),
+            last_emit: None,
+            last_phase: String::new(),
+            last_done: 0,
+            last_detail: String::new(),
+        }
+    }
+
+    /// 喂入 Docker `/images/create` 返回的一行 NDJSON；返回 `Ok(true)` 表示阶段/完成层数发生了重要变化应立即输出。
+    fn feed_json_line(&mut self, line: &str) -> Result<bool, String> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return Ok(false);
+        };
+        if let Some(err) = v.get("error").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Err(err.trim().to_string());
+        }
+        if let Some(err) = v.get("errorDetail").and_then(|d| d.get("message")).and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Err(err.trim().to_string());
+        }
+
+        let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let cur = v.get("progressDetail").and_then(|d| d.get("current")).and_then(|x| x.as_u64()).unwrap_or(0);
+        let tot = v.get("progressDetail").and_then(|d| d.get("total")).and_then(|x| x.as_u64()).unwrap_or(0);
+
+        if id.is_empty() {
+            if !status.is_empty() {
+                self.last_detail = status.to_string();
+            }
+            return Ok(status.starts_with("Status:") || status.starts_with("Digest:"));
+        }
+
+        let entry = self.layers.entry(id.to_string()).or_insert(LayerProgress {
+            dl_cur: 0,
+            dl_tot: 0,
+            ext_cur: 0,
+            ext_tot: 0,
+            phase: LayerPhase::Waiting,
+        });
+        let prev_phase = entry.phase;
+
+        match status {
+            "Pulling fs layer" | "Waiting" => {
+                if entry.phase == LayerPhase::Waiting {
+                    entry.phase = LayerPhase::Waiting;
+                }
+            }
+            "Downloading" => {
+                entry.phase = LayerPhase::Downloading;
+                if tot > 0 {
+                    entry.dl_tot = entry.dl_tot.max(tot);
+                }
+                entry.dl_cur = entry.dl_cur.max(cur).min(if entry.dl_tot > 0 { entry.dl_tot } else { cur });
+            }
+            "Verifying Checksum" | "Download complete" => {
+                if entry.dl_tot > 0 {
+                    entry.dl_cur = entry.dl_tot;
+                }
+                if entry.phase != LayerPhase::Done {
+                    entry.phase = LayerPhase::Verifying;
+                }
+            }
+            "Extracting" => {
+                if entry.dl_tot > 0 {
+                    entry.dl_cur = entry.dl_tot;
+                }
+                entry.phase = LayerPhase::Extracting;
+                if tot > 0 {
+                    entry.ext_tot = entry.ext_tot.max(tot);
+                }
+                entry.ext_cur = entry.ext_cur.max(cur).min(if entry.ext_tot > 0 { entry.ext_tot } else { cur });
+            }
+            "Pull complete" | "Already exists" => {
+                if entry.dl_tot > 0 {
+                    entry.dl_cur = entry.dl_tot;
+                }
+                if entry.ext_tot > 0 {
+                    entry.ext_cur = entry.ext_tot;
+                }
+                entry.phase = LayerPhase::Done;
+            }
+            _ => {}
+        }
+
+        if !status.is_empty() {
+            self.last_detail = format!("{id}: {status}");
+        }
+        Ok(prev_phase != entry.phase)
+    }
+
+    fn snapshot(&self) -> (String, usize, usize, u64, u64, u64, u64) {
+        let total = self.layers.len();
+        let mut done = 0usize;
+        let mut dl_cur = 0u64;
+        let mut dl_tot = 0u64;
+        let mut ext_cur = 0u64;
+        let mut ext_tot = 0u64;
+        let mut any_dl = false;
+        let mut any_ext = false;
+        for lp in self.layers.values() {
+            if lp.phase == LayerPhase::Done {
+                done += 1;
+            }
+            if lp.phase == LayerPhase::Downloading {
+                any_dl = true;
+            }
+            if lp.phase == LayerPhase::Extracting {
+                any_ext = true;
+            }
+            dl_cur = dl_cur.saturating_add(lp.dl_cur);
+            dl_tot = dl_tot.saturating_add(lp.dl_tot);
+            ext_cur = ext_cur.saturating_add(lp.ext_cur);
+            ext_tot = ext_tot.saturating_add(lp.ext_tot);
+        }
+        let phase = if total == 0 {
+            "resolving"
+        } else if done == total {
+            "done"
+        } else if any_dl && (dl_tot == 0 || dl_cur < dl_tot) {
+            "downloading"
+        } else if any_ext {
+            "extracting"
+        } else {
+            "pulling"
+        };
+        (phase.to_string(), done, total, dl_cur, dl_tot, ext_cur, ext_tot)
+    }
+
+    fn emit(&mut self, force: bool) {
+        let (phase, done, total, dl_cur, dl_tot, ext_cur, ext_tot) = self.snapshot();
+        let important = force || phase != self.last_phase || done != self.last_done;
+        if !important && self.last_emit.is_some_and(|t| t.elapsed() < Duration::from_millis(150)) {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        self.last_phase = phase.clone();
+        self.last_done = done;
+        let line = json!({
+            "phase": phase,
+            "done": done,
+            "total": total,
+            "dl_cur": dl_cur,
+            "dl_tot": dl_tot,
+            "ext_cur": ext_cur,
+            "ext_tot": ext_tot,
+            "detail": self.last_detail,
+        });
+        println!("@@PULL {line}");
+        let _ = std::io::stdout().flush();
+    }
+
+    fn emit_final(&mut self) {
+        for lp in self.layers.values_mut() {
+            if lp.dl_tot > 0 {
+                lp.dl_cur = lp.dl_tot;
+            }
+            if lp.ext_tot > 0 {
+                lp.ext_cur = lp.ext_tot;
+            }
+            lp.phase = LayerPhase::Done;
+        }
+        self.emit(true);
+    }
+}
+
+fn pull_image_cli_fallback(image: &str) -> R<()> {
+    let mut child = Command::new("docker")
+        .args(["pull", image])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| op(format!("执行 docker pull 失败: {e}")))?;
+
+    let mut last_err = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                step_log(trimmed);
+            }
+        }
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                last_err = trimmed.to_string();
+                eprintln!("{trimmed}");
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| op(format!("等待 docker pull 失败: {e}")))?;
+    if !status.success() {
+        let msg = if last_err.is_empty() { format!("退出码 {}", status.code().unwrap_or(1)) } else { last_err };
+        return Err(net(format!("拉取镜像 {image} 失败: {msg}")));
+    }
+    Ok(())
 }
 
 // ---- 业务流程 1: 远端更新检测 (`container check`) ------------------------------
@@ -1358,9 +1647,9 @@ fn verify_container_started_with_poll(api: &dyn DockerApi, id: &str, name: &str,
     let first = api.inspect_container(id)?;
     let with_hc = has_healthcheck(&first);
     if with_hc {
-        println!("==> 等待容器 {name} 健康检查通过(最多 {health_timeout}s)");
+        step_log(&format!("==> 等待容器 {name} 健康检查通过(最多 {health_timeout}s)"));
     } else {
-        println!("==> 检查容器 {name} 启动稳定性({stable_secs}s)");
+        step_log(&format!("==> 检查容器 {name} 启动稳定性({stable_secs}s)"));
     }
     let max_ticks = if with_hc { health_timeout } else { stable_secs };
     let mut cur = first;
@@ -3083,7 +3372,7 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
             let dependents = find_network_dependents(&all_cts, &old_id, &orig_name)?;
 
             if (opts.pull || target_image != cur.image) && !is_raw_image_id(&target_image) {
-                println!("==> 拉取镜像 {target_image}");
+                step_log(&format!("==> 拉取镜像 {target_image}"));
                 api.pull_image(&target_image)?;
             }
             let new_img = api.inspect_image(&target_image)?;
@@ -3108,27 +3397,27 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
                 for (dep, dct, _) in dep_inspects.iter().rev() {
                     let running = dct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
                     if running {
-                        println!("==> 停止依赖容器 {}", dep.name);
+                        step_log(&format!("==> 停止依赖容器 {}", dep.name));
                         api.stop_container(&dep.id, opts.stop_timeout)?;
                     }
                 }
                 let root_running = old_ct.get("State").and_then(|s| s.get("Running")).and_then(|v| v.as_bool()).unwrap_or(false);
                 if root_running {
-                    println!("==> 停止旧容器 {orig_name}");
+                    step_log(&format!("==> 停止旧容器 {orig_name}"));
                     api.stop_container(&old_id, opts.stop_timeout)?;
                 }
                 let root_tmp = format!("{orig_name}-otter-old-{ts}");
                 api.rename_container(&old_id, &root_tmp)?;
                 moved.push(MovedContainer { old_id: old_id.clone(), orig_name: orig_name.clone(), temp_name: root_tmp, was_running: root_running, new_id: None });
 
-                println!("==> 创建新容器 {target_name}");
+                step_log(&format!("==> 创建新容器 {target_name}"));
                 let new_root_id = api.create_container(&target_name, &root_plan.body)?;
                 moved.last_mut().unwrap().new_id = Some(new_root_id.clone());
                 for (net_name, ep) in &root_plan.extra_networks {
                     api.connect_network(net_name, &new_root_id, ep)?;
                 }
                 if root_running {
-                    println!("==> 启动新容器 {target_name}");
+                    step_log(&format!("==> 启动新容器 {target_name}"));
                     api.start_container(&new_root_id)?;
                     verify_container_started(api, &new_root_id, &target_name, opts.health_timeout)?;
                 }
@@ -3148,7 +3437,7 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
                     api.rename_container(&dep.id, &d_tmp)?;
                     moved.push(MovedContainer { old_id: dep.id.clone(), orig_name: dep.name.clone(), temp_name: d_tmp, was_running: d_running, new_id: None });
 
-                    println!("==> 级联重建依赖容器 {}", dep.name);
+                    step_log(&format!("==> 级联重建依赖容器 {}", dep.name));
                     let new_dep_id = api.create_container(&dep.name, &dplan.body)?;
                     moved.last_mut().unwrap().new_id = Some(new_dep_id.clone());
                     if d_running {
@@ -3184,7 +3473,7 @@ pub fn edit_container(api: &dyn DockerApi, opts: &EditOpts) -> R<EditOutcome> {
                     })
                 }
                 Err((code, reason)) => {
-                    println!("==> 编辑重建失败,开始回滚: {reason}");
+                    step_log(&format!("==> 编辑重建失败,开始回滚: {reason}"));
                     let mut rb_errs = Vec::new();
                     for (idx, m) in moved.iter().enumerate().rev() {
                         if let Some(nid) = &m.new_id {
@@ -3347,12 +3636,12 @@ pub fn create_container_from_spec(api: &dyn DockerApi, opts: &CreateOpts) -> R<C
 
     let need_pull = opts.pull || api.inspect_image(&target_image).is_err();
     if need_pull && !is_raw_image_id(&target_image) {
-        println!("==> 拉取镜像 {target_image}");
+        step_log(&format!("==> 拉取镜像 {target_image}"));
         api.pull_image(&target_image)?;
     }
 
     let plan = build_create_body_from_spec(&opts.spec);
-    println!("==> 创建容器 {target_name}");
+    step_log(&format!("==> 创建容器 {target_name}"));
     let new_id = api.create_container(&target_name, &plan.body)?;
 
     for (net_name, ep) in &plan.extra_networks {
@@ -3363,7 +3652,7 @@ pub fn create_container_from_spec(api: &dyn DockerApi, opts: &CreateOpts) -> R<C
     }
 
     if opts.start {
-        println!("==> 启动容器 {target_name}");
+        step_log(&format!("==> 启动容器 {target_name}"));
         if let Err((code, reason)) = api.start_container(&new_id) {
             return Err((code, format!("容器 {target_name} 已创建但启动失败: {reason}")));
         }
@@ -4133,5 +4422,34 @@ mod tests {
         assert_eq!(pick_newer_tag("v1.2.3-alpine", TagPolicy::Major, &cands).as_deref(), Some("v2.0.0-alpine"));
         assert_eq!(replace_image_tag("ghcr.io/foo/bar:v1.2.3-alpine", "v1.2.7-alpine"), "ghcr.io/foo/bar:v1.2.7-alpine");
         assert_eq!(replace_image_tag("localhost:5000/app:1.0.0", "1.0.1"), "localhost:5000/app:1.0.1");
+    }
+
+    #[test]
+    fn pull_progress_tracker_aggregates_layers() {
+        let mut t = PullProgressTracker::new();
+        t.feed_json_line(r#"{"status":"Pulling from gitlab/gitlab-ce","id":"latest"}"#).unwrap();
+        // non-layer id with status doesn't break; layer events:
+        let mut t = PullProgressTracker::new();
+        t.feed_json_line(r#"{"status":"Pulling fs layer","id":"a1"}"#).unwrap();
+        t.feed_json_line(r#"{"status":"Pulling fs layer","id":"b2"}"#).unwrap();
+        t.feed_json_line(r#"{"status":"Downloading","id":"a1","progressDetail":{"current":50,"total":100}}"#).unwrap();
+        t.feed_json_line(r#"{"status":"Downloading","id":"b2","progressDetail":{"current":25,"total":200}}"#).unwrap();
+        let (phase, done, total, dl_cur, dl_tot, _, _) = t.snapshot();
+        assert_eq!(phase, "downloading");
+        assert_eq!((done, total, dl_cur, dl_tot), (0, 2, 75, 300));
+
+        t.feed_json_line(r#"{"status":"Pull complete","id":"a1"}"#).unwrap();
+        t.feed_json_line(r#"{"status":"Extracting","id":"b2","progressDetail":{"current":100,"total":200}}"#).unwrap();
+        let (phase, done, total, dl_cur, dl_tot, ext_cur, ext_tot) = t.snapshot();
+        assert_eq!(phase, "extracting");
+        assert_eq!((done, total, dl_cur, dl_tot, ext_cur, ext_tot), (1, 2, 300, 300, 100, 200));
+
+        t.feed_json_line(r#"{"status":"Pull complete","id":"b2"}"#).unwrap();
+        let (phase, done, total, _, _, _, _) = t.snapshot();
+        assert_eq!(phase, "done");
+        assert_eq!((done, total), (2, 2));
+
+        let err = t.feed_json_line(r#"{"error":"unauthorized: authentication required"}"#).unwrap_err();
+        assert!(err.contains("unauthorized"));
     }
 }

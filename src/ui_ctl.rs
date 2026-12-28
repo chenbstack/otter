@@ -418,9 +418,9 @@ impl Home {
     }
 
     /// 校验当前 `ui_*` 调用是否归属于一个已接管的服务器标签;
-    /// `require_active` 为 true 时要求用户当前正在看该标签(防止越权操作其他标签);
+    /// `auto_focus` 为 true 时若目标标签未激活，自动切换到该已接管标签并清空旧帧控件快照(不再报 not_focused);
     /// `require_manage` 为 true 时要求当前处于「服务器」管理界面(终端界面必须走 SSH 接管接口)。
-    fn ui_ctl_authorize(&mut self, client: &Client, params: &Value, require_active: bool, require_manage: bool) -> Result<(usize, u64), RpcError> {
+    fn ui_ctl_authorize(&mut self, client: &Client, params: &Value, auto_focus: bool, require_manage: bool) -> Result<(usize, u64), RpcError> {
         let sid = match params.get("session").and_then(Value::as_u64) {
             Some(s) => s,
             None => match self.workspace.active.and_then(|i| self.workspace.tabs.get(i)) {
@@ -439,8 +439,10 @@ impl Home {
             Some(_) => return Err(RpcError::new("busy", "这个会话已经被另一个 agent 接管")),
             None => return Err(RpcError::new("takeover_required", "请先调用 takeover_begin 接管该服务器会话")),
         }
-        if require_active && self.workspace.active != Some(ix) {
-            return Err(RpcError::new("not_focused", "当前窗口未聚焦到被接管的服务器标签,不能执行面板操作"));
+        if auto_focus && self.workspace.active != Some(ix) {
+            self.activate(ix);
+            // 清空上一个标签残留的控件快照，让后续 ui_snapshot 等下一帧渲染后再采集
+            FRAME_PROBES.with(|v| v.borrow_mut().clear());
         }
         if require_manage && self.workspace.tabs[ix].mode != NodeMode::Containers {
             let msg = if self.workspace.tabs[ix].mode == NodeMode::Terminal {
@@ -521,9 +523,9 @@ impl Home {
         }
     }
 
-    /// 受限模式切换:仅在当前被接管的这一台服务器内部切换 `terminal` / `sftp` / `manage`。
+    /// 受限模式切换:仅在当前被接管的这一台服务器内部切换 `terminal` / `sftp` / `manage`（支持在后台标签执行）。
     fn ui_rpc_mode(&mut self, client: &Arc<Client>, params: &Value, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
-        let (ix, sid) = match self.ui_ctl_authorize(client, params, true, false) {
+        let (ix, sid) = match self.ui_ctl_authorize(client, params, false, false) {
             Ok(v) => v,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -544,7 +546,26 @@ impl Home {
                 return;
             }
         };
-        self.set_mode(target, window, cx);
+        if self.workspace.active == Some(ix) {
+            self.set_mode(target, window, cx);
+        } else {
+            let old = self.workspace.tabs[ix].mode;
+            if old != target {
+                if old == NodeMode::Files || target == NodeMode::Files {
+                    let tab = &mut self.workspace.tabs[ix];
+                    std::mem::swap(&mut tab.files, &mut tab.stash);
+                }
+                self.workspace.tabs[ix].mode = target;
+            }
+            if target == NodeMode::Terminal
+                && self.workspace.tabs[ix].term.is_none()
+                && let Some(node_id) = self.workspace.tabs[ix].node()
+            {
+                let conn = self.conn_for(node_id);
+                let session = self.start_session(conn, window, cx);
+                self.workspace.tabs[ix].term = Some(session);
+            }
+        }
         if let Some(t) = self.workspace.tabs[ix].takeover.as_mut() {
             t.last_action = format!("切换到「{}」", target.label());
         }

@@ -24,7 +24,7 @@ pub const UPDATE_FIXED_SCHED: &str = "* * * * *";
 pub const UPDATE_DEFAULT_DAILY_HOUR: u8 = 3;
 pub const UPDATE_DEFAULT_DAILY_MINUTE: u8 = 0;
 /// 容器自动更新脚本的版本;改脚本内容必须加一(`scriptsync`)
-pub const UPDATE_LAYOUT: u32 = 2;
+pub const UPDATE_LAYOUT: u32 = 3;
 
 // ---- Docker 清理 -----------------------------------------------------------------
 
@@ -444,7 +444,7 @@ rc=$?
 summary=$(printf '%s\n' "$out" | tail -n 1)
 if [ "$rc" -eq 0 ]; then
   case "$summary" in
-    "OK updated=0 "*"failed=0") ;;
+    "OK updated=0 latest=0 skipped=0 failed=0") ;;
     *) printf '%s\n' "$out" | while IFS= read -r l; do [ -n "$l" ] && log "$l"; done ;;
   esac
 else
@@ -471,7 +471,7 @@ pub fn ensure_update_scheduler_snippet() -> String {
     format!(
         r#"
 mkdir -p {BIN} {LOGS} || exit 1
-if [ ! -f '{UPDATE_SH}' ]; then
+if [ ! -f '{UPDATE_SH}' ] || ! grep -q '# otter:script layout {UPDATE_LAYOUT}' '{UPDATE_SH}' 2>/dev/null; then
   cat >'{UPDATE_SH}.tmp' <<'OTTER_EOF' || exit 1
 {body}OTTER_EOF
   chmod 700 '{UPDATE_SH}.tmp' && mv -f '{UPDATE_SH}.tmp' '{UPDATE_SH}' || exit 1
