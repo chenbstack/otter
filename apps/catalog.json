@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-27",
+  "updated": "2026-12-28",
   "categories": [
     {
       "id": "database",
@@ -2379,6 +2379,7 @@
         "default": "latest",
         "pages": 5,
         "fallback": [
+          "3.13.0",
           "3.12.0",
           "3.11.0",
           "3.10.2",
@@ -2468,6 +2469,7 @@
         "default": "latest",
         "pages": 5,
         "fallback": [
+          "2.0.3",
           "2.0.2",
           "1.8.1",
           "1.8.0",
@@ -2693,7 +2695,7 @@
         "notes": "打开网页即可直接使用全部 PDF 工具,界面可在右上角切换简体中文",
         "url": "http://<服务器>:${port}"
       },
-      "stars": 98994
+      "stars": 100086
     },
     {
       "id": "grafana",
