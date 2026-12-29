@@ -1669,7 +1669,6 @@ impl Home {
         let sy = pan_y + ln.y * k;
         let sw = ln.w * k;
         let card_h = ln.card_h * k;
-        let compact = k < 0.62;
 
         let is_updating = n.updating.is_some();
         let updating_short = n.updating.as_deref().map(|s| match s {
@@ -1745,71 +1744,72 @@ impl Home {
             }
         });
 
-        let db_meta_line: Option<AnyElement> = (!compact)
-            .then(|| {
-                let mut items: Vec<AnyElement> = Vec::new();
-                let fs = (10.0 * k).clamp(7.5, 11.5);
-                if let Some(ref port_line) = n.listen_line {
+        let db_meta_line: Option<AnyElement> = {
+            let mut items: Vec<AnyElement> = Vec::new();
+            let fs = (10.0 * k).max(1.0);
+            if let Some(ref port_line) = n.listen_line {
+                items.push(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(MONO)
+                        .text_size(px(fs))
+                        .line_height(relative(1.25))
+                        .text_color(c::secondary())
+                        .child(port_line.clone())
+                        .into_any_element(),
+                );
+            }
+            if let Some((used, max, hit, _, _)) = db_card_info {
+                if max > 0 {
+                    let ratio = used as f32 / max as f32;
+                    let col = if ratio >= 0.85 {
+                        c::danger()
+                    } else if ratio >= 0.70 {
+                        c::warn()
+                    } else {
+                        c::secondary()
+                    };
                     items.push(
                         div()
                             .flex_shrink_0()
                             .font_family(MONO)
                             .text_size(px(fs))
-                            .text_color(c::secondary())
-                            .child(port_line.clone())
+                            .line_height(relative(1.25))
+                            .text_color(col)
+                            .child(if is_en() { format!("Conn {used}/{max}") } else { format!("连接 {used}/{max}") })
                             .into_any_element(),
                     );
                 }
-                if let Some((used, max, hit, _, _)) = db_card_info {
-                    if max > 0 {
-                        let ratio = used as f32 / max as f32;
-                        let col = if ratio >= 0.85 {
-                            c::danger()
-                        } else if ratio >= 0.70 {
-                            c::warn()
-                        } else {
-                            c::secondary()
-                        };
-                        items.push(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(MONO)
-                                .text_size(px(fs))
-                                .text_color(col)
-                                .child(if is_en() { format!("Conn {used}/{max}") } else { format!("连接 {used}/{max}") })
-                                .into_any_element(),
-                        );
-                    }
-                    if let Some(hp) = hit {
-                        let pct = hp as f32 / 10.0;
-                        let hcol = if hp >= 950 { c::online().opacity(0.9) } else { c::warn() };
-                        items.push(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(MONO)
-                                .text_size(px(fs))
-                                .text_color(hcol)
-                                .child(if is_en() { format!("Hit {pct:.1}%") } else { format!("命中 {pct:.1}%") })
-                                .into_any_element(),
-                        );
-                    }
-                }
-                if items.is_empty() {
-                    None
-                } else {
-                    Some(
+                if let Some(hp) = hit {
+                    let pct = hp as f32 / 10.0;
+                    let hcol = if hp >= 950 { c::online().opacity(0.9) } else { c::warn() };
+                    items.push(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0 * k))
-                            .overflow_hidden()
-                            .children(items)
+                            .flex_shrink_0()
+                            .font_family(MONO)
+                            .text_size(px(fs))
+                            .line_height(relative(1.25))
+                            .text_color(hcol)
+                            .child(if is_en() { format!("Hit {pct:.1}%") } else { format!("命中 {pct:.1}%") })
                             .into_any_element(),
-                    )
+                    );
                 }
-            })
-            .flatten();
+            }
+            if items.is_empty() {
+                None
+            } else {
+                Some(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0 * k))
+                        .overflow_hidden()
+                        .children(items)
+                        .into_any_element(),
+                )
+            }
+        };
 
         let db_alert = match db_card_info {
             Some((_, _, _, lw, itx)) => {
@@ -1827,11 +1827,12 @@ impl Home {
         let main_card = div()
             .id(("topo-card", idx))
             .relative()
+            .overflow_hidden()
             .children(crate::ui_ctl::is_recording().then(|| crate::ui_ctl::UiProbe::new("card", n.name.clone()).selected(selected)))
             .w(px(sw))
             .h(px(card_h))
-            .p(px((9.0 * k).clamp(5.0, 11.0)))
-            .rounded(px((9.0 * k).clamp(6.0, 11.0)))
+            .p(px(9.0 * k))
+            .rounded(px(9.0 * k))
             .bg(if c::is_light() {
                 if selected { rgb(0xF2F1FF) } else { rgb(0xFFFFFF) }
             } else if selected {
@@ -1874,19 +1875,19 @@ impl Home {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px((8.0 * k).clamp(5.0, 10.0)))
+                    .gap(px(8.0 * k))
                     .child(
                         div()
-                            .size(px((26.0 * k).clamp(18.0, 30.0)))
+                            .size(px(26.0 * k))
                             .flex_shrink_0()
-                            .rounded(px((7.0 * k).clamp(4.0, 9.0)))
+                            .rounded(px(7.0 * k))
                             .bg(tile_bg)
                             .border_1()
                             .border_color(tile_fg.opacity(0.24))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(tile_ic, (13.5 * k).clamp(10.0, 15.0), tile_fg)),
+                            .child(icon(tile_ic, (13.5 * k).max(1.0), tile_fg)),
                     )
                     .child(
                         div()
@@ -1906,43 +1907,40 @@ impl Home {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px((13.0 * k).clamp(9.5, 15.0)))
+                                            .text_size(px((13.0 * k).max(1.0)))
+                                            .line_height(relative(1.25))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(c::text())
                                             .child(n.name.clone()),
                                     )
-                                    .when(!compact, |d| {
-                                        if is_updating {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.5 * k))
-                                                    .py(px(1.0 * k))
-                                                    .rounded(px(4.0 * k))
-                                                    .bg(c::accent_soft())
-                                                    .border_1()
-                                                    .border_color(c::accent().opacity(0.35))
-                                                    .text_size(px((9.5 * k).clamp(8.0, 11.0)))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(c::accent())
-                                                    .child(tr("更新中", "Updating")),
-                                            )
-                                        } else {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0 * k))
-                                                    .py(px(1.0 * k))
-                                                    .rounded(px(4.0 * k))
-                                                    .bg(c::idle_soft())
-                                                    .text_size(px((9.5 * k).clamp(8.0, 11.0)))
-                                                    .text_color(c::muted())
-                                                    .child(n.kind.tag()),
-                                            )
-                                        }
+                                    .child(if is_updating {
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.5 * k))
+                                            .py(px(1.0 * k))
+                                            .rounded(px(4.0 * k))
+                                            .bg(c::accent_soft())
+                                            .border_1()
+                                            .border_color(c::accent().opacity(0.35))
+                                            .text_size(px((9.5 * k).max(1.0)))
+                                            .line_height(relative(1.2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c::accent())
+                                            .child(tr("更新中", "Updating"))
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0 * k))
+                                            .py(px(1.0 * k))
+                                            .rounded(px(4.0 * k))
+                                            .bg(c::idle_soft())
+                                            .text_size(px((9.5 * k).max(1.0)))
+                                            .line_height(relative(1.2))
+                                            .text_color(c::muted())
+                                            .child(n.kind.tag())
                                     }),
                             )
-                            .when(!compact && !n.subtitle.is_empty(), |d| {
+                            .when(!n.subtitle.is_empty(), |d| {
                                 if !matches!(n.kind, TopoKind::Database { .. }) && n.domains.len() > 1 {
                                     let shown = n.domains.len().min(3);
                                     let extra = n.domains.len().saturating_sub(shown);
@@ -1960,7 +1958,8 @@ impl Home {
                                             .children(lines.into_iter().map(|dom| {
                                                 div()
                                                     .truncate()
-                                                    .text_size(px((10.5 * k).clamp(8.0, 12.0)))
+                                                    .text_size(px((10.5 * k).max(1.0)))
+                                                    .line_height(relative(1.25))
                                                     .text_color(c::muted())
                                                     .child(dom)
                                             })),
@@ -1969,7 +1968,8 @@ impl Home {
                                     d.child(
                                         div()
                                             .truncate()
-                                            .text_size(px((10.5 * k).clamp(8.0, 12.0)))
+                                            .text_size(px((10.5 * k).max(1.0)))
+                                            .line_height(relative(1.25))
                                             .text_color(c::muted())
                                             .child(n.subtitle.clone()),
                                     )
@@ -1979,7 +1979,7 @@ impl Home {
                     ),
             )
             // 中部（按需）：简洁异常原因徽标
-            .when_some((!compact).then_some(n.issue.as_ref()).flatten(), |d, issue| {
+            .when_some(n.issue.as_ref(), |d, issue| {
                 let is_fail = n.health == TopoHealth::Fail;
                 let col = if is_fail { c::danger() } else { c::warn() };
                 d.child(
@@ -1995,8 +1995,8 @@ impl Home {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0 * k))
-                        .child(icon(IconName::TriangleAlert, (10.5 * k).clamp(8.5, 12.0), col))
-                        .child(div().flex_1().min_w_0().truncate().text_size(px((10.0 * k).clamp(8.0, 11.5))).text_color(col).child(issue.clone())),
+                        .child(icon(IconName::TriangleAlert, (10.5 * k).max(1.0), col))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px((10.0 * k).max(1.0))).line_height(relative(1.2)).text_color(col).child(issue.clone())),
                 )
             })
             // 底部：状态圆点 + 状态文案 + 副本比 ready/desired
@@ -2006,18 +2006,19 @@ impl Home {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0 * k))
-                    .child(div().size(px((6.5 * k).clamp(5.0, 8.0))).rounded_full().bg(dot_col))
+                    .child(div().size(px((6.5 * k).max(1.5))).rounded_full().bg(dot_col))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px((11.0 * k).clamp(8.5, 13.0)))
+                            .text_size(px((11.0 * k).max(1.0)))
+                            .line_height(relative(1.25))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(status_col)
                             .child(updating_short.map(str::to_string).unwrap_or_else(|| n.status_word.clone())),
                     )
-                    .when_some((!compact).then_some(db_alert).flatten(), |d, (txt, col)| {
+                    .when_some(db_alert, |d, (txt, col)| {
                         d.child(
                             div()
                                 .flex_shrink_0()
@@ -2026,17 +2027,19 @@ impl Home {
                                 .rounded(px(4.0 * k))
                                 .bg(col.opacity(0.14))
                                 .font_family(MONO)
-                                .text_size(px((9.5 * k).clamp(7.5, 11.0)))
+                                .text_size(px((9.5 * k).max(1.0)))
+                                .line_height(relative(1.2))
                                 .text_color(col)
                                 .child(txt),
                         )
                     })
-                    .when_some((!compact).then_some(node_res_txt).flatten(), |d, (res_txt, res_col)| {
+                    .when_some(node_res_txt, |d, (res_txt, res_col)| {
                         d.child(
                             div()
                                 .flex_shrink_0()
                                 .font_family(MONO)
-                                .text_size(px((10.0 * k).clamp(8.0, 11.5)))
+                                .text_size(px((10.0 * k).max(1.0)))
+                                .line_height(relative(1.25))
                                 .text_color(res_col)
                                 .child(res_txt),
                         )
@@ -2045,7 +2048,8 @@ impl Home {
                         let shown_ready = n.ready;
                         d.child(
                             div()
-                                .text_size(px((11.0 * k).clamp(8.5, 13.0)))
+                                .text_size(px((11.0 * k).max(1.0)))
+                                .line_height(relative(1.25))
                                 .text_color(c::muted())
                                 .child(format!("{}/{}", shown_ready, n.desired)),
                         )
@@ -2053,48 +2057,48 @@ impl Home {
             );
 
         // 底部存储卷挂件（紧贴在主卡片下方，向内缩进 8px，呈现抽屉抽条层次感）
-        let vol_chips: Vec<AnyElement> = if compact {
-            Vec::new()
-        } else {
-            n.volumes
-                .iter()
-                .map(|v| {
-                    let right_txt = v.size.clone().unwrap_or_else(|| v.target.clone());
-                    div()
-                        .mx(px(8.0 * k))
-                        .h(px(VOL_H * k))
-                        .px(px(8.0 * k))
-                        .rounded_b(px((8.0 * k).clamp(5.0, 10.0)))
-                        .bg(c::drawer())
-                        .border_1()
-                        .border_t_0()
-                        .border_color(c::dialog_border())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0 * k))
-                        .child(icon(IconName::HardDrive, (11.0 * k).clamp(9.0, 13.0), c::ghost()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px((10.0 * k).clamp(8.0, 11.5)))
-                                .text_color(c::muted())
-                                .child(v.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(74.0 * k))
-                                .truncate()
-                                .text_size(px((9.5 * k).clamp(8.0, 11.0)))
-                                .text_color(c::ghost())
-                                .child(right_txt),
-                        )
-                        .into_any_element()
-                })
-                .collect()
-        };
+        let vol_chips: Vec<AnyElement> = n
+            .volumes
+            .iter()
+            .map(|v| {
+                let right_txt = v.size.clone().unwrap_or_else(|| v.target.clone());
+                div()
+                    .mx(px(8.0 * k))
+                    .h(px(VOL_H * k))
+                    .px(px(8.0 * k))
+                    .rounded_b(px(8.0 * k))
+                    .overflow_hidden()
+                    .bg(c::drawer())
+                    .border_1()
+                    .border_t_0()
+                    .border_color(c::dialog_border())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0 * k))
+                    .child(icon(IconName::HardDrive, (11.0 * k).max(1.0), c::ghost()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px((10.0 * k).max(1.0)))
+                            .line_height(relative(1.2))
+                            .text_color(c::muted())
+                            .child(v.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(74.0 * k))
+                            .truncate()
+                            .text_size(px((9.5 * k).max(1.0)))
+                            .line_height(relative(1.2))
+                            .text_color(c::ghost())
+                            .child(right_txt),
+                    )
+                    .into_any_element()
+            })
+            .collect();
 
         div()
             .absolute()
@@ -2124,22 +2128,25 @@ fn render_lane_header(f: &LaneFrame, pan_x: f32, pan_y: f32, k: f32) -> AnyEleme
         .top(px(sy))
         .w(px(sw))
         .h(px(sh))
-        .px(px((12.0 * k).clamp(6.0, 14.0)))
+        .px(px(12.0 * k))
+        .overflow_hidden()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(7.0 * k))
         .child(
             div()
-                .text_size(px((11.5 * k).clamp(8.5, 13.0)))
+                .text_size(px((11.5 * k).max(1.0)))
+                .line_height(relative(1.2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c::muted())
                 .child(f.lane.label()),
         )
-        .when(k >= 0.65 && !is_en(), |d| {
+        .when(!is_en(), |d| {
             d.child(
                 div()
-                    .text_size(px((10.0 * k).clamp(8.0, 11.5)))
+                    .text_size(px((10.0 * k).max(1.0)))
+                    .line_height(relative(1.2))
                     .text_color(c::ghost())
                     .child(f.lane.sub_en()),
             )
@@ -2151,10 +2158,11 @@ fn render_lane_header(f: &LaneFrame, pan_x: f32, pan_y: f32, k: f32) -> AnyEleme
                 .flex_row()
                 .items_center()
                 .gap(px(5.0 * k))
-                .child(div().size(px((6.0 * k).clamp(4.5, 7.5))).rounded_full().bg(dot_col))
+                .child(div().size(px((6.0 * k).max(1.5))).rounded_full().bg(dot_col))
                 .child(
                     div()
-                        .text_size(px((10.5 * k).clamp(8.0, 12.0)))
+                        .text_size(px((10.5 * k).max(1.0)))
+                        .line_height(relative(1.2))
                         .text_color(c::muted())
                         .child(format!("{}/{}", f.ready, f.total)),
                 ),
@@ -2194,7 +2202,7 @@ fn paint_lane_frame(window: &mut Window, ox: f32, oy: f32, pan_x: f32, pan_y: f3
     let y = oy + pan_y + f.y * k;
     let w = f.w * k;
     let h = f.h * k;
-    let r = (14.0 * k).clamp(6.0, 18.0).min(w * 0.5).min(h * 0.5);
+    let r = (14.0 * k).min(w * 0.5).min(h * 0.5);
 
     // 淡中性碳灰面板（对齐方案 1 中性碳灰表面）
     window.paint_quad(
@@ -2204,7 +2212,7 @@ fn paint_lane_frame(window: &mut Window, ox: f32, oy: f32, pan_x: f32, pan_y: f3
 
     // 采样圆角矩形周长并绘制克制中性虚线边框
     let pts = sample_rounded_rect(x, y, w, h, r);
-    paint_dashed_polyline(window, &pts, 1.0, (5.5 * k).clamp(3.0, 7.0), (4.5 * k).clamp(2.5, 6.0), 0.0, if c::is_light() { rgba(0x18172622) } else { rgba(0xFFFFFF1A) });
+    paint_dashed_polyline(window, &pts, (1.0 * k).clamp(0.7, 1.5), (5.5 * k).max(1.5), (4.5 * k).max(1.5), 0.0, if c::is_light() { rgba(0x18172622) } else { rgba(0xFFFFFF1A) });
 }
 
 fn sample_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<Point<Pixels>> {
