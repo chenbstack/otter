@@ -1640,18 +1640,67 @@ fn verify_container_started(api: &dyn DockerApi, id: &str, name: &str, health_ti
     verify_container_started_with_poll(api, id, name, health_timeout, DEFAULT_STABLE_SECS, Duration::from_secs(1))
 }
 
+fn extract_tcp_probe_targets(ct: &Value) -> Vec<std::net::SocketAddr> {
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    if let Some(nets) = ct.get("NetworkSettings").and_then(|n| n.get("Networks")).and_then(|v| v.as_object()) {
+        for net in nets.values() {
+            if let Some(ip_s) = net.get("IPAddress").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+                && let Ok(ip) = ip_s.parse::<std::net::IpAddr>()
+                && !ips.contains(&ip)
+            {
+                ips.push(ip);
+            }
+        }
+    }
+    if ips.is_empty() {
+        return Vec::new();
+    }
+    let mut ports: Vec<u16> = Vec::new();
+    if let Some(exp) = ct.get("Config").and_then(|c| c.get("ExposedPorts")).and_then(|v| v.as_object()) {
+        for key in exp.keys() {
+            let (p_str, proto) = match key.split_once('/') {
+                Some((p, pr)) => (p, pr),
+                None => (key.as_str(), "tcp"),
+            };
+            if proto.eq_ignore_ascii_case("tcp")
+                && let Ok(port) = p_str.parse::<u16>()
+                && port > 0
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    let mut out = Vec::new();
+    for ip in ips {
+        for &port in &ports {
+            out.push(std::net::SocketAddr::new(ip, port));
+        }
+    }
+    out
+}
+
 fn verify_container_started_with_poll(api: &dyn DockerApi, id: &str, name: &str, health_timeout: u64, stable_secs: u64, poll: Duration) -> R<()> {
     if health_timeout == 0 {
         return Ok(());
     }
     let first = api.inspect_container(id)?;
     let with_hc = has_healthcheck(&first);
+    let tcp_targets = if !with_hc && !poll.is_zero() {
+        extract_tcp_probe_targets(&first)
+    } else {
+        Vec::new()
+    };
+    let with_tcp = !tcp_targets.is_empty();
     if with_hc {
         step_log(&format!("==> 等待容器 {name} 健康检查通过(最多 {health_timeout}s)"));
+    } else if with_tcp {
+        step_log(&format!("==> 等待容器 {name} 服务端口就绪(最多 {health_timeout}s)"));
     } else {
         step_log(&format!("==> 检查容器 {name} 启动稳定性({stable_secs}s)"));
     }
-    let max_ticks = if with_hc { health_timeout } else { stable_secs };
+    let max_ticks = if with_hc || with_tcp { health_timeout } else { stable_secs };
     let mut cur = first;
     for tick in 0..=max_ticks {
         if tick > 0 {
@@ -1685,7 +1734,7 @@ fn verify_container_started_with_poll(api: &dyn DockerApi, id: &str, name: &str,
             let hc_status = state.get("Health").and_then(|h| h.get("Status")).and_then(|v| v.as_str()).unwrap_or("");
             match hc_status {
                 "healthy" => {
-                    println!("==> 容器 {name} 健康检查通过");
+                    step_log(&format!("==> 容器 {name} 健康检查通过"));
                     return Ok(());
                 }
                 "unhealthy" => {
@@ -1701,9 +1750,19 @@ fn verify_container_started_with_poll(api: &dyn DockerApi, id: &str, name: &str,
                     }
                 }
             }
+        } else if with_tcp && tick >= 1 {
+            let cur_targets = extract_tcp_probe_targets(&cur);
+            let list = if cur_targets.is_empty() { &tcp_targets } else { &cur_targets };
+            if list.iter().any(|addr| std::net::TcpStream::connect_timeout(addr, Duration::from_millis(400)).is_ok()) {
+                step_log(&format!("==> 容器 {name} 服务端口已就绪"));
+                return Ok(());
+            }
+            if tick >= max_ticks {
+                return Err(op(format!("新容器 {name} 端口就绪超时({health_timeout}s 内未监听)")));
+            }
         }
     }
-    println!("==> 容器 {name} 启动稳定");
+    step_log(&format!("==> 容器 {name} 启动稳定"));
     Ok(())
 }
 
@@ -1927,16 +1986,22 @@ pub fn update_container(api: &dyn DockerApi, opts: &UpdateOpts) -> R<UpdateOutco
                 for (net_name, ep) in &edge_nets {
                     api.connect_network(net_name, &new_root_id, ep)?;
                 }
+                if !edge_nets.is_empty() && opts.health_timeout > 0 {
+                    // 等待 OpenResty/Nginx resolver(valid=1s) 刷新拿到 [old_ip, new_ip]，
+                    // 同时不拔旧容器网卡，保证旧容器收到 SIGTERM 后可优雅处理完已有连接
+                    std::thread::sleep(Duration::from_secs(2));
+                }
                 Ok(())
             })();
             if let Err((code, reason)) = boot_res {
-                println!("==> [零中断] 新副本未通过就绪检查，清理临时容器并保持旧副本在线: {reason}");
+                step_log(&format!("==> [零中断] 新副本未通过就绪检查，清理临时容器并保持旧副本在线: {reason}"));
                 let _ = api.remove_container(&new_root_id, true);
                 return Err((code, format!("新副本就绪失败(旧副本保持在线): {reason}")));
             }
 
-            println!("==> [零中断] 新副本已就绪并接入流量，平滑停止旧副本 {orig_name}");
-            if let Err((_, e)) = api.stop_container(&old_id, opts.stop_timeout) {
+            let graceful_secs = opts.stop_timeout.max(30);
+            step_log(&format!("==> [零中断] 新副本已就绪并接入流量，向旧副本 {orig_name} 发送 SIGTERM 优雅停机(最长等待 {graceful_secs}s)"));
+            if let Err((_, e)) = api.stop_container(&old_id, graceful_secs) {
                 eprintln!("WARN 停止旧容器 {orig_name} 失败: {e}");
             }
             if let Err((_, e)) = api.remove_container(&old_id, true) {

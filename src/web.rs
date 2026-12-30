@@ -1207,7 +1207,10 @@ fn proxy_location(s: &SiteSpec, l: &Location, tg: &Target) -> String {
     let mut t = format!("    location {}{} {{\n", if l.exact { "= " } else if l.regex { "~* " } else { "" }, l.path);
     let is_otter_app = !l.strip && (pass.starts_with("http://otter-app-") || pass.starts_with("https://otter-app-"));
     if is_otter_app {
-        t += &format!("        resolver 127.0.0.11 valid=3s ipv6=off;\n        set $otter_upstream {pass};\n        proxy_pass $otter_upstream;\n        proxy_http_version 1.1;\n");
+        t += &format!("        resolver 127.0.0.11 valid=1s ipv6=off;\n        set $otter_upstream {pass};\n        proxy_pass $otter_upstream;\n        proxy_http_version 1.1;\n        proxy_next_upstream error timeout invalid_header http_502 http_503;\n        proxy_next_upstream_tries 2;\n");
+        if s.adv.connect_timeout.is_none() {
+            t += "        proxy_connect_timeout 3s;\n";
+        }
     } else {
         t += &format!("        proxy_pass {pass};\n        proxy_http_version 1.1;\n");
     }

@@ -1677,7 +1677,7 @@ fn render_domain_body(spec: &AppSpec, svc: &AppService, d: &AppDomain, is_https:
             String::new()
         };
         out += &format!(
-            "    location {path} {{\n{auth_block}{rewrite_line}        resolver 127.0.0.11 valid=3s ipv6=off;\n        set $otter_upstream {upstream};\n        proxy_pass $otter_upstream;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 300s;\n    }}\n"
+            "    location {path} {{\n{auth_block}{rewrite_line}        resolver 127.0.0.11 valid=1s ipv6=off;\n        set $otter_upstream {upstream};\n        proxy_pass $otter_upstream;\n        proxy_http_version 1.1;\n        proxy_connect_timeout 3s;\n        proxy_next_upstream error timeout invalid_header http_502 http_503;\n        proxy_next_upstream_tries 2;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 300s;\n    }}\n"
         );
     }
     out
@@ -2266,13 +2266,33 @@ _ot_upd_mark() {\n\
             let start_fresh = render_run_replica(spec, svc, 1);
             let edge_connect = if spec.service_needs_edge(&svc.name) {
                 format!(
-                    "  docker network connect --alias {} {} {}\n",
+                    "  docker network connect --alias {} {} {}\n  sleep 2\n",
                     quote(&svc.edge_alias(&spec.id)),
                     quote(srvdata::EDGE_NET),
                     quote(&tmp_name),
                 )
             } else {
                 String::new()
+            };
+            let port_check = if svc.container_port > 0 {
+                format!(
+                    r#"      _ip=$(docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {tmp_q} 2>/dev/null | awk '{{print $1}}')
+      if [ -n "$_ip" ]; then
+        if command -v nc >/dev/null 2>&1; then
+          if nc -z -w 1 "$_ip" {cport} >/dev/null 2>&1 && [ "$_i" -ge 2 ]; then _zd_ok=1; break; fi
+        elif command -v bash >/dev/null 2>&1; then
+          if timeout 1 bash -c "exec 3<>/dev/tcp/$_ip/{cport}" >/dev/null 2>&1 && [ "$_i" -ge 2 ]; then _zd_ok=1; break; fi
+        elif [ "$_i" -ge 3 ]; then
+          _zd_ok=1; break
+        fi
+      elif [ "$_i" -ge 3 ]; then
+        _zd_ok=1; break
+      fi"#,
+                    tmp_q = quote(&tmp_name),
+                    cport = svc.container_port,
+                )
+            } else {
+                "      if [ \"$_i\" -ge 3 ]; then _zd_ok=1; break; fi".to_string()
             };
             run_script += &format!(
                 r#"if docker inspect {cname_q} >/dev/null 2>&1; then
@@ -2284,9 +2304,13 @@ _ot_upd_mark() {\n\
     _st=$(docker inspect -f '{{{{.State.Status}}}}' {tmp_q} 2>/dev/null || echo dead)
     if [ "$_st" = "exited" ] || [ "$_st" = "dead" ]; then break; fi
     _hl=$(docker inspect -f '{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}' {tmp_q} 2>/dev/null || echo none)
-    if [ "$_st" = "running" ] && {{ [ "$_hl" = "healthy" ] || {{ [ "$_hl" = "none" ] && [ "$_i" -ge 3 ]; }}; }}; then
-      _zd_ok=1
-      break
+    if [ "$_st" = "running" ]; then
+      if [ "$_hl" = "healthy" ]; then
+        _zd_ok=1
+        break
+      elif [ "$_hl" = "none" ]; then
+{port_check}
+      fi
     fi
     if [ "$_hl" = "unhealthy" ]; then break; fi
     sleep 1
@@ -2524,13 +2548,33 @@ _ot_upd_mark() {{
         let start_fresh = render_run_replica(&spec_run, svc, 1);
         let edge_connect = if spec_run.service_needs_edge(&svc.name) {
             format!(
-                "  docker network connect --alias {} {} {}\n",
+                "  docker network connect --alias {} {} {}\n  sleep 2\n",
                 quote(&svc.edge_alias(&spec_run.id)),
                 quote(srvdata::EDGE_NET),
                 quote(&tmp_name),
             )
         } else {
             String::new()
+        };
+        let port_check = if svc.container_port > 0 {
+            format!(
+                r#"      _ip=$(docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}} {{{{end}}}}' {tmp_q} 2>/dev/null | awk '{{print $1}}')
+      if [ -n "$_ip" ]; then
+        if command -v nc >/dev/null 2>&1; then
+          if nc -z -w 1 "$_ip" {cport} >/dev/null 2>&1 && [ "$_i" -ge 2 ]; then _zd_ok=1; break; fi
+        elif command -v bash >/dev/null 2>&1; then
+          if timeout 1 bash -c "exec 3<>/dev/tcp/$_ip/{cport}" >/dev/null 2>&1 && [ "$_i" -ge 2 ]; then _zd_ok=1; break; fi
+        elif [ "$_i" -ge 3 ]; then
+          _zd_ok=1; break
+        fi
+      elif [ "$_i" -ge 3 ]; then
+        _zd_ok=1; break
+      fi"#,
+                tmp_q = quote(&tmp_name),
+                cport = svc.container_port,
+            )
+        } else {
+            "      if [ \"$_i\" -ge 3 ]; then _zd_ok=1; break; fi".to_string()
         };
         script += &format!(
             r#"if docker inspect {cname_q} >/dev/null 2>&1; then
@@ -2542,9 +2586,13 @@ _ot_upd_mark() {{
     _st=$(docker inspect -f '{{{{.State.Status}}}}' {tmp_q} 2>/dev/null || echo dead)
     if [ "$_st" = "exited" ] || [ "$_st" = "dead" ]; then break; fi
     _hl=$(docker inspect -f '{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{else}}}}none{{{{end}}}}' {tmp_q} 2>/dev/null || echo none)
-    if [ "$_st" = "running" ] && {{ [ "$_hl" = "healthy" ] || {{ [ "$_hl" = "none" ] && [ "$_i" -ge 3 ]; }}; }}; then
-      _zd_ok=1
-      break
+    if [ "$_st" = "running" ]; then
+      if [ "$_hl" = "healthy" ]; then
+        _zd_ok=1
+        break
+      elif [ "$_hl" = "none" ]; then
+{port_check}
+      fi
     fi
     if [ "$_hl" = "unhealthy" ]; then break; fi
     sleep 1
@@ -4315,7 +4363,8 @@ mod tests {
 
         let conf = render_nginx_conf(&spec, &spec.services[0], 80, 443).unwrap();
         assert!(conf.contains("# otter:site v"));
-        assert!(conf.contains("resolver 127.0.0.11 valid=3s ipv6=off;"));
+        assert!(conf.contains("resolver 127.0.0.11 valid=1s ipv6=off;"));
+        assert!(conf.contains("proxy_next_upstream error timeout invalid_header http_502 http_503;"));
         assert!(conf.contains("http://otter-app-shop-api:8080"));
         assert!(conf.contains("/etc/otter/certs/example.com/fullchain.pem"));
         assert!(conf.contains("return 301 https://$host$request_uri;"));
